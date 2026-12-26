@@ -22,6 +22,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "dokan.h"
 #include "util/irp_buffer_helper.h"
+#include "core/irp_math.h"
 
 static NTSTATUS DokanHandleRecognizerRead(
     __in PREQUEST_CONTEXT RequestContext) {
@@ -76,7 +77,7 @@ Return Value:
 {
   PFILE_OBJECT fileObject;
   ULONG bufferLength;
-  LARGE_INTEGER byteOffset;
+  LARGE_INTEGER byteOffset = {0};
   NTSTATUS status = STATUS_INVALID_PARAMETER;
   PDokanCCB ccb;
   PDokanFCB fcb = NULL;
@@ -97,11 +98,19 @@ Return Value:
         RequestContext->IrpSp->Parameters.Read.Length,
         RequestContext->IrpSp->Parameters.Read.ByteOffset.QuadPart);
 
+    isPagingIo = BooleanFlagOn(RequestContext->Irp->Flags, IRP_PAGING_IO);
+
     //
-    //  If this is a zero length read then return SUCCESS immediately.
+    //  Validate the offset on zero-length reads and complete immediately
+    //  without forwarding to user mode (leaving IRP_MN_COMPLETE unchanged).
     //
     if (RequestContext->IrpSp->Parameters.Read.Length == 0) {
       status = STATUS_SUCCESS;
+      if (RequestContext->IrpSp->MinorFunction != IRP_MN_COMPLETE) {
+        status = DokanValidateZeroLengthIoOffset(
+            fileObject, RequestContext->IrpSp->Parameters.Read.ByteOffset,
+            /*IsWrite=*/FALSE, isPagingIo);
+      }
       __leave;
     }
 
@@ -123,17 +132,35 @@ Return Value:
     }
 
     bufferLength = RequestContext->IrpSp->Parameters.Read.Length;
-    if (RequestContext->IrpSp->Parameters.Read.ByteOffset.LowPart ==
-            FILE_USE_FILE_POINTER_POSITION &&
-        RequestContext->IrpSp->Parameters.Read.ByteOffset.HighPart == -1) {
-      // irpSp->Parameters.Read.ByteOffset == NULL don't need check?
-      byteOffset = fileObject->CurrentByteOffset;
-    } else {
-      byteOffset = RequestContext->IrpSp->Parameters.Read.ByteOffset;
+
+    ccb = fileObject->FsContext2;
+    if (ccb == NULL || ccb->Fcb == NULL) {
+      ASSERT(FALSE);
+      status = STATUS_INVALID_DEVICE_REQUEST;
+      __leave;
+    }
+    fcb = ccb->Fcb;
+
+    OplockDebugRecordMajorFunction(fcb, IRP_MJ_READ);
+
+    if (DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY)) {
+      DOKAN_LOG_FINE_IRP(RequestContext, "DOKAN_FILE_DIRECTORY FCB=%p", fcb);
+      status = STATUS_INVALID_PARAMETER;
+      __leave;
     }
 
-    if (bufferLength == 0) {
-      status = STATUS_SUCCESS;
+    isSynchronousIo = BooleanFlagOn(fileObject->Flags, FO_SYNCHRONOUS_IO);
+    noCache = BooleanFlagOn(RequestContext->Irp->Flags, IRP_NOCACHE);
+
+    const DOKAN_CORE_IO_RANGE_STATUS rangeStatus = DokanResolveIrpIoRange(
+        fileObject, RequestContext->IrpSp->Parameters.Read.ByteOffset,
+        bufferLength, /*IsWrite=*/FALSE, isPagingIo, &byteOffset);
+    if (rangeStatus != DokanCoreIoRangeOk) {
+      // NTFS returns STATUS_INVALID_PARAMETER for both invalid negative offsets
+      // and ranges whose end exceeds INT64_MAX; exact INT64_MAX end offsets
+      // proceed to normal EOF handling.
+      RequestContext->Irp->IoStatus.Information = 0;
+      status = STATUS_INVALID_PARAMETER;
       __leave;
     }
 
@@ -152,35 +179,10 @@ Return Value:
       __leave;
     }
 
-    ccb = fileObject->FsContext2;
-    ASSERT(ccb != NULL);
-
-    fcb = ccb->Fcb;
-    ASSERT(fcb != NULL);
-
-    OplockDebugRecordMajorFunction(fcb, IRP_MJ_READ);
-
-    if (DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY)) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "DOKAN_FILE_DIRECTORY FCB=%p", fcb);
-      status = STATUS_INVALID_PARAMETER;
-      __leave;
-    }
-
-    isPagingIo = (RequestContext->Irp->Flags & IRP_PAGING_IO);
-
-    if (fileObject->Flags & FO_SYNCHRONOUS_IO) {
-      isSynchronousIo = TRUE;
-    }
-
-    if (RequestContext->Irp->Flags & IRP_NOCACHE) {
-      noCache = TRUE;
-    }
-
     if (!isPagingIo && (fileObject->SectionObjectPointer != NULL)) {
       DokanFlushAndPurgeFcb(RequestContext, fcb, /*FileObject=*/NULL,
-                            &RequestContext->IrpSp->Parameters.Read.ByteOffset,
-                            RequestContext->IrpSp->Parameters.Read.Length,
-                            /*Purge=*/FALSE, /*FlushImageSection=*/FALSE);
+                            &byteOffset, bufferLength, /*Purge=*/FALSE,
+                            /*FlushImageSection=*/FALSE);
     }
 
     eventLength = sizeof(EVENT_CONTEXT);

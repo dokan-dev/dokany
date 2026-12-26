@@ -23,6 +23,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <ntifs.h>
 
+#include "../core/irp_math.h"
 #include "../core/wire_validate.h"
 #include "../public.h"
 
@@ -47,6 +48,67 @@ static inline BOOLEAN DokanHasSingleMdlSpan(_In_ const MDL *Mdl,
 _IRQL_requires_max_(DISPATCH_LEVEL) _Must_inspect_result_ NTSTATUS
     DokanMapSingleMdl(_In_opt_ PMDL Mdl, _In_ ULONG RequiredLength,
                       _Outptr_result_nullonfailure_ PVOID *OutAddress);
+
+_Static_assert((((ULONGLONG)(ULONG)(LONG)-1 << 32) |
+                (ULONGLONG)(ULONG)FILE_WRITE_TO_END_OF_FILE) ==
+                   (ULONGLONG)DOKAN_CORE_FILE_WRITE_TO_END_OF_FILE,
+               "FILE_WRITE_TO_END_OF_FILE with HighPart -1 must equal -1");
+_Static_assert((((ULONGLONG)(ULONG)(LONG)-1 << 32) |
+                (ULONGLONG)(ULONG)FILE_USE_FILE_POINTER_POSITION) ==
+                   (ULONGLONG)DOKAN_CORE_FILE_USE_FILE_POINTER_POSITION,
+               "FILE_USE_FILE_POINTER_POSITION with HighPart -1 must equal -2");
+_Static_assert(sizeof(LONGLONG) == sizeof(int64_t),
+               "LARGE_INTEGER.QuadPart must match int64_t width");
+
+// Resolves and validates an IRP_MJ_READ or IRP_MJ_WRITE byte range via
+// DokanCoreResolveIoRange without mutating the caller's IO_STACK_LOCATION.
+// Derives FO_SYNCHRONOUS_IO from FileObject->Flags and reads
+// FileObject->CurrentByteOffset only for synchronous non-paging
+// FILE_USE_FILE_POINTER_POSITION requests, which are serialized by the I/O
+// Manager file-object lock.
+static inline _Must_inspect_result_ DOKAN_CORE_IO_RANGE_STATUS
+DokanResolveIrpIoRange(_In_ const FILE_OBJECT *FileObject,
+                       _In_ LARGE_INTEGER RawOffset, _In_ ULONG Length,
+                       _In_ BOOLEAN IsWrite, _In_ BOOLEAN IsPagingIo,
+                       _Out_ PLARGE_INTEGER OutOffset) {
+  const BOOLEAN isSynchronousIo =
+      BooleanFlagOn(FileObject->Flags, FO_SYNCHRONOUS_IO);
+  int64_t currentByteOffset = 0;
+  int64_t resolvedOffset = 0;
+
+  if (RawOffset.QuadPart == DOKAN_CORE_FILE_USE_FILE_POINTER_POSITION &&
+      isSynchronousIo && !IsPagingIo) {
+    currentByteOffset = (int64_t)FileObject->CurrentByteOffset.QuadPart;
+  }
+
+  const DOKAN_CORE_IO_RANGE_STATUS rangeStatus = DokanCoreResolveIoRange(
+      (int64_t)RawOffset.QuadPart, currentByteOffset, (uint32_t)Length,
+      IsWrite != FALSE, isSynchronousIo != FALSE, IsPagingIo != FALSE,
+      &resolvedOffset);
+  OutOffset->QuadPart = (LONGLONG)resolvedOffset;
+  return rangeStatus;
+}
+
+// Validates the byte offset of a zero-length IRP_MJ_READ or IRP_MJ_WRITE
+// without dispatching to user mode. Returns STATUS_SUCCESS when FileObject is
+// NULL or the offset is valid (including write-to-EOF for writes), and
+// STATUS_INVALID_PARAMETER otherwise.
+static inline _Must_inspect_result_ NTSTATUS DokanValidateZeroLengthIoOffset(
+    _In_opt_ const FILE_OBJECT *FileObject, _In_ LARGE_INTEGER RawOffset,
+    _In_ BOOLEAN IsWrite, _In_ BOOLEAN IsPagingIo) {
+  if (FileObject == NULL) {
+    return STATUS_SUCCESS;
+  }
+  LARGE_INTEGER ignored = {0};
+  const DOKAN_CORE_IO_RANGE_STATUS rangeStatus = DokanResolveIrpIoRange(
+      FileObject, RawOffset, 0, IsWrite, IsPagingIo, &ignored);
+  if (rangeStatus == DokanCoreIoRangeOk ||
+      rangeStatus == DokanCoreIoRangeWriteToEof ||
+      rangeStatus == DokanCoreIoRangePagingWriteToEof) {
+    return STATUS_SUCCESS;
+  }
+  return STATUS_INVALID_PARAMETER;
+}
 
 // Returns the input EVENT_INFORMATION header when the IRP provides at least the
 // fixed header (up to Buffer) and StructSize lies within

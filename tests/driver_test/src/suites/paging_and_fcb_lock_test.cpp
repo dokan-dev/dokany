@@ -47,6 +47,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -8681,6 +8682,610 @@ TEST(PagingAndFcbLockSuite, LargeStagedWriteCancelAndFailureNoLeak) {
   std::vector<uint8_t> stored;
   ASSERT_TRUE(fs->ReadNodeBytes(L"\\staged_rw.bin", &stored));
   EXPECT_EQ(stored, expected);
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+NTSTATUS NtSyncTransferAt(HANDLE h, LONGLONG byte_offset, void *buf, ULONG len,
+                          bool is_write, ULONG_PTR *info_out = nullptr) {
+  if (info_out != nullptr) {
+    *info_out = 0;
+  }
+  const auto &ntdll = fstest::core::Ntdll();
+  if (ntdll.NtReadFile == nullptr || ntdll.NtWriteFile == nullptr) {
+    return STATUS_NOT_IMPLEMENTED;
+  }
+  fstest::nt::IoStatusBlock iosb{};
+  LARGE_INTEGER offset{};
+  offset.QuadPart = byte_offset;
+  NTSTATUS st = STATUS_UNSUCCESSFUL;
+  if (is_write) {
+    st = ntdll.NtWriteFile(h, nullptr, nullptr, nullptr, &iosb, buf, len,
+                           &offset, nullptr);
+  } else {
+    st = ntdll.NtReadFile(h, nullptr, nullptr, nullptr, &iosb, buf, len,
+                          &offset, nullptr);
+  }
+  if (st == STATUS_PENDING) {
+    // Drain before returning so the kernel cannot complete into stack iosb.
+    ::WaitForSingleObject(h, INFINITE);
+    ADD_FAILURE() << (is_write ? "NtWriteFile" : "NtReadFile")
+                  << " unexpectedly returned STATUS_PENDING on a synchronous "
+                     "handle (final status "
+                  << fstest::core::FormatNtStatus(iosb.status) << ")";
+    return STATUS_PENDING;
+  }
+  if (info_out != nullptr) {
+    *info_out = iosb.information;
+  }
+  return st;
+}
+
+NTSTATUS NtAsyncTransferAt(HANDLE h, LONGLONG byte_offset, void *buf, ULONG len,
+                           bool is_write, DWORD timeout_ms,
+                           ULONG_PTR *info_out = nullptr) {
+  if (info_out != nullptr) {
+    *info_out = 0;
+  }
+  const auto &ntdll = fstest::core::Ntdll();
+  if (ntdll.NtReadFile == nullptr || ntdll.NtWriteFile == nullptr) {
+    return STATUS_NOT_IMPLEMENTED;
+  }
+  fstest::core::UniqueHandle ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  if (!ev.valid()) {
+    ADD_FAILURE() << "CreateEventW failed: "
+                  << fstest::core::FormatWin32Error(::GetLastError());
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  fstest::nt::IoStatusBlock iosb{};
+  LARGE_INTEGER offset{};
+  offset.QuadPart = byte_offset;
+  NTSTATUS st = STATUS_UNSUCCESSFUL;
+  if (is_write) {
+    st = ntdll.NtWriteFile(h, ev.get(), nullptr, nullptr, &iosb, buf, len,
+                           &offset, nullptr);
+  } else {
+    st = ntdll.NtReadFile(h, ev.get(), nullptr, nullptr, &iosb, buf, len,
+                          &offset, nullptr);
+  }
+  if (st == STATUS_PENDING) {
+    const DWORD wait = ::WaitForSingleObject(ev.get(), timeout_ms);
+    if (wait != static_cast<DWORD>(WAIT_OBJECT_0)) {
+      ::CancelIoEx(h, nullptr);
+      ::WaitForSingleObject(ev.get(), INFINITE);
+      ADD_FAILURE() << "Async " << (is_write ? "NtWriteFile" : "NtReadFile")
+                    << " timed out after " << timeout_ms << " ms";
+      return STATUS_IO_TIMEOUT;
+    }
+    st = iosb.status;
+  }
+  if (info_out != nullptr) {
+    *info_out = iosb.information;
+  }
+  return st;
+}
+
+bool RangeOverlapsPage1(int64_t offset, uint32_t length) noexcept {
+  constexpr int64_t kPage1Start = static_cast<int64_t>(kBlockSize);
+  constexpr int64_t kPage1End = static_cast<int64_t>(kBlockSize) * 2;
+  if (offset < 0 || length == 0u || offset >= kPage1End) {
+    return false;
+  }
+  return static_cast<uint64_t>(offset) + static_cast<uint64_t>(length) >
+         static_cast<uint64_t>(kPage1Start);
+}
+
+void AssertCurrentFilePosition(HANDLE h, LONGLONG expected) {
+  const auto res =
+      fstest::core::QueryFixedFileInfo<fstest::nt::FilePositionInfo>(
+          h, fstest::nt::FileInfoClass::FilePositionInformation);
+  ASSERT_TRUE(res.ok()) << fstest::core::FormatNtStatus(res.status);
+  EXPECT_EQ(res.value->current_byte_offset.QuadPart, expected);
+}
+
+void SetCurrentFilePosition(HANDLE h, LONGLONG offset) {
+  fstest::nt::FilePositionInfo pos{};
+  pos.current_byte_offset.QuadPart = offset;
+  const auto res = fstest::core::SetFixedFileInfo(
+      h, fstest::nt::FileInfoClass::FilePositionInformation, pos);
+  ASSERT_TRUE(res.ok()) << fstest::core::FormatNtStatus(res.status);
+}
+
+struct MappedIoObserver {
+  std::atomic<bool> armed{false};
+  std::atomic<int> paging_writes_page1{0};
+  std::atomic<int> paging_writes_total{0};
+  std::atomic<int> paging_writes_before_op{0};
+  std::atomic<int> non_paging_ops{0};
+  std::atomic<int64_t> last_offset{-999};
+  std::atomic<uint32_t> last_length{0};
+  std::atomic<bool> saw_sync{false};
+  std::atomic<bool> saw_write_to_eof{false};
+};
+
+void RunMappedDirtyReadCase(const std::shared_ptr<ControllableFs> &fs,
+                            const ScopedMount &mount, const wchar_t *leaf,
+                            bool use_file_pointer, uint8_t dirty_fill) {
+  SCOPED_TRACE(use_file_pointer ? "read_file_pointer_neg2" : "read_explicit");
+  constexpr LONGLONG kUseFilePointer = -2;
+  constexpr LONGLONG kTargetOffset = static_cast<LONGLONG>(kBlockSize);
+  const std::wstring node_path = std::wstring(L"\\") + leaf;
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_path);
+  const DWORD self_pid = ::GetCurrentProcessId();
+
+  fs->SeedFile(node_path, std::vector<uint8_t>(kFileSize, 0x11u));
+  auto obs = std::make_shared<MappedIoObserver>();
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(FsOp::kWrite, [obs, norm_key](const OpContext &ctx, NTSTATUS *) {
+    if (ctx.normalized_path == norm_key && ctx.file_info != nullptr &&
+        ctx.file_info->PagingIo != FALSE &&
+        RangeOverlapsPage1(ctx.offset, ctx.length)) {
+      obs->paging_writes_page1.fetch_add(1, std::memory_order_acq_rel);
+    }
+    return false;
+  });
+  fs->SetHook(
+      FsOp::kRead, [obs, norm_key, self_pid](const OpContext &ctx, NTSTATUS *) {
+        if (obs->armed.load(std::memory_order_acquire) &&
+            ctx.normalized_path == norm_key && ctx.file_info != nullptr &&
+            ctx.file_info->PagingIo == FALSE &&
+            ctx.file_info->ProcessId == self_pid) {
+          obs->paging_writes_before_op.store(
+              obs->paging_writes_page1.load(std::memory_order_acquire),
+              std::memory_order_release);
+          obs->last_offset.store(ctx.offset, std::memory_order_release);
+          obs->last_length.store(ctx.length, std::memory_order_release);
+          obs->saw_sync.store(ctx.file_info->SynchronousIo != FALSE,
+                              std::memory_order_release);
+          obs->non_paging_ops.fetch_add(1, std::memory_order_acq_rel);
+        }
+        return false;
+      });
+
+  fstest::core::UniqueHandle h;
+  ASSERT_NO_FATAL_FAILURE(
+      DirtyUnmappedSection(mount.Path(leaf), dirty_fill, &h));
+  ASSERT_NO_FATAL_FAILURE(SetCurrentFilePosition(h.get(), kTargetOffset));
+
+  std::vector<uint8_t> buf(kBlockSize, 0xA5u);
+  ULONG_PTR info = 0;
+  const LONGLONG req_offset =
+      use_file_pointer ? kUseFilePointer : kTargetOffset;
+  obs->armed.store(true, std::memory_order_release);
+  const NTSTATUS st = NtSyncTransferAt(h.get(), req_offset, buf.data(),
+                                       kBlockSize, /*is_write=*/false, &info);
+  obs->armed.store(false, std::memory_order_release);
+
+  ASSERT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
+  ASSERT_EQ(info, static_cast<ULONG_PTR>(kBlockSize));
+  EXPECT_TRUE(AllBytesEqual(buf, dirty_fill));
+  EXPECT_EQ(obs->non_paging_ops.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(obs->last_offset.load(std::memory_order_acquire), kTargetOffset);
+  EXPECT_EQ(obs->last_length.load(std::memory_order_acquire), kBlockSize);
+  EXPECT_TRUE(obs->saw_sync.load(std::memory_order_acquire));
+  EXPECT_GE(obs->paging_writes_before_op.load(std::memory_order_acquire), 1);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertCurrentFilePosition(h.get(), kTargetOffset + kBlockSize));
+}
+
+void RunMappedDirtyWriteCase(const std::shared_ptr<ControllableFs> &fs,
+                             const ScopedMount &mount, const wchar_t *leaf,
+                             bool use_file_pointer, uint8_t dirty_fill,
+                             uint8_t patch_fill) {
+  SCOPED_TRACE(use_file_pointer ? "write_file_pointer_neg2" : "write_explicit");
+  constexpr LONGLONG kUseFilePointer = -2;
+  constexpr LONGLONG kPatchOffset = static_cast<LONGLONG>(kBlockSize) + 16;
+  constexpr ULONG kPatchLen = 64u;
+  const std::wstring node_path = std::wstring(L"\\") + leaf;
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_path);
+  const DWORD self_pid = ::GetCurrentProcessId();
+
+  fs->SeedFile(node_path, std::vector<uint8_t>(kFileSize, 0x11u));
+  auto obs = std::make_shared<MappedIoObserver>();
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(FsOp::kWrite, [obs, norm_key, self_pid](const OpContext &ctx,
+                                                      NTSTATUS *) {
+    if (ctx.normalized_path != norm_key || ctx.file_info == nullptr) {
+      return false;
+    }
+    if (ctx.file_info->PagingIo != FALSE) {
+      if (RangeOverlapsPage1(ctx.offset, ctx.length)) {
+        obs->paging_writes_page1.fetch_add(1, std::memory_order_acq_rel);
+      }
+      return false;
+    }
+    if (obs->armed.load(std::memory_order_acquire) &&
+        ctx.file_info->ProcessId == self_pid) {
+      obs->paging_writes_before_op.store(
+          obs->paging_writes_page1.load(std::memory_order_acquire),
+          std::memory_order_release);
+      obs->last_offset.store(ctx.offset, std::memory_order_release);
+      obs->last_length.store(ctx.length, std::memory_order_release);
+      obs->saw_sync.store(ctx.file_info->SynchronousIo != FALSE,
+                          std::memory_order_release);
+      obs->saw_write_to_eof.store(ctx.file_info->WriteToEndOfFile != FALSE,
+                                  std::memory_order_release);
+      obs->non_paging_ops.fetch_add(1, std::memory_order_acq_rel);
+    }
+    return false;
+  });
+
+  fstest::core::UniqueHandle h;
+  ASSERT_NO_FATAL_FAILURE(
+      DirtyUnmappedSection(mount.Path(leaf), dirty_fill, &h));
+  ASSERT_NO_FATAL_FAILURE(SetCurrentFilePosition(h.get(), kPatchOffset));
+
+  std::vector<uint8_t> patch(kPatchLen, patch_fill);
+  ULONG_PTR info = 0;
+  const LONGLONG req_offset = use_file_pointer ? kUseFilePointer : kPatchOffset;
+  obs->armed.store(true, std::memory_order_release);
+  const NTSTATUS st = NtSyncTransferAt(h.get(), req_offset, patch.data(),
+                                       kPatchLen, /*is_write=*/true, &info);
+  obs->armed.store(false, std::memory_order_release);
+
+  ASSERT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
+  ASSERT_EQ(info, static_cast<ULONG_PTR>(kPatchLen));
+  EXPECT_EQ(obs->non_paging_ops.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(obs->last_offset.load(std::memory_order_acquire), kPatchOffset);
+  EXPECT_EQ(obs->last_length.load(std::memory_order_acquire), kPatchLen);
+  EXPECT_TRUE(obs->saw_sync.load(std::memory_order_acquire));
+  EXPECT_FALSE(obs->saw_write_to_eof.load(std::memory_order_acquire));
+  EXPECT_GE(obs->paging_writes_before_op.load(std::memory_order_acquire), 1);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertCurrentFilePosition(h.get(), kPatchOffset + kPatchLen));
+
+  std::vector<uint8_t> expected_page1(kBlockSize, dirty_fill);
+  std::fill_n(expected_page1.begin() + 16, kPatchLen, patch_fill);
+
+  std::vector<uint8_t> stored;
+  ASSERT_TRUE(fs->ReadNodeBytes(node_path, &stored));
+  ASSERT_EQ(stored.size(), static_cast<size_t>(kFileSize));
+  EXPECT_EQ(std::vector<uint8_t>(stored.begin() + kBlockSize,
+                                 stored.begin() + 2u * kBlockSize),
+            expected_page1);
+
+  // Re-map before cleanup: CcPurgeCacheSection on the resolved range must have
+  // dropped the unmapped page so the new view observes the patched bytes.
+  {
+    fstest::core::UniqueHandle ro_map(::CreateFileMappingW(
+        h.get(), nullptr, PAGE_READONLY, 0, kFileSize, nullptr));
+    ASSERT_TRUE(ro_map.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    fstest::core::UniqueViewOfFile ro_view(
+        ::MapViewOfFile(ro_map.get(), FILE_MAP_READ, 0, 0, kFileSize));
+    ASSERT_TRUE(ro_view.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    const auto *page1 =
+        static_cast<const uint8_t *>(ro_view.get()) + kBlockSize;
+    EXPECT_EQ(std::memcmp(page1, expected_page1.data(), kBlockSize), 0);
+  }
+
+  // Closing the handle triggers IRP_MJ_CLEANUP flush/purge; remaining dirty
+  // pages must persist without clobbering the patched bytes in page 1.
+  h.reset();
+  std::vector<uint8_t> expected_full(kFileSize, dirty_fill);
+  std::fill_n(expected_full.begin() + static_cast<std::ptrdiff_t>(kPatchOffset),
+              kPatchLen, patch_fill);
+  ASSERT_TRUE(fs->ReadNodeBytes(node_path, &stored));
+  EXPECT_EQ(stored, expected_full);
+}
+
+void RunMappedDirtyAppendCase(const std::shared_ptr<ControllableFs> &fs,
+                              const ScopedMount &mount) {
+  constexpr LONGLONG kWriteToEof = -1;
+  constexpr uint8_t kDirtyFill = 0x55u;
+  constexpr uint8_t kTailFill = 0x66u;
+  constexpr ULONG kTailLen = 16u;
+  const std::wstring node_path = L"\\mapped_append_eof.bin";
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_path);
+  const DWORD self_pid = ::GetCurrentProcessId();
+
+  fs->SeedFile(node_path, std::vector<uint8_t>(kFileSize, 0x11u));
+  auto obs = std::make_shared<MappedIoObserver>();
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(FsOp::kWrite, [obs, norm_key, self_pid](const OpContext &ctx,
+                                                      NTSTATUS *) {
+    if (ctx.normalized_path != norm_key || ctx.file_info == nullptr) {
+      return false;
+    }
+    if (ctx.file_info->PagingIo != FALSE) {
+      obs->paging_writes_total.fetch_add(1, std::memory_order_acq_rel);
+      return false;
+    }
+    if (obs->armed.load(std::memory_order_acquire) &&
+        ctx.file_info->ProcessId == self_pid) {
+      obs->paging_writes_before_op.store(
+          obs->paging_writes_total.load(std::memory_order_acquire),
+          std::memory_order_release);
+      obs->last_offset.store(ctx.offset, std::memory_order_release);
+      obs->saw_write_to_eof.store(ctx.file_info->WriteToEndOfFile != FALSE,
+                                  std::memory_order_release);
+      obs->non_paging_ops.fetch_add(1, std::memory_order_acq_rel);
+    }
+    return false;
+  });
+
+  fstest::core::UniqueHandle h;
+  ASSERT_NO_FATAL_FAILURE(DirtyUnmappedSection(
+      mount.Path(L"mapped_append_eof.bin"), kDirtyFill, &h));
+
+  std::vector<uint8_t> tail(kTailLen, kTailFill);
+  ULONG_PTR info = 0;
+  obs->armed.store(true, std::memory_order_release);
+  const NTSTATUS st = NtSyncTransferAt(h.get(), kWriteToEof, tail.data(),
+                                       kTailLen, /*is_write=*/true, &info);
+  obs->armed.store(false, std::memory_order_release);
+
+  ASSERT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
+  ASSERT_EQ(info, static_cast<ULONG_PTR>(kTailLen));
+  EXPECT_EQ(obs->non_paging_ops.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(obs->last_offset.load(std::memory_order_acquire), kWriteToEof);
+  EXPECT_TRUE(obs->saw_write_to_eof.load(std::memory_order_acquire));
+  EXPECT_GE(obs->paging_writes_before_op.load(std::memory_order_acquire), 1);
+
+  // writeToEoF passes (NULL, 0) to DokanFlushAndPurgeFcb, flushing the full
+  // dirty section before the append reaches the backend (while h is still
+  // open).
+  std::vector<uint8_t> expected(kFileSize + kTailLen, kDirtyFill);
+  std::fill_n(expected.begin() + kFileSize, kTailLen, kTailFill);
+  std::vector<uint8_t> stored;
+  ASSERT_TRUE(fs->ReadNodeBytes(node_path, &stored));
+  EXPECT_EQ(stored, expected);
+}
+
+// Exercises synchronous FILE_USE_FILE_POINTER_POSITION (-2) reads and writes
+// (alongside explicit-offset controls and a FILE_WRITE_TO_END_OF_FILE (-1)
+// append) against files with dirty unmapped DataSectionObjects and an active
+// mapped view. Note: user-mode NtReadFile/NtWriteFile normally pre-resolves -2
+// in the I/O Manager before entering DokanDispatchRead/DokanDispatchWrite; raw
+// -2 IRPs from kernel/filter callers share DokanCoreResolveIoRange, which is
+// unit-tested directly in tests/sys_core/irp_math_test.cpp.
+TEST(PagingAndFcbLockSuite, SyncFilePointerReadWriteOnMappedFile) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create();
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  ASSERT_NO_FATAL_FAILURE(
+      RunMappedDirtyReadCase(fs, mount, L"mapped_read_explicit.bin",
+                             /*use_file_pointer=*/false, 0x22u));
+  ASSERT_NO_FATAL_FAILURE(RunMappedDirtyReadCase(
+      fs, mount, L"mapped_read_neg2.bin", /*use_file_pointer=*/true, 0x23u));
+  ASSERT_NO_FATAL_FAILURE(
+      RunMappedDirtyWriteCase(fs, mount, L"mapped_write_explicit.bin",
+                              /*use_file_pointer=*/false, 0x32u, 0x72u));
+  ASSERT_NO_FATAL_FAILURE(
+      RunMappedDirtyWriteCase(fs, mount, L"mapped_write_neg2.bin",
+                              /*use_file_pointer=*/true, 0x33u, 0x73u));
+  ASSERT_NO_FATAL_FAILURE(RunMappedDirtyAppendCase(fs, mount));
+
+  // Active mapped view check (flushed first so active-view coherency does not
+  // depend on Cache Manager unified buffering): sync -2 read/write still
+  // resolves offset 4096 and advances CurrentByteOffset cleanly.
+  {
+    constexpr LONGLONG kUseFilePointer = -2;
+    constexpr LONGLONG kOffset = static_cast<LONGLONG>(kBlockSize);
+    fs->SeedFile(L"\\mapped_active.bin",
+                 std::vector<uint8_t>(kFileSize, 0x41u));
+    fstest::core::UniqueHandle h(::CreateFileW(
+        mount.Path(L"mapped_active.bin").c_str(), GENERIC_READ | GENERIC_WRITE,
+        kShareAll, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+    fstest::core::UniqueHandle sec(::CreateFileMappingW(
+        h.get(), nullptr, PAGE_READWRITE, 0, kFileSize, nullptr));
+    ASSERT_TRUE(sec.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    fstest::core::UniqueViewOfFile view(::MapViewOfFile(
+        sec.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kFileSize));
+    ASSERT_TRUE(view.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    std::memset(view.get(), 0x42u, kFileSize);
+    ASSERT_NE(::FlushViewOfFile(view.get(), kFileSize), FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+
+    ASSERT_NO_FATAL_FAILURE(SetCurrentFilePosition(h.get(), kOffset));
+    std::vector<uint8_t> rd(kBlockSize, 0u);
+    ULONG_PTR info = 0;
+    ASSERT_EQ(NtSyncTransferAt(h.get(), kUseFilePointer, rd.data(), kBlockSize,
+                               /*is_write=*/false, &info),
+              STATUS_SUCCESS);
+    EXPECT_EQ(info, static_cast<ULONG_PTR>(kBlockSize));
+    EXPECT_TRUE(AllBytesEqual(rd, 0x42u));
+    ASSERT_NO_FATAL_FAILURE(
+        AssertCurrentFilePosition(h.get(), kOffset + kBlockSize));
+
+    ASSERT_NO_FATAL_FAILURE(SetCurrentFilePosition(h.get(), kOffset));
+    std::vector<uint8_t> wr(32u, 0x43u);
+    ASSERT_EQ(NtSyncTransferAt(h.get(), kUseFilePointer, wr.data(),
+                               static_cast<ULONG>(wr.size()), /*is_write=*/true,
+                               &info),
+              STATUS_SUCCESS);
+    EXPECT_EQ(info, static_cast<ULONG_PTR>(wr.size()));
+    ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(h.get(), kOffset + 32));
+    std::vector<uint8_t> stored;
+    ASSERT_TRUE(fs->ReadNodeBytes(L"\\mapped_active.bin", &stored));
+    std::vector<uint8_t> expected(kFileSize, 0x42u);
+    std::fill_n(expected.begin() + static_cast<std::ptrdiff_t>(kOffset),
+                wr.size(), 0x43u);
+    EXPECT_EQ(stored, expected);
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies DokanDispatchRead and DokanDispatchWrite reject byte ranges whose
+// end exceeds INT64_MAX with STATUS_INVALID_PARAMETER in the kernel (including
+// when a dirty DataSectionObject exists) without dispatching ReadFile/WriteFile
+// to user mode, while exact-INT64_MAX read and write requests still reach the
+// backend.
+TEST(PagingAndFcbLockSuite, OverflowingReadWriteRejectedBeforeBackend) {
+  constexpr LONGLONG kMaxOffset = (std::numeric_limits<LONGLONG>::max)();
+  constexpr LONGLONG kNearMax = LONGLONG{0x7FFFFFFFFFFFFFF0};
+  constexpr LONGLONG kUseFilePointer = -2;
+  constexpr uint8_t kSentinel = 0xA5u;
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring node_path = L"\\overflow_guard.bin";
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_path);
+
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(node_path, std::vector<uint8_t>(kFileSize, 0x33u));
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring file_path = mount.Path(L"overflow_guard.bin");
+  fstest::core::UniqueHandle sync_h;
+  ASSERT_NO_FATAL_FAILURE(DirtyUnmappedSection(file_path, 0x44u, &sync_h));
+
+  auto async_res = OpenNtObject(
+      fstest::core::VerbatimToNtPath(file_path),
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      kShareAll, FILE_NON_DIRECTORY_FILE);
+  ASSERT_TRUE(async_res.ok()) << fstest::core::FormatNtStatus(async_res.status);
+  fstest::core::UniqueHandle async_h = std::move(*async_res.value);
+
+  auto armed = std::make_shared<std::atomic<bool>>(false);
+  auto read_hits = std::make_shared<std::atomic<int>>(0);
+  auto write_hits = std::make_shared<std::atomic<int>>(0);
+  auto self_paging_writes = std::make_shared<std::atomic<int>>(0);
+  auto last_read_offset = std::make_shared<std::atomic<int64_t>>(-1);
+  auto last_read_len = std::make_shared<std::atomic<uint32_t>>(0);
+  auto last_write_offset = std::make_shared<std::atomic<int64_t>>(-1);
+  auto last_write_len = std::make_shared<std::atomic<uint32_t>>(0);
+
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(
+      FsOp::kRead, [armed, read_hits, last_read_offset, last_read_len, norm_key,
+                    self_pid](const OpContext &ctx, NTSTATUS *) {
+        if (armed->load(std::memory_order_acquire) &&
+            ctx.normalized_path == norm_key && ctx.file_info != nullptr &&
+            ctx.file_info->PagingIo == FALSE &&
+            ctx.file_info->ProcessId == self_pid) {
+          last_read_offset->store(ctx.offset, std::memory_order_release);
+          last_read_len->store(ctx.length, std::memory_order_release);
+          read_hits->fetch_add(1, std::memory_order_acq_rel);
+        }
+        return false;
+      });
+  fs->SetHook(FsOp::kWrite, [armed, write_hits, self_paging_writes,
+                             last_write_offset, last_write_len, norm_key,
+                             self_pid](const OpContext &ctx, NTSTATUS *st) {
+    if (!armed->load(std::memory_order_acquire) ||
+        ctx.normalized_path != norm_key || ctx.file_info == nullptr ||
+        ctx.file_info->ProcessId != self_pid) {
+      return false;
+    }
+    if (ctx.file_info->PagingIo != FALSE) {
+      self_paging_writes->fetch_add(1, std::memory_order_acq_rel);
+      return false;
+    }
+    // Fail intercepted non-paging writes before ControllableFs::HandleWrite
+    // attempts to resize the in-memory buffer to ~INT64_MAX bytes.
+    last_write_offset->store(ctx.offset, std::memory_order_release);
+    last_write_len->store(ctx.length, std::memory_order_release);
+    write_hits->fetch_add(1, std::memory_order_acq_rel);
+    *st = STATUS_UNSUCCESSFUL;
+    return true;
+  });
+
+  struct RangeCase {
+    const char *name;
+    LONGLONG offset;
+    ULONG length;
+  };
+  constexpr RangeCase kCases[] = {
+      {"near_max_plus_64", kNearMax, 64u},
+      {"near_max_plus_16", kNearMax, 16u},
+      {"max_plus_1", kMaxOffset, 1u},
+      {"max_minus_63_plus_64", kMaxOffset - 63, 64u},
+  };
+
+  std::vector<uint8_t> rd(64u, kSentinel);
+  std::vector<uint8_t> wr(64u, 0x99u);
+  ULONG_PTR info = 0;
+
+  ASSERT_NO_FATAL_FAILURE(SetCurrentFilePosition(sync_h.get(), 12));
+  armed->store(true, std::memory_order_release);
+  for (const auto &tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    std::fill(rd.begin(), rd.end(), kSentinel);
+    EXPECT_EQ(NtSyncTransferAt(sync_h.get(), tc.offset, rd.data(), tc.length,
+                               /*is_write=*/false, &info),
+              STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    EXPECT_TRUE(AllBytesEqual(rd, kSentinel));
+    EXPECT_EQ(NtSyncTransferAt(sync_h.get(), tc.offset, wr.data(), tc.length,
+                               /*is_write=*/true, &info),
+              STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+
+    std::fill(rd.begin(), rd.end(), kSentinel);
+    EXPECT_EQ(NtAsyncTransferAt(async_h.get(), tc.offset, rd.data(), tc.length,
+                                /*is_write=*/false, timeout_ms, &info),
+              STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    EXPECT_TRUE(AllBytesEqual(rd, kSentinel));
+    EXPECT_EQ(NtAsyncTransferAt(async_h.get(), tc.offset, wr.data(), tc.length,
+                                /*is_write=*/true, timeout_ms, &info),
+              STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+  }
+  ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(sync_h.get(), 12));
+
+  ASSERT_NO_FATAL_FAILURE(SetCurrentFilePosition(sync_h.get(), kMaxOffset - 4));
+  EXPECT_EQ(NtSyncTransferAt(sync_h.get(), kUseFilePointer, rd.data(), 8u,
+                             /*is_write=*/false, &info),
+            STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(NtSyncTransferAt(sync_h.get(), kUseFilePointer, wr.data(), 8u,
+                             /*is_write=*/true, &info),
+            STATUS_INVALID_PARAMETER);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertCurrentFilePosition(sync_h.get(), kMaxOffset - 4));
+
+  ASSERT_NO_FATAL_FAILURE(SetCurrentFilePosition(sync_h.get(), kMaxOffset));
+  EXPECT_EQ(NtSyncTransferAt(sync_h.get(), kUseFilePointer, rd.data(), 1u,
+                             /*is_write=*/false, &info),
+            STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(NtSyncTransferAt(sync_h.get(), kUseFilePointer, wr.data(), 1u,
+                             /*is_write=*/true, &info),
+            STATUS_INVALID_PARAMETER);
+  ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(sync_h.get(), kMaxOffset));
+
+  EXPECT_EQ(read_hits->load(std::memory_order_acquire), 0);
+  EXPECT_EQ(write_hits->load(std::memory_order_acquire), 0);
+  EXPECT_EQ(self_paging_writes->load(std::memory_order_acquire), 0);
+
+  // Positive controls: exact INT64_MAX end offsets do not overflow and reach
+  // ControllableFs cleanly with a live dirty section (the write is intercepted
+  // above and failed with STATUS_UNSUCCESSFUL to avoid an ~8 EiB resize).
+  EXPECT_EQ(NtSyncTransferAt(sync_h.get(), kMaxOffset - 63, rd.data(), 63u,
+                             /*is_write=*/false, &info),
+            STATUS_END_OF_FILE);
+  EXPECT_EQ(read_hits->load(std::memory_order_acquire), 1);
+  EXPECT_EQ(last_read_offset->load(std::memory_order_acquire), kMaxOffset - 63);
+  EXPECT_EQ(last_read_len->load(std::memory_order_acquire), 63u);
+  EXPECT_EQ(write_hits->load(std::memory_order_acquire), 0);
+
+  EXPECT_EQ(NtSyncTransferAt(sync_h.get(), kMaxOffset - 63, wr.data(), 63u,
+                             /*is_write=*/true, &info),
+            STATUS_UNSUCCESSFUL);
+  EXPECT_EQ(info, ULONG_PTR{0});
+  armed->store(false, std::memory_order_release);
+  EXPECT_EQ(write_hits->load(std::memory_order_acquire), 1);
+  EXPECT_EQ(last_write_offset->load(std::memory_order_acquire),
+            kMaxOffset - 63);
+  EXPECT_EQ(last_write_len->load(std::memory_order_acquire), 63u);
+
+  async_h.reset();
+  sync_h.reset();
+  std::vector<uint8_t> stored;
+  ASSERT_TRUE(fs->ReadNodeBytes(node_path, &stored));
+  EXPECT_EQ(stored.size(), static_cast<size_t>(kFileSize));
+  EXPECT_TRUE(AllBytesEqual(stored, 0x44u));
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }

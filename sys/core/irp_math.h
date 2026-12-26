@@ -118,6 +118,44 @@ bool DokanCoreCalcPullDeadline(uint64_t now_100ns, uint32_t wait_timeout_ms,
 int64_t DokanCoreCalcRelativeDueTime100ns(uint64_t now_100ns,
                                           uint64_t deadline_100ns);
 
+// WDK LARGE_INTEGER.QuadPart sentinel mirrors (HighPart == -1), pinned via
+// _Static_assert against FILE_WRITE_TO_END_OF_FILE and
+// FILE_USE_FILE_POINTER_POSITION in sys/util/irp_buffer_helper.h.
+#define DOKAN_CORE_FILE_WRITE_TO_END_OF_FILE ((int64_t)-1)
+#define DOKAN_CORE_FILE_USE_FILE_POINTER_POSITION ((int64_t)-2)
+
+typedef enum _DOKAN_CORE_IO_RANGE_STATUS {
+  DokanCoreIoRangeOk = 0,
+  DokanCoreIoRangeWriteToEof = 1,
+  DokanCoreIoRangePagingWriteToEof = 2,
+  DokanCoreIoRangeInvalidOffset = 3,
+  DokanCoreIoRangeOverflow = 4,
+} DOKAN_CORE_IO_RANGE_STATUS;
+
+// Resolves and bounds-checks a read or write `(raw_offset, length)` byte range
+// without signed integer overflow.
+// - Initializes `*out_offset = 0` when non-NULL; returns
+//   `DokanCoreIoRangeInvalidOffset` if `out_offset == NULL`.
+// - When `is_write` is true and `raw_offset ==
+//   DOKAN_CORE_FILE_WRITE_TO_END_OF_FILE` (-1): sets `*out_offset = -1` and
+//   returns `DokanCoreIoRangePagingWriteToEof` if `is_paging_io` is true, else
+//   `DokanCoreIoRangeWriteToEof`.
+// - When `raw_offset == DOKAN_CORE_FILE_USE_FILE_POINTER_POSITION` (-2):
+//   requires `is_synchronous_io && !is_paging_io` and
+//   `current_byte_offset >= 0` (otherwise returns
+//   `DokanCoreIoRangeInvalidOffset`), then resolves to `current_byte_offset`.
+//   Callers should read `FileObject->CurrentByteOffset` only when
+//   `FO_SYNCHRONOUS_IO` is set and the request is not paging I/O.
+// - Any other negative `raw_offset` (including -1 on reads) returns
+//   `DokanCoreIoRangeInvalidOffset`.
+// - When `length > 0` and `resolved + length` would exceed `INT64_MAX`, leaves
+//   `*out_offset = 0` and returns `DokanCoreIoRangeOverflow`.
+// - Otherwise sets `*out_offset = resolved` and returns `DokanCoreIoRangeOk`.
+DOKAN_CORE_IO_RANGE_STATUS DokanCoreResolveIoRange(
+    int64_t raw_offset, int64_t current_byte_offset, uint32_t length,
+    bool is_write, bool is_synchronous_io, bool is_paging_io,
+    int64_t *out_offset);
+
 #ifdef __cplusplus
 }
 #endif

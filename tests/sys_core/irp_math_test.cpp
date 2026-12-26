@@ -328,4 +328,234 @@ TEST(IrpMathTest, PlanUtf16AppendBoundariesAndPolicies) {
   EXPECT_EQ(info, 18u);
 }
 
+TEST(IrpMathTest, ResolveIoRangeExplicitAndZero) {
+  struct Mode {
+    bool is_write;
+    bool is_sync;
+    bool is_paging;
+  };
+  constexpr Mode kModes[] = {
+      {false, false, false}, {false, false, true}, {false, true, false},
+      {false, true, true},   {true, false, false}, {true, false, true},
+      {true, true, false},   {true, true, true},
+  };
+  constexpr int64_t kOffsets[] = {
+      0,
+      1,
+      4096,
+      // LowPart matches FILE_USE_FILE_POINTER_POSITION /
+      // FILE_WRITE_TO_END_OF_FILE, but HighPart is 0 (positive ~4 GiB offsets).
+      INT64_C(0x00000000fffffffe),
+      INT64_C(0x00000000ffffffff),
+      INT64_C(0x0000000100000000),
+  };
+  for (const auto &mode : kModes) {
+    for (const int64_t offset : kOffsets) {
+      for (const uint32_t length : {0u, 1u, 4096u, UINT32_MAX}) {
+        int64_t out = -123;
+        // Explicit offsets ignore current_byte_offset even when negative.
+        EXPECT_EQ(DokanCoreResolveIoRange(offset, -99, length, mode.is_write,
+                                          mode.is_sync, mode.is_paging, &out),
+                  DokanCoreIoRangeOk);
+        EXPECT_EQ(out, offset);
+      }
+    }
+  }
+}
+
+TEST(IrpMathTest, ResolveIoRangeCurrentPositionSyncOnly) {
+  constexpr int64_t kUseFilePointer = -2;
+  struct Case {
+    const char *name;
+    bool is_sync;
+    bool is_paging;
+    int64_t current_offset;
+    uint32_t length;
+    DOKAN_CORE_IO_RANGE_STATUS expected_status;
+    int64_t expected_out;
+  };
+  constexpr Case kCases[] = {
+      {"sync_nonpaging_zero", true, false, 0, 16u, DokanCoreIoRangeOk, 0},
+      {"sync_nonpaging_positive", true, false, 8192, 64u, DokanCoreIoRangeOk,
+       8192},
+      {"sync_nonpaging_zero_len", true, false, 4096, 0u, DokanCoreIoRangeOk,
+       4096},
+      {"sync_nonpaging_over_4gib", true, false, INT64_C(0x100000004), 512u,
+       DokanCoreIoRangeOk, INT64_C(0x100000004)},
+      {"sync_paging_rejected", true, true, 8192, 64u,
+       DokanCoreIoRangeInvalidOffset, 0},
+      {"async_nonpaging_rejected", false, false, 8192, 64u,
+       DokanCoreIoRangeInvalidOffset, 0},
+      {"async_nonpaging_zero_len_rejected", false, false, 0, 0u,
+       DokanCoreIoRangeInvalidOffset, 0},
+      {"async_paging_rejected", false, true, 8192, 64u,
+       DokanCoreIoRangeInvalidOffset, 0},
+      {"sync_nonpaging_neg_one_current", true, false, -1, 16u,
+       DokanCoreIoRangeInvalidOffset, 0},
+      {"sync_nonpaging_neg_two_current", true, false, -2, 16u,
+       DokanCoreIoRangeInvalidOffset, 0},
+      {"sync_nonpaging_int64_min_current", true, false, INT64_MIN, 16u,
+       DokanCoreIoRangeInvalidOffset, 0},
+      {"sync_nonpaging_neg_current_zero_len", true, false, -5, 0u,
+       DokanCoreIoRangeInvalidOffset, 0},
+  };
+
+  for (const bool is_write : {false, true}) {
+    for (const auto &tc : kCases) {
+      SCOPED_TRACE(tc.name);
+      int64_t out = 777;
+      EXPECT_EQ(
+          DokanCoreResolveIoRange(kUseFilePointer, tc.current_offset, tc.length,
+                                  is_write, tc.is_sync, tc.is_paging, &out),
+          tc.expected_status);
+      EXPECT_EQ(out, tc.expected_out);
+    }
+  }
+}
+
+TEST(IrpMathTest, ResolveIoRangeWriteToEofAndPaging) {
+  constexpr int64_t kWriteToEof = -1;
+  struct Mode {
+    const char *name;
+    bool is_sync;
+    bool is_paging;
+  };
+  constexpr Mode kModes[] = {
+      {"async_nonpaging", false, false},
+      {"sync_nonpaging", true, false},
+      {"async_paging", false, true},
+      {"sync_paging", true, true},
+  };
+
+  for (const auto &mode : kModes) {
+    SCOPED_TRACE(mode.name);
+    for (const uint32_t length : {0u, 1u, 4096u, UINT32_MAX}) {
+      int64_t read_out = 555;
+      EXPECT_EQ(DokanCoreResolveIoRange(kWriteToEof, 128, length,
+                                        /*is_write=*/false, mode.is_sync,
+                                        mode.is_paging, &read_out),
+                DokanCoreIoRangeInvalidOffset);
+      EXPECT_EQ(read_out, 0);
+
+      int64_t write_out = 555;
+      DOKAN_CORE_IO_RANGE_STATUS expected_write = DokanCoreIoRangeWriteToEof;
+      if (mode.is_paging) {
+        expected_write = DokanCoreIoRangePagingWriteToEof;
+      }
+      EXPECT_EQ(DokanCoreResolveIoRange(kWriteToEof, -99, length,
+                                        /*is_write=*/true, mode.is_sync,
+                                        mode.is_paging, &write_out),
+                expected_write);
+      EXPECT_EQ(write_out, -1);
+    }
+  }
+}
+
+TEST(IrpMathTest, ResolveIoRangeNegativeSentinels) {
+  constexpr int64_t kInvalidOffsets[] = {
+      -3,
+      -4096,
+      // LowPart matches FILE_WRITE_TO_END_OF_FILE /
+      // FILE_USE_FILE_POINTER_POSITION, but HighPart is -2.
+      -INT64_C(0x100000001),
+      -INT64_C(0x100000002),
+      INT64_MIN + 1,
+      INT64_MIN,
+  };
+  for (const bool is_write : {false, true}) {
+    for (const int64_t offset : kInvalidOffsets) {
+      for (const uint32_t length : {0u, 8u, UINT32_MAX}) {
+        int64_t out = 321;
+        EXPECT_EQ(DokanCoreResolveIoRange(offset, 0, length, is_write,
+                                          /*is_synchronous_io=*/true,
+                                          /*is_paging_io=*/false, &out),
+                  DokanCoreIoRangeInvalidOffset);
+        EXPECT_EQ(out, 0);
+
+        out = 321;
+        EXPECT_EQ(DokanCoreResolveIoRange(offset, 0, length, is_write,
+                                          /*is_synchronous_io=*/false,
+                                          /*is_paging_io=*/true, &out),
+                  DokanCoreIoRangeInvalidOffset);
+        EXPECT_EQ(out, 0);
+      }
+    }
+  }
+}
+
+TEST(IrpMathTest, ResolveIoRangeMaxInt64Boundary) {
+  constexpr int64_t kMaxMinusU32 = INT64_MAX - static_cast<int64_t>(UINT32_MAX);
+  struct Case {
+    const char *name;
+    int64_t raw_offset;
+    int64_t current_offset;
+    uint32_t length;
+    DOKAN_CORE_IO_RANGE_STATUS expected_status;
+    int64_t expected_out;
+  };
+  constexpr Case kCases[] = {
+      {"max_plus_0", INT64_MAX, 0, 0u, DokanCoreIoRangeOk, INT64_MAX},
+      {"max_plus_1", INT64_MAX, 0, 1u, DokanCoreIoRangeOverflow, 0},
+      {"max_plus_u32max", INT64_MAX, 0, UINT32_MAX, DokanCoreIoRangeOverflow,
+       0},
+      {"max_minus_63_plus_63", INT64_MAX - 63, 0, 63u, DokanCoreIoRangeOk,
+       INT64_MAX - 63},
+      {"max_minus_63_plus_64", INT64_MAX - 63, 0, 64u, DokanCoreIoRangeOverflow,
+       0},
+      {"max_minus_u32max_plus_u32max", kMaxMinusU32, 0, UINT32_MAX,
+       DokanCoreIoRangeOk, kMaxMinusU32},
+      {"max_minus_u32max_plus_1_plus_u32max", kMaxMinusU32 + 1, 0, UINT32_MAX,
+       DokanCoreIoRangeOverflow, 0},
+      {"f0_plus_15", INT64_C(0x7ffffffffffffff0), 0, 15u, DokanCoreIoRangeOk,
+       INT64_C(0x7ffffffffffffff0)},
+      {"f0_plus_16", INT64_C(0x7ffffffffffffff0), 0, 16u,
+       DokanCoreIoRangeOverflow, 0},
+      {"f0_plus_64", INT64_C(0x7ffffffffffffff0), 0, 64u,
+       DokanCoreIoRangeOverflow, 0},
+      {"cur_max_minus_4_plus_4", -2, INT64_MAX - 4, 4u, DokanCoreIoRangeOk,
+       INT64_MAX - 4},
+      {"cur_max_minus_4_plus_8", -2, INT64_MAX - 4, 8u,
+       DokanCoreIoRangeOverflow, 0},
+      {"cur_max_plus_0", -2, INT64_MAX, 0u, DokanCoreIoRangeOk, INT64_MAX},
+      {"cur_max_plus_1", -2, INT64_MAX, 1u, DokanCoreIoRangeOverflow, 0},
+  };
+
+  for (const bool is_write : {false, true}) {
+    for (const auto &tc : kCases) {
+      SCOPED_TRACE(tc.name);
+      int64_t out = 999;
+      EXPECT_EQ(DokanCoreResolveIoRange(tc.raw_offset, tc.current_offset,
+                                        tc.length, is_write,
+                                        /*is_synchronous_io=*/true,
+                                        /*is_paging_io=*/false, &out),
+                tc.expected_status);
+      EXPECT_EQ(out, tc.expected_out);
+    }
+  }
+
+  // Paging I/O with an explicit overflowing range is also rejected.
+  int64_t paging_out = 999;
+  EXPECT_EQ(DokanCoreResolveIoRange(INT64_MAX, 0, 4096u, /*is_write=*/false,
+                                    /*is_synchronous_io=*/false,
+                                    /*is_paging_io=*/true, &paging_out),
+            DokanCoreIoRangeOverflow);
+  EXPECT_EQ(paging_out, 0);
+}
+
+TEST(IrpMathTest, ResolveIoRangeNullOut) {
+  EXPECT_EQ(DokanCoreResolveIoRange(0, 0, 16u, false, true, false, nullptr),
+            DokanCoreIoRangeInvalidOffset);
+  EXPECT_EQ(DokanCoreResolveIoRange(-1, 0, 16u, true, true, false, nullptr),
+            DokanCoreIoRangeInvalidOffset);
+  EXPECT_EQ(DokanCoreResolveIoRange(-1, 0, 16u, true, false, true, nullptr),
+            DokanCoreIoRangeInvalidOffset);
+  EXPECT_EQ(DokanCoreResolveIoRange(-2, 64, 16u, false, true, false, nullptr),
+            DokanCoreIoRangeInvalidOffset);
+  EXPECT_EQ(DokanCoreResolveIoRange(-3, 0, 16u, true, true, false, nullptr),
+            DokanCoreIoRangeInvalidOffset);
+  EXPECT_EQ(
+      DokanCoreResolveIoRange(INT64_MAX, 0, 1u, false, true, false, nullptr),
+      DokanCoreIoRangeInvalidOffset);
+}
+
 }  // namespace
