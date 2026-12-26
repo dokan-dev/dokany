@@ -1044,6 +1044,359 @@ TEST(TeardownAndMountSuite,
   RunParallelMountChurn();
 }
 
+// Mirror of WDK km/mountmgr.h IOCTL_MOUNTMGR_{QUERY,SET}_AUTO_MOUNT for
+// user-mode verification without pulling kernel-only headers into driver_test.
+constexpr DWORD kMountMgrControlType = 0x0000006Du;
+constexpr DWORD kIoctlMountMgrQueryAutoMount =
+    CTL_CODE(kMountMgrControlType, 15, METHOD_BUFFERED, FILE_ANY_ACCESS);
+constexpr DWORD kIoctlMountMgrSetAutoMount =
+    CTL_CODE(kMountMgrControlType, 16, METHOD_BUFFERED,
+             FILE_READ_ACCESS | FILE_WRITE_ACCESS);
+
+bool QueryMountMgrAutoMount(HANDLE mgr_handle, bool *enabled_out,
+                            std::string *error_out) {
+  // MOUNTMGR_QUERY_AUTO_MOUNT wraps MOUNTMGR_AUTO_MOUNT_STATE (4-byte enum).
+  DWORD state = 0;
+  static_assert(sizeof(state) == 4u, "MOUNTMGR_AUTO_MOUNT_STATE is 4 bytes");
+  DWORD bytes_returned = 0;
+  if (::DeviceIoControl(mgr_handle, kIoctlMountMgrQueryAutoMount, nullptr, 0,
+                        &state, static_cast<DWORD>(sizeof(state)),
+                        &bytes_returned, nullptr) == FALSE) {
+    *error_out = "IOCTL_MOUNTMGR_QUERY_AUTO_MOUNT failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  if (bytes_returned != sizeof(state)) {
+    *error_out = "IOCTL_MOUNTMGR_QUERY_AUTO_MOUNT returned " +
+                 std::to_string(bytes_returned) + " bytes, expected 4";
+    return false;
+  }
+  *enabled_out = (state != 0u);
+  return true;
+}
+
+bool SetMountMgrAutoMount(HANDLE mgr_handle, bool enabled,
+                          std::string *error_out) {
+  // MOUNTMGR_SET_AUTO_MOUNT wraps MOUNTMGR_AUTO_MOUNT_STATE (4-byte enum).
+  DWORD state = enabled ? 1u : 0u;
+  static_assert(sizeof(state) == 4u, "MOUNTMGR_AUTO_MOUNT_STATE is 4 bytes");
+  DWORD bytes_returned = 0;
+  if (::DeviceIoControl(mgr_handle, kIoctlMountMgrSetAutoMount, &state,
+                        static_cast<DWORD>(sizeof(state)), nullptr, 0,
+                        &bytes_returned, nullptr) == FALSE) {
+    *error_out = "IOCTL_MOUNTMGR_SET_AUTO_MOUNT failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  return true;
+}
+
+void ExpectMountMgrAutoMount(HANDLE mgr_handle, bool expected,
+                             const char *stage) {
+  bool observed = !expected;
+  std::string error;
+  ASSERT_TRUE(QueryMountMgrAutoMount(mgr_handle, &observed, &error))
+      << stage << ": " << error;
+  ASSERT_EQ(observed, expected) << "AutoMount changed at stage: " << stage;
+}
+
+struct AutoMountRestoreGuard {
+  HANDLE handle = nullptr;
+  bool initial_state = true;
+  bool restored = false;
+
+  AutoMountRestoreGuard(HANDLE mgr_handle, bool state) noexcept
+      : handle(mgr_handle), initial_state(state) {}
+  AutoMountRestoreGuard(const AutoMountRestoreGuard &) = delete;
+  AutoMountRestoreGuard &operator=(const AutoMountRestoreGuard &) = delete;
+
+  ~AutoMountRestoreGuard() {
+    if (!restored) {
+      std::string restore_err;
+      if (!SetMountMgrAutoMount(handle, initial_state, &restore_err)) {
+        ADD_FAILURE() << "AutoMount restore in guard failed: " << restore_err;
+      }
+    }
+  }
+};
+
+std::wstring ExtractDriverInfoDeviceName(const EVENT_DRIVER_INFO &info) {
+  const size_t max_chars = std::size(info.DeviceName);
+  size_t len = 0;
+  while (len < max_chars && info.DeviceName[len] != L'\0') {
+    ++len;
+  }
+  return std::wstring(info.DeviceName, len);
+}
+
+// Releases a raw FSCTL_EVENT_START mount strictly by its kernel DeviceName so
+// unwinding an older mount never releases a newer replacement sharing the same
+// mount point.
+struct ScopedRawDeviceRelease {
+  std::wstring device_name;
+  std::wstring mount_point;
+  DWORD timeout_ms = 0;
+  bool active = false;
+
+  explicit ScopedRawDeviceRelease(DWORD release_timeout_ms) noexcept
+      : timeout_ms(release_timeout_ms) {}
+  ScopedRawDeviceRelease(const ScopedRawDeviceRelease &) = delete;
+  ScopedRawDeviceRelease &operator=(const ScopedRawDeviceRelease &) = delete;
+
+  void Arm(const EVENT_DRIVER_INFO &info, std::wstring mp) {
+    device_name = ExtractDriverInfoDeviceName(info);
+    mount_point = std::move(mp);
+    active = !device_name.empty();
+  }
+
+  void Disarm() noexcept { active = false; }
+
+  bool ReleaseNow(std::string *error_out = nullptr) {
+    if (!active) {
+      return true;
+    }
+    active = false;
+    const std::wstring nt_path = KernelDeviceToNtPath(device_name);
+    auto disk = OpenNtObject(nt_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+    if (!disk.ok()) {
+      if (error_out != nullptr) {
+        *error_out = "OpenNtObject(" + fstest::core::WideToUtf8(nt_path) +
+                     ") failed: " + fstest::core::FormatNtStatus(disk.status);
+      }
+      return false;
+    }
+    const FsctlOutcome rel =
+        SendFsctlBounded(disk.value->get(), FSCTL_EVENT_RELEASE, nullptr, 0,
+                         nullptr, 0, timeout_ms);
+    if (!rel.succeeded_strict()) {
+      if (error_out != nullptr) {
+        *error_out = "FSCTL_EVENT_RELEASE failed: " +
+                     fstest::core::FormatNtStatus(rel.status);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  ~ScopedRawDeviceRelease() {
+    if (!active) {
+      return;
+    }
+    if (ReleaseNow() && !mount_point.empty()) {
+      static_cast<void>(WaitUntilMountAbsent(mount_point, timeout_ms));
+    }
+  }
+};
+
+bool WaitUntilMountAbsentOrMarkAbandoned(const std::wstring &mount_point,
+                                         DWORD timeout_ms) {
+  if (WaitUntilMountAbsent(mount_point, timeout_ms)) {
+    return true;
+  }
+  RecordFatalTeardownFailure();
+  MarkMountAbandoned();
+  return false;
+}
+
+FsctlOutcome SendRawMountManagerStart(HANDLE global_handle,
+                                      std::wstring_view mount_point,
+                                      EVENT_DRIVER_INFO *info_out,
+                                      DWORD timeout_ms) {
+  RawEventStartParams params;
+  params.mount_point = std::wstring(mount_point);
+  params.flags = DOKAN_EVENT_MOUNT_MANAGER;
+  const std::vector<uint8_t> start_buf = PackEventStart(params);
+  *info_out = EVENT_DRIVER_INFO{};
+  return SendFsctlBounded(global_handle, FSCTL_EVENT_START, start_buf.data(),
+                          static_cast<ULONG>(start_buf.size()), info_out,
+                          static_cast<ULONG>(sizeof(*info_out)), timeout_ms);
+}
+
+void VerifyFailedAndDuplicateDirMountPreserveAutoMount(HANDLE mgr_handle,
+                                                       HANDLE global_handle,
+                                                       bool desired_state,
+                                                       DWORD timeout_ms) {
+  MountSlot dir_slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveJunctionDir(&dir_slot, &error)) << error;
+  SlotAbandonGuard dir_guard(&dir_slot);
+
+  // 1. Failed directory mount: a missing subdirectory passes mount-point
+  // normalization and enters DokanPublishMountManagerVolume (query/toggle/
+  // restore AutoMount + arrival), then fails SetDirectoryReparsePoint and
+  // unwinds via DokanEventRelease.
+  const std::wstring missing_mp = dir_slot.mount_point() + L"\\missing";
+  EVENT_DRIVER_INFO failed_info{};
+  const FsctlOutcome failed_out = SendRawMountManagerStart(
+      global_handle, missing_mp, &failed_info, timeout_ms);
+  if (failed_out.ok() &&
+      failed_info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+    ScopedRawDeviceRelease unexpected(timeout_ms);
+    unexpected.Arm(failed_info, missing_mp);
+    EXPECT_TRUE(unexpected.ReleaseNow(&error)) << error;
+    EXPECT_TRUE(WaitUntilMountAbsentOrMarkAbandoned(missing_mp, timeout_ms));
+  }
+  ASSERT_FALSE(failed_out.timed_out);
+  ASSERT_EQ(failed_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(failed_out.status);
+  ASSERT_EQ(failed_out.information, sizeof(failed_info));
+  EXPECT_EQ(failed_info.Status, static_cast<ULONG>(DOKAN_START_FAILED));
+  EXPECT_NE(failed_info.Flags & DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED, 0u);
+  EXPECT_NE(failed_info.Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED, 0u);
+  ASSERT_TRUE(WaitUntilMountAbsentOrMarkAbandoned(missing_mp, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectMountMgrAutoMount(mgr_handle, desired_state, "after_failed_dir"));
+
+  // 2. Duplicate directory mount (same-owner replacement) and unmount:
+  // exercises MaybeUnmountOldDrive teardown plus a second Mount Manager
+  // directory publish/notify cycle on the same path.
+  ScopedRawDeviceRelease first_release(timeout_ms);
+  EVENT_DRIVER_INFO first_info{};
+  const FsctlOutcome first_out = SendRawMountManagerStart(
+      global_handle, dir_slot.mount_point(), &first_info, timeout_ms);
+  if (first_out.ok() &&
+      first_info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+    first_release.Arm(first_info, dir_slot.mount_point());
+  }
+  ASSERT_FALSE(first_out.timed_out);
+  ASSERT_EQ(first_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(first_out.status);
+  ASSERT_EQ(first_out.information, sizeof(first_info));
+  ASSERT_EQ(first_info.Status, static_cast<ULONG>(DOKAN_MOUNTED));
+  ASSERT_TRUE(first_release.active);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectMountMgrAutoMount(mgr_handle, desired_state, "after_first_dir"));
+
+  ScopedRawDeviceRelease second_release(timeout_ms);
+  EVENT_DRIVER_INFO second_info{};
+  const FsctlOutcome second_out = SendRawMountManagerStart(
+      global_handle, dir_slot.mount_point(), &second_info, timeout_ms);
+  if (second_out.ok() &&
+      (second_info.Flags & DOKAN_DRIVER_INFO_OLD_DRIVE_UNMOUNTED) != 0u) {
+    first_release.Disarm();
+  }
+  if (second_out.ok() &&
+      second_info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+    second_release.Arm(second_info, dir_slot.mount_point());
+  }
+  ASSERT_FALSE(second_out.timed_out);
+  ASSERT_EQ(second_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(second_out.status);
+  ASSERT_EQ(second_out.information, sizeof(second_info));
+  ASSERT_EQ(second_info.Status, static_cast<ULONG>(DOKAN_MOUNTED));
+  EXPECT_NE(second_info.Flags & DOKAN_DRIVER_INFO_OLD_DRIVE_UNMOUNTED, 0u);
+  ASSERT_TRUE(second_release.active);
+  EXPECT_NE(second_release.device_name, first_release.device_name);
+  ASSERT_NO_FATAL_FAILURE(ExpectMountMgrAutoMount(mgr_handle, desired_state,
+                                                  "after_duplicate_dir"));
+
+  ASSERT_TRUE(second_release.ReleaseNow(&error)) << error;
+  ASSERT_TRUE(WaitUntilMountAbsent(dir_slot.mount_point(), timeout_ms));
+  const DWORD post_attrs = ::GetFileAttributesW(dir_slot.mount_point().c_str());
+  ASSERT_NE(post_attrs, INVALID_FILE_ATTRIBUTES);
+  EXPECT_EQ(post_attrs & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectMountMgrAutoMount(mgr_handle, desired_state, "after_dir_unmount"));
+  dir_guard.Disarm();
+}
+
+void VerifyForcedDriveMountWithAutoMountDisabled(HANDLE mgr_handle,
+                                                 HANDLE global_handle,
+                                                 DWORD timeout_ms) {
+  // With AutoMount disabled, volume arrival does not auto-assign a drive
+  // letter, so EnsureDriveLetterMountPoint exercises DokanSendVolumeCreatePoint
+  // (IOCTL_MOUNTMGR_CREATE_POINT).
+  MountSlot drive_slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&drive_slot, &error)) << error;
+  SlotAbandonGuard drive_guard(&drive_slot);
+
+  ScopedRawDeviceRelease drive_release(timeout_ms);
+  EVENT_DRIVER_INFO drive_info{};
+  const FsctlOutcome drive_out = SendRawMountManagerStart(
+      global_handle, drive_slot.mount_point(), &drive_info, timeout_ms);
+  std::wstring actual_mp = drive_slot.mount_point();
+  if (drive_out.ok() && drive_info.ActualDriveLetter >= L'A' &&
+      drive_info.ActualDriveLetter <= L'Z') {
+    actual_mp = std::wstring(1, drive_info.ActualDriveLetter) + L":\\";
+  }
+  if (drive_out.ok() &&
+      drive_info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+    drive_release.Arm(drive_info, actual_mp);
+  }
+  ASSERT_FALSE(drive_out.timed_out);
+  ASSERT_EQ(drive_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(drive_out.status);
+  ASSERT_EQ(drive_out.information, sizeof(drive_info));
+  ASSERT_EQ(drive_info.Status, static_cast<ULONG>(DOKAN_MOUNTED));
+  EXPECT_NE(drive_info.Flags & DOKAN_DRIVER_INFO_MOUNT_FORCED, 0u);
+  EXPECT_EQ(drive_info.ActualDriveLetter, drive_slot.drive_letter());
+  ASSERT_TRUE(drive_release.active);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectMountMgrAutoMount(mgr_handle, false, "after_forced_drive_mount"));
+
+  const bool released = drive_release.ReleaseNow(&error);
+  const bool actual_absent =
+      (actual_mp == drive_slot.mount_point()) ||
+      WaitUntilMountAbsentOrMarkAbandoned(actual_mp, timeout_ms);
+  ASSERT_TRUE(released) << error;
+  ASSERT_TRUE(actual_absent);
+  ASSERT_TRUE(WaitUntilMountAbsent(drive_slot.mount_point(), timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectMountMgrAutoMount(mgr_handle, false, "after_forced_drive_unmount"));
+  drive_guard.Disarm();
+}
+
+TEST(TeardownAndMountSuite,
+     MountManagerFailedAndDuplicateMountsPreserveAutoMount) {
+  // Temporarily toggles machine-wide Mount Manager AutoMount (restored on
+  // normal and assertion-failure exits via AutoMountRestoreGuard; disposable VM
+  // recommended) to verify failed, duplicate, and forced Mount Manager
+  // mount/unmount paths leave AutoMount unchanged.
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  fstest::core::UniqueHandle mgr_handle(
+      ::CreateFileW(L"\\\\.\\MountPointManager", GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(mgr_handle.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  bool initial_auto_mount = true;
+  std::string error;
+  ASSERT_TRUE(
+      QueryMountMgrAutoMount(mgr_handle.get(), &initial_auto_mount, &error))
+      << error;
+  AutoMountRestoreGuard restore_guard(mgr_handle.get(), initial_auto_mount);
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  for (const bool desired_state : {false, true}) {
+    SCOPED_TRACE(desired_state ? "auto_mount=true" : "auto_mount=false");
+    ASSERT_TRUE(SetMountMgrAutoMount(mgr_handle.get(), desired_state, &error))
+        << error;
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectMountMgrAutoMount(mgr_handle.get(), desired_state, "initial"));
+    ASSERT_NO_FATAL_FAILURE(VerifyFailedAndDuplicateDirMountPreserveAutoMount(
+        mgr_handle.get(), global.value->get(), desired_state, timeout_ms));
+    if (!desired_state) {
+      ASSERT_NO_FATAL_FAILURE(VerifyForcedDriveMountWithAutoMountDisabled(
+          mgr_handle.get(), global.value->get(), timeout_ms));
+    }
+  }
+
+  ASSERT_TRUE(
+      SetMountMgrAutoMount(mgr_handle.get(), initial_auto_mount, &error))
+      << error;
+  bool verified_restored = !initial_auto_mount;
+  ASSERT_TRUE(
+      QueryMountMgrAutoMount(mgr_handle.get(), &verified_restored, &error))
+      << error;
+  ASSERT_EQ(verified_restored, initial_auto_mount);
+  restore_guard.restored = true;
+}
+
 // Verifies DokanCreateFileSystem synchronously arms Vcb->HasEventWait via a
 // DOKAN_EVENT_INFO_NONBLOCKING FSCTL_EVENT_PROCESS_N_PULL probe before invoking
 // Mounted so immediate opens enter normal event dispatch (#1210, #1488).
