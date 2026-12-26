@@ -319,6 +319,11 @@ static VOID DokanCompleteFileAllInformation(
   DokanPublishQueryFileSizes(RequestContext, Fcb, allocationSize, fileSize);
 }
 
+// Classes allowlisted in DokanIsLockFreeQueryInfoIrp (sys/event.c) drain ahead
+// of CompleteList and must not acquire any FCB/VCB ERESOURCE here (only
+// FileAllInformation may lock Fcb->MainResource). Keep
+// DokanIsSizePublishingQueryReply (sys/event.c) in sync if another allowlisted
+// class begins calling DokanPublishQueryFileSizes.
 VOID DokanCompleteQueryInformation(__in PREQUEST_CONTEXT RequestContext,
                                    __in PEVENT_INFORMATION EventInfo) {
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p",
