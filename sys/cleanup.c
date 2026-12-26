@@ -258,8 +258,10 @@ Return Value:
     ccb->FinalDeleteCleanup = TRUE;
   }
   if (isDirectory) {
+    DokanResourceLockRO(&RequestContext->Vcb->DirNotifyNameLock);
     FsRtlNotifyCleanup(RequestContext->Vcb->NotifySync,
                        &RequestContext->Vcb->DirNotifyList, ccb);
+    DokanResourceUnlock(&RequestContext->Vcb->DirNotifyNameLock);
   }
   DokanFCBUnlock(fcb);
 
