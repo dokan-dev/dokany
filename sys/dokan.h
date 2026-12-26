@@ -637,6 +637,13 @@ typedef struct _DokanVolumeControlBlock {
   // PosixRenameResource RW).
   SIZE_T ActivePosixRenameBytes;
 
+  // Serializes post-publication Fcb->FileName updates in DokanRenameFcb
+  // (exclusive) against all FsRtlNotify* calls traversing uncopied
+  // &Fcb->FileName pointers in DirNotifyList (shared), because PNOTIFY_SYNC is
+  // opaque in <ntifs.h>. Lock order: Vcb->Resource -> Fcb->MainResource ->
+  // Vcb->DirNotifyNameLock -> Vcb->NotifySync (never nested with
+  // PosixRenameResource).
+  ERESOURCE DirNotifyNameLock;
   // NotifySync is used by notify directory change
   PNOTIFY_SYNC NotifySync;
   LIST_ENTRY DirNotifyList;
@@ -837,8 +844,14 @@ typedef struct _DokanFileControlBlock {
   SHARE_ACCESS ShareAccess;
 
   // Locking: DokanFCBLock{RO,RW} - e.g. renames change this field.
-  // Modifications must lock the VCB followed by the FCB. Reads may
-  // lock either one.
+  // Post-publication modifications must lock Vcb->Resource RW, then
+  // Fcb->MainResource RW, and Vcb->DirNotifyNameLock RW around the assignment
+  // (DirNotifyList retains uncopied &Fcb->FileName pointers read by
+  // FsRtlNotify* under Vcb->DirNotifyNameLock RO), except teardown in
+  // DokanDeleteFcb and the in-place case refresh of a GC-queued FCB in
+  // DokanCancelFcbGarbageCollection (both run at RefCount == 0 with no CCBs or
+  // DirNotifyList entries under Vcb->Resource RW). Direct reads may lock either
+  // Vcb->Resource or Fcb->MainResource.
   UNICODE_STRING FileName;
 
   // Locking: FsRtl routines should be enough after initialization.

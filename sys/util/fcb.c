@@ -1083,7 +1083,7 @@ static BOOLEAN DokanNeedsDisplacedDirNotifyCleanup(__in const DokanFCB *Fcb) {
 // leaving waiters armed would leak events from the replacement directory or
 // leave alias waiters parked after new watches fail. Caller holds Vcb->Resource
 // RW and Fcb->MainResource RW (matching Vcb->Resource -> Fcb->MainResource ->
-// Vcb->NotifySync order).
+// Vcb->DirNotifyNameLock -> Vcb->NotifySync order).
 static VOID DokanCleanupDisplacedDirNotifyWaitersLocked(__in PDokanVCB Vcb,
                                                         __in PDokanFCB Fcb) {
   if (!DokanNeedsDisplacedDirNotifyCleanup(Fcb)) {
@@ -1093,7 +1093,9 @@ static VOID DokanCleanupDisplacedDirNotifyWaitersLocked(__in PDokanVCB Vcb,
        entry = entry->Flink) {
     PDokanCCB ccb = CONTAINING_RECORD(entry, DokanCCB, NextCCB);
     if (DokanCCBFlagsIsSet(ccb, DOKAN_EVER_USED_IN_NOTIFY_LIST)) {
+      DokanResourceLockRO(&Vcb->DirNotifyNameLock);
       FsRtlNotifyCleanup(Vcb->NotifySync, &Vcb->DirNotifyList, ccb);
+      DokanResourceUnlock(&Vcb->DirNotifyNameLock);
     }
   }
 }
@@ -1945,6 +1947,9 @@ BOOLEAN DokanDetachConflictingRenameTargetLocked(
 
 VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
                     __in PWCH FileName, __in USHORT FileNameLength) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&RequestContext->Vcb->Resource));
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Fcb->MainResource));
+
   // Only remove Fcb from FcbTable if it is still the active entry for its old
   // name. A displaced FCB (ReplacedByRename == TRUE) retains its old FileName
   // after another FCB took its slot, so deleting by &Fcb would compare by
@@ -1958,7 +1963,14 @@ VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
     }
   }
 
+  // DirNotifyList stores uncopied &Fcb->FileName pointers read by FsRtlNotify*
+  // under DirNotifyNameLock RO (without holding Vcb->Resource or this FCB's
+  // MainResource). Acquire DirNotifyNameLock RW strictly around the
+  // UNICODE_STRING store so readers never observe a torn (Length, Buffer) pair
+  // and all in-flight readers finish before the caller frees the old buffer.
+  DokanResourceLockRW(&RequestContext->Vcb->DirNotifyNameLock);
   Fcb->FileName = DokanWrapUnicodeString(FileName, FileNameLength);
+  DokanResourceUnlock(&RequestContext->Vcb->DirNotifyNameLock);
 
   BOOLEAN newElement = FALSE;
   PDokanFCB *fcbInTable = (PDokanFCB *)RtlInsertElementGenericTableAvl(

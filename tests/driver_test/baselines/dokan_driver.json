@@ -56,11 +56,6 @@
           "reason": "DokanNotifyXAttrUpdate (dokan/dokan.c) passes FILE_NOTIFY_CHANGE_ATTRIBUTES instead of FILE_NOTIFY_CHANGE_EA (0x80), unlike its dokan/dokan.h contract.",
           "gap": "GAP-13"
         },
-        "NotificationSuite.WatchedDirectoryRenameNotifyRejectsTornNames": {
-          "reason": "Data race: DokanNotifyChangeDirectory passes uncopied &fcb->FileName to FsRtlNotifyFullChangeDirectory while DokanRenameFcb mutates Fcb->FileName without Vcb->NotifySync, causing FsRtlNotifyFullReportChange to emit torn relative names when Length shrinks mid-report (#1544).",
-          "gap": "GAP-33",
-          "allow_xpass": true
-        },
         "PagingAndFcbLockSuite.ExclusiveAndSharedByteRangeLockRejectsConflictingWrite": {
           "reason": "DokanDispatchWrite does not call FsRtlCheckLockForWriteAccess, so non-paging writes overlapping another handle's exclusive or shared byte-range lock succeed instead of failing with ERROR_LOCK_VIOLATION (#894).",
           "gap": "GAP-31"
