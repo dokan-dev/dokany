@@ -21,16 +21,72 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "dokan.h"
+#include "util/irp_buffer_helper.h"
+
+static _Must_inspect_result_ NTSTATUS
+DokanResolveWriteBuffer(_In_ const IRP *Irp, _In_ ULONG WriteLength,
+                        _Outptr_result_nullonfailure_ PVOID *OutBuffer,
+                        _Out_ PBOOLEAN OutFromUserBuffer) {
+  *OutBuffer = NULL;
+  *OutFromUserBuffer = FALSE;
+  if (Irp->MdlAddress != NULL) {
+    return DokanMapSingleMdl(Irp->MdlAddress, WriteLength, OutBuffer);
+  }
+  // Do not call DokanAllocateMdl here: it locks pages with IoWriteAccess and
+  // would reject read-only source buffers.
+  if (Irp->UserBuffer == NULL) {
+    if (Irp->RequestorMode != KernelMode) {
+      return STATUS_INVALID_USER_BUFFER;
+    }
+    return STATUS_INVALID_PARAMETER;
+  }
+  *OutBuffer = Irp->UserBuffer;
+  *OutFromUserBuffer = TRUE;
+  return STATUS_SUCCESS;
+}
+
+static _IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ NTSTATUS
+    DokanCopyWritePayload(_Out_writes_bytes_(Length) PVOID Dest,
+                          _In_reads_bytes_(Length) const VOID *Source,
+                          _In_ ULONG Length, _In_ BOOLEAN FromUserBuffer,
+                          _In_ KPROCESSOR_MODE RequestorMode) {
+  if (!FromUserBuffer) {
+    RtlCopyMemory(Dest, Source, Length);
+    return STATUS_SUCCESS;
+  }
+  // DokanExceptionFilter passes STATUS_ACCESS_VIOLATION through, so catch
+  // MDL-less UserMode faults locally while letting unexpected KernelMode
+  // exceptions propagate.
+  NTSTATUS status = STATUS_SUCCESS;
+  __try {
+    if (RequestorMode != KernelMode) {
+      ProbeForRead(Source, Length, sizeof(UCHAR));
+    }
+    RtlCopyMemory(Dest, Source, Length);
+  } __except ((RequestorMode != KernelMode ||
+               FsRtlIsNtstatusExpected((NTSTATUS)GetExceptionCode()))
+                  ? EXCEPTION_EXECUTE_HANDLER
+                  : EXCEPTION_CONTINUE_SEARCH) {
+    status = (NTSTATUS)GetExceptionCode();
+    if (NT_SUCCESS(status)) {
+      status = STATUS_INVALID_USER_BUFFER;
+    }
+  }
+  return status;
+}
 
 NTSTATUS
 DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
   PFILE_OBJECT fileObject;
   NTSTATUS status = STATUS_INVALID_PARAMETER;
-  PEVENT_CONTEXT eventContext;
+  PEVENT_CONTEXT eventContext = NULL;
+  PEVENT_CONTEXT eventWriteContext = NULL;
   ULONG eventLength;
+  ULONG writeLength;
   PDokanCCB ccb;
   PDokanFCB fcb = NULL;
-  PVOID buffer;
+  PVOID buffer = NULL;
+  BOOLEAN fromUserBuffer = FALSE;
   BOOLEAN writeToEoF = FALSE;
   BOOLEAN isPagingIo = FALSE;
   BOOLEAN isNonCached = FALSE;
@@ -38,7 +94,13 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
   BOOLEAN fcbLocked = FALSE;
 
   __try {
+    // Clear any stale caller-left value so teardown and completion paths never
+    // treat it as a staged large-write EVENT_CONTEXT on inline or early-failing
+    // IRP_MJ_WRITE requests.
+    RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] =
+        NULL;
     fileObject = RequestContext->IrpSp->FileObject;
+    writeLength = RequestContext->IrpSp->Parameters.Write.Length;
     DOKAN_LOG_FINE_IRP(
         RequestContext,
         "FileObject=%p MdlAddress=%p UserBuffer=%p Length=%ld ByteOffset=%I64u",
@@ -76,15 +138,10 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
       __leave;
     }
 
-    if (RequestContext->Irp->MdlAddress) {
-      buffer =
-          MmGetSystemAddressForMdlNormalSafe(RequestContext->Irp->MdlAddress);
-    } else {
-      buffer = RequestContext->Irp->UserBuffer;
-    }
-
-    if (buffer == NULL) {
-      status = STATUS_INVALID_PARAMETER;
+    status = DokanResolveWriteBuffer(RequestContext->Irp, writeLength, &buffer,
+                                     &fromUserBuffer);
+    if (!NT_SUCCESS(status)) {
+      RequestContext->Irp->IoStatus.Information = 0;
       __leave;
     }
 
@@ -145,12 +202,6 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
 
     eventContext->Context = ccb->UserContext;
 
-    // When the length is bigger than usual event notitfication buffer,
-    // saves pointer in DiverContext to copy EventContext after allocating
-    // more bigger memory.
-    RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] =
-        eventContext;
-
     if (isPagingIo) {
       DOKAN_LOG_FINE_IRP(RequestContext, "Paging IO");
       eventContext->FileFlags |= DOKAN_PAGING_IO;
@@ -193,107 +244,81 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
     // copied
     eventContext->Operation.Write.BufferOffset = sizeof(EVENT_CONTEXT);
 
-    // copies the content to write to EventContext
-    RtlCopyMemory((PCHAR)eventContext +
-                      eventContext->Operation.Write.BufferOffset,
-        buffer, RequestContext->IrpSp->Parameters.Write.Length);
+    // Copy the write payload without holding Fcb->MainResource, before staging
+    // eventContext in DRIVER_CONTEXT_EVENT or acquiring it for the oplock
+    // check.
+    status = DokanCopyWritePayload(
+        (PCHAR)eventContext + eventContext->Operation.Write.BufferOffset,
+        buffer, writeLength, fromUserBuffer,
+        RequestContext->Irp->RequestorMode);
+    if (!NT_SUCCESS(status)) {
+      RequestContext->Irp->IoStatus.Information = 0;
+      __leave;
+    }
 
-    // When eventContext->Length fits in the inline event notification buffer,
-    // return it to user-mode using a pending event.
-    if (eventContext->Length <= EVENT_CONTEXT_MAX_SIZE) {
-      // EventContext is no longer needed, clear it
-      RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] = 0;
-
-      //
-      //  We now check whether we can proceed based on the state of
-      //  the file oplocks.
-      //
-      // FsRtlCheckOpLock is called with non-NULL completion routine - not blocking.
-      if (!isPagingIo) {
-        DokanFCBLockRO(fcb);
-        fcbLocked = TRUE;
-        status = DokanCheckOplock(fcb, RequestContext->Irp, eventContext,
-                                  DokanOplockComplete,
-                                  DokanPrePostIrp);
-
-        //
-        //  if FsRtlCheckOplock returns STATUS_PENDING the IRP has been posted
-        //  to service an oplock break and we need to leave now.
-        //
-        if (status != STATUS_SUCCESS) {
-          if (status == STATUS_PENDING) {
-            DOKAN_LOG_FINE_IRP(RequestContext, "FsRtlCheckOplock returned STATUS_PENDING");
-          } else {
-            DokanFreeEventContext(eventContext);
-          }
-          __leave;
-        }
-      }
-
-      // register this IRP to IRP waiting list and make it pending status
-      status = DokanRegisterPendingIrp(RequestContext, eventContext);
-
-      // Resuests bigger memory
-      // eventContext will be freed later using
-      // Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT]
-    } else {
+    PEVENT_CONTEXT notifyContext = eventContext;
+    if (eventContext->Length > EVENT_CONTEXT_MAX_SIZE) {
+      // Request a larger user-mode buffer via FSCTL_EVENT_WRITE; stage the
+      // full payload only after the copy and header allocation succeed.
       ULONG eventWriteContextLength = sizeof(EVENT_CONTEXT);
-      PEVENT_CONTEXT eventWriteContext =
+      eventWriteContext =
           AllocateEventContext(RequestContext, eventWriteContextLength, ccb);
-
-      // no more memory!
       if (eventWriteContext == NULL) {
         status = STATUS_INSUFFICIENT_RESOURCES;
-        RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] = 0;
-        DokanFreeEventContext(eventContext);
         __leave;
       }
 
-      // copies the fixed EventContext header without the write payload
+      // Copy the fixed EventContext header without the write payload.
       RtlCopyMemory(eventWriteContext, eventContext, sizeof(EVENT_CONTEXT));
-      // puts actual size of RequestContext
       eventWriteContext->Length = eventWriteContextLength;
-      // requests enough size to copy EventContext (already 8-byte aligned)
+      // Request enough space to copy EventContext (already 8-byte aligned).
       eventWriteContext->Operation.Write.RequestLength = eventContext->Length;
-
-      //
-      //  We now check whether we can proceed based on the state of
-      //  the file oplocks.
-      //
-      // FsRtlCheckOpLock is called with non-NULL completion routine - not
-      // blocking.
-      if (!isPagingIo) {
-        DokanFCBLockRO(fcb);
-        fcbLocked = TRUE;
-        status = FsRtlCheckOplock(DokanGetFcbOplock(fcb), RequestContext->Irp,
-                                  eventWriteContext,
-                                  DokanOplockComplete, DokanPrePostIrp);
-
-        //
-        //  if FsRtlCheckOplock returns STATUS_PENDING the IRP has been posted
-        //  to service an oplock break and we need to leave now.
-        //
-        if (status != STATUS_SUCCESS) {
-          if (status == STATUS_PENDING) {
-            DOKAN_LOG_FINE_IRP(RequestContext,
-                               "FsRtlCheckOplock returned STATUS_PENDING");
-          } else {
-            DokanFreeEventContext(eventWriteContext);
-            RequestContext->Irp->Tail.Overlay
-                .DriverContext[DRIVER_CONTEXT_EVENT] = 0;
-            DokanFreeEventContext(eventContext);
-          }
-          __leave;
-        }
-      }
-
-      // regiters this IRP to IRP wainting list and make it pending status
-      status = DokanRegisterPendingIrp(RequestContext, eventWriteContext);
+      RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] =
+          eventContext;
+      notifyContext = eventWriteContext;
     }
 
+    // Check whether we can proceed based on the state of the file oplocks.
+    // A non-NULL completion routine keeps FsRtlCheckOplock non-blocking.
+    if (!isPagingIo) {
+      DokanFCBLockRO(fcb);
+      fcbLocked = TRUE;
+      status = DokanCheckOplock(fcb, RequestContext->Irp, notifyContext,
+                                DokanOplockComplete, DokanPrePostIrp);
+      if (status != STATUS_SUCCESS) {
+        if (status == STATUS_PENDING) {
+          // DokanOplockComplete now owns notifyContext and any staged
+          // DRIVER_CONTEXT_EVENT payload; do not touch the IRP on unwind.
+          eventContext = NULL;
+          eventWriteContext = NULL;
+          DOKAN_LOG_FINE_IRP(RequestContext,
+                             "FsRtlCheckOplock returned STATUS_PENDING");
+        }
+        __leave;
+      }
+    }
+
+    // DokanRegisterPendingIrp always takes ownership of notifyContext and any
+    // staged DRIVER_CONTEXT_EVENT payload, including on error returns.
+    eventContext = NULL;
+    eventWriteContext = NULL;
+    status = DokanRegisterPendingIrp(RequestContext, notifyContext);
+
   } __finally {
-    if (fcbLocked)
+    if (fcbLocked) {
       DokanFCBUnlock(fcb);
+    }
+    if (eventWriteContext != NULL) {
+      DokanFreeEventContext(eventWriteContext);
+    }
+    if (eventContext != NULL) {
+      if (RequestContext->Irp->Tail.Overlay
+              .DriverContext[DRIVER_CONTEXT_EVENT] == eventContext) {
+        RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] =
+            NULL;
+      }
+      DokanFreeEventContext(eventContext);
+    }
   }
 
   return status;

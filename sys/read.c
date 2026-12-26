@@ -21,6 +21,38 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "dokan.h"
+#include "util/irp_buffer_helper.h"
+
+static NTSTATUS DokanHandleRecognizerRead(
+    __in PREQUEST_CONTEXT RequestContext) {
+  ULONG bufferLength = RequestContext->IrpSp->Parameters.Read.Length;
+  PVOID currentAddress = NULL;
+  NTSTATUS status;
+
+  if (RequestContext->Vcb != NULL || RequestContext->Dcb == NULL ||
+      RequestContext->Irp->RequestorMode != KernelMode ||
+      RequestContext->Irp->MdlAddress == NULL) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
+
+  DOKAN_LOG_FINE_IRP(RequestContext, "Reads by File System Recognizers");
+
+  status = DokanMapSingleMdl(RequestContext->Irp->MdlAddress, bufferLength,
+                             &currentAddress);
+  if (!NT_SUCCESS(status)) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    return status;
+  }
+
+  // Zero-fill the synthetic boot-sector read so filesystem recognizers never
+  // inspect uninitialized buffer contents, while returning STATUS_SUCCESS so
+  // IopMountVolume continues to offer the volume to Dokan (registered with
+  // DO_LOW_PRIORITY_FILESYSTEM).
+  RtlZeroMemory(currentAddress, bufferLength);
+  RequestContext->Irp->IoStatus.Information = bufferLength;
+  return STATUS_SUCCESS;
+}
 
 NTSTATUS
 DokanDispatchRead(__in PREQUEST_CONTEXT RequestContext)
@@ -48,7 +80,6 @@ Return Value:
   NTSTATUS status = STATUS_INVALID_PARAMETER;
   PDokanCCB ccb;
   PDokanFCB fcb = NULL;
-  PVOID currentAddress = NULL;
   PEVENT_CONTEXT eventContext;
   ULONG eventLength;
   BOOLEAN fcbLocked = FALSE;
@@ -80,25 +111,12 @@ Return Value:
       __leave;
     }
 
-    if (fileObject == NULL && RequestContext->Irp->MdlAddress != NULL) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "Reads by File System Recognizers");
-
-      currentAddress =
-          MmGetSystemAddressForMdlNormalSafe(RequestContext->Irp->MdlAddress);
-      if (currentAddress == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        __leave;
-      }
-
-      // here we could return the bootsector. If we don't have one
-      // the requested read length must be returned as requested
-      RequestContext->Irp->IoStatus.Information =
-          RequestContext->IrpSp->Parameters.Read.Length;
-      status = STATUS_SUCCESS;
+    if (fileObject == NULL) {
+      status = DokanHandleRecognizerRead(RequestContext);
       __leave;
     }
 
-    if (fileObject == NULL || !RequestContext->Vcb ||
+    if (!RequestContext->Vcb ||
         !DokanCheckCCB(RequestContext, fileObject->FsContext2)) {
       status = STATUS_INVALID_DEVICE_REQUEST;
       __leave;
@@ -122,12 +140,16 @@ Return Value:
     // make a MDL for UserBuffer that can be used later on another thread
     // context
     if (RequestContext->Irp->MdlAddress == NULL) {
-      status = DokanAllocateMdl(RequestContext,
-                                RequestContext->IrpSp->Parameters.Read.Length);
+      status = DokanAllocateMdl(RequestContext, bufferLength);
       if (!NT_SUCCESS(status)) {
         __leave;
       }
       RequestContext->Flags |= DOKAN_MDL_ALLOCATED;
+    } else if (!DokanHasSingleMdlSpan(RequestContext->Irp->MdlAddress,
+                                      bufferLength)) {
+      RequestContext->Irp->IoStatus.Information = 0;
+      status = STATUS_INVALID_PARAMETER;
+      __leave;
     }
 
     ccb = fileObject->FsContext2;
@@ -258,26 +280,27 @@ VOID DokanCompleteRead(__in PREQUEST_CONTEXT RequestContext,
 
   ccb->UserContext = EventInfo->Context;
 
-  // buffer which is used to copy Read info
-  if (RequestContext->Irp->MdlAddress) {
-    buffer =
-        MmGetSystemAddressForMdlNormalSafe(RequestContext->Irp->MdlAddress);
-  } else {
-    buffer = RequestContext->Irp->UserBuffer;
-  }
-
   // available buffer size
   bufferLen = RequestContext->IrpSp->Parameters.Read.Length;
 
-  DOKAN_LOG_FINE_IRP(RequestContext, "BufferLen %lu, Event.BufferLen %lu", bufferLen,
-                EventInfo->BufferLength);
+  DOKAN_LOG_FINE_IRP(RequestContext, "BufferLen %lu, Event.BufferLen %lu",
+                     bufferLen, EventInfo->BufferLength);
 
-  // buffer is not specified or short of length
-  if (bufferLen == 0 || buffer == NULL || bufferLen < EventInfo->BufferLength) {
+  // Completion runs in the replying daemon process context, so only a mapped
+  // single MDL is valid here (never Irp->UserBuffer).
+  NTSTATUS mapStatus = STATUS_INSUFFICIENT_RESOURCES;
+  if (bufferLen > 0) {
+    mapStatus =
+        DokanMapSingleMdl(RequestContext->Irp->MdlAddress, bufferLen, &buffer);
+  }
 
+  // buffer is not specified, failed to map, or short of length
+  if (!NT_SUCCESS(mapStatus)) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    RequestContext->Irp->IoStatus.Status = mapStatus;
+  } else if (bufferLen < EventInfo->BufferLength) {
     RequestContext->Irp->IoStatus.Information = 0;
     RequestContext->Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
-
   } else {
     RtlZeroMemory(buffer, bufferLen);
     RtlCopyMemory(buffer, EventInfo->Buffer, EventInfo->BufferLength);

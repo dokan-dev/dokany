@@ -8340,5 +8340,350 @@ TEST(PagingAndFcbLockSuite,
   ASSERT_NO_FATAL_FAILURE(env.Stop());
 }
 
+void FillRwPatternBytes(void *dst, DWORD size, uint8_t seed) noexcept {
+  auto *bytes = static_cast<uint8_t *>(dst);
+  for (DWORD i = 0; i < size; ++i) {
+    bytes[i] = static_cast<uint8_t>((i * 31u + seed) & 0xFFu);
+  }
+}
+
+struct ReadOnlySourceWriteCase {
+  const char *label;
+  const wchar_t *leaf;
+  DWORD size;
+  DWORD flags;
+  uint8_t seed;
+};
+
+void RunReadOnlySourceWriteCase(const ScopedMount &mount,
+                                const ReadOnlySourceWriteCase &tc) {
+  SCOPED_TRACE(tc.label);
+  VirtualBuffer src(tc.size);
+  VirtualBuffer dst(tc.size);
+  ASSERT_NE(src.ptr, nullptr);
+  ASSERT_NE(dst.ptr, nullptr);
+  FillRwPatternBytes(src.ptr, tc.size, tc.seed);
+  std::memset(dst.ptr, 0, tc.size);
+
+  DWORD old_protect = 0;
+  ASSERT_NE(::VirtualProtect(src.ptr, tc.size, PAGE_READONLY, &old_protect),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  const std::wstring path = mount.Path(tc.leaf);
+  fstest::core::UniqueHandle h(
+      ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, CREATE_ALWAYS, tc.flags, nullptr));
+  ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  DWORD written = 0;
+  ASSERT_NE(::WriteFile(h.get(), src.ptr, tc.size, &written, nullptr), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_EQ(written, tc.size);
+
+  LARGE_INTEGER zero{};
+  ASSERT_NE(::SetFilePointerEx(h.get(), zero, nullptr, FILE_BEGIN), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  DWORD read_bytes = 0;
+  ASSERT_NE(::ReadFile(h.get(), dst.ptr, tc.size, &read_bytes, nullptr), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_EQ(read_bytes, tc.size);
+  EXPECT_EQ(std::memcmp(dst.ptr, src.ptr, tc.size), 0);
+
+  // Reading back into a PAGE_READONLY destination must fail cleanly because
+  // DO_DIRECT_IO locks read buffers with IoWriteAccess.
+  ASSERT_NE(::SetFilePointerEx(h.get(), zero, nullptr, FILE_BEGIN), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  DWORD ro_read = 0;
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_EQ(::ReadFile(h.get(), src.ptr, tc.size, &ro_read, nullptr), FALSE);
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_NOACCESS));
+  EXPECT_EQ(ro_read, 0u);
+}
+
+// Verifies inline (<= EVENT_CONTEXT_MAX_SIZE) and staged
+// (> EVENT_CONTEXT_MAX_SIZE) writes accept PAGE_READONLY source pages and
+// round-trip cleanly across the exact inline/staged boundary. Because
+// volDeviceObject sets DO_DIRECT_IO, user-mode WriteFile exercises the
+// I/O-Manager-built IoReadAccess MDL path (DokanMapSingleMdl); MDL-less
+// UserMode and chained-MDL IRPs require a kernel-mode caller or filter.
+TEST(PagingAndFcbLockSuite, ReadWriteFromReadOnlySourceBuffer) {
+  static_assert((sizeof(EVENT_CONTEXT) % 8u) == 0u);
+  static_assert(EVENT_CONTEXT_MAX_SIZE > sizeof(EVENT_CONTEXT) + kBlockSize);
+  static_assert(kFileSize > EVENT_CONTEXT_MAX_SIZE);
+  constexpr DWORD kInlineMaxPayload =
+      static_cast<DWORD>(EVENT_CONTEXT_MAX_SIZE - sizeof(EVENT_CONTEXT));
+  constexpr DWORD kStagedMinPayload = kInlineMaxPayload + 1u;
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create();
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const ReadOnlySourceWriteCase cases[] = {
+      {"inline_4k_unbuffered", L"ro_inline_4k.bin", kBlockSize,
+       FILE_FLAG_NO_BUFFERING, 0x11u},
+      {"inline_exact_max", L"ro_inline_max.bin", kInlineMaxPayload,
+       FILE_ATTRIBUTE_NORMAL, 0x23u},
+      {"staged_exact_min", L"ro_staged_min.bin", kStagedMinPayload,
+       FILE_ATTRIBUTE_NORMAL, 0x37u},
+      {"staged_64k_unbuffered", L"ro_staged_64k.bin", kFileSize,
+       FILE_FLAG_NO_BUFFERING, 0x5Du},
+  };
+  for (const ReadOnlySourceWriteCase &tc : cases) {
+    ASSERT_NO_FATAL_FAILURE(RunReadOnlySourceWriteCase(mount, tc));
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+void RunOplockParkedStagedWriteCancelAndResume(
+    const std::shared_ptr<ControllableFs> &fs, const std::wstring &file_path,
+    DWORD wait_ms, DWORD neg_ms, uint8_t expected_seed) {
+  constexpr DWORD kOplockRw =
+      OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE;
+  const DWORD self_pid = ::GetCurrentProcessId();
+
+  fstest::core::UniqueHandle holder(::CreateFileW(
+      file_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(holder.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  AsyncRequestGuard rw_guard;
+  ASSERT_TRUE(StartPendingOplockRequest(holder.get(), kOplockRw, &rw_guard));
+
+  // FILE_COMPLETE_IF_OPLOCKED starts the R|W -> R break without blocking the
+  // open, so subsequent staged writes on peer park in DokanCheckOplock before
+  // FSCTL_EVENT_WRITE runs.
+  const std::wstring nt_path = fstest::core::VerbatimToNtPath(file_path);
+  auto peer_res = OpenNtObject(
+      nt_path, FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES,
+      kShareAll,
+      FILE_NON_DIRECTORY_FILE | FILE_NO_INTERMEDIATE_BUFFERING |
+          fstest::nt::kFileCompleteIfOplocked);
+  ASSERT_TRUE(peer_res.ok()) << fstest::core::FormatNtStatus(peer_res.status);
+  fstest::core::UniqueHandle peer = std::move(*peer_res.value);
+
+  DWORD break_err = ERROR_SUCCESS;
+  DWORD break_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(holder.get(), rw_guard.req.get(), wait_ms,
+                                  &break_err, &break_bytes));
+  ASSERT_EQ(break_err, ERROR_SUCCESS)
+      << fstest::core::FormatWin32Error(break_err);
+  ASSERT_GE(break_bytes, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
+  REQUEST_OPLOCK_OUTPUT_BUFFER break_out{};
+  std::memcpy(&break_out, rw_guard.req->buf.ptr, sizeof(break_out));
+  ASSERT_NE(break_out.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED, 0u);
+
+  auto write_calls = std::make_shared<std::atomic<int>>(0);
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(
+      FsOp::kWrite, [write_calls, self_pid](const OpContext &ctx, NTSTATUS *) {
+        if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+            ctx.normalized_path == L"\\STAGED_RW.BIN") {
+          write_calls->fetch_add(1, std::memory_order_acq_rel);
+        }
+        return false;
+      });
+
+  // 1. Cancel a staged write while parked in DokanCheckOplock so
+  // DokanOplockComplete frees both the header event and DRIVER_CONTEXT_EVENT.
+  {
+    AsyncRequestGuard cancel_wr{peer.get(),
+                                std::make_unique<AsyncRequest>(kFileSize, 0)};
+    ASSERT_TRUE(cancel_wr.req->valid());
+    FillRwPatternBytes(cancel_wr.req->buf.ptr, kFileSize, 0x5Au);
+    DWORD immediate = 0;
+    ASSERT_FALSE(::WriteFile(peer.get(), cancel_wr.req->buf.ptr, kFileSize,
+                             &immediate, &cancel_wr.req->ov));
+    ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING));
+    cancel_wr.req->pending = true;
+
+    EXPECT_EQ(::WaitForSingleObject(cancel_wr.req->event.get(), neg_ms),
+              WAIT_TIMEOUT);
+    EXPECT_EQ(write_calls->load(std::memory_order_acquire), 0);
+
+    ASSERT_NE(::CancelIoEx(peer.get(), &cancel_wr.req->ov), FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+    DWORD wr_err = ERROR_SUCCESS;
+    DWORD wr_bytes = kFileSize;
+    ASSERT_TRUE(WaitOverlappedError(peer.get(), cancel_wr.req.get(), wait_ms,
+                                    &wr_err, &wr_bytes));
+    EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED));
+    EXPECT_EQ(wr_bytes, 0u);
+    EXPECT_EQ(write_calls->load(std::memory_order_acquire), 0);
+  }
+
+  // 2. Park a second staged write on the same break, then close holder so
+  // DokanOplockComplete resumes it and transfers the staged payload intact.
+  AsyncRequestGuard resume_wr{peer.get(),
+                              std::make_unique<AsyncRequest>(kFileSize, 0)};
+  ASSERT_TRUE(resume_wr.req->valid());
+  FillRwPatternBytes(resume_wr.req->buf.ptr, kFileSize, expected_seed);
+  DWORD immediate = 0;
+  ASSERT_FALSE(::WriteFile(peer.get(), resume_wr.req->buf.ptr, kFileSize,
+                           &immediate, &resume_wr.req->ov));
+  ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING));
+  resume_wr.req->pending = true;
+
+  EXPECT_EQ(::WaitForSingleObject(resume_wr.req->event.get(), neg_ms),
+            WAIT_TIMEOUT);
+  EXPECT_EQ(write_calls->load(std::memory_order_acquire), 0);
+
+  holder.reset();
+  DWORD wr_err = ERROR_SUCCESS;
+  DWORD wr_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(peer.get(), resume_wr.req.get(), wait_ms,
+                                  &wr_err, &wr_bytes));
+  EXPECT_EQ(wr_err, ERROR_SUCCESS) << fstest::core::FormatWin32Error(wr_err);
+  EXPECT_EQ(wr_bytes, kFileSize);
+  EXPECT_EQ(write_calls->load(std::memory_order_acquire), 1);
+}
+
+void RunStagedWriteFailureAndGatedCancel(
+    const std::shared_ptr<ControllableFs> &fs, const std::wstring &file_path,
+    DWORD wait_ms) {
+  const DWORD self_pid = ::GetCurrentProcessId();
+  fstest::core::UniqueHandle h(::CreateFileW(
+      file_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr));
+  ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  struct FailCase {
+    NTSTATUS nt_status;
+    DWORD expected_win32;
+    uint8_t seed;
+  };
+  // DispatchWrite (dokan/write.c) completes FSCTL_EVENT_WRITE before calling
+  // WriteFile, so these error hooks exercise post-FSCTL_EVENT_WRITE backend
+  // failures (pre-FSCTL_EVENT_WRITE replies are covered by
+  // IoctlSecurityAndBoundsSuite.StagedWriteCompletedWithoutEventWriteReturnsStatus).
+  const FailCase fail_cases[] = {
+      {STATUS_DISK_FULL, ERROR_DISK_FULL, 0x7Cu},
+      {STATUS_INSUFFICIENT_RESOURCES, ERROR_NO_SYSTEM_RESOURCES, 0x83u},
+  };
+  for (const FailCase &fc : fail_cases) {
+    SCOPED_TRACE(fc.expected_win32);
+    auto hook_hits = std::make_shared<std::atomic<int>>(0);
+    ScopedClearHooks clear_hooks{fs};
+    fs->SetHook(FsOp::kWrite, [hook_hits, self_pid, nt_status = fc.nt_status](
+                                  const OpContext &ctx, NTSTATUS *status_out) {
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+          ctx.normalized_path == L"\\STAGED_RW.BIN") {
+        hook_hits->fetch_add(1, std::memory_order_acq_rel);
+        *status_out = nt_status;
+        return true;
+      }
+      return false;
+    });
+
+    AsyncRequestGuard wr{h.get(), std::make_unique<AsyncRequest>(kFileSize, 0)};
+    ASSERT_TRUE(wr.req->valid());
+    FillRwPatternBytes(wr.req->buf.ptr, kFileSize, fc.seed);
+    DWORD wr_bytes = 0;
+    const BOOL ok = ::WriteFile(h.get(), wr.req->buf.ptr, kFileSize, &wr_bytes,
+                                &wr.req->ov);
+    DWORD wr_err = ::GetLastError();
+    if (ok == FALSE && wr_err == ERROR_IO_PENDING) {
+      wr.req->pending = true;
+      ASSERT_TRUE(WaitOverlappedError(h.get(), wr.req.get(), wait_ms, &wr_err,
+                                      &wr_bytes));
+    } else {
+      ASSERT_EQ(ok, FALSE);
+    }
+    EXPECT_EQ(wr_err, fc.expected_win32)
+        << fstest::core::FormatWin32Error(wr_err);
+    EXPECT_EQ(wr_bytes, 0u);
+    EXPECT_EQ(hook_hits->load(std::memory_order_acquire), 1);
+  }
+
+  // Cancel a staged write while parked inside the user-mode WriteFile callback
+  // (after FSCTL_EVENT_WRITE has consumed the staged payload).
+  auto gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(wait_ms));
+  ASSERT_TRUE(gate->valid());
+  fs->TrackGate(gate);
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(FsOp::kWrite, [gate, self_pid](const OpContext &ctx,
+                                             NTSTATUS *status_out) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == L"\\STAGED_RW.BIN") {
+      gate->Enter();
+      *status_out = STATUS_CANCELLED;
+      return true;
+    }
+    return false;
+  });
+
+  AsyncRequestGuard wr{h.get(), std::make_unique<AsyncRequest>(kFileSize, 0)};
+  GateReleaseGuard gate_guard{gate};
+  ASSERT_TRUE(wr.req->valid());
+  FillRwPatternBytes(wr.req->buf.ptr, kFileSize, 0x9Du);
+  DWORD immediate = 0;
+  ASSERT_FALSE(::WriteFile(h.get(), wr.req->buf.ptr, kFileSize, &immediate,
+                           &wr.req->ov));
+  ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING));
+  wr.req->pending = true;
+
+  ASSERT_TRUE(gate->WaitForEntries(1, wait_ms));
+  ASSERT_NE(::CancelIoEx(h.get(), &wr.req->ov), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  DWORD wr_err = ERROR_SUCCESS;
+  DWORD wr_bytes = kFileSize;
+  ASSERT_TRUE(
+      WaitOverlappedError(h.get(), wr.req.get(), wait_ms, &wr_err, &wr_bytes));
+  EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED));
+  EXPECT_EQ(wr_bytes, 0u);
+
+  gate->ReleaseAll();
+  EXPECT_TRUE(gate->WaitForDrain(wait_ms));
+  EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
+}
+
+// Exercises staged (> EVENT_CONTEXT_MAX_SIZE) write DRIVER_CONTEXT_EVENT
+// ownership across oplock-parked cancel, oplock-parked resume,
+// post-FSCTL_EVENT_WRITE backend error completions, and gated callback cancel
+// followed by unmount. Any leaked DOKA pool allocation surfaces via Driver
+// Verifier Pool Tracking (0x8) on FSCTL_UNLOAD (UnloadSuite and post-suite
+// dokanctl.exe /s).
+TEST(PagingAndFcbLockSuite, LargeStagedWriteCancelAndFailureNoLeak) {
+  static_assert(kFileSize > EVENT_CONTEXT_MAX_SIZE);
+  constexpr uint8_t kCommittedSeed = 0x6Bu;
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  const DWORD wait_ms = (std::max)(timeout_ms, DWORD{20000});
+
+  auto fs = ControllableFs::Create();
+  fs->SeedFile(L"\\staged_rw.bin", std::vector<uint8_t>(kFileSize, 0x44u));
+
+  MountConfig cfg;
+  // Keep dcb->IrpTimeout above wait_ms (capped at
+  // DOKAN_IRP_PENDING_TIMEOUT_RESET_MAX) so heavy Driver Verifier stalls do not
+  // expire the gated write before CancelIoEx runs.
+  cfg.timeout_ms =
+      (std::min)(ClampGateSafetyTimeoutMs(wait_ms), DWORD{300000u});
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring file_path = mount.Path(L"staged_rw.bin");
+  ASSERT_NO_FATAL_FAILURE(RunOplockParkedStagedWriteCancelAndResume(
+      fs, file_path, wait_ms, neg_ms, kCommittedSeed));
+  ASSERT_NO_FATAL_FAILURE(
+      RunStagedWriteFailureAndGatedCancel(fs, file_path, wait_ms));
+
+  std::vector<uint8_t> expected(kFileSize, 0u);
+  FillRwPatternBytes(expected.data(), kFileSize, kCommittedSeed);
+  std::vector<uint8_t> stored;
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\staged_rw.bin", &stored));
+  EXPECT_EQ(stored, expected);
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 }  // namespace
 }  // namespace dokan_driver_test
