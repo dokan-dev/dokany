@@ -2364,14 +2364,15 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   }
 
   if ((parsed.Header.Flags &
-       (DOKAN_EVENT_DEBUG_LOCK | DOKAN_EVENT_DEBUG_OPLOCKS)) != 0 &&
+       (DOKAN_EVENT_DEBUG_LOCK | DOKAN_EVENT_DEBUG_OPLOCKS |
+        DOKAN_EVENT_DISPATCH_DRIVER_LOGS)) != 0 &&
       !DokanIsCallerPrivileged(RequestContext)) {
     DokanReleaseAuthContext(&authContext);
     FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
     return DokanLogError(
         &logger, STATUS_ACCESS_DENIED,
-        L"Caller is not authorized to enable mount debug flags.");
+        L"Caller is not authorized to enable mount debug or driver log flags.");
   }
 
   parsed.Header.Flags &= ~DOKAN_EVENT_PRIVATE_MASK;
@@ -2410,8 +2411,17 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     useMountManager = TRUE;
   }
 
+  if (DokanIsNetworkFileSystem(deviceType) && useMountManager) {
+    DokanReleaseAuthContext(&authContext);
+    FreeParsedEventStart(&parsed);
+    DokanFree(baseGuidString);
+    return DokanLogError(
+        &logger, STATUS_INVALID_PARAMETER,
+        L"Mount Manager cannot be used with a network file system.");
+  }
+
   if (parsed.Header.Flags & DOKAN_EVENT_CURRENT_SESSION) {
-    if (useMountManager && !DokanIsNetworkFileSystem(deviceType)) {
+    if (useMountManager) {
       // Mount Manager drive letters and directory reparse points are always
       // globally visible, so keep SessionId as DOKAN_GLOBAL_SESSION_ID to
       // avoid mislabeling a global mount as per-session.
@@ -2432,10 +2442,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     }
   }
 
-  BOOLEAN willUseMountManager =
-      (BOOLEAN)(useMountManager && !(parsed.NormalizedMountPoint[0] != L'\0' &&
-                                     DokanIsNetworkFileSystem(deviceType)));
-  if (!willUseMountManager && mountGlobally &&
+  if (!useMountManager && mountGlobally &&
       !DokanIsCallerPrivileged(RequestContext)) {
     DokanReleaseAuthContext(&authContext);
     FreeParsedEventStart(&parsed);
