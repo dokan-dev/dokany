@@ -54,14 +54,31 @@ ULONG GetProvidedOutputSize(_In_ PIRP Irp) {
   }
 }
 
+_IRQL_requires_max_(DISPATCH_LEVEL) _Must_inspect_result_ NTSTATUS
+    DokanMapSingleMdl(_In_opt_ PMDL Mdl, _In_ ULONG RequiredLength,
+                      _Outptr_result_nullonfailure_ PVOID *OutAddress) {
+  *OutAddress = NULL;
+  if (Mdl == NULL) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  if (!DokanHasSingleMdlSpan(Mdl, RequiredLength)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  PVOID mapped = MmGetSystemAddressForMdlNormalSafe(Mdl);
+  if (mapped == NULL) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  *OutAddress = mapped;
+  return STATUS_SUCCESS;
+}
+
 static PVOID MapSingleOutputMdl(_In_ PIRP Irp) {
-  PMDL outputMdl = Irp->MdlAddress;
-  ULONG providedSize = GetProvidedOutputSize(Irp);
-  if (outputMdl == NULL || outputMdl->Next != NULL || providedSize == 0 ||
-      MmGetMdlByteCount(outputMdl) < providedSize) {
+  PVOID mapped = NULL;
+  if (!NT_SUCCESS(DokanMapSingleMdl(Irp->MdlAddress, GetProvidedOutputSize(Irp),
+                                    &mapped))) {
     return NULL;
   }
-  return MmGetSystemAddressForMdlNormalSafe(outputMdl);
+  return mapped;
 }
 
 static PVOID GetIoControlInputBuffer(_In_ PIRP Irp, _In_ ULONG ControlCode,
