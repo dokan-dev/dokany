@@ -584,6 +584,12 @@ VOID DokanDeleteDcb(__in_opt PDokanDCB Dcb) {
   if (deferredWorkItem != NULL) {
     IoFreeWorkItem(deferredWorkItem);
   }
+  PIO_WORKITEM mupWorkItem = (PIO_WORKITEM)InterlockedExchangePointer(
+      (PVOID volatile *)&Dcb->MupDeregisterWorkItem, NULL);
+  if (mupWorkItem != NULL) {
+    IoFreeWorkItem(mupWorkItem);
+  }
+  ASSERT(Dcb->MupHandle == NULL);
   // Fallback for DokanReleaseUnmountedDcb; mounted volumes release cached
   // token handles at PASSIVE_LEVEL in DokanEventRelease so ZwClose never runs
   // if DokanDeleteVcb executes during IRP_MJ_CLOSE at APC_LEVEL.
@@ -1839,6 +1845,7 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
     dcb->DeviceType = FILE_DEVICE_DISK;
     dcb->DeviceCharacteristics = DeviceCharacteristics;
     dcb->SessionId = SessionId;
+    dcb->MupRegisterStatus = STATUS_SUCCESS;
     KeInitializeEvent(&dcb->KillEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&dcb->ForceTimeoutEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&dcb->MountAttemptDoneEvent, NotificationEvent, FALSE);

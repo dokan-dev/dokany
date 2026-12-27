@@ -387,6 +387,10 @@ typedef struct _DokanDiskControlBlock {
   DEVICE_TYPE VolumeDeviceType;
   ULONG DeviceCharacteristics;
   HANDLE MupHandle;
+  // Outcome of DokanMaybeRegisterUncProvider (including MupDeregisterWorkItem
+  // pre-allocation and RunAsSystem); initialized to STATUS_SUCCESS and written
+  // via WriteRelease before MountAttemptDoneEvent is signaled.
+  NTSTATUS MupRegisterStatus;
   UNICODE_STRING MountedDeviceInterfaceName;
   UNICODE_STRING DiskDeviceInterfaceName;
 
@@ -447,6 +451,12 @@ typedef struct _DokanDiskControlBlock {
   // Pre-allocated work item claimed once via InterlockedExchangePointer to
   // defer DokanEventRelease off threads that already hold RemoveLock.
   PIO_WORKITEM DeferredReleaseWorkItem;
+  // Pre-allocated in DokanMaybeRegisterUncProvider before
+  // FsRtlRegisterUncProvider and claimed once via InterlockedExchangePointer so
+  // DokanMaybeDeregisterUncProvider never allocates during teardown. Freed in
+  // DokanDeleteDcb when unused (for example, inline System-process teardown or
+  // failed registration).
+  PIO_WORKITEM MupDeregisterWorkItem;
   // Atomic once-flag set alongside IncrementVcbLogCacheCount so cleanup drops
   // g_DokanVcbDriverLogCacheCount at most once, including on unmounted failure.
   volatile LONG LogCacheCounted;

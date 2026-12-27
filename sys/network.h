@@ -38,11 +38,18 @@ BOOLEAN DokanValidateNetworkMountRequest(__in PEVENT_START EventStart,
                                          __in PDOKAN_LOGGER Logger);
 
 // Registers the volume device with the Multiple UNC Provider (MUP) when
-// network filesystem support is enabled and Dcb is a network volume.
+// network filesystem support is enabled, Dcb is a network volume, and
+// Dcb->UNCName is non-empty. Pre-allocates Dcb->MupDeregisterWorkItem before
+// calling FsRtlRegisterUncProvider and records the outcome in
+// Dcb->MupRegisterStatus. Must be called at most once per DCB at PASSIVE_LEVEL
+// with no locks held.
 VOID DokanMaybeRegisterUncProvider(__in PDokanDCB Dcb);
 
-// Deregisters the volume device from MUP during teardown when network
-// filesystem support is enabled.
+// Deregisters the volume device from MUP during teardown without allocating
+// memory when network filesystem support is enabled. Runs inline when already
+// in the System process at PASSIVE_LEVEL with special kernel APCs enabled;
+// otherwise queues the pre-allocated Dcb->MupDeregisterWorkItem and waits.
+// Must be called at PASSIVE_LEVEL with no locks held.
 VOID DokanMaybeDeregisterUncProvider(__in PDokanDCB Dcb);
 
 // Handles IOCTL_REDIR_QUERY_PATH and IOCTL_REDIR_QUERY_PATH_EX from MUP.
