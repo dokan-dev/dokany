@@ -292,9 +292,11 @@ struct RawQueryPumpState {
   DWORD timeout_ms = 15000;
   std::atomic<bool> stop{false};
   std::atomic<bool> suppress_target_size_queries{false};
+  std::atomic<bool> suppress_size_queries_on_set_eof{false};
   std::atomic<LONGLONG> target_reported_size{kSeededFileSize};
   std::atomic<size_t> paging_writes_seen{0};
   std::atomic<LONGLONG> max_paging_write_end{0};
+  std::atomic<size_t> target_set_eof_seen{0};
   std::atomic<NTSTATUS> last_status{STATUS_SUCCESS};
   std::atomic<bool> last_timed_out{false};
   std::atomic<size_t> consumed_injections{0};
@@ -857,6 +859,13 @@ bool HandleRawSetInformation(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
         TryCaptureDeferredOp(st, DeferredOpKind::kSetSize, ev->SerialNumber,
                              ev->Context, /*create_info=*/0)) {
       return false;
+    }
+    if (info_class == kFileEndOfFileInfoClass) {
+      st->target_set_eof_seen.fetch_add(1u, std::memory_order_acq_rel);
+      if (st->suppress_size_queries_on_set_eof.exchange(
+              false, std::memory_order_acq_rel)) {
+        st->suppress_target_size_queries.store(true, std::memory_order_release);
+      }
     }
     reply_buf->Reset(ev->SerialNumber, ev->Context)->Status = STATUS_SUCCESS;
     return true;
@@ -2699,17 +2708,68 @@ void ExerciseDelayedQueryBehindPagingWrite(
   view.reset();
   sec.reset();
 
-  ASSERT_TRUE(CompleteDeferredQuery(st, kSeededFileSize, kSeededFileSize,
-                                    STATUS_SUCCESS));
+  // Paging data writes never extend logical EOF, so DokanCompleteWrite neither
+  // advances cached FileSize from 8192 to 16384 nor bumps SizeEpoch. Completing
+  // the in-flight query with 10240 (strictly between 8192 and 16384) must
+  // therefore still publish 10240.
+  constexpr LONGLONG kQueriedEof = 10240;
+  ASSERT_TRUE(
+      CompleteDeferredQuery(st, kQueriedEof, kQueriedEof, STATUS_SUCCESS));
   ASSERT_TRUE(q_worker.Join(timeout_ms))
       << FormatWin32Error(q_worker.last_error());
   EXPECT_EQ(q_out->status.load(std::memory_order_acquire), STATUS_SUCCESS);
-  EXPECT_EQ(q_out->end_of_file.load(std::memory_order_acquire),
+  EXPECT_EQ(q_out->end_of_file.load(std::memory_order_acquire), kQueriedEof);
+
+  ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetFileSize(
+      root_dos, target, sentinel, sentinel_eof, /*in_place_offset=*/9000,
+      /*expected_eof=*/kQueriedEof, timeout_ms));
+
+  // By contrast, section growth via CreateFileMappingW (NtCreateSection ->
+  // FsRtlSetFileSize -> DokanApplyCompletedSetFileSize) still updates cached
+  // FileSize and bumps SizeEpoch, blocking a stale delayed query.
+  constexpr DWORD kGrowSize = 20480u;
+  ASSERT_EQ(SetEndOfFileNt(target, kSeededFileSize).status, STATUS_SUCCESS);
+  st->target_reported_size.store(kSeededFileSize, std::memory_order_release);
+  st->suppress_target_size_queries.store(false, std::memory_order_release);
+  const auto reset_grow = QueryStandardInfo(target);
+  st->suppress_target_size_queries.store(true, std::memory_order_release);
+  ASSERT_TRUE(reset_grow.ok()) << FormatNtStatus(reset_grow.status);
+  ASSERT_EQ(reset_grow.value->end_of_file.QuadPart, kSeededFileSize);
+
+  auto q_grow_out = std::make_shared<DeferredQueryOutcome>();
+  ScopedWorker q_grow_worker(timeout_ms);
+  DeferredRawReplyGuard grow_reply_guard{st};
+  ASSERT_NO_FATAL_FAILURE(StartDeferredSizeQuery(
+      st, target_q, FileInfoClass::FileStandardInformation, 24u, q_grow_out,
+      &q_grow_worker, timeout_ms));
+
+  const size_t set_eof_before =
+      st->target_set_eof_seen.load(std::memory_order_acquire);
+  st->suppress_size_queries_on_set_eof.store(true, std::memory_order_release);
+  // Allow NtCreateSection's FsRtlGetFileSize (returns 8192/8192, matching
+  // cached sizes so it does not bump SizeEpoch); HandleRawSetInformation
+  // re-suppresses size queries as soon as FileEndOfFileInformation arrives.
+  st->suppress_target_size_queries.store(false, std::memory_order_release);
+  UniqueHandle grow_sec(::CreateFileMappingW(target, nullptr, PAGE_READWRITE, 0,
+                                             kGrowSize, nullptr));
+  st->suppress_size_queries_on_set_eof.store(false, std::memory_order_release);
+  st->suppress_target_size_queries.store(true, std::memory_order_release);
+  ASSERT_TRUE(grow_sec.valid()) << FormatWin32Error(::GetLastError());
+  ASSERT_GT(st->target_set_eof_seen.load(std::memory_order_acquire),
+            set_eof_before);
+  grow_sec.reset();
+
+  ASSERT_TRUE(CompleteDeferredQuery(st, kSeededFileSize, kSeededFileSize,
+                                    STATUS_SUCCESS));
+  ASSERT_TRUE(q_grow_worker.Join(timeout_ms))
+      << FormatWin32Error(q_grow_worker.last_error());
+  EXPECT_EQ(q_grow_out->status.load(std::memory_order_acquire), STATUS_SUCCESS);
+  EXPECT_EQ(q_grow_out->end_of_file.load(std::memory_order_acquire),
             kSeededFileSize);
 
   ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetFileSize(
-      root_dos, target, sentinel, sentinel_eof, /*in_place_offset=*/12000,
-      /*expected_eof=*/kMapSize, timeout_ms));
+      root_dos, target, sentinel, sentinel_eof, /*in_place_offset=*/16000,
+      /*expected_eof=*/kGrowSize, timeout_ms));
 }
 
 void ExerciseDelayedQueryBehindQueryPublishedWrite(

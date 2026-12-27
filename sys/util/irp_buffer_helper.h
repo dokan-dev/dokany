@@ -110,6 +110,56 @@ static inline _Must_inspect_result_ NTSTATUS DokanValidateZeroLengthIoOffset(
   return STATUS_INVALID_PARAMETER;
 }
 
+// Re-resolves the IRP byte range (only for successful non-zero in-bounds
+// replies) and validates an IRP_MJ_READ or IRP_MJ_WRITE completion reply via
+// DokanCoreValidateIoReply. Re-resolution works without extra REQUEST_CONTEXT
+// state because dispatch leaves IrpSp->Parameters.{Read,Write}.ByteOffset
+// unmodified and restricts FILE_USE_FILE_POINTER_POSITION (-2) to synchronous
+// non-paging I/O (serialized by the I/O Manager file-object lock).
+static inline _Must_inspect_result_ DOKAN_CORE_IO_REPLY_ACTION
+DokanValidateIrpIoReply(_In_ const FILE_OBJECT *FileObject,
+                        _In_ LARGE_INTEGER RawOffset,
+                        _In_ ULONG RequestedLength,
+                        _In_ const EVENT_INFORMATION *EventInfo,
+                        _In_ BOOLEAN IsWrite, _In_ BOOLEAN IsPagingIo,
+                        _Out_ DOKAN_CORE_IO_REPLY_PLAN *OutPlan) {
+  const BOOLEAN isSuccess = (BOOLEAN)NT_SUCCESS(EventInfo->Status);
+  const ULONG replyLength = EventInfo->BufferLength;
+  const BOOLEAN isSynchronousIo =
+      BooleanFlagOn(FileObject->Flags, FO_SYNCHRONOUS_IO);
+  LARGE_INTEGER reportedEndOffset = {0};
+  LARGE_INTEGER resolvedStart = {0};
+  BOOLEAN isAppend = FALSE;
+
+  // Initialize OutPlan directly because sys/core/irp_math.h is SAL-free C11.
+  RtlZeroMemory(OutPlan, sizeof(*OutPlan));
+
+  if (isSuccess && replyLength > 0 && replyLength <= RequestedLength) {
+    const DOKAN_CORE_IO_RANGE_STATUS rangeStatus =
+        DokanResolveIrpIoRange(FileObject, RawOffset, RequestedLength, IsWrite,
+                               IsPagingIo, &resolvedStart);
+    if (IsWrite && rangeStatus == DokanCoreIoRangeWriteToEof) {
+      isAppend = TRUE;
+      reportedEndOffset = EventInfo->Operation.Write.CurrentByteOffset;
+    } else if (rangeStatus != DokanCoreIoRangeOk) {
+      return DokanCoreIoReplyInvalid;
+    }
+  }
+
+  const DOKAN_CORE_IO_REPLY_INPUT input = {
+      .resolved_start_offset = (int64_t)resolvedStart.QuadPart,
+      .reported_end_offset = (int64_t)reportedEndOffset.QuadPart,
+      .requested_length = (uint32_t)RequestedLength,
+      .reply_length = (uint32_t)replyLength,
+      .is_success = isSuccess != FALSE,
+      .is_write = IsWrite != FALSE,
+      .is_append = isAppend != FALSE,
+      .is_synchronous_io = isSynchronousIo != FALSE,
+      .is_paging_io = IsPagingIo != FALSE,
+  };
+  return DokanCoreValidateIoReply(&input, OutPlan);
+}
+
 // Returns the input EVENT_INFORMATION header when the IRP provides at least the
 // fixed header (up to Buffer) and StructSize lies within
 // [FIELD_OFFSET(EVENT_INFORMATION, Buffer), inputSize]; otherwise returns NULL.

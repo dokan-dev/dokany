@@ -156,6 +156,67 @@ DOKAN_CORE_IO_RANGE_STATUS DokanCoreResolveIoRange(
     bool is_write, bool is_synchronous_io, bool is_paging_io,
     int64_t *out_offset);
 
+typedef enum _DOKAN_CORE_IO_REPLY_ACTION {
+  DokanCoreIoReplyFailed = 0,
+  DokanCoreIoReplyInvalid = 1,
+  DokanCoreIoReplyOk = 2,
+} DOKAN_CORE_IO_REPLY_ACTION;
+
+typedef struct _DOKAN_CORE_IO_REPLY_INPUT {
+  int64_t resolved_start_offset;
+  int64_t reported_end_offset;
+  uint32_t requested_length;
+  uint32_t reply_length;
+  bool is_success;
+  bool is_write;
+  bool is_append;
+  bool is_synchronous_io;
+  bool is_paging_io;
+} DOKAN_CORE_IO_REPLY_INPUT;
+
+typedef struct _DOKAN_CORE_IO_REPLY_PLAN {
+  int64_t end_offset;
+  uint32_t bytes_transferred;
+  bool has_valid_end_offset;
+  bool update_modified_flags;
+  bool update_current_offset;
+  bool zero_paging_tail;
+} DOKAN_CORE_IO_REPLY_PLAN;
+
+// Validates a read or write completion reply and computes the post-reply plan
+// without signed integer overflow.
+// - Zeroes `*out_plan` when non-NULL; returns `DokanCoreIoReplyInvalid` if
+//   `out_plan == NULL` or `input == NULL`.
+// - When `!input->is_success`: returns `DokanCoreIoReplyFailed` with
+//   `*out_plan` zeroed so callers keep the reply status, report 0 bytes, and
+//   skip buffer writes and metadata updates (even when
+//   `reply_length > requested_length`).
+// - Rejects `is_append` on reads or paging writes, and rejects
+//   `reply_length > requested_length` (never clamps), returning
+//   `DokanCoreIoReplyInvalid` with `*out_plan` zeroed.
+// - When `reply_length == 0`: suppresses end-offset, modified-flag, and
+//   current-offset updates; sets `zero_paging_tail` only for paging reads with
+//   `requested_length > 0`; returns `DokanCoreIoReplyOk`.
+// - For non-append (`!is_append`) replies with `reply_length > 0`: requires
+//   `resolved_start_offset >= 0` and `resolved_start_offset + reply_length <=
+//   INT64_MAX` (else `DokanCoreIoReplyInvalid`), computing `end_offset` in the
+//   kernel and ignoring `reported_end_offset`.
+// - For append (`is_write && is_append && !is_paging_io`) replies with
+//   `reply_length > 0`: rejects `reported_end_offset < 0` with
+//   `DokanCoreIoReplyInvalid`. When `0 <= reported_end_offset < reply_length`
+//   (such as `dokan/write.c` sending `-1 + writtenLength` under GAP-45),
+//   returns `DokanCoreIoReplyOk` with `has_valid_end_offset = false` so callers
+//   skip updating cached file size and current byte offset until an append
+//   end-offset ABI lands (#1555). Otherwise accepts `reported_end_offset` with
+//   `has_valid_end_offset = true`.
+// - On non-zero `DokanCoreIoReplyOk`: sets `bytes_transferred = reply_length`,
+//   `update_modified_flags = is_write`, `update_current_offset =
+//   has_valid_end_offset && is_synchronous_io && !is_paging_io`, and
+//   `zero_paging_tail = !is_write && is_paging_io &&
+//   reply_length < requested_length`.
+DOKAN_CORE_IO_REPLY_ACTION DokanCoreValidateIoReply(
+    const DOKAN_CORE_IO_REPLY_INPUT *input, DOKAN_CORE_IO_REPLY_PLAN *out_plan);
+
 #ifdef __cplusplus
 }
 #endif

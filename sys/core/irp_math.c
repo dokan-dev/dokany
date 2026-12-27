@@ -206,3 +206,63 @@ DOKAN_CORE_IO_RANGE_STATUS DokanCoreResolveIoRange(
   *out_offset = resolved;
   return DokanCoreIoRangeOk;
 }
+
+DOKAN_CORE_IO_REPLY_ACTION DokanCoreValidateIoReply(
+    const DOKAN_CORE_IO_REPLY_INPUT *input,
+    DOKAN_CORE_IO_REPLY_PLAN *out_plan) {
+  if (out_plan == NULL) {
+    return DokanCoreIoReplyInvalid;
+  }
+  static const DOKAN_CORE_IO_REPLY_PLAN kZeroPlan = {0};
+  *out_plan = kZeroPlan;
+  if (input == NULL) {
+    return DokanCoreIoReplyInvalid;
+  }
+
+  if (!input->is_success) {
+    return DokanCoreIoReplyFailed;
+  }
+  if (input->is_append && (!input->is_write || input->is_paging_io)) {
+    return DokanCoreIoReplyInvalid;
+  }
+  if (input->reply_length > input->requested_length) {
+    return DokanCoreIoReplyInvalid;
+  }
+  if (input->reply_length == 0u) {
+    out_plan->zero_paging_tail =
+        !input->is_write && input->is_paging_io && input->requested_length > 0u;
+    return DokanCoreIoReplyOk;
+  }
+
+  if (!input->is_append) {
+    if (input->resolved_start_offset < 0 ||
+        (uint64_t)input->reply_length >
+            (uint64_t)(INT64_MAX - input->resolved_start_offset)) {
+      return DokanCoreIoReplyInvalid;
+    }
+    out_plan->end_offset =
+        input->resolved_start_offset + (int64_t)input->reply_length;
+    out_plan->has_valid_end_offset = true;
+  } else {
+    // dokan/write.c currently computes -1 + writtenLength (writtenLength - 1)
+    // for FILE_WRITE_TO_END_OF_FILE (GAP-45). Reject negative values, but keep
+    // 0 <= reported_end_offset < reply_length succeeding without publishing an
+    // end offset until the append ABI returns the resolved EOF (#1555).
+    if (input->reported_end_offset < 0) {
+      return DokanCoreIoReplyInvalid;
+    }
+    if (input->reported_end_offset >= (int64_t)input->reply_length) {
+      out_plan->end_offset = input->reported_end_offset;
+      out_plan->has_valid_end_offset = true;
+    }
+  }
+
+  out_plan->bytes_transferred = input->reply_length;
+  out_plan->update_modified_flags = input->is_write;
+  out_plan->update_current_offset = out_plan->has_valid_end_offset &&
+                                    input->is_synchronous_io &&
+                                    !input->is_paging_io;
+  out_plan->zero_paging_tail = !input->is_write && input->is_paging_io &&
+                               input->reply_length < input->requested_length;
+  return DokanCoreIoReplyOk;
+}

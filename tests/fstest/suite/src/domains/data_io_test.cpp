@@ -2066,6 +2066,109 @@ TEST_F(DataIoTest, NtReadWriteFileExplicitByteOffset) {
       STATUS_END_OF_FILE);
 }
 
+// Spec: [MS-FSA] 2.1.5.3 / WDK NtReadFile -- buffered (non-paging) NtReadFile
+// at or past EOF fails with STATUS_END_OF_FILE, reports Information == 0, and
+// leaves the caller buffer untouched; short buffered reads copy only [0, read)
+// and preserve [read, len) on both synchronous and asynchronous handles.
+TEST_F(DataIoTest, NtReadFileEofAndShortReadPreserveUnreadBuffer) {
+  constexpr LONGLONG kUseFilePointerPosition = -2;
+  constexpr LONGLONG kAsyncInitialPos = 3;
+  constexpr char kSentinelA = static_cast<char>(0xA5);
+  constexpr char kSentinelB = static_cast<char>(0x5A);
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+
+  const auto run_read = [timeout_ms](HANDLE h, bool is_async, LONGLONG offset,
+                                     char *buf, ULONG len, ULONG_PTR *info) {
+    if (is_async) {
+      return NtAsyncTransferAt(h, offset, buf, len, /*is_write=*/false,
+                               timeout_ms, info);
+    }
+    return NtTransferAt(h, offset, buf, len, /*is_write=*/false, info);
+  };
+
+  struct FileCase {
+    const wchar_t *leaf;
+    size_t file_size;
+    LONGLONG short_offset;
+    ULONG read_len;
+  };
+  // Covers empty, resident-sized, and multi-page non-resident-sized files.
+  constexpr FileCase kFiles[] = {
+      {L"nt_read_preserve_empty.dat", 0u, 0, 64u},
+      {L"nt_read_preserve_small.dat", 16u, 10, 64u},
+      {L"nt_read_preserve_large.dat", 5000u, 4096, 4096u},
+  };
+
+  for (const auto &fc : kFiles) {
+    SCOPED_TRACE(fc.file_size);
+    std::string payload(fc.file_size, '\0');
+    for (size_t i = 0; i < fc.file_size; ++i) {
+      payload[i] = static_cast<char>(PatternByte(i + 13u));
+    }
+    ASSERT_WIN32_OK(core::WriteFileContents(TestPath(fc.leaf), payload));
+
+    const std::wstring nt_path = TestNtPath(fc.leaf);
+    auto sync_h = core::NtCreateFilePath(
+        nt_path, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        core::kShareAll, nt::kFileOpen,
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+    ASSERT_NT_STATUS(sync_h.status, STATUS_SUCCESS);
+    auto async_h = core::NtCreateFilePath(
+        nt_path, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        core::kShareAll, nt::kFileOpen, nt::kFileNonDirectoryFile);
+    ASSERT_NT_STATUS(async_h.status, STATUS_SUCCESS);
+    ASSERT_NT_STATUS(SetFilePositionNt(async_h.value->get(), kAsyncInitialPos),
+                     STATUS_SUCCESS);
+
+    std::vector<char> buf(fc.read_len, kSentinelA);
+    const LONGLONG eof = static_cast<LONGLONG>(fc.file_size);
+    const LONGLONG eof_offsets[] = {eof, eof + 4096};
+    for (const bool is_async : {false, true}) {
+      SCOPED_TRACE(is_async ? "async" : "sync");
+      const HANDLE h = is_async ? async_h.value->get() : sync_h.value->get();
+      ULONG_PTR info = 0;
+      for (const LONGLONG off : eof_offsets) {
+        std::fill(buf.begin(), buf.end(), kSentinelA);
+        EXPECT_NT_STATUS(
+            run_read(h, is_async, off, buf.data(), fc.read_len, &info),
+            STATUS_END_OF_FILE);
+        EXPECT_EQ(info, ULONG_PTR{0});
+        EXPECT_TRUE(helpers::AllBytesEqual(
+            std::string_view(buf.data(), buf.size()), kSentinelA));
+      }
+      if (fc.file_size > 0u) {
+        const size_t start = static_cast<size_t>(fc.short_offset);
+        const size_t expected = fc.file_size - start;
+        std::fill(buf.begin(), buf.end(), kSentinelB);
+        ASSERT_NT_STATUS(run_read(h, is_async, fc.short_offset, buf.data(),
+                                  fc.read_len, &info),
+                         STATUS_SUCCESS);
+        ASSERT_EQ(info, static_cast<ULONG_PTR>(expected));
+        EXPECT_EQ(std::string_view(buf.data(), expected),
+                  std::string_view(payload.data() + start, expected));
+        EXPECT_TRUE(helpers::AllBytesEqual(
+            std::string_view(buf.data() + expected, buf.size() - expected),
+            kSentinelB));
+        EXPECT_TRUE(CheckFilePositionNt(h, is_async ? kAsyncInitialPos : eof));
+      }
+    }
+
+    // Pointer-relative read at EOF preserves buffer, Information, and position.
+    ASSERT_NT_STATUS(SetFilePositionNt(sync_h.value->get(), eof),
+                     STATUS_SUCCESS);
+    std::fill(buf.begin(), buf.end(), kSentinelA);
+    ULONG_PTR info = 0;
+    EXPECT_NT_STATUS(
+        NtTransferAt(sync_h.value->get(), kUseFilePointerPosition, buf.data(),
+                     fc.read_len, /*is_write=*/false, &info),
+        STATUS_END_OF_FILE);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    EXPECT_TRUE(helpers::AllBytesEqual(std::string_view(buf.data(), buf.size()),
+                                       kSentinelA));
+    EXPECT_TRUE(CheckFilePositionNt(sync_h.value->get(), eof));
+  }
+}
+
 // Spec: WDK NtReadFile / NtWriteFile -- a negative ByteOffset other than the
 // special values FILE_WRITE_TO_END_OF_FILE (-1, valid for writes only) and
 // FILE_USE_FILE_POINTER_POSITION (-2) fails STATUS_INVALID_PARAMETER and
