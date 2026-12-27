@@ -29,30 +29,50 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #if DOKAN_ENABLE_NETWORK_FS
 
-static KSTART_ROUTINE DokanRegisterUncProvider;
-static VOID DokanRegisterUncProvider(__in PVOID pDcb) {
-  NTSTATUS status;
-  PDokanDCB dcb = (PDokanDCB)pDcb;
+typedef struct _DOKAN_MUP_REGISTER_CONTEXT {
+  PDokanDCB Dcb;
+  NTSTATUS Status;
+  BOOLEAN Ran;
+} DOKAN_MUP_REGISTER_CONTEXT, *PDOKAN_MUP_REGISTER_CONTEXT;
 
-  if (dcb->UNCName != NULL && dcb->UNCName->Length > 0) {
-    status =
-        FsRtlRegisterUncProvider(&(dcb->MupHandle), dcb->DiskDeviceName, FALSE);
-    DOKAN_LOG_("FsRtlRegisterUncProvider %s", DokanGetNTSTATUSStr(status));
-    if (!NT_SUCCESS(status)) {
-      dcb->MupHandle = 0;
-    }
-  }
+typedef struct _DOKAN_MUP_DEREGISTER_CONTEXT {
+  PDOKAN_GLOBAL DokanGlobal;
+  HANDLE MupHandle;
+  KEVENT DoneEvent;
+} DOKAN_MUP_DEREGISTER_CONTEXT, *PDOKAN_MUP_DEREGISTER_CONTEXT;
+
+static KSTART_ROUTINE DokanRegisterUncProvider;
+static VOID DokanRegisterUncProvider(__in PVOID Context) {
+  PDOKAN_MUP_REGISTER_CONTEXT ctx = (PDOKAN_MUP_REGISTER_CONTEXT)Context;
+  PDokanDCB dcb = ctx->Dcb;
+  HANDLE mupHandle = NULL;
+
+  ctx->Status =
+      FsRtlRegisterUncProvider(&mupHandle, dcb->DiskDeviceName, FALSE);
+  DOKAN_LOG_("FsRtlRegisterUncProvider %s", DokanGetNTSTATUSStr(ctx->Status));
+  dcb->MupHandle = NT_SUCCESS(ctx->Status) ? mupHandle : NULL;
+  ctx->Ran = TRUE;
   PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-static KSTART_ROUTINE DokanDeregisterUncProvider;
-static VOID DokanDeregisterUncProvider(__in PVOID pDcb) {
-  PDokanDCB dcb = (PDokanDCB)pDcb;
-  if (dcb->MupHandle) {
-    FsRtlDeregisterUncProvider(dcb->MupHandle);
-    dcb->MupHandle = 0;
+static IO_WORKITEM_ROUTINE_EX DokanDeregisterUncProviderWorkItem;
+static VOID DokanDeregisterUncProviderWorkItem(_In_ PVOID IoObject,
+                                               _In_opt_ PVOID Context,
+                                               _In_ PIO_WORKITEM IoWorkItem) {
+  UNREFERENCED_PARAMETER(IoObject);
+  PDOKAN_MUP_DEREGISTER_CONTEXT ctx = (PDOKAN_MUP_DEREGISTER_CONTEXT)Context;
+  IoFreeWorkItem(IoWorkItem);
+  if (ctx == NULL) {
+    ASSERT(FALSE);
+    return;
   }
-  PsTerminateSystemThread(STATUS_SUCCESS);
+  PDOKAN_GLOBAL dokanGlobal = ctx->DokanGlobal;
+  HANDLE mupHandle = ctx->MupHandle;
+  FsRtlDeregisterUncProvider(mupHandle);
+  // DoneEvent is the final touch of the waiter's stack-allocated ctx; once
+  // signaled, the waiter may return immediately.
+  KeSetEvent(&ctx->DoneEvent, IO_NO_INCREMENT, FALSE);
+  DokanReleaseWorkItemRef(dokanGlobal);
 }
 
 BOOLEAN DokanIsNetworkFileSystem(__in DEVICE_TYPE DeviceType) {
@@ -67,16 +87,104 @@ BOOLEAN DokanValidateNetworkMountRequest(__in PEVENT_START EventStart,
 }
 
 VOID DokanMaybeRegisterUncProvider(__in PDokanDCB Dcb) {
-  if (DokanIsNetworkFileSystem(Dcb->VolumeDeviceType)) {
-    RunAsSystem(DokanRegisterUncProvider, Dcb);
+  if (!DokanIsNetworkFileSystem(Dcb->VolumeDeviceType)) {
+    return;
   }
+  if (Dcb->UNCName == NULL || Dcb->UNCName->Length == 0) {
+    WriteRelease((LONG volatile *)&Dcb->MupRegisterStatus, STATUS_SUCCESS);
+    return;
+  }
+
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+  ASSERT(Dcb->MupHandle == NULL);
+  ASSERT(Dcb->MupDeregisterWorkItem == NULL);
+  DOKAN_INIT_LOGGER(logger, Dcb->DriverObject, IRP_MJ_FILE_SYSTEM_CONTROL);
+
+  // Pre-allocate the deregistration work item before registering with MUP so
+  // teardown cannot leak MupHandle (or block FSCTL_UNLOAD) under low memory.
+  PIO_WORKITEM workItem = IoAllocateWorkItem(Dcb->DeviceObject);
+  if (workItem == NULL) {
+    Dcb->MupHandle = NULL;
+    WriteRelease((LONG volatile *)&Dcb->MupRegisterStatus,
+                 STATUS_INSUFFICIENT_RESOURCES);
+    DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
+                  L"Failed to allocate MUP deregistration work item.");
+    return;
+  }
+  Dcb->MupDeregisterWorkItem = workItem;
+
+  // Run FsRtlRegisterUncProvider synchronously in a System thread.
+  // DokanStartSystemThread waits for the routine before failing if
+  // ObReferenceObjectByHandle fails, so prefer ctx.Status once it ran.
+  DOKAN_MUP_REGISTER_CONTEXT ctx = {Dcb, STATUS_UNSUCCESSFUL, FALSE};
+  NTSTATUS runStatus = RunAsSystem(DokanRegisterUncProvider, &ctx);
+  NTSTATUS status = ctx.Ran ? ctx.Status : runStatus;
+  if (!NT_SUCCESS(status)) {
+    Dcb->MupHandle = NULL;
+    WriteRelease((LONG volatile *)&Dcb->MupRegisterStatus, (LONG)status);
+    DokanLogError(&logger, status,
+                  L"Failed to register UNC provider for device \"%wZ\".",
+                  Dcb->DiskDeviceName);
+    return;
+  }
+  WriteRelease((LONG volatile *)&Dcb->MupRegisterStatus, (LONG)status);
 }
 
 VOID DokanMaybeDeregisterUncProvider(__in PDokanDCB Dcb) {
-  if (DokanIsNetworkFileSystem(Dcb->VolumeDeviceType) && Dcb->MupHandle != 0) {
-    // Run FsRtlDeregisterUncProvider in a System thread.
-    RunAsSystem(DokanDeregisterUncProvider, Dcb);
+  if (!DokanIsNetworkFileSystem(Dcb->VolumeDeviceType)) {
+    return;
   }
+  HANDLE mupHandle = (HANDLE)InterlockedExchangePointer(
+      (PVOID volatile *)&Dcb->MupHandle, NULL);
+  if (mupHandle == NULL) {
+    return;
+  }
+
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+  if (PsGetCurrentProcess() == PsInitialSystemProcess &&
+      KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled()) {
+    // Already in the System process (for example, DokanDeferredReleaseWorkItem
+    // on DelayedWorkQueue); deregister inline to avoid DelayedWorkQueue
+    // self-starvation. Clear TopLevelIrp across the MUP handle close (matching
+    // a dedicated system thread) in case teardown entered from a System-process
+    // IRP dispatch. DokanDeleteDcb frees the unused MupDeregisterWorkItem.
+    PIRP topLevelIrp = IoGetTopLevelIrp();
+    __try {
+      if (topLevelIrp != NULL) {
+        IoSetTopLevelIrp(NULL);
+      }
+      FsRtlDeregisterUncProvider(mupHandle);
+    } __finally {
+      if (topLevelIrp != NULL) {
+        IoSetTopLevelIrp(topLevelIrp);
+      }
+    }
+    return;
+  }
+
+  PIO_WORKITEM workItem = (PIO_WORKITEM)InterlockedExchangePointer(
+      (PVOID volatile *)&Dcb->MupDeregisterWorkItem, NULL);
+  if (workItem == NULL) {
+    // Unreachable: DokanMaybeRegisterUncProvider allocates
+    // MupDeregisterWorkItem before registering MupHandle, and
+    // DokanEventRelease deregisters once. Guard in Release builds rather than
+    // passing NULL to IoQueueWorkItemEx.
+    ASSERT(FALSE);
+    DOKAN_INIT_LOGGER(logger, Dcb->DriverObject, 0);
+    DokanLogError(&logger, STATUS_INVALID_DEVICE_STATE,
+                  L"Missing pre-allocated MUP deregistration work item.");
+    return;
+  }
+
+  DOKAN_MUP_DEREGISTER_CONTEXT ctx;
+  ctx.DokanGlobal = Dcb->Global;
+  ctx.MupHandle = mupHandle;
+  KeInitializeEvent(&ctx.DoneEvent, NotificationEvent, FALSE);
+  DokanQueueTrackedWorkItem(Dcb->Global, workItem,
+                            DokanDeregisterUncProviderWorkItem,
+                            DelayedWorkQueue, &ctx);
+  // KernelMode wait keeps the stack-allocated ctx resident until KeSetEvent.
+  KeWaitForSingleObject(&ctx.DoneEvent, Executive, KernelMode, FALSE, NULL);
 }
 
 static NTSTATUS ExtractQueryPathInput(__in PREQUEST_CONTEXT RequestContext,

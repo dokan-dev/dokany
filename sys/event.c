@@ -2534,6 +2534,16 @@ static VOID FinalizePostMountPointSetup(__in PREQUEST_CONTEXT RequestContext,
     return;
   }
 
+  const BOOLEAN isNetworkFs = DokanIsNetworkFileSystem(Dcb->VolumeDeviceType);
+  if (isNetworkFs) {
+    // Callers enter only after Dcb->Vcb is published (claimedMount == TRUE in
+    // DokanMountVolume), so MountAttemptDoneEvent is guaranteed to signal once
+    // DokanPublishMountPoint and DokanMaybeRegisterUncProvider finish without
+    // waiting on MountCompletedEvent.
+    KeWaitForSingleObject(&Dcb->MountAttemptDoneEvent, Executive, KernelMode,
+                          FALSE, NULL);
+  }
+
   if (IsMountPointDriveLetter &&
       ReadAcquire8((CHAR const volatile *)&Dcb->MountPointLinkCreated) ==
           FALSE) {
@@ -2542,6 +2552,19 @@ static VOID FinalizePostMountPointSetup(__in PREQUEST_CONTEXT RequestContext,
         L"Mount point symbolic link was not created for legacy drive mount.");
     DriverInfo->Status = DOKAN_START_FAILED;
     DriverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED;
+  }
+
+  if (isNetworkFs) {
+    NTSTATUS mupStatus =
+        (NTSTATUS)ReadAcquire((LONG const volatile *)&Dcb->MupRegisterStatus);
+    if (!NT_SUCCESS(mupStatus)) {
+      // Leave DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED untouched because
+      // drive-letter assignment is tracked independently above; DokanEventStart
+      // unwinds the published volume on DOKAN_START_FAILED.
+      DokanLogError(Logger, mupStatus,
+                    L"UNC provider registration failed; unwinding mount.");
+      DriverInfo->Status = DOKAN_START_FAILED;
+    }
   }
 }
 
@@ -3471,7 +3494,8 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   if (volumeDeviceObject == NULL) {
     FillEventDriverInfoHeader(driverInfo, DOKAN_START_FAILED);
     DokanReleaseUnmountedDcb(dcb);
-  } else if (driverInfo->Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED) {
+  } else if ((driverInfo->Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED) ||
+             driverInfo->Status == DOKAN_START_FAILED) {
     DokanEventRelease(RequestContext, volumeDeviceObject);
     driverInfo->DeviceNumber = 0;
     driverInfo->MountId = 0;

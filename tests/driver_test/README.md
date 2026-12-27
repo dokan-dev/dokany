@@ -60,7 +60,11 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
   `IoctlSecurityAndBoundsSuite.MountDevLinkCreatedRacesCreateAndQueries`
   (capped at `20`),
   `IoctlSecurityAndBoundsSuite.MountDevLinkCreatedRacesDebugLockAndVolumeGuid`
-  (capped at `20`), and file count for
+  (capped at `20`), per-phase round budget for
+  `UnloadSuite.NetworkMountUncFailureUnwindsAndAllowsRemount` (floored at
+  `1000`, i.e., `max(1000, N)`, with early exit once coverage targets are met;
+  skipped unless Driver Verifier Low Resources Simulation `0x4` is active on
+  `dokan3.sys`), and file count for
   `PagingAndFcbLockSuite.ByteRangeLockFcbChurn` (uncapped; default `200`).
 - `--churn-mounts=<N>`: concurrent volumes during mount churn (default `3`).
 - `--churn-rounds=<N>`: rounds per mount-churn worker and `NotificationSuite`
