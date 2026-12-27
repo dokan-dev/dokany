@@ -288,39 +288,66 @@ VOID DokanCompleteRead(__in PREQUEST_CONTEXT RequestContext,
   DOKAN_LOG_FINE_IRP(RequestContext, "BufferLen %lu, Event.BufferLen %lu",
                      bufferLen, EventInfo->BufferLength);
 
-  // Completion runs in the replying daemon process context, so only a mapped
-  // single MDL is valid here (never Irp->UserBuffer).
-  NTSTATUS mapStatus = STATUS_INSUFFICIENT_RESOURCES;
-  if (bufferLen > 0) {
-    mapStatus =
-        DokanMapSingleMdl(RequestContext->Irp->MdlAddress, bufferLen, &buffer);
+  // Validate the reply before mapping or touching the caller's DO_DIRECT_IO MDL
+  // so failed (including STATUS_END_OF_FILE) and malformed replies leave the
+  // caller buffer untouched and report Information = 0.
+  const BOOLEAN isPagingIo =
+      BooleanFlagOn(RequestContext->Irp->Flags, IRP_PAGING_IO);
+  DOKAN_CORE_IO_REPLY_PLAN plan = {0};
+  const DOKAN_CORE_IO_REPLY_ACTION action = DokanValidateIrpIoReply(
+      fileObject, RequestContext->IrpSp->Parameters.Read.ByteOffset, bufferLen,
+      EventInfo, /*IsWrite=*/FALSE, isPagingIo, &plan);
+  if (action != DokanCoreIoReplyOk) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    if (action == DokanCoreIoReplyFailed) {
+      RequestContext->Irp->IoStatus.Status = EventInfo->Status;
+    } else {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Rejected invalid read reply Status=0x%08lx "
+                         "BufferLen=%lu ReplyLen=%lu",
+                         (ULONG)EventInfo->Status, bufferLen,
+                         EventInfo->BufferLength);
+      RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    }
+    DokanFreeAllocatedMdl(RequestContext);
+    return;
   }
 
-  // buffer is not specified, failed to map, or short of length
-  if (!NT_SUCCESS(mapStatus)) {
-    RequestContext->Irp->IoStatus.Information = 0;
-    RequestContext->Irp->IoStatus.Status = mapStatus;
-  } else if (bufferLen < EventInfo->BufferLength) {
-    RequestContext->Irp->IoStatus.Information = 0;
-    RequestContext->Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
-  } else {
-    RtlZeroMemory(buffer, bufferLen);
-    RtlCopyMemory(buffer, EventInfo->Buffer, EventInfo->BufferLength);
-
-    // read length which is actually read
-    RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
-    RequestContext->Irp->IoStatus.Status = EventInfo->Status;
-
-    if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status) &&
-        EventInfo->BufferLength > 0 &&
-        (fileObject->Flags & FO_SYNCHRONOUS_IO) &&
-        !(RequestContext->Irp->Flags & IRP_PAGING_IO)) {
-      // update current byte offset only when synchronous IO and not pagind IO
-      fileObject->CurrentByteOffset.QuadPart =
-          EventInfo->Operation.Read.CurrentByteOffset.QuadPart;
-      DOKAN_LOG_FINE_IRP(RequestContext, "Updated CurrentByteOffset %I64u",
-                fileObject->CurrentByteOffset.QuadPart);
+  // Completion runs in the replying daemon process context, so only a mapped
+  // single MDL is valid here (never Irp->UserBuffer).
+  if (plan.bytes_transferred > 0 || plan.zero_paging_tail) {
+    const NTSTATUS mapStatus =
+        DokanMapSingleMdl(RequestContext->Irp->MdlAddress, bufferLen, &buffer);
+    if (!NT_SUCCESS(mapStatus)) {
+      RequestContext->Irp->IoStatus.Information = 0;
+      RequestContext->Irp->IoStatus.Status = mapStatus;
+      DokanFreeAllocatedMdl(RequestContext);
+      return;
     }
+    if (plan.bytes_transferred > 0) {
+      // Offset from EventInfo rather than indexing the fixed 8-byte Buffer
+      // member; ValidateMatchedReplyPayloadLocked already verified BufferLength
+      // fits inside EventInfo->StructSize.
+      const UCHAR *replyPayload =
+          (const UCHAR *)EventInfo + FIELD_OFFSET(EVENT_INFORMATION, Buffer);
+      RtlCopyMemory(buffer, replyPayload, plan.bytes_transferred);
+    }
+    if (plan.zero_paging_tail) {
+      // Zero only the unread tail on short successful paging reads; non-paging
+      // reads leave [bytes_transferred, bufferLen) untouched, matching NTFS.
+      RtlZeroMemory((PUCHAR)buffer + plan.bytes_transferred,
+                    bufferLen - plan.bytes_transferred);
+    }
+  }
+
+  RequestContext->Irp->IoStatus.Information = plan.bytes_transferred;
+  RequestContext->Irp->IoStatus.Status = EventInfo->Status;
+
+  if (plan.update_current_offset) {
+    // Update current byte offset only for synchronous non-paging I/O.
+    fileObject->CurrentByteOffset.QuadPart = (LONGLONG)plan.end_offset;
+    DOKAN_LOG_FINE_IRP(RequestContext, "Updated CurrentByteOffset %lld",
+                       fileObject->CurrentByteOffset.QuadPart);
   }
 
   DokanFreeAllocatedMdl(RequestContext);

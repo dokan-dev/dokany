@@ -1340,15 +1340,17 @@ targeting `FILE_WRITE_TO_END_OF_FILE` (`-1`)—including on a
 pointer-relative writes append at the new EOF.
 
 **Observed Dokan Behavior:**
-`DokanDispatchWrite` (`sys/write.c:91-95, 168-174`) copies the raw sentinel
-`ByteOffset = -1` into `eventContext->Operation.Write.ByteOffset` alongside
-`DOKAN_WRITE_TO_END_OF_FILE`. `DOKAN_OPERATIONS::WriteFile`
-(`dokan/dokan.h`) passes `Offset` by value with no out-parameter for
-the resolved end offset, so `dokan/write.c:131-133` sets
-`Operation.Write.CurrentByteOffset` to `ByteOffset + writtenLength`
-(`-1 + writtenLength`), and `DokanCompleteWrite` (`sys/write.c:360-367`) stores
-that value directly in `fileObject->CurrentByteOffset` (also leaving
-`AdvancedFCBHeader.FileSize` stale in `sys/write.c:335-352`).
+`DokanDispatchWrite` (`sys/write.c`) copies the raw sentinel `ByteOffset = -1`
+into `eventContext->Operation.Write.ByteOffset` alongside
+`DOKAN_WRITE_TO_END_OF_FILE`. `DOKAN_OPERATIONS::WriteFile` (`dokan/dokan.h`)
+passes `Offset` by value with no out-parameter for the resolved end offset, so
+`dokan/write.c` sets `Operation.Write.CurrentByteOffset` to
+`ByteOffset + writtenLength` (`-1 + writtenLength`). `DokanCompleteWrite`
+(`sys/write.c`) via `DokanCoreValidateIoReply` (`sys/core/irp_math.c`) keeps
+`0 <= reported < writtenLength` append replies succeeding for compatibility
+while skipping the `fileObject->CurrentByteOffset` and
+`AdvancedFCBHeader.FileSize` updates, leaving both stale instead of advancing to
+the new EOF (tracked in #1555).
 
 **Covered Tests:**
 

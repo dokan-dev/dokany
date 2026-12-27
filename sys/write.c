@@ -347,12 +347,14 @@ static VOID DokanUpdateFileSizeOnWriteComplete(
     __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
     __in LONG64 WriteEndOffset, __in ULONG BytesWritten,
     __in BOOLEAN IsPagingIo) {
-  // Skip change notifications on paging I/O: we do not acquire the FCB lock on
-  // paging writes (avoiding deadlock with Mm/Cc), and reading fcb->FileName
-  // unlocked would race DokanRenameFcb. Paging-only writes report size/write
-  // changes on SetEndOfFile or Cleanup.
+  // Paging data writes never extend logical EOF (WDK/FastFAT contract and
+  // DOKAN_OPERATIONS::WriteFile), so do not advance cached FileSize or bump
+  // SizeEpoch here; otherwise a backend that does not clamp a final-page paging
+  // write would inflate cached FileSize past EOF. Also skip FCB locking and
+  // change notifications on paging I/O (avoiding deadlock with Mm/Cc and
+  // unlocked fcb->FileName reads). Paging set-size updates remain in
+  // DokanApplyCompletedSetFileSize (sys/fileinfo.c).
   if (IsPagingIo) {
-    DokanAdvanceFcbFileSizeMax(Fcb, WriteEndOffset, /*ForceEpochBump=*/FALSE);
     return;
   }
 
@@ -400,7 +402,7 @@ VOID DokanCompleteWrite(__in PREQUEST_CONTEXT RequestContext,
   // the slot is NULL.
   DokanFreePendingWriteEventContext(RequestContext->Irp);
 
-  isPagingIo = (RequestContext->Irp->Flags & IRP_PAGING_IO);
+  isPagingIo = BooleanFlagOn(RequestContext->Irp->Flags, IRP_PAGING_IO);
 
   ccb = fileObject->FsContext2;
   ASSERT(ccb != NULL);
@@ -410,29 +412,52 @@ VOID DokanCompleteWrite(__in PREQUEST_CONTEXT RequestContext,
 
   ccb->UserContext = EventInfo->Context;
 
+  // ValidateMatchedReplyPayloadLocked exempts IRP_MJ_WRITE from inline-buffer
+  // bounds checks because BufferLength carries bytes written, so this is the
+  // authoritative bound against Parameters.Write.Length.
+  const ULONG writeLength = RequestContext->IrpSp->Parameters.Write.Length;
+  DOKAN_CORE_IO_REPLY_PLAN plan = {0};
+  const DOKAN_CORE_IO_REPLY_ACTION action = DokanValidateIrpIoReply(
+      fileObject, RequestContext->IrpSp->Parameters.Write.ByteOffset,
+      writeLength, EventInfo, /*IsWrite=*/TRUE, isPagingIo, &plan);
+  if (action != DokanCoreIoReplyOk) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    if (action == DokanCoreIoReplyFailed) {
+      RequestContext->Irp->IoStatus.Status = EventInfo->Status;
+    } else {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Rejected invalid write reply Status=0x%08lx "
+                         "WriteLen=%lu ReplyLen=%lu ReportedEnd=%lld",
+                         (ULONG)EventInfo->Status, writeLength,
+                         EventInfo->BufferLength,
+                         EventInfo->Operation.Write.CurrentByteOffset.QuadPart);
+      RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    }
+    return;
+  }
+
   RequestContext->Irp->IoStatus.Status = EventInfo->Status;
-  RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
+  RequestContext->Irp->IoStatus.Information = plan.bytes_transferred;
 
-  if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status)) {
-    DokanUpdateFileSizeOnWriteComplete(
-        RequestContext, fcb,
-        EventInfo->Operation.Write.CurrentByteOffset.QuadPart,
-        EventInfo->BufferLength, isPagingIo);
+  if (plan.has_valid_end_offset) {
+    DokanUpdateFileSizeOnWriteComplete(RequestContext, fcb,
+                                       (LONG64)plan.end_offset,
+                                       plan.bytes_transferred, isPagingIo);
+  }
 
+  if (plan.update_modified_flags) {
     DokanFCBFlagsSetBit(fcb, DOKAN_FILE_CHANGE_LAST_WRITE);
 
     if (!isPagingIo && (ReadNoFence((LONG const volatile *)&fileObject->Flags) &
                         FO_FILE_MODIFIED) == 0) {
       InterlockedOr((LONG volatile *)&fileObject->Flags, FO_FILE_MODIFIED);
     }
+  }
 
-    if (EventInfo->BufferLength != 0 && fileObject->Flags & FO_SYNCHRONOUS_IO &&
-        !isPagingIo) {
-      // update current byte offset only when synchronous IO and not paging IO
-      fileObject->CurrentByteOffset.QuadPart =
-          EventInfo->Operation.Write.CurrentByteOffset.QuadPart;
-      DOKAN_LOG_FINE_IRP(RequestContext, "Updated CurrentByteOffset %I64u",
-                         fileObject->CurrentByteOffset.QuadPart);
-    }
+  if (plan.update_current_offset) {
+    // Update current byte offset only for synchronous non-paging I/O.
+    fileObject->CurrentByteOffset.QuadPart = (LONGLONG)plan.end_offset;
+    DOKAN_LOG_FINE_IRP(RequestContext, "Updated CurrentByteOffset %lld",
+                       fileObject->CurrentByteOffset.QuadPart);
   }
 }

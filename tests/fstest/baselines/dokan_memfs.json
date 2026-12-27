@@ -110,7 +110,7 @@
           "gap": "GAP-24"
         },
         "DataIoTest.SyncAppendWriteAdvancesFilePositionToNewEof": {
-          "reason": "dokan3.sys forwards raw FILE_WRITE_TO_END_OF_FILE (-1) to user mode (sys/write.c) and dokan3.dll computes CurrentByteOffset as ByteOffset + writtenLength (dokan/write.c), writing -1 + writtenLength instead of the new EOF on synchronous append writes",
+          "reason": "dokan3.sys forwards raw FILE_WRITE_TO_END_OF_FILE (-1) to user mode (sys/write.c) and dokan3.dll computes CurrentByteOffset as ByteOffset + writtenLength (dokan/write.c); DokanCompleteWrite skips updating CurrentByteOffset for 0 <= reported < writtenLength, leaving the file position unchanged instead of advancing to the new EOF on synchronous append writes (#1555)",
           "gap": "GAP-45"
         },
         "DataIoTest.WriteOnDirectoryHandleFailsInvalidFunction": {
