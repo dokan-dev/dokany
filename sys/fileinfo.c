@@ -405,23 +405,33 @@ VOID DokanCompleteQueryInformation(__in PREQUEST_CONTEXT RequestContext,
   }
 }
 
-// Centralizes cache flush, paging-I/O drain fence, and optional cache purge /
-// cache-map teardown for an FCB. Callers must not hold Vcb->Resource,
-// PagingIoResource, or MainResource shared (recursive exclusive is allowed).
-// Holds MainResource RW across DataSectionObject flush/purge/uninit (paging
-// I/O paths take no MainResource; cancel and batch-completion loops drain
-// paging I/O first and defer CREATE/CLEANUP cancel off-thread). Saturating all
-// pull threads waiting on MainResource (or Vcb->Resource RW held by a blocked
-// rename completion, e.g. SingleThread) stalls a flush until IrpTimeout.
-VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
-                           __in PDokanFCB Fcb, __in_opt PFILE_OBJECT FileObject,
-                           __in_opt PLARGE_INTEGER FileOffset,
-                           __in ULONG Length, __in BOOLEAN Purge,
-                           __in BOOLEAN FlushImageSection) {
+// Centralizes checked cache flush, paging-I/O drain fence, and optional cache
+// purge / cache-map teardown for an FCB. Callers must run at <= APC_LEVEL and
+// must not hold Vcb->Resource, PagingIoResource, or MainResource shared
+// (recursive exclusive is allowed). Holds MainResource RW across
+// DataSectionObject flush/purge/uninit (paging I/O paths take no MainResource;
+// cancel and batch-completion loops drain paging I/O first and defer
+// CREATE/CLEANUP cancel off-thread). Saturating all pull threads waiting on
+// MainResource (or Vcb->Resource RW held by a blocked rename completion, e.g.
+// SingleThread) stalls a flush until IrpTimeout.
+//
+// Returns CcFlushCache's IoStatus.Status, STATUS_NO_SUCH_DEVICE when writeback
+// is skipped because unmount is pending, or STATUS_SUCCESS when Fcb or
+// DataSectionObject is NULL. When CcFlushCache fails on a live volume, skips
+// CcPurgeCacheSection so dirty pages remain resident in DataSectionObject,
+// while still calling CcUninitializeCacheMap (TruncateSize == NULL) when
+// Purge is TRUE and FileObject is non-NULL.
+_IRQL_requires_max_(APC_LEVEL) _Check_return_ NTSTATUS
+    DokanFlushAndPurgeFcbRange(__in PREQUEST_CONTEXT RequestContext,
+                               __in PDokanFCB Fcb,
+                               __in_opt PFILE_OBJECT FileObject,
+                               __in_opt PLARGE_INTEGER FileOffset,
+                               __in ULONG Length, __in BOOLEAN Purge,
+                               __in BOOLEAN FlushImageSection) {
   ASSERT(FileObject == NULL || Purge);
 
   if (Fcb == NULL) {
-    return;
+    return STATUS_SUCCESS;
   }
 
   ASSERT(ExIsResourceAcquiredExclusiveLite(Fcb->AdvancedFCBHeader.Resource) ||
@@ -440,34 +450,75 @@ VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
         Fcb, Fcb->OpenCount, Fcb->UncleanCount);
   }
 
-  if (Fcb->SectionObjectPointers.DataSectionObject != NULL) {
-    DokanFCBLockRW(Fcb);
-    if (!IsUnmountPendingVcb(RequestContext->Vcb)) {
+  if (Fcb->SectionObjectPointers.DataSectionObject == NULL) {
+    return STATUS_SUCCESS;
+  }
+
+  IO_STATUS_BLOCK ioStatus;
+  RtlZeroMemory(&ioStatus, sizeof(ioStatus));
+  ioStatus.Status = STATUS_SUCCESS;
+
+  DokanFCBLockRW(Fcb);
+  __try {
+    BOOLEAN unmountPending = IsUnmountPendingVcb(RequestContext->Vcb);
+    if (unmountPending) {
+      ioStatus.Status = STATUS_NO_SUCH_DEVICE;
+    } else {
       DOKAN_LOG_FINE_IRP(
           RequestContext,
           "CcFlushCache FCB=%p, OpenCount=%lu, UncleanCount=%lu.", Fcb,
           Fcb->OpenCount, Fcb->UncleanCount);
-      CcFlushCache(&Fcb->SectionObjectPointers, FileOffset, Length, NULL);
+      CcFlushCache(&Fcb->SectionObjectPointers, FileOffset, Length, &ioStatus);
+      if (!NT_SUCCESS(ioStatus.Status)) {
+        DOKAN_LOG_FINE_IRP(
+            RequestContext, "CcFlushCache failed FCB=%p Status=0x%08lx %s", Fcb,
+            (ULONG)ioStatus.Status, DokanGetNTSTATUSStr(ioStatus.Status));
+        unmountPending = IsUnmountPendingVcb(RequestContext->Vcb);
+      }
     }
 
+    // Skip CcPurgeCacheSection when writeback failed on a live volume so dirty
+    // pages remain resident in DataSectionObject instead of being discarded;
+    // still purge during unmount because user-mode writeback can no longer
+    // succeed. Keep CcUninitializeCacheMap (TruncateSize == NULL) outside the
+    // status guard so callers passing FileObject (such as IRP_MJ_CLEANUP) still
+    // detach any PrivateCacheMap without discarding dirty pages.
     if (Purge) {
-      DokanPagingIoLockRW(Fcb);
-      DokanPagingIoUnlock(Fcb);
+      if (NT_SUCCESS(ioStatus.Status) || unmountPending) {
+        DokanPagingIoLockRW(Fcb);
+        DokanPagingIoUnlock(Fcb);
 
-      CcPurgeCacheSection(&Fcb->SectionObjectPointers, FileOffset, Length,
-                          FALSE);
+        CcPurgeCacheSection(&Fcb->SectionObjectPointers, FileOffset, Length,
+                            FALSE);
+      }
       if (FileObject != NULL) {
         DOKAN_LOG_FINE_IRP(RequestContext,
                            "CcUninitializeCacheMap FileObject=%p", FileObject);
         CcUninitializeCacheMap(FileObject, NULL, NULL);
       }
     }
+  } __finally {
     DokanFCBUnlock(Fcb);
-    DOKAN_LOG_FINE_IRP(
-        RequestContext,
-        "CcFlushCache done FCB=%p, OpenCount=%lu, UncleanCount=%lu.", Fcb,
-        Fcb->OpenCount, Fcb->UncleanCount);
   }
+
+  DOKAN_LOG_FINE_IRP(
+      RequestContext,
+      "Flush/purge done FCB=%p, OpenCount=%lu, UncleanCount=%lu, "
+      "Status=0x%08lx.",
+      Fcb, Fcb->OpenCount, Fcb->UncleanCount, (ULONG)ioStatus.Status);
+  return ioStatus.Status;
+}
+
+// Best-effort wrapper around DokanFlushAndPurgeFcbRange for callers (such as
+// IRP_MJ_CLEANUP and pre-rename flushing) that must not fail on writeback
+// errors.
+VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
+                           __in PDokanFCB Fcb, __in_opt PFILE_OBJECT FileObject,
+                           __in_opt PLARGE_INTEGER FileOffset,
+                           __in ULONG Length, __in BOOLEAN Purge,
+                           __in BOOLEAN FlushImageSection) {
+  (VOID) DokanFlushAndPurgeFcbRange(RequestContext, Fcb, FileObject, FileOffset,
+                                    Length, Purge, FlushImageSection);
 }
 
 // Checked cache flush, paging-I/O drain fence, and cache purge. Always

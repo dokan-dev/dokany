@@ -176,10 +176,14 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
     }
 
     if (!isPagingIo && (fileObject->SectionObjectPointer != NULL)) {
-      DokanFlushAndPurgeFcb(RequestContext, fcb, /*FileObject=*/NULL,
-                            writeToEoF ? NULL : &byteOffset,
-                            writeToEoF ? 0 : writeLength, /*Purge=*/TRUE,
-                            /*FlushImageSection=*/FALSE);
+      status = DokanFlushAndPurgeFcbRange(
+          RequestContext, fcb, /*FileObject=*/NULL,
+          writeToEoF ? NULL : &byteOffset, writeToEoF ? 0 : writeLength,
+          /*Purge=*/TRUE, /*FlushImageSection=*/FALSE);
+      if (!NT_SUCCESS(status)) {
+        RequestContext->Irp->IoStatus.Information = 0;
+        __leave;
+      }
     }
 
     // the length of EventContext is the header plus the bytes to write

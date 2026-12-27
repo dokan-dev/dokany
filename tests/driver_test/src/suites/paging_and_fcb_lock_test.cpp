@@ -46,6 +46,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -9236,8 +9237,8 @@ void RunMappedDirtyAppendCase(const std::shared_ptr<ControllableFs> &fs,
   EXPECT_TRUE(obs->saw_write_to_eof.load(std::memory_order_acquire));
   EXPECT_GE(obs->paging_writes_before_op.load(std::memory_order_acquire), 1);
 
-  // writeToEoF passes (NULL, 0) to DokanFlushAndPurgeFcb, flushing the full
-  // dirty section before the append reaches the backend (while h is still
+  // writeToEoF passes (NULL, 0) to DokanFlushAndPurgeFcbRange, flushing the
+  // full dirty section before the append reaches the backend (while h is still
   // open).
   std::vector<uint8_t> expected(kFileSize + kTailLen, kDirtyFill);
   std::fill_n(expected.begin() + kFileSize, kTailLen, kTailFill);
@@ -10766,6 +10767,679 @@ TEST(PagingAndFcbLockSuite, ReadReplyBogusCurrentByteOffsetIgnored) {
   async_h.reset();
   sync_h.reset();
   ASSERT_NO_FATAL_FAILURE(env.Stop());
+}
+
+struct SectionFlushProbe {
+  std::atomic<bool> fail_paging{false};
+  std::atomic<bool> armed{false};
+  std::atomic<int> seq{0};
+  std::atomic<int> paging_err_hits{0};
+  std::atomic<int> paging_ok_hits{0};
+  std::atomic<int> last_paging_seq{0};
+  std::atomic<int> non_paging_ops{0};
+  std::atomic<int> flush_calls{0};
+  std::atomic<int> last_flush_seq{0};
+  std::atomic<int> paging_at_last_flush{0};
+  std::mutex mu;
+  std::vector<uint8_t> bytes_at_last_flush;
+};
+
+void BlockNewCreatesOnKey(const std::shared_ptr<ControllableFs> &fs,
+                          std::wstring norm_key) {
+  // Reject subsequent opens (for example, background minifilter probes) so
+  // their IRP_MJ_CLEANUP cannot flush or purge the dirty section prematurely.
+  fs->SetHook(FsOp::kCreate,
+              [key = std::move(norm_key)](const OpContext &ctx, NTSTATUS *st) {
+                if (ctx.normalized_path == key) {
+                  *st = STATUS_ACCESS_DENIED;
+                  return true;
+                }
+                return false;
+              });
+}
+
+void ExpectMappedSectionFilled(HANDLE file_handle, DWORD size,
+                               uint8_t expected_fill) {
+  fstest::core::UniqueHandle check_map(
+      ::CreateFileMappingW(file_handle, nullptr, PAGE_READONLY, 0, 0, nullptr));
+  ASSERT_TRUE(check_map.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueViewOfFile check_view(
+      ::MapViewOfFile(check_map.get(), FILE_MAP_READ, 0, 0, size));
+  ASSERT_TRUE(check_view.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  const auto *mapped = static_cast<const uint8_t *>(check_view.get());
+  EXPECT_TRUE(AllBytesEqual(std::vector<uint8_t>(mapped, mapped + size),
+                            expected_fill));
+}
+
+void UpdateAtomicMax(std::atomic<int> *target, int value) noexcept {
+  int current = target->load(std::memory_order_acquire);
+  while (current < value && !target->compare_exchange_weak(
+                                current, value, std::memory_order_acq_rel,
+                                std::memory_order_acquire)) {
+  }
+}
+
+void InstallSectionFlushWriteHook(
+    const std::shared_ptr<ControllableFs> &fs,
+    const std::shared_ptr<SectionFlushProbe> &probe, std::wstring norm_key,
+    DWORD self_pid, NTSTATUS injected_status, bool count_non_paging_writes) {
+  fs->SetHook(FsOp::kWrite, [probe, key = std::move(norm_key), self_pid,
+                             injected_status, count_non_paging_writes](
+                                const OpContext &ctx, NTSTATUS *st) {
+    if (ctx.normalized_path != key || ctx.file_info == nullptr) {
+      return false;
+    }
+    if (ctx.file_info->PagingIo != FALSE) {
+      const int order = probe->seq.fetch_add(1, std::memory_order_acq_rel);
+      UpdateAtomicMax(&probe->last_paging_seq, order + 1);
+      if (probe->fail_paging.load(std::memory_order_acquire)) {
+        probe->paging_err_hits.fetch_add(1, std::memory_order_acq_rel);
+        *st = injected_status;
+        return true;
+      }
+      probe->paging_ok_hits.fetch_add(1, std::memory_order_acq_rel);
+      return false;
+    }
+    if (count_non_paging_writes &&
+        probe->armed.load(std::memory_order_acquire) &&
+        ctx.file_info->ProcessId == self_pid) {
+      probe->non_paging_ops.fetch_add(1, std::memory_order_acq_rel);
+    }
+    return false;
+  });
+}
+
+void InstallSectionFlushHook(const std::shared_ptr<ControllableFs> &fs,
+                             const std::shared_ptr<SectionFlushProbe> &probe,
+                             std::wstring node_path, std::wstring norm_key,
+                             DWORD self_pid) {
+  fs->SetHook(FsOp::kFlush, [fs, probe, node = std::move(node_path),
+                             key = std::move(norm_key),
+                             self_pid](const OpContext &ctx, NTSTATUS *) {
+    if (ctx.normalized_path != key || ctx.file_info == nullptr ||
+        ctx.file_info->ProcessId != self_pid) {
+      return false;
+    }
+    const int order = probe->seq.fetch_add(1, std::memory_order_acq_rel);
+    probe->last_flush_seq.store(order + 1, std::memory_order_release);
+    probe->paging_at_last_flush.store(
+        probe->paging_ok_hits.load(std::memory_order_acquire),
+        std::memory_order_release);
+    std::vector<uint8_t> snapshot;
+    if (fs->ReadNodeBytes(node, &snapshot)) {
+      std::lock_guard<std::mutex> lock(probe->mu);
+      probe->bytes_at_last_flush = std::move(snapshot);
+    }
+    probe->flush_calls.fetch_add(1, std::memory_order_acq_rel);
+    return false;
+  });
+}
+
+TEST(PagingAndFcbLockSuite, ReadFailsWhenSectionFlushPagingWriteFails) {
+  constexpr LONGLONG kTargetOffset = static_cast<LONGLONG>(kBlockSize);
+  constexpr uint8_t kSeedFill = 0x20u;
+  constexpr uint8_t kDirtyFill = 0x77u;
+  constexpr uint8_t kBufSentinel = 0xA5u;
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring node_path = L"\\read_flush_err.bin";
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_path);
+  const std::vector<uint8_t> seed(kFileSize, kSeedFill);
+
+  for (bool single_thread : {false, true}) {
+    SCOPED_TRACE(single_thread ? "single_thread" : "multi_thread");
+    auto fs = ControllableFs::Create(L"ReadFlushErrVol");
+    fs->SeedFile(node_path, seed);
+    MountConfig cfg;
+    cfg.single_thread = single_thread;
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    // Declare h before clear_hooks so early assertion exits clear fault
+    // injection before IRP_MJ_CLEANUP flushes the handle.
+    fstest::core::UniqueHandle h;
+    auto probe = std::make_shared<SectionFlushProbe>();
+    probe->fail_paging.store(true, std::memory_order_release);
+    ScopedClearHooks clear_hooks(fs);
+    // Arm the paging-write fault hook before dirtying so the modified page
+    // writer cannot silently write back kDirtyFill ahead of ReadFile.
+    InstallSectionFlushWriteHook(fs, probe, norm_key, self_pid,
+                                 STATUS_DISK_FULL,
+                                 /*count_non_paging_writes=*/false);
+    fs->SetHook(FsOp::kRead, [probe, norm_key, self_pid](const OpContext &ctx,
+                                                         NTSTATUS *) {
+      if (probe->armed.load(std::memory_order_acquire) &&
+          ctx.normalized_path == norm_key && ctx.file_info != nullptr &&
+          ctx.file_info->PagingIo == FALSE &&
+          ctx.file_info->ProcessId == self_pid) {
+        probe->non_paging_ops.fetch_add(1, std::memory_order_acq_rel);
+      }
+      return false;
+    });
+
+    ASSERT_NO_FATAL_FAILURE(DirtyUnmappedSection(
+        mount.Path(L"read_flush_err.bin"), kDirtyFill, &h));
+    BlockNewCreatesOnKey(fs, norm_key);
+    ASSERT_NO_FATAL_FAILURE(SetCurrentFilePosition(h.get(), kTargetOffset));
+
+    std::vector<uint8_t> rd_buf(kBlockSize, kBufSentinel);
+    DWORD bytes_read = kBlockSize;
+    ::SetLastError(ERROR_SUCCESS);
+    probe->armed.store(true, std::memory_order_release);
+    const BOOL read_ok =
+        ::ReadFile(h.get(), rd_buf.data(), kBlockSize, &bytes_read, nullptr);
+    const DWORD err = ::GetLastError();
+    probe->armed.store(false, std::memory_order_release);
+
+    EXPECT_EQ(read_ok, FALSE);
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_DISK_FULL))
+        << fstest::core::FormatWin32Error(err);
+    EXPECT_EQ(bytes_read, 0u);
+    EXPECT_TRUE(AllBytesEqual(rd_buf, kBufSentinel));
+    EXPECT_GE(probe->paging_err_hits.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(probe->non_paging_ops.load(std::memory_order_acquire), 0);
+    ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(h.get(), kTargetOffset));
+
+    std::vector<uint8_t> stored;
+    ASSERT_TRUE(fs->ReadNodeBytes(node_path, &stored));
+    EXPECT_EQ(stored, seed);
+
+    // Clear fault injection and confirm the dirty section remained resident and
+    // a subsequent ReadFile succeeds.
+    probe->fail_paging.store(false, std::memory_order_release);
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectMappedSectionFilled(h.get(), kFileSize, kDirtyFill));
+
+    probe->armed.store(true, std::memory_order_release);
+    ASSERT_NE(
+        ::ReadFile(h.get(), rd_buf.data(), kBlockSize, &bytes_read, nullptr),
+        FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+    probe->armed.store(false, std::memory_order_release);
+    EXPECT_EQ(bytes_read, kBlockSize);
+    EXPECT_EQ(probe->non_paging_ops.load(std::memory_order_acquire), 1);
+    EXPECT_TRUE(AllBytesEqual(rd_buf, kDirtyFill));
+
+    fs->ClearHooks();
+    h.reset();
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+}
+
+TEST(PagingAndFcbLockSuite, WriteFailsWhenSectionFlushPagingWriteFails) {
+  constexpr LONGLONG kPatchOffset = static_cast<LONGLONG>(kBlockSize) + 16;
+  constexpr DWORD kPatchLen = 64u;
+  constexpr uint8_t kSeedFill = 0x20u;
+  constexpr uint8_t kDirtyFill = 0x77u;
+  constexpr uint8_t kPatchFill = 0x88u;
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring node_path = L"\\write_flush_err.bin";
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_path);
+  const std::vector<uint8_t> seed(kFileSize, kSeedFill);
+  const std::vector<uint8_t> patch(kPatchLen, kPatchFill);
+
+  for (bool single_thread : {false, true}) {
+    SCOPED_TRACE(single_thread ? "single_thread" : "multi_thread");
+    auto fs = ControllableFs::Create(L"WriteFlushErrVol");
+    fs->SeedFile(node_path, seed);
+    MountConfig cfg;
+    cfg.single_thread = single_thread;
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    fstest::core::UniqueHandle h;
+    auto probe = std::make_shared<SectionFlushProbe>();
+    probe->fail_paging.store(true, std::memory_order_release);
+    ScopedClearHooks clear_hooks(fs);
+    InstallSectionFlushWriteHook(fs, probe, norm_key, self_pid,
+                                 STATUS_DISK_FULL,
+                                 /*count_non_paging_writes=*/true);
+
+    ASSERT_NO_FATAL_FAILURE(DirtyUnmappedSection(
+        mount.Path(L"write_flush_err.bin"), kDirtyFill, &h));
+    BlockNewCreatesOnKey(fs, norm_key);
+    ASSERT_NO_FATAL_FAILURE(SetCurrentFilePosition(h.get(), kPatchOffset));
+
+    DWORD written = kPatchLen;
+    ::SetLastError(ERROR_SUCCESS);
+    probe->armed.store(true, std::memory_order_release);
+    const BOOL write_ok =
+        ::WriteFile(h.get(), patch.data(), kPatchLen, &written, nullptr);
+    const DWORD err = ::GetLastError();
+    probe->armed.store(false, std::memory_order_release);
+
+    EXPECT_EQ(write_ok, FALSE);
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_DISK_FULL))
+        << fstest::core::FormatWin32Error(err);
+    EXPECT_EQ(written, 0u);
+    EXPECT_GE(probe->paging_err_hits.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(probe->non_paging_ops.load(std::memory_order_acquire), 0);
+    ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(h.get(), kPatchOffset));
+
+    std::vector<uint8_t> stored;
+    ASSERT_TRUE(fs->ReadNodeBytes(node_path, &stored));
+    EXPECT_EQ(stored, seed);
+
+    // Clear fault injection. Because CcPurgeCacheSection was skipped on the
+    // failed flush, the unmapped 0x77u pages must still be resident (including
+    // page 1) and the retried WriteFile must flush them before applying patch.
+    probe->fail_paging.store(false, std::memory_order_release);
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectMappedSectionFilled(h.get(), kFileSize, kDirtyFill));
+
+    probe->armed.store(true, std::memory_order_release);
+    ASSERT_NE(::WriteFile(h.get(), patch.data(), kPatchLen, &written, nullptr),
+              FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+    probe->armed.store(false, std::memory_order_release);
+    EXPECT_EQ(written, kPatchLen);
+    EXPECT_EQ(probe->non_paging_ops.load(std::memory_order_acquire), 1);
+    EXPECT_GE(probe->paging_ok_hits.load(std::memory_order_acquire), 1);
+    ASSERT_NO_FATAL_FAILURE(
+        AssertCurrentFilePosition(h.get(), kPatchOffset + kPatchLen));
+
+    std::vector<uint8_t> expected_page1(kBlockSize, kDirtyFill);
+    std::fill_n(expected_page1.begin() + 16, kPatchLen, kPatchFill);
+    ASSERT_TRUE(fs->ReadNodeBytes(node_path, &stored));
+    ASSERT_EQ(stored.size(), static_cast<size_t>(kFileSize));
+    EXPECT_EQ(std::vector<uint8_t>(stored.begin() + kBlockSize,
+                                   stored.begin() + 2u * kBlockSize),
+              expected_page1);
+
+    fs->ClearHooks();
+    h.reset();
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+}
+
+void RunFlushUnmappedSuccessCase(const std::shared_ptr<ControllableFs> &fs,
+                                 const ScopedMount &mount, DWORD self_pid,
+                                 const char *mode_tag) {
+  constexpr uint8_t kSeedFill = 0x11u;
+  constexpr uint8_t kDirtyFill = 0x55u;
+  const std::wstring node_path = L"\\flush_unmapped.bin";
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_path);
+  fs->SeedFile(node_path, std::vector<uint8_t>(kFileSize, kSeedFill));
+
+  auto probe = std::make_shared<SectionFlushProbe>();
+  ScopedClearHooks clear_hooks(fs);
+  InstallSectionFlushWriteHook(fs, probe, norm_key, self_pid, STATUS_SUCCESS,
+                               /*count_non_paging_writes=*/false);
+  InstallSectionFlushHook(fs, probe, node_path, norm_key, self_pid);
+
+  fstest::core::UniqueHandle h;
+  ASSERT_NO_FATAL_FAILURE(
+      DirtyUnmappedSection(mount.Path(L"flush_unmapped.bin"), kDirtyFill, &h));
+  BlockNewCreatesOnKey(fs, norm_key);
+
+  const int paging_before =
+      probe->paging_ok_hits.load(std::memory_order_acquire);
+  ASSERT_NE(::FlushFileBuffers(h.get()), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  const int paging_at_flush =
+      probe->paging_at_last_flush.load(std::memory_order_acquire);
+  std::printf(
+      "[  INFO    ] flush_unmapped (%s): paging_before=%d "
+      "paging_at_flush=%d\n",
+      mode_tag, paging_before, paging_at_flush);
+  EXPECT_EQ(probe->flush_calls.load(std::memory_order_acquire), 1);
+  EXPECT_GE(paging_at_flush, 1);
+  EXPECT_LT(probe->last_paging_seq.load(std::memory_order_acquire),
+            probe->last_flush_seq.load(std::memory_order_acquire));
+  {
+    std::lock_guard<std::mutex> lock(probe->mu);
+    EXPECT_EQ(probe->bytes_at_last_flush.size(),
+              static_cast<size_t>(kFileSize));
+    EXPECT_TRUE(AllBytesEqual(probe->bytes_at_last_flush, kDirtyFill));
+  }
+}
+
+void RunFlushUnmappedFailureCase(const std::shared_ptr<ControllableFs> &fs,
+                                 const ScopedMount &mount, DWORD self_pid) {
+  constexpr uint8_t kSeedFill = 0x20u;
+  constexpr uint8_t kDirtyFill = 0x66u;
+  const std::wstring node_path = L"\\flush_unmapped_err.bin";
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_path);
+  const std::vector<uint8_t> seed(kFileSize, kSeedFill);
+  fs->SeedFile(node_path, seed);
+
+  fstest::core::UniqueHandle h;
+  auto probe = std::make_shared<SectionFlushProbe>();
+  probe->fail_paging.store(true, std::memory_order_release);
+  ScopedClearHooks clear_hooks(fs);
+  InstallSectionFlushWriteHook(fs, probe, norm_key, self_pid, STATUS_DISK_FULL,
+                               /*count_non_paging_writes=*/false);
+  InstallSectionFlushHook(fs, probe, node_path, norm_key, self_pid);
+
+  ASSERT_NO_FATAL_FAILURE(DirtyUnmappedSection(
+      mount.Path(L"flush_unmapped_err.bin"), kDirtyFill, &h));
+  BlockNewCreatesOnKey(fs, norm_key);
+
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL flush_ok = ::FlushFileBuffers(h.get());
+  const DWORD err = ::GetLastError();
+  EXPECT_EQ(flush_ok, FALSE);
+  EXPECT_EQ(err, static_cast<DWORD>(ERROR_DISK_FULL))
+      << fstest::core::FormatWin32Error(err);
+  EXPECT_GE(probe->paging_err_hits.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(probe->flush_calls.load(std::memory_order_acquire), 0);
+
+  std::vector<uint8_t> stored;
+  ASSERT_TRUE(fs->ReadNodeBytes(node_path, &stored));
+  EXPECT_EQ(stored, seed);
+
+  // Clear fault injection: dirty pages stay resident and a retry flush writes
+  // them out before invoking the backend FlushFileBuffers callback.
+  probe->fail_paging.store(false, std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectMappedSectionFilled(h.get(), kFileSize, kDirtyFill));
+
+  ASSERT_NE(::FlushFileBuffers(h.get()), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(probe->flush_calls.load(std::memory_order_acquire), 1);
+  {
+    std::lock_guard<std::mutex> lock(probe->mu);
+    EXPECT_EQ(probe->bytes_at_last_flush.size(),
+              static_cast<size_t>(kFileSize));
+    EXPECT_TRUE(AllBytesEqual(probe->bytes_at_last_flush, kDirtyFill));
+  }
+}
+
+void RunFlushStillMappedCase(const std::shared_ptr<ControllableFs> &fs,
+                             const ScopedMount &mount, DWORD self_pid,
+                             const char *mode_tag) {
+  constexpr uint8_t kSeedFill = 0x30u;
+  constexpr uint8_t kDirtyFill = 0x77u;
+  const std::wstring node_path = L"\\flush_still_mapped.bin";
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_path);
+  fs->SeedFile(node_path, std::vector<uint8_t>(kFileSize, kSeedFill));
+
+  auto probe = std::make_shared<SectionFlushProbe>();
+  ScopedClearHooks clear_hooks(fs);
+  InstallSectionFlushWriteHook(fs, probe, norm_key, self_pid, STATUS_SUCCESS,
+                               /*count_non_paging_writes=*/false);
+  InstallSectionFlushHook(fs, probe, node_path, norm_key, self_pid);
+
+  fstest::core::UniqueHandle h(
+      ::CreateFileW(mount.Path(L"flush_still_mapped.bin").c_str(),
+                    GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueHandle sec(::CreateFileMappingW(
+      h.get(), nullptr, PAGE_READWRITE, 0, kFileSize, nullptr));
+  ASSERT_TRUE(sec.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueViewOfFile view(::MapViewOfFile(
+      sec.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kFileSize));
+  ASSERT_TRUE(view.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  BlockNewCreatesOnKey(fs, norm_key);
+
+  std::memset(view.get(), kDirtyFill, kFileSize);
+  ASSERT_NE(::FlushFileBuffers(h.get()), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(probe->flush_calls.load(std::memory_order_acquire), 1);
+
+  // Record observed OS behavior for a still-mapped dirty view without asserting
+  // a paging write count: CcFlushCache does not harvest dirty bits held solely
+  // in active process PTEs (callers use FlushViewOfFile or unmap), though
+  // working-set trimming can transfer them asynchronously.
+  const int mapped_paging =
+      probe->paging_at_last_flush.load(std::memory_order_acquire);
+  size_t dirty_bytes_at_flush = 0;
+  {
+    std::lock_guard<std::mutex> lock(probe->mu);
+    dirty_bytes_at_flush = static_cast<size_t>(
+        std::count(probe->bytes_at_last_flush.begin(),
+                   probe->bytes_at_last_flush.end(), kDirtyFill));
+  }
+  const std::string prop_prefix = std::string("still_mapped_") + mode_tag;
+  ::testing::Test::RecordProperty(prop_prefix + "_paging_writes",
+                                  std::to_string(mapped_paging));
+  ::testing::Test::RecordProperty(prop_prefix + "_dirty_bytes",
+                                  std::to_string(dirty_bytes_at_flush));
+  std::printf(
+      "[  INFO    ] flush_still_mapped (%s): paging_at_flush=%d "
+      "dirty_bytes_at_flush=%lu/%lu\n",
+      mode_tag, mapped_paging, static_cast<unsigned long>(dirty_bytes_at_flush),
+      static_cast<unsigned long>(kFileSize));
+
+  const auto *mapped = static_cast<const uint8_t *>(view.get());
+  EXPECT_TRUE(AllBytesEqual(std::vector<uint8_t>(mapped, mapped + kFileSize),
+                            kDirtyFill));
+
+  // Unmapping transfers dirty PTE bits to the section; the next
+  // FlushFileBuffers must push all dirty bytes before the backend flush.
+  view.reset();
+  sec.reset();
+  ASSERT_NE(::FlushFileBuffers(h.get()), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(probe->flush_calls.load(std::memory_order_acquire), 2);
+  {
+    std::lock_guard<std::mutex> lock(probe->mu);
+    EXPECT_EQ(probe->bytes_at_last_flush.size(),
+              static_cast<size_t>(kFileSize));
+    EXPECT_TRUE(AllBytesEqual(probe->bytes_at_last_flush, kDirtyFill));
+  }
+}
+
+TEST(PagingAndFcbLockSuite,
+     FlushFileBuffersFlushesDirtyUnmappedSectionBeforeBackendFlush) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD self_pid = ::GetCurrentProcessId();
+
+  for (bool single_thread : {false, true}) {
+    const char *mode_tag = single_thread ? "single_thread" : "multi_thread";
+    SCOPED_TRACE(mode_tag);
+    auto fs = ControllableFs::Create(L"FlushSectionVol");
+    MountConfig cfg;
+    cfg.single_thread = single_thread;
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    ASSERT_NO_FATAL_FAILURE(
+        RunFlushUnmappedSuccessCase(fs, mount, self_pid, mode_tag));
+    ASSERT_NO_FATAL_FAILURE(RunFlushUnmappedFailureCase(fs, mount, self_pid));
+    ASSERT_NO_FATAL_FAILURE(
+        RunFlushStillMappedCase(fs, mount, self_pid, mode_tag));
+
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+}
+
+TEST(PagingAndFcbLockSuite,
+     FlushFileBuffersOnDirectorySucceedsWithoutSectionFlush) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring dir_key = ControllableFs::NormalizeKey(L"\\flush_dir");
+
+  auto fs = ControllableFs::Create(L"FlushDirVol");
+  fs->SeedDirectory(L"\\flush_dir");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  auto dir_writes = std::make_shared<std::atomic<int>>(0);
+  auto dir_flushes = std::make_shared<std::atomic<int>>(0);
+  auto saw_is_dir = std::make_shared<std::atomic<bool>>(false);
+  ScopedClearHooks clear_hooks(fs);
+  fs->SetHook(FsOp::kWrite,
+              [dir_key, dir_writes](const OpContext &ctx, NTSTATUS *) {
+                if (ctx.normalized_path == dir_key) {
+                  dir_writes->fetch_add(1, std::memory_order_acq_rel);
+                }
+                return false;
+              });
+  fs->SetHook(FsOp::kFlush, [dir_key, self_pid, dir_flushes, saw_is_dir](
+                                const OpContext &ctx, NTSTATUS *) {
+    if (ctx.normalized_path == dir_key && ctx.file_info != nullptr &&
+        ctx.file_info->ProcessId == self_pid) {
+      if (ctx.file_info->IsDirectory != FALSE) {
+        saw_is_dir->store(true, std::memory_order_release);
+      }
+      dir_flushes->fetch_add(1, std::memory_order_acq_rel);
+    }
+    return false;
+  });
+
+  fstest::core::UniqueHandle dir_h(::CreateFileW(
+      mount.Path(L"flush_dir").c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  ASSERT_TRUE(dir_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  ASSERT_NE(::FlushFileBuffers(dir_h.get()), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(dir_flushes->load(std::memory_order_acquire), 1);
+  EXPECT_TRUE(saw_is_dir->load(std::memory_order_acquire));
+  EXPECT_EQ(dir_writes->load(std::memory_order_acquire), 0);
+
+  dir_h.reset();
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(PagingAndFcbLockSuite, FlushFileBuffersOnUnmountingFileHandleFails) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring node_path = L"\\unmount_flush_handle.bin";
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_path);
+  // Use a distinct file for the concurrent flush worker so a flush already
+  // pulled by dokan3.dll before FSCTL_EVENT_RELEASE cannot increment h's
+  // post-release callback counter after ReleasePendingIrp cancels the IRP.
+  const std::wstring race_node_path = L"\\unmount_flush_race.bin";
+  const std::wstring race_key = ControllableFs::NormalizeKey(race_node_path);
+
+  auto fs = ControllableFs::Create(L"UnmountFlushHandleVol");
+  fs->SeedFile(node_path, std::vector<uint8_t>(kBlockSize, 0x42u));
+  fs->SeedFile(race_node_path, std::vector<uint8_t>(kBlockSize, 0x43u));
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring device_name;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &device_name, &error))
+      << error;
+  auto disk_open = OpenNtObject(
+      KernelDeviceToNtPath(device_name), FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(disk_open.ok()) << fstest::core::FormatNtStatus(disk_open.status);
+  fstest::core::UniqueHandle disk_h = std::move(*disk_open.value);
+
+  const std::wstring path = mount.Path(L"unmount_flush_handle.bin");
+  const std::wstring race_path = mount.Path(L"unmount_flush_race.bin");
+  fstest::core::UniqueHandle h(
+      ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  auto race_h = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateFileW(race_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(race_h->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  auto fail_flush = std::make_shared<std::atomic<bool>>(false);
+  auto flush_hits = std::make_shared<std::atomic<int>>(0);
+  ScopedClearHooks clear_hooks(fs);
+  fs->SetHook(FsOp::kFlush, [norm_key, race_key, self_pid, fail_flush,
+                             flush_hits](const OpContext &ctx, NTSTATUS *st) {
+    if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid) {
+      return false;
+    }
+    if (ctx.normalized_path == norm_key) {
+      flush_hits->fetch_add(1, std::memory_order_acq_rel);
+    } else if (ctx.normalized_path != race_key) {
+      return false;
+    }
+    if (fail_flush->load(std::memory_order_acquire)) {
+      *st = STATUS_IO_DEVICE_ERROR;
+      return true;
+    }
+    return false;
+  });
+
+  // Baseline: flush succeeds while mounted and reaches the backend.
+  ASSERT_NE(::FlushFileBuffers(h.get()), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(flush_hits->load(std::memory_order_acquire), 1);
+
+  // Return STATUS_IO_DEVICE_ERROR for every flush that reaches user mode while
+  // racing FSCTL_EVENT_RELEASE so any spurious STATUS_SUCCESS short-circuit in
+  // the DokanDispatchMajorFunction -> DokanDispatchFlush DokanCheckCCB window
+  // is caught immediately (post-release calls are also rejected by
+  // DokanDispatchMajorFunction's IsUnmountPending check).
+  fail_flush->store(true, std::memory_order_release);
+  ::SetLastError(ERROR_SUCCESS);
+  ASSERT_EQ(::FlushFileBuffers(h.get()), FALSE);
+  ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_DEVICE));
+
+  auto stop = std::make_shared<std::atomic<bool>>(false);
+  auto unexpected_ok = std::make_shared<std::atomic<int>>(0);
+  auto started = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(started->valid());
+
+  ScopedWorker race_worker(timeout_ms);
+  RaceStopGuard stop_guard{nullptr, stop};
+  ASSERT_TRUE(race_worker.Start([race_h, stop, unexpected_ok, started]() {
+    bool signaled = false;
+    while (!stop->load(std::memory_order_acquire)) {
+      if (::FlushFileBuffers(race_h->get()) != FALSE) {
+        unexpected_ok->fetch_add(1, std::memory_order_acq_rel);
+      }
+      if (!signaled) {
+        signaled = true;
+        ::SetEvent(started->get());
+      }
+    }
+  }));
+  ASSERT_EQ(::WaitForSingleObject(started->get(), timeout_ms), WAIT_OBJECT_0);
+
+  const FsctlOutcome release_out = SendFsctlBounded(
+      disk_h.get(), FSCTL_EVENT_RELEASE, nullptr, 0, nullptr, 0, timeout_ms);
+  stop->store(true, std::memory_order_release);
+  ASSERT_TRUE(race_worker.Join(timeout_ms));
+  ASSERT_TRUE(release_out.succeeded_strict())
+      << "timed_out=" << release_out.timed_out
+      << " status=" << fstest::core::FormatNtStatus(release_out.status);
+  EXPECT_EQ(unexpected_ok->load(std::memory_order_acquire), 0);
+
+  // With the writable file handle still open after FSCTL_EVENT_RELEASE, both
+  // FlushFileBuffers and NtFlushBuffersFile must fail with
+  // STATUS_NO_SUCH_DEVICE without dispatching to user mode.
+  const int hits_before = flush_hits->load(std::memory_order_acquire);
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtFlushBuffersFile, nullptr);
+  ASSERT_NE(ntdll.RtlNtStatusToDosError, nullptr);
+
+  ::SetLastError(ERROR_SUCCESS);
+  const BOOL post_ok = ::FlushFileBuffers(h.get());
+  const DWORD post_err = ::GetLastError();
+  EXPECT_EQ(post_ok, FALSE);
+  EXPECT_EQ(post_err, ntdll.RtlNtStatusToDosError(STATUS_NO_SUCH_DEVICE))
+      << fstest::core::FormatWin32Error(post_err);
+
+  fstest::nt::IoStatusBlock iosb{};
+  const NTSTATUS nt_st = ntdll.NtFlushBuffersFile(h.get(), &iosb);
+  EXPECT_EQ(nt_st, STATUS_NO_SUCH_DEVICE)
+      << fstest::core::FormatNtStatus(nt_st);
+  EXPECT_EQ(flush_hits->load(std::memory_order_acquire), hits_before);
+
+  race_h->reset();
+  h.reset();
+  disk_h.reset();
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 }  // namespace

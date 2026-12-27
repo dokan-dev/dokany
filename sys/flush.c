@@ -36,18 +36,46 @@ DokanDispatchFlush(__in PREQUEST_CONTEXT RequestContext) {
     fileObject = RequestContext->IrpSp->FileObject;
     DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
 
-    if (fileObject == NULL || !RequestContext->Vcb ||
-        !DokanCheckCCB(RequestContext, fileObject->FsContext2)) {
+    // Control, disk-device, and volume opens (FsContext2 == NULL) have no
+    // per-file CCB; volume-handle flush support is tracked in #1665.
+    if (fileObject == NULL || RequestContext->Vcb == NULL ||
+        fileObject->FsContext2 == NULL) {
       status = STATUS_SUCCESS;
       __leave;
     }
 
-    ccb = fileObject->FsContext2;
-    ASSERT(ccb != NULL);
+    if (!DokanCheckCCB(RequestContext, fileObject->FsContext2)) {
+      status = STATUS_INVALID_DEVICE_REQUEST;
+      if (IsUnmountPendingVcb(RequestContext->Vcb)) {
+        status = STATUS_NO_SUCH_DEVICE;
+      }
+      __leave;
+    }
 
+    ccb = fileObject->FsContext2;
     fcb = ccb->Fcb;
-    ASSERT(fcb != NULL);
+    if (fcb == NULL) {
+      ASSERT(FALSE);
+      status = STATUS_INVALID_DEVICE_REQUEST;
+      __leave;
+    }
     OplockDebugRecordMajorFunction(fcb, IRP_MJ_FLUSH_BUFFERS);
+
+    // Flush (and on IRP_MN_FLUSH_AND_PURGE, purge) any data section before
+    // allocating the event context and strictly before DokanFCBLockRO(fcb),
+    // because DokanFlushAndPurgeFcbRange acquires MainResource exclusively.
+    if (!DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY) &&
+        fileObject->SectionObjectPointer != NULL) {
+      BOOLEAN purge = (BOOLEAN)(RequestContext->IrpSp->MinorFunction ==
+                                IRP_MN_FLUSH_AND_PURGE);
+      status = DokanFlushAndPurgeFcbRange(
+          RequestContext, fcb, /*FileObject=*/NULL, /*FileOffset=*/NULL,
+          /*Length=*/0, purge, /*FlushImageSection=*/FALSE);
+      if (!NT_SUCCESS(status)) {
+        RequestContext->Irp->IoStatus.Information = 0;
+        __leave;
+      }
+    }
 
     eventLength = sizeof(EVENT_CONTEXT);
     eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
@@ -62,7 +90,6 @@ DokanDispatchFlush(__in PREQUEST_CONTEXT RequestContext) {
 
     DokanFCBLockRO(fcb);
     fcbLocked = TRUE;
-    CcUninitializeCacheMap(fileObject, NULL, NULL);
 
     // FsRtlCheckOpLock is called with non-NULL completion routine - not blocking.
     status = DokanCheckOplock(fcb, RequestContext->Irp, eventContext,
