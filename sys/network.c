@@ -24,6 +24,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "network.h"
 
 #include "core/path_rules.h"
+#include "core/wire_validate.h"
 #include "util/irp_buffer_helper.h"
 #include "util/str.h"
 
@@ -193,39 +194,83 @@ static NTSTATUS ExtractQueryPathInput(__in PREQUEST_CONTEXT RequestContext,
   *PathOut = NULL;
   *PathLengthBytesOut = 0;
 
-  if (RequestContext->IrpSp->Parameters.DeviceIoControl.IoControlCode ==
-      IOCTL_REDIR_QUERY_PATH) {
-    PQUERY_PATH_REQUEST pathReq = NULL;
-    GET_IRP_BUFFER_OR_RETURN(RequestContext->Irp, pathReq);
+  const BOOLEAN isLegacy =
+      (BOOLEAN)(RequestContext->IrpSp->Parameters.DeviceIoControl
+                    .IoControlCode == IOCTL_REDIR_QUERY_PATH);
+  const ULONG pathOffset =
+      (ULONG)FIELD_OFFSET(QUERY_PATH_REQUEST, FilePathName);
+  const ULONG exSize = (ULONG)sizeof(QUERY_PATH_REQUEST_EX);
+  // Use FIELD_OFFSET rather than sizeof(QUERY_PATH_REQUEST) so trailing struct
+  // padding does not reject valid 0-3 WCHAR paths (16-22 bytes on 64-bit).
+  const ULONG minInputSize = isLegacy ? pathOffset : exSize;
 
-    DOKAN_LOG_FINE_IRP(RequestContext, "PathNameLength = %d",
-                       pathReq->PathNameLength);
+  const ULONG inputBufferLength = GetProvidedInputSize(RequestContext->Irp);
+  if (inputBufferLength < minInputSize) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Query path input buffer too small (%lu < %lu)",
+                       inputBufferLength, minInputSize);
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+
+  PVOID inputBuffer = GetInputBuffer(RequestContext->Irp);
+  if (inputBuffer == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  if (isLegacy) {
+    PQUERY_PATH_REQUEST pathReq = (PQUERY_PATH_REQUEST)inputBuffer;
+    const ULONG pathNameLength = pathReq->PathNameLength;
+    DOKAN_LOG_FINE_IRP(RequestContext, "PathNameLength = %lu", pathNameLength);
     DOKAN_LOG_FINE_IRP(RequestContext, "SecurityContext = %p",
                        pathReq->SecurityContext);
-    DOKAN_LOG_FINE_IRP(RequestContext, "FilePathName = %.*ls",
-                       (unsigned int)(pathReq->PathNameLength / sizeof(WCHAR)),
-                       pathReq->FilePathName);
+    if (!DokanCoreValidateQueryPathRequest((uint32_t)inputBufferLength,
+                                           (uint32_t)pathOffset,
+                                           (uint32_t)pathNameLength)) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Invalid QUERY_PATH_REQUEST (InputBufferLength=%lu, "
+                         "PathNameLength=%lu)",
+                         inputBufferLength, pathNameLength);
+      return STATUS_INVALID_PARAMETER;
+    }
 
-    *PathOut = pathReq->FilePathName;
-    *PathLengthBytesOut = pathReq->PathNameLength;
+    PWCHAR path = pathNameLength > 0 ? pathReq->FilePathName : NULL;
+    DOKAN_LOG_FINE_IRP(RequestContext, "FilePathName = %.*ls",
+                       (int)(pathNameLength / sizeof(WCHAR)),
+                       path != NULL ? path : L"");
+
+    *PathOut = path;
+    *PathLengthBytesOut = pathNameLength;
     return STATUS_SUCCESS;
   }
 
-  PQUERY_PATH_REQUEST_EX pathReqEx = NULL;
-  GET_IRP_BUFFER_OR_RETURN(RequestContext->Irp, pathReqEx);
-
+  PQUERY_PATH_REQUEST_EX pathReqEx = (PQUERY_PATH_REQUEST_EX)inputBuffer;
+  const UNICODE_STRING pathName = pathReqEx->PathName;
   DOKAN_LOG_FINE_IRP(RequestContext, "pSecurityContext = %p",
                      pathReqEx->pSecurityContext);
-  DOKAN_LOG_FINE_IRP(RequestContext, "EaLength = %d", pathReqEx->EaLength);
+  DOKAN_LOG_FINE_IRP(RequestContext, "EaLength = %lu", pathReqEx->EaLength);
   DOKAN_LOG_FINE_IRP(RequestContext, "pEaBuffer = %p", pathReqEx->pEaBuffer);
-  DOKAN_LOG_FINE_IRP(RequestContext, "PathNameLength = %d",
-                     pathReqEx->PathName.Length);
-  DOKAN_LOG_FINE_IRP(RequestContext, "FilePathName = %.*ls",
-                     (unsigned int)(pathReqEx->PathName.Length / sizeof(WCHAR)),
-                     pathReqEx->PathName.Buffer);
+  DOKAN_LOG_FINE_IRP(RequestContext, "PathNameLength = %hu", pathName.Length);
+  // PathName.Buffer points to a separate kernel buffer owned by MUP (outside
+  // InputBufferLength). Keep Length == 0 with Buffer == NULL valid so
+  // MatchUncQueryPath returns STATUS_BAD_NETWORK_PATH.
+  if ((pathName.Length != 0 && pathName.Buffer == NULL) ||
+      pathName.Length > pathName.MaximumLength ||
+      (pathName.Length % sizeof(WCHAR)) != 0) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Invalid QUERY_PATH_REQUEST_EX PathName (Length=%hu, "
+                       "MaximumLength=%hu, Buffer=%p)",
+                       pathName.Length, pathName.MaximumLength,
+                       pathName.Buffer);
+    return STATUS_INVALID_PARAMETER;
+  }
 
-  *PathOut = pathReqEx->PathName.Buffer;
-  *PathLengthBytesOut = pathReqEx->PathName.Length;
+  PWCHAR path = pathName.Length > 0 ? pathName.Buffer : NULL;
+  DOKAN_LOG_FINE_IRP(RequestContext, "FilePathName = %.*ls",
+                     (int)(pathName.Length / sizeof(WCHAR)),
+                     path != NULL ? path : L"");
+
+  *PathOut = path;
+  *PathLengthBytesOut = pathName.Length;
   return STATUS_SUCCESS;
 }
 
@@ -284,6 +329,9 @@ static NTSTATUS MatchUncQueryPath(_In_reads_bytes_opt_(PathLengthBytes)
 
 NTSTATUS DokanHandleQueryPathIoctl(__in PREQUEST_CONTEXT RequestContext,
                                    __in PDokanDCB Dcb) {
+  if (!DokanIsNetworkFileSystem(Dcb->VolumeDeviceType)) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
   if (Dcb->UNCName == NULL || Dcb->UNCName->Buffer == NULL ||
       Dcb->UNCName->Length == 0) {
     return STATUS_INVALID_DEVICE_REQUEST;
@@ -322,6 +370,9 @@ VOID DokanStripUncPrefix(__in PDokanDCB Dcb,
                          _Inout_updates_bytes_(*FileNameLength + sizeof(WCHAR))
                              PWCHAR FileName,
                          __inout PULONG FileNameLength) {
+  if (!DokanIsNetworkFileSystem(Dcb->VolumeDeviceType)) {
+    return;
+  }
   if (Dcb->UNCName == NULL || Dcb->UNCName->Buffer == NULL ||
       Dcb->UNCName->Length < sizeof(WCHAR) ||
       (Dcb->UNCName->Length % sizeof(WCHAR)) != 0 ||

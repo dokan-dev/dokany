@@ -21,16 +21,22 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "harness/controllable_fs.h"
 #include "harness/dokan_headers.h"
+#include "harness/dokan_loader.h"
+#include "harness/mount_allocator.h"
+#include "harness/raw_ioctl.h"
 #include "harness/scoped_mount.h"
 #include "harness/test_config.h"
 #include "fstest/core/file_ops.h"
+#include "fstest/core/nt_types.h"
 #include "fstest/core/status.h"
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -45,9 +51,17 @@ using fstest::core::EqualsIgnoreCase;
 using fstest::core::FormatNtStatus;
 using fstest::core::FormatWin32Error;
 using fstest::core::kShareAll;
+using fstest::core::NtCreateFilePath;
 using fstest::core::QueryFileNameInfo;
+using fstest::core::ReadAllBytes;
 using fstest::core::ReadFileContents;
 using fstest::core::WideToUtf8;
+
+// WDK ntifs.h IOCTL_REDIR_QUERY_PATH / IOCTL_REDIR_QUERY_PATH_EX (kernel-only).
+constexpr DWORD kIoctlRedirQueryPath = CTL_CODE(
+    FILE_DEVICE_NETWORK_FILE_SYSTEM, 99, METHOD_NEITHER, FILE_ANY_ACCESS);
+constexpr DWORD kIoctlRedirQueryPathEx = CTL_CODE(
+    FILE_DEVICE_NETWORK_FILE_SYSTEM, 100, METHOD_NEITHER, FILE_ANY_ACCESS);
 
 std::vector<uint8_t> ToBytes(std::string_view text) {
   return std::vector<uint8_t>(text.begin(), text.end());
@@ -144,6 +158,133 @@ bool MountNetworkShare(ScopedMount *mount,
 auto OpenDirectory(std::wstring_view path) {
   return CreateWin32File(path, FILE_READ_ATTRIBUTES, kShareAll, OPEN_EXISTING,
                          FILE_FLAG_BACKUP_SEMANTICS);
+}
+
+auto OpenDirectoryForRelative(std::wstring_view path) {
+  return CreateWin32File(path, FILE_READ_ATTRIBUTES | FILE_TRAVERSE, kShareAll,
+                         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+}
+
+bool FindMountPointInfoByDevice(std::wstring_view device_name,
+                                DOKAN_MOUNT_POINT_INFO *info_out) {
+  const auto &api = GetDokanApi();
+  if (!api.loaded()) {
+    return false;
+  }
+  ULONG count = 0;
+  PDOKAN_MOUNT_POINT_INFO list =
+      api.GetMountPointList(/*uncOnly=*/FALSE, &count);
+  if (list == nullptr) {
+    return false;
+  }
+  bool found = false;
+  for (ULONG i = 0; i < count; ++i) {
+    if (EqualsIgnoreCase(list[i].DeviceName, device_name)) {
+      *info_out = list[i];
+      found = true;
+      break;
+    }
+  }
+  api.ReleaseMountPointList(list);
+  return found;
+}
+
+void ExpectRelativeReadMatches(HANDLE base_handle, std::wstring_view rel_path,
+                               std::string_view expected_data,
+                               std::wstring_view expected_backend_path,
+                               std::wstring_view forbidden_backend_path,
+                               std::wstring_view expected_name_info,
+                               PathRecorder *rec) {
+  rec->Clear();
+  auto opened = NtCreateFilePath(
+      rel_path, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0u,
+      kShareAll, fstest::nt::kFileOpen,
+      fstest::nt::kFileNonDirectoryFile |
+          fstest::nt::kFileSynchronousIoNonalert,
+      base_handle);
+  ASSERT_EQ(opened.status, STATUS_SUCCESS)
+      << "rel=" << WideToUtf8(rel_path)
+      << " status=" << FormatNtStatus(opened.status)
+      << " seen=" << rec->Format();
+  ASSERT_TRUE(opened.value.has_value());
+
+  auto data = ReadAllBytes(opened.value->get());
+  ASSERT_TRUE(data.ok()) << "rel=" << WideToUtf8(rel_path)
+                         << " err=" << FormatWin32Error(data.error);
+  EXPECT_EQ(*data.value, expected_data) << "rel=" << WideToUtf8(rel_path);
+  EXPECT_TRUE(rec->Contains(ToUpperAscii(expected_backend_path)))
+      << "rel=" << WideToUtf8(rel_path) << " seen=" << rec->Format();
+  EXPECT_FALSE(rec->Contains(ToUpperAscii(forbidden_backend_path)))
+      << "rel=" << WideToUtf8(rel_path) << " seen=" << rec->Format();
+
+  auto name_info = QueryFileNameInfo(opened.value->get());
+  ASSERT_TRUE(name_info.ok()) << FormatNtStatus(name_info.status);
+  EXPECT_TRUE(EqualsIgnoreCase(*name_info.value, expected_name_info))
+      << "name_info=" << WideToUtf8(*name_info.value)
+      << " expected=" << WideToUtf8(expected_name_info);
+}
+
+void ExpectUserModeQueryPathIoctlsRejected(HANDLE handle,
+                                           std::wstring_view unc_name,
+                                           DWORD timeout_ms) {
+  constexpr ULONG kSentinel = 0xDEADBEEFu;
+  // 64-bit FIELD_OFFSET(QUERY_PATH_REQUEST, FilePathName) is 16 and
+  // sizeof(QUERY_PATH_REQUEST_EX) is 80.
+  constexpr size_t kQueryPathOffset = 16u;
+  const size_t unc_bytes = unc_name.size() * sizeof(wchar_t);
+  std::vector<uint8_t> matching_req(kQueryPathOffset + unc_bytes, 0u);
+  const ULONG unc_len_u32 = static_cast<ULONG>(unc_bytes);
+  std::memcpy(matching_req.data(), &unc_len_u32, sizeof(unc_len_u32));
+  if (unc_bytes > 0u) {
+    std::memcpy(matching_req.data() + kQueryPathOffset, unc_name.data(),
+                unc_bytes);
+  }
+
+  std::array<uint8_t, 18> short_req{};
+  const ULONG short_len_u32 = static_cast<ULONG>(sizeof(wchar_t));
+  const wchar_t slash = L'\\';
+  std::memcpy(short_req.data(), &short_len_u32, sizeof(short_len_u32));
+  std::memcpy(short_req.data() + kQueryPathOffset, &slash, sizeof(slash));
+
+  std::array<uint8_t, 80> ex_req{};
+
+  for (const DWORD code : {kIoctlRedirQueryPath, kIoctlRedirQueryPathEx}) {
+    SCOPED_TRACE(code == kIoctlRedirQueryPath ? "IOCTL_REDIR_QUERY_PATH"
+                                              : "IOCTL_REDIR_QUERY_PATH_EX");
+    const FsctlOutcome empty_out = SendNtDeviceIoctlBounded(
+        handle, code, nullptr, 0u, nullptr, 0u, timeout_ms);
+    EXPECT_FALSE(empty_out.timed_out);
+    EXPECT_EQ(empty_out.status, STATUS_INVALID_DEVICE_REQUEST)
+        << FormatNtStatus(empty_out.status);
+    EXPECT_EQ(empty_out.information, 0u);
+
+    const void *in_buf = ex_req.data();
+    ULONG in_size = static_cast<ULONG>(ex_req.size());
+    if (code == kIoctlRedirQueryPath) {
+      in_buf = matching_req.data();
+      in_size = static_cast<ULONG>(matching_req.size());
+    }
+    ULONG accepted = kSentinel;
+    const FsctlOutcome buf_out = SendNtDeviceIoctlBounded(
+        handle, code, in_buf, in_size, &accepted,
+        static_cast<ULONG>(sizeof(accepted)), timeout_ms);
+    EXPECT_FALSE(buf_out.timed_out);
+    EXPECT_EQ(buf_out.status, STATUS_INVALID_DEVICE_REQUEST)
+        << FormatNtStatus(buf_out.status);
+    EXPECT_EQ(buf_out.information, 0u);
+    EXPECT_EQ(accepted, kSentinel);
+  }
+
+  ULONG short_accepted = kSentinel;
+  const FsctlOutcome short_out = SendNtDeviceIoctlBounded(
+      handle, kIoctlRedirQueryPath, short_req.data(),
+      static_cast<ULONG>(short_req.size()), &short_accepted,
+      static_cast<ULONG>(sizeof(short_accepted)), timeout_ms);
+  EXPECT_FALSE(short_out.timed_out);
+  EXPECT_EQ(short_out.status, STATUS_INVALID_DEVICE_REQUEST)
+      << FormatNtStatus(short_out.status);
+  EXPECT_EQ(short_out.information, 0u);
+  EXPECT_EQ(short_accepted, kSentinel);
 }
 
 // Verifies MUP query-path matching and prefix stripping match UNC share names
@@ -428,6 +569,321 @@ TEST(UncRoutingSuite, UnmountedSiblingAndPrefixSharesNotClaimed) {
     ASSERT_TRUE(m_ok.Unmount(timeout_ms, &error)) << error;
     ASSERT_TRUE(m_bad.Unmount(timeout_ms, &error)) << error;
   }
+}
+
+// Verifies FCB-relative opens on a network mount are not stripped a second time
+// when the composed volume-relative path starts with Dcb->UNCName.
+TEST(UncRoutingSuite, RelativeOpenMatchingUncPrefixIsNotDoubleStripped) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const std::wstring srv = MakeUniqueUncServer(L"r");
+  const std::wstring unc_name = srv + L"\\sh";
+  const std::wstring rel_srv = srv.substr(1);
+  const std::wstring nested_backend = unc_name + L"\\foo.txt";
+  const std::wstring nested_name_info = unc_name + nested_backend;
+
+  auto fs = ControllableFs::Create(L"UncRelNoStrip");
+  fs->SeedDirectory(srv);
+  fs->SeedDirectory(unc_name);
+  fs->SeedFile(nested_backend, ToBytes("nested-unc"));
+  fs->SeedFile(L"\\foo.txt", ToBytes("root-unc"));
+
+  auto rec = std::make_shared<PathRecorder>();
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(MountNetworkShare(&mount, fs, unc_name, timeout_ms, &error))
+      << error;
+  AttachCreateRecorder(fs, rec);
+
+  // Absolute UNC open \\srv\sh\srv\sh\foo.txt strips the leading share prefix
+  // once and reaches \srv\sh\foo.txt.
+  rec->Clear();
+  const std::wstring abs_nested_unc = L"\\" + unc_name + nested_backend;
+  auto abs_res = ReadFileContents(abs_nested_unc);
+  ASSERT_TRUE(abs_res.ok())
+      << "err=" << FormatWin32Error(abs_res.error) << " seen=" << rec->Format();
+  EXPECT_EQ(*abs_res.value, "nested-unc");
+  EXPECT_TRUE(rec->Contains(ToUpperAscii(nested_backend)))
+      << "seen=" << rec->Format();
+  EXPECT_FALSE(rec->Contains(L"\\FOO.TXT")) << "seen=" << rec->Format();
+
+  // Relative open of srv\sh\foo.txt from the UNC share root handle.
+  auto unc_root = OpenDirectoryForRelative(L"\\" + unc_name);
+  ASSERT_TRUE(unc_root.ok()) << "err=" << FormatWin32Error(unc_root.error);
+  {
+    SCOPED_TRACE("from_unc_root");
+    ASSERT_NO_FATAL_FAILURE(ExpectRelativeReadMatches(
+        unc_root.value->get(), rel_srv + L"\\sh\\foo.txt", "nested-unc",
+        nested_backend, L"\\foo.txt", nested_name_info, rec.get()));
+  }
+
+  // Relative open of exact srv\sh directory from the UNC share root handle.
+  rec->Clear();
+  auto rel_dir = NtCreateFilePath(
+      rel_srv + L"\\sh", FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0u, kShareAll,
+      fstest::nt::kFileOpen,
+      fstest::nt::kFileDirectoryFile | fstest::nt::kFileOpenForBackupIntent |
+          fstest::nt::kFileSynchronousIoNonalert,
+      unc_root.value->get());
+  ASSERT_EQ(rel_dir.status, STATUS_SUCCESS)
+      << FormatNtStatus(rel_dir.status) << " seen=" << rec->Format();
+  ASSERT_TRUE(rel_dir.value.has_value());
+  EXPECT_TRUE(rec->Contains(ToUpperAscii(unc_name)))
+      << "seen=" << rec->Format();
+  auto rel_dir_name = QueryFileNameInfo(rel_dir.value->get());
+  ASSERT_TRUE(rel_dir_name.ok()) << FormatNtStatus(rel_dir_name.status);
+  EXPECT_TRUE(EqualsIgnoreCase(*rel_dir_name.value, unc_name + unc_name))
+      << "name_info=" << WideToUtf8(*rel_dir_name.value);
+  rel_dir.value.reset();
+  unc_root.value.reset();
+
+  // Relative open of srv\sh\foo.txt from the drive-letter root handle.
+  auto drive_root = OpenDirectoryForRelative(mount.mount_point());
+  ASSERT_TRUE(drive_root.ok()) << "err=" << FormatWin32Error(drive_root.error);
+  {
+    SCOPED_TRACE("from_drive_root");
+    ASSERT_NO_FATAL_FAILURE(ExpectRelativeReadMatches(
+        drive_root.value->get(), rel_srv + L"\\sh\\foo.txt", "nested-unc",
+        nested_backend, L"\\foo.txt", nested_name_info, rec.get()));
+  }
+  drive_root.value.reset();
+
+  // Relative open of sh\foo.txt from \srv and foo.txt from \srv\sh (where the
+  // composed name matches Dcb->UNCName across the base/leaf boundary).
+  auto srv_dir = OpenDirectoryForRelative(L"\\" + unc_name + srv);
+  ASSERT_TRUE(srv_dir.ok()) << "err=" << FormatWin32Error(srv_dir.error);
+  {
+    SCOPED_TRACE("from_srv_subdir");
+    ASSERT_NO_FATAL_FAILURE(ExpectRelativeReadMatches(
+        srv_dir.value->get(), L"sh\\foo.txt", "nested-unc", nested_backend,
+        L"\\foo.txt", nested_name_info, rec.get()));
+  }
+  srv_dir.value.reset();
+
+  auto sh_dir = OpenDirectoryForRelative(L"\\" + unc_name + unc_name);
+  ASSERT_TRUE(sh_dir.ok()) << "err=" << FormatWin32Error(sh_dir.error);
+  {
+    SCOPED_TRACE("from_sh_subdir");
+    ASSERT_NO_FATAL_FAILURE(ExpectRelativeReadMatches(
+        sh_dir.value->get(), L"foo.txt", "nested-unc", nested_backend,
+        L"\\foo.txt", nested_name_info, rec.get()));
+  }
+  sh_dir.value.reset();
+
+  // Empty-name reopen of \srv\sh\foo.txt must stay on \srv\sh\foo.txt.
+  auto file_h = CreateWin32File(abs_nested_unc, FILE_READ_ATTRIBUTES, kShareAll,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(file_h.ok()) << "err=" << FormatWin32Error(file_h.error);
+  {
+    SCOPED_TRACE("empty_name_reopen");
+    ASSERT_NO_FATAL_FAILURE(ExpectRelativeReadMatches(
+        file_h.value->get(), L"", "nested-unc", nested_backend, L"\\foo.txt",
+        nested_name_info, rec.get()));
+  }
+  file_h.value.reset();
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies non-network disk and directory mounts carrying unused UNCName text
+// (including directory mounts where dokan3.dll clears DOKAN_OPTION_NETWORK
+// without clearing UNCName) never strip UNCName from create paths and reject
+// user-mode IOCTL_REDIR_QUERY_PATH(_EX).
+TEST(UncRoutingSuite, LocalAndDirectoryMountWithUnusedUncNameDoesNotStrip) {
+  struct MountCase {
+    const char *label;
+    MountKind kind;
+    ULONG64 extra_options;
+  };
+  constexpr MountCase kCases[] = {
+      {"disk_drive", MountKind::kDriveLetter, 0u},
+      {"junction_dir", MountKind::kJunction, 0u},
+      {"junction_dir_network_cleared", MountKind::kJunction,
+       DOKAN_OPTION_NETWORK},
+  };
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  for (const MountCase &tc : kCases) {
+    SCOPED_TRACE(tc.label);
+    const std::wstring srv = MakeUniqueUncServer(L"n");
+    const std::wstring unc_name = srv + L"\\sh";
+    const std::wstring rel_srv = srv.substr(1);
+    const std::wstring nested_backend = unc_name + L"\\foo.txt";
+
+    auto fs = ControllableFs::Create(L"LocalUnusedUnc");
+    fs->SeedDirectory(srv);
+    fs->SeedDirectory(unc_name);
+    fs->SeedFile(nested_backend, ToBytes("nested-local"));
+    fs->SeedFile(L"\\foo.txt", ToBytes("root-local"));
+
+    MountConfig cfg;
+    cfg.kind = tc.kind;
+    cfg.extra_options = tc.extra_options;
+    cfg.unc_name = unc_name;
+
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    // Confirm the kernel stored UNCName on a non-network disk volume so the
+    // non-stripping assertions below are not vacuous.
+    std::wstring device_name;
+    ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &device_name, &error))
+        << error;
+    DOKAN_MOUNT_POINT_INFO info{};
+    ASSERT_TRUE(FindMountPointInfoByDevice(device_name, &info))
+        << "device=" << WideToUtf8(device_name);
+    EXPECT_EQ(info.Type, static_cast<ULONG>(FILE_DEVICE_DISK_FILE_SYSTEM));
+    EXPECT_TRUE(EqualsIgnoreCase(info.UNCName, unc_name))
+        << "stored_unc=" << WideToUtf8(info.UNCName);
+
+    auto rec = std::make_shared<PathRecorder>();
+    AttachCreateRecorder(fs, rec);
+
+    auto file_res = ReadFileContents(mount.Path(rel_srv + L"\\sh\\foo.txt"));
+    ASSERT_TRUE(file_res.ok()) << "err=" << FormatWin32Error(file_res.error)
+                               << " seen=" << rec->Format();
+    EXPECT_EQ(*file_res.value, "nested-local");
+    EXPECT_TRUE(rec->Contains(ToUpperAscii(nested_backend)))
+        << "seen=" << rec->Format();
+    EXPECT_FALSE(rec->Contains(L"\\FOO.TXT")) << "seen=" << rec->Format();
+
+    rec->Clear();
+    auto dir_res = OpenDirectory(mount.Path(rel_srv + L"\\sh"));
+    ASSERT_TRUE(dir_res.ok()) << "err=" << FormatWin32Error(dir_res.error)
+                              << " seen=" << rec->Format();
+    EXPECT_TRUE(rec->Contains(ToUpperAscii(unc_name)))
+        << "seen=" << rec->Format();
+    auto dir_name = QueryFileNameInfo(dir_res.value->get());
+    ASSERT_TRUE(dir_name.ok()) << FormatNtStatus(dir_name.status);
+    EXPECT_TRUE(EqualsIgnoreCase(*dir_name.value, unc_name))
+        << "name_info=" << WideToUtf8(*dir_name.value);
+    dir_res.value.reset();
+
+    const std::wstring device_nt = KernelDeviceToNtPath(device_name);
+    auto disk_dev = OpenNtObject(device_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                 kShareAll, 0u);
+    ASSERT_TRUE(disk_dev.ok()) << FormatNtStatus(disk_dev.status);
+    ExpectUserModeQueryPathIoctlsRejected(disk_dev.value->get(), unc_name,
+                                          timeout_ms);
+    disk_dev.value.reset();
+
+    auto vol_dev = OpenNtObject(
+        device_nt, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        kShareAll, 0u);
+    ASSERT_TRUE(vol_dev.ok()) << FormatNtStatus(vol_dev.status);
+    ExpectUserModeQueryPathIoctlsRejected(vol_dev.value->get(), unc_name,
+                                          timeout_ms);
+    vol_dev.value.reset();
+
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+}
+
+// Verifies rooted relative opens against an FO_DIRECT_DEVICE_OPEN handle on a
+// network mount (where DokanResolveRelatedCreateFileName leaves RelatedFileName
+// NULL) still strip Dcb->UNCName once on a component boundary, and that
+// user-mode IOCTL_REDIR_QUERY_PATH(_EX) remains rejected.
+TEST(UncRoutingSuite, DirectDeviceRelativeUncOpenStillStrips) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const std::wstring srv = MakeUniqueUncServer(L"p");
+  const std::wstring unc_name = srv + L"\\sh";
+  const std::wstring nested_backend = unc_name + L"\\foo.txt";
+  const std::wstring sibling_backend = srv + L"\\sh-2\\foo.txt";
+
+  auto fs = ControllableFs::Create(L"UncDirectRel");
+  fs->SeedDirectory(srv);
+  fs->SeedDirectory(unc_name);
+  fs->SeedDirectory(srv + L"\\sh-2");
+  fs->SeedFile(nested_backend, ToBytes("nested-unc"));
+  fs->SeedFile(sibling_backend, ToBytes("sibling-unc"));
+  fs->SeedFile(L"\\foo.txt", ToBytes("stripped-root"));
+
+  auto rec = std::make_shared<PathRecorder>();
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(MountNetworkShare(&mount, fs, unc_name, timeout_ms, &error))
+      << error;
+  AttachCreateRecorder(fs, rec);
+
+  std::wstring device_name;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &device_name, &error))
+      << error;
+  const std::wstring device_nt = KernelDeviceToNtPath(device_name);
+
+  // Metadata-only bare open sets FO_DIRECT_DEVICE_OPEN (omit
+  // FILE_DIRECTORY_FILE because the named network device is volDeviceObject and
+  // passes through DokanCoreValidateVolumeOpen).
+  auto dev_direct = OpenNtObject(device_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                 kShareAll, 0u);
+  ASSERT_TRUE(dev_direct.ok()) << FormatNtStatus(dev_direct.status);
+
+  // Data-access bare open does not carry FO_DIRECT_DEVICE_OPEN and must reject
+  // rooted relative opens with STATUS_INVALID_PARAMETER.
+  auto dev_data = OpenNtObject(
+      device_nt, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+      0u);
+  ASSERT_TRUE(dev_data.ok()) << FormatNtStatus(dev_data.status);
+  auto non_direct_rel = NtCreateFilePath(
+      nested_backend, FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0u, kShareAll,
+      fstest::nt::kFileOpen, 0u, dev_data.value->get());
+  EXPECT_EQ(non_direct_rel.status, STATUS_INVALID_PARAMETER)
+      << FormatNtStatus(non_direct_rel.status);
+  non_direct_rel.value.reset();
+
+  {
+    SCOPED_TRACE("direct_rel_strip_to_root_file");
+    ASSERT_NO_FATAL_FAILURE(ExpectRelativeReadMatches(
+        dev_direct.value->get(), nested_backend, "stripped-root", L"\\foo.txt",
+        nested_backend, nested_backend, rec.get()));
+  }
+  {
+    SCOPED_TRACE("direct_rel_strip_once_nested");
+    ASSERT_NO_FATAL_FAILURE(ExpectRelativeReadMatches(
+        dev_direct.value->get(), unc_name + nested_backend, "nested-unc",
+        nested_backend, L"\\foo.txt", unc_name + nested_backend, rec.get()));
+  }
+  {
+    SCOPED_TRACE("direct_rel_sibling_boundary");
+    ASSERT_NO_FATAL_FAILURE(ExpectRelativeReadMatches(
+        dev_direct.value->get(), sibling_backend, "sibling-unc",
+        sibling_backend, L"\\-2\\foo.txt", unc_name + sibling_backend,
+        rec.get()));
+  }
+
+  rec->Clear();
+  auto root_rel = NtCreateFilePath(unc_name, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                   0u, kShareAll, fstest::nt::kFileOpen,
+                                   fstest::nt::kFileDirectoryFile |
+                                       fstest::nt::kFileOpenForBackupIntent |
+                                       fstest::nt::kFileSynchronousIoNonalert,
+                                   dev_direct.value->get());
+  ASSERT_EQ(root_rel.status, STATUS_SUCCESS)
+      << FormatNtStatus(root_rel.status) << " seen=" << rec->Format();
+  ASSERT_TRUE(root_rel.value.has_value());
+  EXPECT_TRUE(rec->Contains(L"\\")) << "seen=" << rec->Format();
+  EXPECT_FALSE(rec->Contains(ToUpperAscii(unc_name)))
+      << "seen=" << rec->Format();
+  auto root_name = QueryFileNameInfo(root_rel.value->get());
+  ASSERT_TRUE(root_name.ok()) << FormatNtStatus(root_name.status);
+  EXPECT_TRUE(EqualsIgnoreCase(*root_name.value, unc_name + L"\\"))
+      << "name_info=" << WideToUtf8(*root_name.value);
+  root_rel.value.reset();
+
+  {
+    SCOPED_TRACE("ioctl_on_dev_direct");
+    ExpectUserModeQueryPathIoctlsRejected(dev_direct.value->get(), unc_name,
+                                          timeout_ms);
+  }
+  {
+    SCOPED_TRACE("ioctl_on_dev_data");
+    ExpectUserModeQueryPathIoctlsRejected(dev_data.value->get(), unc_name,
+                                          timeout_ms);
+  }
+
+  dev_data.value.reset();
+  dev_direct.value.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 }  // namespace

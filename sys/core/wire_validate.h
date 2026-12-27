@@ -119,6 +119,16 @@ bool DokanCoreParseMountPointReparseTarget(
 bool DokanCoreValidateMountDevName(uint32_t buffer_len, uint32_t name_offset,
                                    uint16_t name_length);
 
+// Validates a QUERY_PATH_REQUEST input buffer (`buffer_len` total bytes,
+// `FilePathName` starting at `path_offset`, declared `path_length_bytes`
+// UTF-16LE bytes). Requires `path_length_bytes <= 65534` (`UINT16_MAX - 1`, the
+// maximum even `UNICODE_STRING.Length`), `buffer_len >= path_offset`, even
+// `path_length_bytes`, and `path_length_bytes <= buffer_len - path_offset`
+// without overflow.
+bool DokanCoreValidateQueryPathRequest(uint32_t buffer_len,
+                                       uint32_t path_offset,
+                                       uint32_t path_length_bytes);
+
 // Validates a counted UTF-16LE byte slice (`bytes`, `length` bytes) without
 // assuming 2-byte alignment. Reads zero bytes when `length == 0` (returning
 // `allow_empty`). For non-empty slices, requires non-NULL `bytes`, even

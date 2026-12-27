@@ -240,6 +240,16 @@ bool DokanCoreValidateMountDevName(uint32_t buffer_len, uint32_t name_offset,
   return (uint32_t)name_length <= buffer_len - name_offset;
 }
 
+bool DokanCoreValidateQueryPathRequest(uint32_t buffer_len,
+                                       uint32_t path_offset,
+                                       uint32_t path_length_bytes) {
+  if (path_length_bytes > (uint32_t)UINT16_MAX - 1u) {
+    return false;
+  }
+  return DokanCoreValidateMountDevName(buffer_len, path_offset,
+                                       (uint16_t)path_length_bytes);
+}
+
 bool DokanCoreValidateCountedUtf16LE(const uint8_t *bytes, uint32_t length,
                                      bool allow_empty) {
   if (length == 0u) {
