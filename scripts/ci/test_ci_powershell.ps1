@@ -559,13 +559,14 @@ if (($validateSetShards -join ',') -ne ($shardKeys -join ',')) {
 }
 $wfText = Get-Content -LiteralPath (Resolve-Path '.github/workflows/build-and-test.yml').Path -Raw
 $wfShardMatches = [regex]::Matches($wfText, '(?m)^\s+shard:\s*\[([^\]]+)\]')
-if ($wfShardMatches.Count -lt 1) { throw 'Could not find matrix shard list in .github/workflows/build-and-test.yml' }
+if ($wfShardMatches.Count -ne 5) { throw "Expected 5 per-OS matrix shard lists in .github/workflows/build-and-test.yml, got $($wfShardMatches.Count)" }
 foreach ($m in $wfShardMatches) {
     $wfShards = @($m.Groups[1].Value -split ',' | ForEach-Object { $_.Trim().Trim("'", '"') } | Where-Object { $_ } | Sort-Object)
     if (($wfShards -join ',') -ne ($shardKeys -join ',')) {
         throw "build-and-test.yml matrix shard list ($($wfShards -join ',')) != switch (`$Shard) keys ($($shardKeys -join ','))"
     }
 }
+
 $combined = @()
 foreach ($sk in $shardKeys) { $combined += @($shardItems[$sk]) }
 $combinedSorted = @($combined | Sort-Object)
@@ -578,6 +579,62 @@ if (($combinedSorted -join ',') -ne ($allSorted -join ',')) {
     throw "Union of ($($shardKeys -join ', ')) ($($combinedSorted -join ',')) != all ($($allSorted -join ','))"
 }
 Write-Output 'run_guest_tests.ps1 shard partition contract tests passed.'
+
+# build_test_tools.ps1 -Component contract (all/fstest/driver_test, default all, [CmdletBinding()], param guards)
+$bttPath = (Resolve-Path 'scripts/ci/build_test_tools.ps1').Path
+$bttAst = [System.Management.Automation.Language.Parser]::ParseFile($bttPath, [ref]$null, [ref]$null)
+$compParam = $bttAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'Component' } | Select-Object -First 1
+if ($null -eq $compParam) { throw 'Could not find $Component parameter in build_test_tools.ps1' }
+if ($compParam.DefaultValue.SafeGetValue() -ne 'all') { throw 'build_test_tools.ps1 $Component must default to all' }
+$compSet = $compParam.Attributes | Where-Object { $_.TypeName.Name -eq 'ValidateSet' } | Select-Object -First 1
+$compVals = @($compSet.PositionalArguments | ForEach-Object { $_.SafeGetValue() } | Sort-Object)
+if (($compVals -join ',') -ne 'all,driver_test,fstest') {
+    throw "Unexpected build_test_tools.ps1 -Component ValidateSet: $($compVals -join ',')"
+}
+foreach ($reqComp in @('all', 'fstest')) {
+    $bttErr = $null
+    try { & $bttPath -Component $reqComp } catch { $bttErr = $_.Exception.Message }
+    if ($bttErr -notmatch '-BuildNumber is required') {
+        throw "Expected -BuildNumber guard for build_test_tools.ps1 -Component $reqComp, got '$bttErr'"
+    }
+}
+$fsTestOnlyCases = [ordered]@{
+    BuildNumber      = 1
+    ReleaseDir       = 'x'
+    PrebuiltBinDir   = 'x'
+    PrebuiltCacheHit = $true
+    SavePrebuiltBin  = $true
+    ArtifactPrefix   = 'pr-1-'
+}
+foreach ($entry in $fsTestOnlyCases.GetEnumerator()) {
+    $bttArgs = @{ Component = 'driver_test' }
+    $bttArgs[$entry.Key] = $entry.Value
+    $bttErr = $null
+    try { & $bttPath @bttArgs } catch { $bttErr = $_.Exception.Message }
+    if ($bttErr -notmatch "-$([regex]::Escape($entry.Key)) cannot be used") {
+        throw "Expected -$($entry.Key) guard for build_test_tools.ps1 -Component driver_test, got '$bttErr'"
+    }
+}
+$driverTestOnlyCases = [ordered]@{
+    DriverTestPrebuiltBinDir   = 'x'
+    DriverTestPrebuiltCacheHit = $true
+    SaveDriverTestPrebuiltBin  = $true
+}
+foreach ($entry in $driverTestOnlyCases.GetEnumerator()) {
+    $bttArgs = @{ Component = 'fstest'; BuildNumber = 1 }
+    $bttArgs[$entry.Key] = $entry.Value
+    $bttErr = $null
+    try { & $bttPath @bttArgs } catch { $bttErr = $_.Exception.Message }
+    if ($bttErr -notmatch "-$([regex]::Escape($entry.Key)) cannot be used") {
+        throw "Expected -$($entry.Key) guard for build_test_tools.ps1 -Component fstest, got '$bttErr'"
+    }
+}
+$bttEx = $null
+try { & $bttPath -Component driver_test -NoSuchParam } catch { $bttEx = $_.Exception }
+if ($bttEx -isnot [System.Management.Automation.ParameterBindingException] -or $bttEx.Message -notmatch 'NoSuchParam') {
+    throw "Expected ParameterBindingException for unknown -NoSuchParam on build_test_tools.ps1, got '$bttEx'"
+}
+Write-Output 'build_test_tools.ps1 -Component contract tests passed.'
 
 # scripts/set_assembly_version.ps1: verify tracked .rc manifest stays in sync with git ls-files '*.rc'
 $savScriptPath = (Resolve-Path 'scripts/set_assembly_version.ps1').Path

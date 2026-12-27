@@ -3,7 +3,9 @@ updates:
   - package-ecosystem: "github-actions"
     directories:
       - "/"
+      - "/.github/actions/prepare-vm-image"
       - "/.github/actions/restore-wdk-nuget"
+      - "/.github/actions/run-vm-test"
     schedule:
       interval: "weekly"
     groups:

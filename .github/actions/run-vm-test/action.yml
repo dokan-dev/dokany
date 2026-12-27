@@ -1,0 +1,122 @@
+name: Run VM test shard
+description: Restores a cached Windows VM image, downloads Dokan and test-tool artifacts, runs one test shard, and uploads logs and crash dumps.
+
+inputs:
+  os:
+    description: 'VM OS identifier matching scripts/ci/vm/os/<os>.env.'
+    required: true
+  shard:
+    description: 'Test shard passed to scripts/ci/vm/run_vm_tests.sh (e.g. shard1, shard2, shard3).'
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Compute VM image cache key
+      id: image-key
+      shell: bash
+      env:
+        OS_ID: ${{ inputs.os }}
+      run: |
+        set -euo pipefail
+        key="$(./scripts/ci/vm/image_cache_key.sh "$OS_ID")"
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+
+    - name: Set up QEMU/KVM
+      uses: ./.github/actions/setup-qemu-kvm
+      with:
+        mode: run
+
+    - name: Restore VM image
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ${{ runner.temp }}/vm-image
+        key: ${{ steps.image-key.outputs.key }}
+        fail-on-cache-miss: true
+
+    - name: Download Dokan test payload
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: dokan-test-payload
+        path: ${{ runner.temp }}/payload
+
+    - name: Download test tools
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: dokan-test-tools
+        path: ${{ runner.temp }}/payload
+
+    - name: Download driver test
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: dokan-driver-test
+        path: ${{ runner.temp }}/payload
+
+    - name: Run tests in VM
+      shell: bash
+      env:
+        OS_ID: ${{ inputs.os }}
+        SHARD: ${{ inputs.shard }}
+        # Windows 11 desktop boots to SSH in ~50-68s vs ~17-26s on Server Core.
+        BOOT_ATTEMPT_TIMEOUT: ${{ inputs.os == 'win11-26h2' && '120' || '60' }}
+        # Give win11-26h2 extra wall-clock headroom on slower runners;
+        # GUEST_IDLE_TIMEOUT remains 300s for silent hangs.
+        GUEST_TEST_TIMEOUT: ${{ inputs.os == 'win11-26h2' && '2400' || '1800' }}
+      run: |
+        set -euo pipefail
+        ./scripts/ci/vm/run_vm_tests.sh \
+          "$RUNNER_TEMP/vm-image" \
+          "$RUNNER_TEMP/payload" \
+          "$RUNNER_TEMP/vm-results" \
+          "$SHARD"
+
+    - name: Publish test scorecard summary
+      if: always()
+      shell: bash
+      env:
+        OS_ID: ${{ inputs.os }}
+        SHARD: ${{ inputs.shard }}
+      run: |
+        set -euo pipefail
+        python3 scripts/ci/summarize_vm_results.py \
+          --results-dir "$RUNNER_TEMP/vm-results/fstest-results" \
+          --title "VM Test Scorecards (${OS_ID}, ${SHARD})" \
+          --summary-file "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload test logs and scorecards
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: vm-logs-${{ inputs.os }}-${{ inputs.shard }}
+        path: |
+          ${{ runner.temp }}/vm-results/
+          !${{ runner.temp }}/vm-results/MEMORY.DMP.7z
+          !${{ runner.temp }}/vm-results/MINIDUMP.DMP.7z
+        if-no-files-found: ignore
+        retention-days: 14
+
+    - name: Stage crash dump for upload
+      if: always()
+      shell: bash
+      env:
+        OS_ID: ${{ inputs.os }}
+        SHARD: ${{ inputs.shard }}
+      run: |
+        set -euo pipefail
+        rm -rf "$RUNNER_TEMP/crash-upload"
+        for dump_archive in MEMORY.DMP.7z MINIDUMP.DMP.7z; do
+          if [[ -f "$RUNNER_TEMP/vm-results/$dump_archive" ]]; then
+            dir="$RUNNER_TEMP/crash-upload/crash-dump-${OS_ID}-${SHARD}-a${GITHUB_RUN_ATTEMPT}"
+            mkdir -p "$dir"
+            mv "$RUNNER_TEMP/vm-results/$dump_archive" "$dir/$dump_archive"
+          fi
+        done
+
+    - name: Upload crash dump
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: crash-dump-${{ inputs.os }}-${{ inputs.shard }}-a${{ github.run_attempt }}
+        path: ${{ runner.temp }}/crash-upload/
+        if-no-files-found: ignore
+        retention-days: 14

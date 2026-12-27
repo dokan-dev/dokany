@@ -57,7 +57,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      validate: ${{ steps.detect.outputs.validate }}
       code: ${{ steps.detect.outputs.code }}
+      bench: ${{ steps.detect.outputs.bench }}
     steps:
       - name: Check out repository
         if: github.event_name == 'pull_request' || github.event_name == 'push'
@@ -74,7 +76,11 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" != "pull_request" && "$GITHUB_EVENT_NAME" != "push" ]]; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "validate=true"
+              echo "code=true"
+              echo "bench=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           base_sha="$BEFORE_SHA"
@@ -83,16 +89,18 @@ jobs:
               --resolve-push-base build-and-test.yml \
               --before-sha "$BEFORE_SHA")"
           fi
-          python3 scripts/ci/classify_changes.py \
-            --mode code \
-            --event "$GITHUB_EVENT_NAME" \
-            --before-sha "$base_sha" \
-            --github-output code
+          for mode in validate code bench; do
+            python3 scripts/ci/classify_changes.py \
+              --mode "$mode" \
+              --event "$GITHUB_EVENT_NAME" \
+              --before-sha "$base_sha" \
+              --github-output "$mode"
+          done
 
   validate-ci:
     name: Validate CI scripts
     needs: [changes]
-    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'
+    if: needs.changes.outputs.validate == 'true' && github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -174,6 +182,8 @@ jobs:
       contents: read
     runs-on: windows-2025-vs2026
     timeout-minutes: 60
+    outputs:
+      version: ${{ steps.build.outputs.version }}
     env:
       ARTIFACT_PREFIX: ${{ github.event_name == 'pull_request' && format('pr-{0}-', github.event.pull_request.number) || '' }}
     steps:
@@ -325,6 +335,62 @@ jobs:
             dokan_wix/packages
           key: ${{ steps.wix-cache.outputs.cache-primary-key }}
 
+      - name: Upload VM test payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dokan-test-payload
+          path: ci-payload/
+          retention-days: 7
+
+      - name: Upload MSI packages for smoke tests
+        if: inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dokan-msi-packages
+          path: |
+            dokan_wix/bin/x64/Release/Dokan_x64.msi
+            dokan_wix/bin/ARM64/Release/Dokan_ARM64.msi
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Dokan installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}DokanSetup-${{ steps.build.outputs.version }}.exe
+          path: ci-release/${{ env.ARTIFACT_PREFIX }}DokanSetup-${{ steps.build.outputs.version }}.exe
+          archive: false
+          retention-days: ${{ github.event_name == 'push' && 90 || 14 }}
+
+      - name: Upload Dokan binary archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}dokan-${{ steps.build.outputs.version }}.zip
+          path: ci-release/${{ env.ARTIFACT_PREFIX }}dokan-${{ steps.build.outputs.version }}.zip
+          archive: false
+          retention-days: ${{ github.event_name == 'push' && 90 || 14 }}
+
+  smoke-test-packages:
+    name: Smoke-test CMake & Chocolatey packages
+    needs: [changes, build]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'
+    permissions:
+      contents: read
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download MSI packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dokan-msi-packages
+          # upload-artifact strips the shared dokan_wix/bin/ prefix, so restore
+          # there to preserve chocolatey/package.ps1 default MSI discovery.
+          path: dokan_wix/bin
+
       - name: Smoke-test CMake package config
         shell: powershell
         run: |
@@ -362,7 +428,7 @@ jobs:
       - name: Smoke-test Chocolatey package build
         shell: powershell
         env:
-          DOKAN_VERSION: ${{ steps.build.outputs.version }}
+          DOKAN_VERSION: ${{ needs.build.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
           $chocoOut = Join-Path $env:RUNNER_TEMP 'choco-out'
@@ -422,29 +488,6 @@ jobs:
           } finally {
             Remove-Item -LiteralPath '.\chocolatey\build', $chocoOut -Recurse -Force -ErrorAction SilentlyContinue
           }
-
-      - name: Upload VM test payload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: dokan-test-payload
-          path: ci-payload/
-          retention-days: 7
-
-      - name: Upload Dokan installer
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ env.ARTIFACT_PREFIX }}DokanSetup-${{ steps.build.outputs.version }}.exe
-          path: ci-release/${{ env.ARTIFACT_PREFIX }}DokanSetup-${{ steps.build.outputs.version }}.exe
-          archive: false
-          retention-days: ${{ github.event_name == 'push' && 90 || 14 }}
-
-      - name: Upload Dokan binary archive
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ env.ARTIFACT_PREFIX }}dokan-${{ steps.build.outputs.version }}.zip
-          path: ci-release/${{ env.ARTIFACT_PREFIX }}dokan-${{ steps.build.outputs.version }}.zip
-          archive: false
-          retention-days: ${{ github.event_name == 'push' && 90 || 14 }}
 
   build-debug:
     name: Build Debug (Win32, x64, ARM64)
@@ -598,46 +641,33 @@ jobs:
           path: ${{ runner.temp }}/fstest-tools-bin
           key: fstest-tools-bin-${{ hashFiles('tests/fstest/CMakeLists.txt', 'tests/fstest/deps.json', 'tests/fstest/core/**', 'tests/fstest/suite/**', 'tests/fstest/cli/**', 'tests/fstest/unit_tests/**', 'scripts/build_fstest.ps1', 'scripts/cmake_test_helper.ps1', 'scripts/build_helper.ps1', 'scripts/fstest_common.ps1', 'scripts/ci/build_test_tools.ps1') }}
 
-      - name: Restore prebuilt driver test cache
-        id: driver-test-bin-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ${{ runner.temp }}/driver-test-bin
-          key: driver-test-bin-${{ hashFiles('tests/driver_test/CMakeLists.txt', 'tests/driver_test/src/**', 'tests/fstest/CMakeLists.txt', 'tests/fstest/deps.json', 'tests/fstest/core/**', 'tests/fstest/cli/**', 'tests/fstest/suite/include/**', 'tests/fstest/suite/src/test_config.cpp', 'tests/fstest/suite/src/test_fixture.cpp', 'tests/fstest/suite/src/test_metadata.cpp', 'dokan/dokan.h', 'dokan/dokanc.h', 'dokan/dokani.h', 'dokan/dokan_dir_list.h', 'dokan/dokan_event_result.c', 'dokan/dokan_filename.h', 'dokan/dokan_filename.c', 'dokan/dokan_pool.h', 'dokan/dokan_vector.h', 'dokan/fileinfo.h', 'dokan/list.h', 'dokan/security.c', 'sys/public.h', 'sys/core/core_types.h', 'sys/core/path_rules.h', 'sys/core/path_rules.c', 'sys/core/wire_validate.h', 'sys/core/wire_validate.c', 'scripts/build_driver_test.ps1', 'scripts/cmake_test_helper.ps1', 'scripts/build_helper.ps1', 'scripts/ci/build_test_tools.ps1') }}
-
       - name: Restore dokan_fstest dependencies cache
-        if: steps.tools-bin-cache.outputs.cache-hit != 'true' || steps.driver-test-bin-cache.outputs.cache-hit != 'true'
+        if: steps.tools-bin-cache.outputs.cache-hit != 'true'
         id: fstest-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/fstest-deps
           key: fstest-deps-${{ hashFiles('tests/fstest/deps.json') }}
 
-      - name: Build dokan_fstest, dokan_driver_test and fsx
+      - name: Build dokan_fstest and fsx
         id: build
         shell: powershell
         env:
           PREBUILT_CACHE_HIT: ${{ steps.tools-bin-cache.outputs.cache-hit }}
           SAVE_PREBUILT_BIN: ${{ github.event_name != 'pull_request' && steps.tools-bin-cache.outputs.cache-hit != 'true' }}
-          DRIVER_TEST_CACHE_HIT: ${{ steps.driver-test-bin-cache.outputs.cache-hit }}
-          SAVE_DRIVER_TEST_BIN: ${{ github.event_name != 'pull_request' && steps.driver-test-bin-cache.outputs.cache-hit != 'true' }}
         run: |
-          $binCacheHit = $env:PREBUILT_CACHE_HIT -eq 'true'
-          $saveBin = $env:SAVE_PREBUILT_BIN -eq 'true'
-          $driverCacheHit = $env:DRIVER_TEST_CACHE_HIT -eq 'true'
-          $saveDriverBin = $env:SAVE_DRIVER_TEST_BIN -eq 'true'
-          .\scripts\ci\build_test_tools.ps1 `
-            -BuildNumber ([int]$env:GITHUB_RUN_NUMBER + [int]$env:BUILD_NUMBER_OFFSET) `
-            -OutputDir ci-test-tools `
-            -ReleaseDir ci-release-fstest `
-            -ArtifactPrefix "$env:ARTIFACT_PREFIX" `
-            -FsTestDepsCacheDir "$env:RUNNER_TEMP\fstest-deps" `
-            -PrebuiltBinDir "$env:RUNNER_TEMP\fstest-tools-bin" `
-            -PrebuiltCacheHit:$binCacheHit `
-            -SavePrebuiltBin:$saveBin `
-            -DriverTestPrebuiltBinDir "$env:RUNNER_TEMP\driver-test-bin" `
-            -DriverTestPrebuiltCacheHit:$driverCacheHit `
-            -SaveDriverTestPrebuiltBin:$saveDriverBin
+          $toolArgs = @{
+            Component          = 'fstest'
+            BuildNumber        = ([int]$env:GITHUB_RUN_NUMBER + [int]$env:BUILD_NUMBER_OFFSET)
+            OutputDir          = 'ci-test-tools'
+            ReleaseDir         = 'ci-release-fstest'
+            ArtifactPrefix     = "$env:ARTIFACT_PREFIX"
+            FsTestDepsCacheDir = "$env:RUNNER_TEMP\fstest-deps"
+            PrebuiltBinDir     = "$env:RUNNER_TEMP\fstest-tools-bin"
+            PrebuiltCacheHit   = ($env:PREBUILT_CACHE_HIT -eq 'true')
+            SavePrebuiltBin    = ($env:SAVE_PREBUILT_BIN -eq 'true')
+          }
+          & .\scripts\ci\build_test_tools.ps1 @toolArgs
 
       - name: Save prebuilt test tools cache
         if: github.event_name != 'pull_request' && steps.tools-bin-cache.outputs.cache-hit != 'true'
@@ -646,15 +676,8 @@ jobs:
           path: ${{ runner.temp }}/fstest-tools-bin
           key: ${{ steps.tools-bin-cache.outputs.cache-primary-key }}
 
-      - name: Save prebuilt driver test cache
-        if: github.event_name != 'pull_request' && steps.driver-test-bin-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ${{ runner.temp }}/driver-test-bin
-          key: ${{ steps.driver-test-bin-cache.outputs.cache-primary-key }}
-
       - name: Save dokan_fstest dependencies cache
-        if: github.event_name != 'pull_request' && (steps.tools-bin-cache.outputs.cache-hit != 'true' || steps.driver-test-bin-cache.outputs.cache-hit != 'true') && steps.fstest-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.tools-bin-cache.outputs.cache-hit != 'true' && steps.fstest-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/fstest-deps
@@ -665,6 +688,7 @@ jobs:
         with:
           name: dokan-test-tools
           path: ci-test-tools/
+          if-no-files-found: error
           retention-days: 7
 
       - name: Upload dokan-fstest release artifact
@@ -675,194 +699,316 @@ jobs:
           archive: false
           retention-days: ${{ github.event_name == 'push' && 90 || 14 }}
 
-  vm-image:
-    name: Prepare VM image (${{ matrix.os }})
+  build-driver-test:
+    name: Build driver test
     needs: [changes]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'
     permissions:
       contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.os == 'win11-26h2' && 90 || 60 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # List win11-26h2 first as a best-effort hint to schedule the longest bake first.
-        os: ${{ fromJSON((inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) || (inputs.crash_selftest == 'bugcheck' || inputs.crash_selftest == 'hang') && '["server2022"]' || '["win11-26h2","server2016","server2019","server2022","server2025"]') }}
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: Compute VM image cache key
-        id: image-key
-        env:
-          OS_ID: ${{ matrix.os }}
-        run: |
-          key="$(./scripts/ci/vm/image_cache_key.sh "$OS_ID")"
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-
-      - name: Check / keep alive cached image
-        id: image-cache
+      - name: Restore prebuilt driver test cache
+        id: driver-test-bin-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          path: ${{ runner.temp }}/vm-image
-          key: ${{ steps.image-key.outputs.key }}
-          lookup-only: ${{ github.event_name != 'schedule' }}
+          path: ${{ runner.temp }}/driver-test-bin
+          key: driver-test-bin-${{ hashFiles('tests/driver_test/CMakeLists.txt', 'tests/driver_test/src/**', 'tests/fstest/CMakeLists.txt', 'tests/fstest/deps.json', 'tests/fstest/core/**', 'tests/fstest/cli/**', 'tests/fstest/suite/include/**', 'tests/fstest/suite/src/test_config.cpp', 'tests/fstest/suite/src/test_fixture.cpp', 'tests/fstest/suite/src/test_metadata.cpp', 'dokan/dokan.h', 'dokan/dokanc.h', 'dokan/dokani.h', 'dokan/dokan_dir_list.h', 'dokan/dokan_event_result.c', 'dokan/dokan_filename.h', 'dokan/dokan_filename.c', 'dokan/dokan_pool.h', 'dokan/dokan_vector.h', 'dokan/fileinfo.h', 'dokan/list.h', 'dokan/security.c', 'sys/public.h', 'sys/core/core_types.h', 'sys/core/path_rules.h', 'sys/core/path_rules.c', 'sys/core/wire_validate.h', 'sys/core/wire_validate.c', 'scripts/build_driver_test.ps1', 'scripts/cmake_test_helper.ps1', 'scripts/build_helper.ps1', 'scripts/ci/build_test_tools.ps1') }}
 
-      - name: Set up QEMU/KVM
-        if: steps.image-cache.outputs.cache-hit != 'true'
-        uses: ./.github/actions/setup-qemu-kvm
+      # Read-only restore: build-test-tools owns saving fstest-deps so the two
+      # parallel jobs never race on the same cache key.
+      - name: Restore dokan_fstest dependencies cache
+        if: steps.driver-test-bin-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          mode: bake
+          path: ${{ runner.temp }}/fstest-deps
+          key: fstest-deps-${{ hashFiles('tests/fstest/deps.json') }}
 
-      - name: Install and provision Windows
-        if: steps.image-cache.outputs.cache-hit != 'true'
+      - name: Build dokan_driver_test
+        shell: powershell
         env:
-          OS_ID: ${{ matrix.os }}
-        run: ./scripts/ci/vm/bake_image.sh "$OS_ID" "$RUNNER_TEMP/vm-image"
+          DRIVER_TEST_CACHE_HIT: ${{ steps.driver-test-bin-cache.outputs.cache-hit }}
+          SAVE_DRIVER_TEST_BIN: ${{ github.event_name != 'pull_request' && steps.driver-test-bin-cache.outputs.cache-hit != 'true' }}
+        run: |
+          $toolArgs = @{
+            Component                  = 'driver_test'
+            OutputDir                  = 'ci-driver-test'
+            FsTestDepsCacheDir         = "$env:RUNNER_TEMP\fstest-deps"
+            DriverTestPrebuiltBinDir   = "$env:RUNNER_TEMP\driver-test-bin"
+            DriverTestPrebuiltCacheHit = ($env:DRIVER_TEST_CACHE_HIT -eq 'true')
+            SaveDriverTestPrebuiltBin  = ($env:SAVE_DRIVER_TEST_BIN -eq 'true')
+          }
+          & .\scripts\ci\build_test_tools.ps1 @toolArgs
 
-      - name: Upload provisioning diagnostics
-        if: failure()
+      - name: Save prebuilt driver test cache
+        if: github.event_name != 'pull_request' && steps.driver-test-bin-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/driver-test-bin
+          key: ${{ steps.driver-test-bin-cache.outputs.cache-primary-key }}
+
+      - name: Upload driver test for the VMs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: vm-image-diagnostics-${{ matrix.os }}
-          path: |
-            ${{ runner.temp }}/vm-bake-${{ matrix.os }}/serial.log
-            ${{ runner.temp }}/vm-bake-${{ matrix.os }}/diag*/
-          if-no-files-found: ignore
+          name: dokan-driver-test
+          path: ci-driver-test/
+          if-no-files-found: error
           retention-days: 7
 
-      - name: Save image to cache
-        if: steps.image-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        env:
-          # actions/cache invokes zstdmt (default level 3) on cache misses only;
-          # level 9 shrinks cached VM images without changing restore flags.
-          ZSTD_CLEVEL: '9'
+  build-bench:
+    name: Build and test dokan_bench
+    needs: [changes]
+    if: needs.changes.outputs.bench == 'true' && github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'
+    permissions:
+      contents: read
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          path: ${{ runner.temp }}/vm-image
-          key: ${{ steps.image-key.outputs.key }}
+          persist-credentials: false
 
-  vm-test:
-    name: Test (${{ matrix.os }}, ${{ matrix.shard }})
-    needs: [changes, vm-image, build, build-test-tools]
-    if: always() && !cancelled() && needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && needs.build.result == 'success' && needs.build-test-tools.result == 'success' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'
+      # Read-only restore: build-test-tools owns saving fstest-deps.
+      - name: Restore dokan_fstest dependencies cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/fstest-deps
+          key: fstest-deps-${{ hashFiles('tests/fstest/deps.json') }}
+
+      - name: Build dokan_bench and run bench_self_test
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $benchArgs = @{
+            Configuration    = 'Release'
+            VerifyStaticCrt  = $true
+            WarningsAsErrors = $true
+            CacheDir         = "$env:RUNNER_TEMP\fstest-deps"
+          }
+          & .\scripts\build_bench.ps1 @benchArgs
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+            throw "scripts\build_bench.ps1 failed with exit code $LASTEXITCODE"
+          }
+
+  # Per-OS VM image jobs avoid a whole-matrix barrier so cached OSes start
+  # testing without waiting for another OS to finish baking. List win11-26h2
+  # first as a best-effort hint to schedule the longest bake and test run first.
+  vm-image-win11-26h2:
+    name: Prepare VM image (win11-26h2)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' && (inputs.os == 'win11-26h2' || ((inputs.os == '' || inputs.os == 'all') && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'))
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.os == 'win11-26h2' && 90 || 75 }}
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Prepare VM image
+        uses: ./.github/actions/prepare-vm-image
+        with:
+          os: win11-26h2
+
+  vm-image-server2016:
+    name: Prepare VM image (server2016)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' && (inputs.os == 'server2016' || ((inputs.os == '' || inputs.os == 'all') && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'))
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Prepare VM image
+        uses: ./.github/actions/prepare-vm-image
+        with:
+          os: server2016
+
+  vm-image-server2019:
+    name: Prepare VM image (server2019)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' && (inputs.os == 'server2019' || ((inputs.os == '' || inputs.os == 'all') && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'))
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Prepare VM image
+        uses: ./.github/actions/prepare-vm-image
+        with:
+          os: server2019
+
+  vm-image-server2022:
+    name: Prepare VM image (server2022)
+    needs: [changes]
+    # server2022 is also the default OS when crash_selftest runs with os=all.
+    if: needs.changes.outputs.code == 'true' && (inputs.os == '' || inputs.os == 'all' || inputs.os == 'server2022')
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Prepare VM image
+        uses: ./.github/actions/prepare-vm-image
+        with:
+          os: server2022
+
+  vm-image-server2025:
+    name: Prepare VM image (server2025)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' && (inputs.os == 'server2025' || ((inputs.os == '' || inputs.os == 'all') && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang'))
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Prepare VM image
+        uses: ./.github/actions/prepare-vm-image
+        with:
+          os: server2025
+
+  vm-test-win11-26h2:
+    name: Test (win11-26h2, ${{ matrix.shard }})
+    needs: [changes, sys-core-test, vm-image-win11-26h2, build, build-test-tools, build-driver-test]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang' && (inputs.os == '' || inputs.os == 'all' || inputs.os == 'win11-26h2')
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        # List win11-26h2 first as a best-effort hint to start the slowest OS first during bursts.
-        os: ${{ fromJSON((inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) || '["win11-26h2","server2016","server2019","server2022","server2025"]') }}
         shard: [shard1, shard2, shard3]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-
-      - name: Compute VM image cache key
-        id: image-key
-        env:
-          OS_ID: ${{ matrix.os }}
-        run: |
-          key="$(./scripts/ci/vm/image_cache_key.sh "$OS_ID")"
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-
-      - name: Set up QEMU/KVM
-        uses: ./.github/actions/setup-qemu-kvm
+      - name: Run VM test shard
+        uses: ./.github/actions/run-vm-test
         with:
-          mode: run
+          os: win11-26h2
+          shard: ${{ matrix.shard }}
 
-      - name: Restore VM image
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+  vm-test-server2016:
+    name: Test (server2016, ${{ matrix.shard }})
+    needs: [changes, sys-core-test, vm-image-server2016, build, build-test-tools, build-driver-test]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang' && (inputs.os == '' || inputs.os == 'all' || inputs.os == 'server2016')
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [shard1, shard2, shard3]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          path: ${{ runner.temp }}/vm-image
-          key: ${{ steps.image-key.outputs.key }}
-          fail-on-cache-miss: true
-
-      - name: Download Dokan test payload
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+          persist-credentials: false
+      - name: Run VM test shard
+        uses: ./.github/actions/run-vm-test
         with:
-          name: dokan-test-payload
-          path: ${{ runner.temp }}/payload
+          os: server2016
+          shard: ${{ matrix.shard }}
 
-      - name: Download test tools
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+  vm-test-server2019:
+    name: Test (server2019, ${{ matrix.shard }})
+    needs: [changes, sys-core-test, vm-image-server2019, build, build-test-tools, build-driver-test]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang' && (inputs.os == '' || inputs.os == 'all' || inputs.os == 'server2019')
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [shard1, shard2, shard3]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          name: dokan-test-tools
-          path: ${{ runner.temp }}/payload
-
-      - name: Run tests in VM
-        env:
-          OS_ID: ${{ matrix.os }}
-          SHARD: ${{ matrix.shard }}
-          # Windows 11 desktop boots to SSH in ~50-68s vs ~17-26s on Server Core.
-          BOOT_ATTEMPT_TIMEOUT: ${{ matrix.os == 'win11-26h2' && '120' || '60' }}
-          # Give win11-26h2 extra wall-clock headroom on slower runners;
-          # GUEST_IDLE_TIMEOUT remains 300s for silent hangs.
-          GUEST_TEST_TIMEOUT: ${{ matrix.os == 'win11-26h2' && '2400' || '1800' }}
-        run: |
-          ./scripts/ci/vm/run_vm_tests.sh \
-            "$RUNNER_TEMP/vm-image" \
-            "$RUNNER_TEMP/payload" \
-            "$RUNNER_TEMP/vm-results" \
-            "$SHARD"
-
-      - name: Publish test scorecard summary
-        if: always()
-        env:
-          OS_ID: ${{ matrix.os }}
-          SHARD: ${{ matrix.shard }}
-        run: |
-          python3 scripts/ci/summarize_vm_results.py \
-            --results-dir "$RUNNER_TEMP/vm-results/fstest-results" \
-            --title "VM Test Scorecards (${OS_ID}, ${SHARD})" \
-            --summary-file "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload test logs and scorecards
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+          persist-credentials: false
+      - name: Run VM test shard
+        uses: ./.github/actions/run-vm-test
         with:
-          name: vm-logs-${{ matrix.os }}-${{ matrix.shard }}
-          path: |
-            ${{ runner.temp }}/vm-results/
-            !${{ runner.temp }}/vm-results/MEMORY.DMP.7z
-            !${{ runner.temp }}/vm-results/MINIDUMP.DMP.7z
-          if-no-files-found: ignore
-          retention-days: 14
+          os: server2019
+          shard: ${{ matrix.shard }}
 
-      - name: Stage crash dump for upload
-        if: always()
-        env:
-          OS_ID: ${{ matrix.os }}
-          SHARD: ${{ matrix.shard }}
-        run: |
-          rm -rf "$RUNNER_TEMP/crash-upload"
-          for dump_archive in MEMORY.DMP.7z MINIDUMP.DMP.7z; do
-            if [[ -f "$RUNNER_TEMP/vm-results/$dump_archive" ]]; then
-              dir="$RUNNER_TEMP/crash-upload/crash-dump-${OS_ID}-${SHARD}-a${GITHUB_RUN_ATTEMPT}"
-              mkdir -p "$dir"
-              mv "$RUNNER_TEMP/vm-results/$dump_archive" "$dir/$dump_archive"
-            fi
-          done
-
-      - name: Upload crash dump
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+  vm-test-server2022:
+    name: Test (server2022, ${{ matrix.shard }})
+    needs: [changes, sys-core-test, vm-image-server2022, build, build-test-tools, build-driver-test]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang' && (inputs.os == '' || inputs.os == 'all' || inputs.os == 'server2022')
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [shard1, shard2, shard3]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          name: crash-dump-${{ matrix.os }}-${{ matrix.shard }}-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/crash-upload/
-          if-no-files-found: ignore
-          retention-days: 14
+          persist-credentials: false
+      - name: Run VM test shard
+        uses: ./.github/actions/run-vm-test
+        with:
+          os: server2022
+          shard: ${{ matrix.shard }}
+
+  vm-test-server2025:
+    name: Test (server2025, ${{ matrix.shard }})
+    needs: [changes, sys-core-test, vm-image-server2025, build, build-test-tools, build-driver-test]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang' && (inputs.os == '' || inputs.os == 'all' || inputs.os == 'server2025')
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [shard1, shard2, shard3]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Run VM test shard
+        uses: ./.github/actions/run-vm-test
+        with:
+          os: server2025
+          shard: ${{ matrix.shard }}
 
   vm-installer-test:
     name: Test installer & coexistence (server2022)
-    needs: [changes, vm-image, build]
-    if: always() && !cancelled() && needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && needs.build.result == 'success' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang' && (inputs.os == '' || inputs.os == 'all' || inputs.os == 'server2022')
+    needs: [changes, vm-image-server2022, build]
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang' && (inputs.os == '' || inputs.os == 'all' || inputs.os == 'server2022')
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -991,8 +1137,29 @@ jobs:
 
   crash-selftest:
     name: Crash-capture self-test (${{ (inputs.os != '' && inputs.os != 'all') && inputs.os || 'server2022' }})
-    needs: [changes, vm-image, build]
-    if: needs.changes.outputs.code == 'true' && (inputs.crash_selftest == 'bugcheck' || inputs.crash_selftest == 'hang')
+    needs:
+      - changes
+      - build
+      - vm-image-win11-26h2
+      - vm-image-server2016
+      - vm-image-server2019
+      - vm-image-server2022
+      - vm-image-server2025
+    # Four of the five vm-image-* jobs are skipped, so require always() and
+    # check that the selected OS image job succeeded.
+    if: >-
+      always() && !cancelled()
+      && needs.changes.result == 'success'
+      && needs.changes.outputs.code == 'true'
+      && needs.build.result == 'success'
+      && (inputs.crash_selftest == 'bugcheck' || inputs.crash_selftest == 'hang')
+      && (
+        (inputs.os == 'win11-26h2' && needs.vm-image-win11-26h2.result == 'success')
+        || (inputs.os == 'server2016' && needs.vm-image-server2016.result == 'success')
+        || (inputs.os == 'server2019' && needs.vm-image-server2019.result == 'success')
+        || (inputs.os == 'server2025' && needs.vm-image-server2025.result == 'success')
+        || ((inputs.os == '' || inputs.os == 'all' || inputs.os == 'server2022') && needs.vm-image-server2022.result == 'success')
+      )
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -1079,8 +1246,25 @@ jobs:
 
   find-crash-dumps:
     name: Find crash dumps
-    needs: [vm-test, vm-installer-test, crash-selftest]
-    if: ${{ always() && !cancelled() && github.event_name != 'schedule' && (needs.vm-test.result != 'skipped' || needs.vm-installer-test.result != 'skipped' || needs.crash-selftest.result != 'skipped') }}
+    needs:
+      - vm-test-win11-26h2
+      - vm-test-server2016
+      - vm-test-server2019
+      - vm-test-server2022
+      - vm-test-server2025
+      - vm-installer-test
+      - crash-selftest
+    if: >-
+      always() && !cancelled() && github.event_name != 'schedule'
+      && (
+        needs.vm-test-win11-26h2.result != 'skipped'
+        || needs.vm-test-server2016.result != 'skipped'
+        || needs.vm-test-server2019.result != 'skipped'
+        || needs.vm-test-server2022.result != 'skipped'
+        || needs.vm-test-server2025.result != 'skipped'
+        || needs.vm-installer-test.result != 'skipped'
+        || needs.crash-selftest.result != 'skipped'
+      )
     permissions:
       actions: read
     runs-on: ubuntu-latest
@@ -1155,10 +1339,21 @@ jobs:
       - validate-ci
       - sys-core-test
       - build
+      - smoke-test-packages
       - build-debug
       - build-test-tools
-      - vm-image
-      - vm-test
+      - build-driver-test
+      - build-bench
+      - vm-image-win11-26h2
+      - vm-image-server2016
+      - vm-image-server2019
+      - vm-image-server2022
+      - vm-image-server2025
+      - vm-test-win11-26h2
+      - vm-test-server2016
+      - vm-test-server2019
+      - vm-test-server2022
+      - vm-test-server2025
       - vm-installer-test
       - crash-selftest
       - find-crash-dumps
@@ -1169,17 +1364,30 @@ jobs:
     steps:
       - name: Evaluate CI results
         env:
+          VALIDATE_CHANGED: ${{ needs.changes.outputs.validate }}
           CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          BENCH_CHANGED: ${{ needs.changes.outputs.bench }}
           CRASH_SELFTEST: ${{ inputs.crash_selftest || 'none' }}
           TARGET_OS: ${{ inputs.os || 'all' }}
           RES_CHANGES: ${{ needs.changes.result }}
           RES_VALIDATE: ${{ needs.validate-ci.result }}
           RES_SYS_CORE: ${{ needs.sys-core-test.result }}
           RES_BUILD: ${{ needs.build.result }}
+          RES_SMOKE_PACKAGES: ${{ needs.smoke-test-packages.result }}
           RES_BUILD_DEBUG: ${{ needs.build-debug.result }}
           RES_TOOLS: ${{ needs.build-test-tools.result }}
-          RES_VM_IMAGE: ${{ needs.vm-image.result }}
-          RES_VM_TEST: ${{ needs.vm-test.result }}
+          RES_DRIVER_TEST: ${{ needs.build-driver-test.result }}
+          RES_BENCH: ${{ needs.build-bench.result }}
+          RES_VM_IMAGE_WIN11_26H2: ${{ needs.vm-image-win11-26h2.result }}
+          RES_VM_IMAGE_SERVER2016: ${{ needs.vm-image-server2016.result }}
+          RES_VM_IMAGE_SERVER2019: ${{ needs.vm-image-server2019.result }}
+          RES_VM_IMAGE_SERVER2022: ${{ needs.vm-image-server2022.result }}
+          RES_VM_IMAGE_SERVER2025: ${{ needs.vm-image-server2025.result }}
+          RES_VM_TEST_WIN11_26H2: ${{ needs.vm-test-win11-26h2.result }}
+          RES_VM_TEST_SERVER2016: ${{ needs.vm-test-server2016.result }}
+          RES_VM_TEST_SERVER2019: ${{ needs.vm-test-server2019.result }}
+          RES_VM_TEST_SERVER2022: ${{ needs.vm-test-server2022.result }}
+          RES_VM_TEST_SERVER2025: ${{ needs.vm-test-server2025.result }}
           RES_VM_INSTALLER: ${{ needs.vm-installer-test.result }}
           RES_CRASH_SELFTEST: ${{ needs.crash-selftest.result }}
           RES_FIND_DUMPS: ${{ needs.find-crash-dumps.result }}
@@ -1190,23 +1398,53 @@ jobs:
             echo "::error::changes job did not succeed ($RES_CHANGES)"
             exit 1
           fi
-          if [[ "$CODE_CHANGED" != "true" ]]; then
-            echo "Non-code/docs-only change: build and VM test jobs skipped."
+          for flag_pair in "validate:${VALIDATE_CHANGED}" "code:${CODE_CHANGED}" "bench:${BENCH_CHANGED}"; do
+            flag_name="${flag_pair%%:*}"
+            flag_val="${flag_pair#*:}"
+            if [[ "$flag_val" != "true" && "$flag_val" != "false" ]]; then
+              echo "::error::Unexpected changes output '${flag_name}=${flag_val}'"
+              exit 1
+            fi
+          done
+          if [[ "$VALIDATE_CHANGED" != "true" && "$CODE_CHANGED" != "true" && "$BENCH_CHANGED" != "true" ]]; then
+            echo "Non-code/docs-only change: validation, build, and VM test jobs skipped."
             exit 0
           fi
 
-          for pair in \
-            "validate-ci:${RES_VALIDATE}" \
-            "sys-core-test:${RES_SYS_CORE}" \
-            "build:${RES_BUILD}" \
-            "build-debug:${RES_BUILD_DEBUG}" \
-            "build-test-tools:${RES_TOOLS}" \
-            "vm-image:${RES_VM_IMAGE}" \
-            "vm-test:${RES_VM_TEST}" \
-            "vm-installer-test:${RES_VM_INSTALLER}" \
-            "crash-selftest:${RES_CRASH_SELFTEST}" \
-            "find-crash-dumps:${RES_FIND_DUMPS}" \
-            "analyze-crash-dumps:${RES_ANALYZE_DUMPS}"; do
+          all_oses=(win11-26h2 server2016 server2019 server2022 server2025)
+          declare -A vm_image_res=(
+            [win11-26h2]="$RES_VM_IMAGE_WIN11_26H2"
+            [server2016]="$RES_VM_IMAGE_SERVER2016"
+            [server2019]="$RES_VM_IMAGE_SERVER2019"
+            [server2022]="$RES_VM_IMAGE_SERVER2022"
+            [server2025]="$RES_VM_IMAGE_SERVER2025"
+          )
+          declare -A vm_test_res=(
+            [win11-26h2]="$RES_VM_TEST_WIN11_26H2"
+            [server2016]="$RES_VM_TEST_SERVER2016"
+            [server2019]="$RES_VM_TEST_SERVER2019"
+            [server2022]="$RES_VM_TEST_SERVER2022"
+            [server2025]="$RES_VM_TEST_SERVER2025"
+          )
+
+          all_jobs=(
+            "validate-ci:${RES_VALIDATE}"
+            "sys-core-test:${RES_SYS_CORE}"
+            "build:${RES_BUILD}"
+            "smoke-test-packages:${RES_SMOKE_PACKAGES}"
+            "build-debug:${RES_BUILD_DEBUG}"
+            "build-test-tools:${RES_TOOLS}"
+            "build-driver-test:${RES_DRIVER_TEST}"
+            "build-bench:${RES_BENCH}"
+            "vm-installer-test:${RES_VM_INSTALLER}"
+            "crash-selftest:${RES_CRASH_SELFTEST}"
+            "find-crash-dumps:${RES_FIND_DUMPS}"
+            "analyze-crash-dumps:${RES_ANALYZE_DUMPS}"
+          )
+          for os in "${all_oses[@]}"; do
+            all_jobs+=("vm-image-${os}:${vm_image_res[$os]}" "vm-test-${os}:${vm_test_res[$os]}")
+          done
+          for pair in "${all_jobs[@]}"; do
             name="${pair%%:*}"
             res="${pair#*:}"
             if [[ "$res" == "failure" || "$res" == "cancelled" ]]; then
@@ -1215,40 +1453,67 @@ jobs:
             fi
           done
 
+          required_jobs=()
           if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
-            if [[ "$RES_VM_IMAGE" != "success" ]]; then
-              echo "::error::Scheduled vm-image keep-alive did not succeed ($RES_VM_IMAGE)"
+            for os in "${all_oses[@]}"; do
+              required_jobs+=("vm-image-${os}:${vm_image_res[$os]}")
+            done
+          elif [[ "$CRASH_SELFTEST" == "bugcheck" || "$CRASH_SELFTEST" == "hang" ]]; then
+            selftest_os="$TARGET_OS"
+            if [[ -z "$selftest_os" || "$selftest_os" == "all" ]]; then
+              selftest_os="server2022"
+            fi
+            if [[ -z "${vm_image_res[$selftest_os]+x}" ]]; then
+              echo "::error::Unknown crash-selftest target OS '${selftest_os}'"
               exit 1
             fi
-          elif [[ "$CRASH_SELFTEST" == "bugcheck" || "$CRASH_SELFTEST" == "hang" ]]; then
-            for pair in "build:${RES_BUILD}" "vm-image:${RES_VM_IMAGE}" "crash-selftest:${RES_CRASH_SELFTEST}" "find-crash-dumps:${RES_FIND_DUMPS}" "analyze-crash-dumps:${RES_ANALYZE_DUMPS}"; do
-              name="${pair%%:*}"
-              res="${pair#*:}"
-              if [[ "$res" != "success" ]]; then
-                echo "::error::Required crash-selftest job '${name}' did not succeed (${res})"
-                exit 1
-              fi
-            done
-          else
             required_jobs=(
-              "validate-ci:${RES_VALIDATE}"
-              "sys-core-test:${RES_SYS_CORE}"
               "build:${RES_BUILD}"
-              "build-debug:${RES_BUILD_DEBUG}"
-              "build-test-tools:${RES_TOOLS}"
-              "vm-image:${RES_VM_IMAGE}"
-              "vm-test:${RES_VM_TEST}"
+              "vm-image-${selftest_os}:${vm_image_res[$selftest_os]}"
+              "crash-selftest:${RES_CRASH_SELFTEST}"
+              "find-crash-dumps:${RES_FIND_DUMPS}"
+              "analyze-crash-dumps:${RES_ANALYZE_DUMPS}"
             )
-            if [[ "$TARGET_OS" == "all" || "$TARGET_OS" == "server2022" ]]; then
-              required_jobs+=("vm-installer-test:${RES_VM_INSTALLER}")
+          else
+            if [[ "$VALIDATE_CHANGED" == "true" ]]; then
+              required_jobs+=("validate-ci:${RES_VALIDATE}")
             fi
-            for pair in "${required_jobs[@]}"; do
-              name="${pair%%:*}"
-              res="${pair#*:}"
-              if [[ "$res" != "success" ]]; then
-                echo "::error::Required CI job '${name}' did not succeed (${res})"
+            if [[ "$BENCH_CHANGED" == "true" ]]; then
+              required_jobs+=("build-bench:${RES_BENCH}")
+            fi
+            if [[ "$CODE_CHANGED" == "true" ]]; then
+              required_jobs+=(
+                "sys-core-test:${RES_SYS_CORE}"
+                "build:${RES_BUILD}"
+                "smoke-test-packages:${RES_SMOKE_PACKAGES}"
+                "build-debug:${RES_BUILD_DEBUG}"
+                "build-test-tools:${RES_TOOLS}"
+                "build-driver-test:${RES_DRIVER_TEST}"
+              )
+              selected_oses=()
+              if [[ -z "$TARGET_OS" || "$TARGET_OS" == "all" ]]; then
+                selected_oses=("${all_oses[@]}")
+              elif [[ -n "${vm_image_res[$TARGET_OS]+x}" ]]; then
+                selected_oses=("$TARGET_OS")
+              else
+                echo "::error::Unknown target OS '${TARGET_OS}'"
                 exit 1
               fi
-            done
+              for os in "${selected_oses[@]}"; do
+                required_jobs+=("vm-image-${os}:${vm_image_res[$os]}" "vm-test-${os}:${vm_test_res[$os]}")
+              done
+              if [[ -z "$TARGET_OS" || "$TARGET_OS" == "all" || "$TARGET_OS" == "server2022" ]]; then
+                required_jobs+=("vm-installer-test:${RES_VM_INSTALLER}")
+              fi
+            fi
           fi
+
+          for pair in "${required_jobs[@]}"; do
+            name="${pair%%:*}"
+            res="${pair#*:}"
+            if [[ "$res" != "success" ]]; then
+              echo "::error::Required CI job '${name}' did not succeed (${res})"
+              exit 1
+            fi
+          done
           echo "All required Build and Test jobs succeeded."

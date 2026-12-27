@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Shared CI changed-path classifier for GitHub Actions workflows.
 
-Centralizes path filtering across build-and-test.yml (--mode code),
-codeql-driver.yml (--mode driver), codeql.yml (--mode codeql-*),
+Centralizes path filtering across build-and-test.yml (--mode validate / code /
+bench), codeql-driver.yml (--mode driver), codeql.yml (--mode codeql-*),
 sonarcloud.yml (--mode sonar), and fstest-ntfs.yml (--mode fstest /
 fstest-build) so documentation, test-tool, and workflow lists stay in sync in
 one place. Also resolves the push diff base (--resolve-push-base, which needs
@@ -21,8 +21,8 @@ import subprocess
 import sys
 import urllib.parse
 
-# Shared non-code files that never affect Windows builds, VM tests, or
-# SonarCloud analysis.
+# Shared non-code files that never affect validate-ci, Windows builds, VM
+# tests, or SonarCloud analysis.
 # Note: CHANGELOG.md is NOT listed here because scripts/set_assembly_version.ps1
 # parses it during build-and-test.yml (SonarCloud ignores it separately below).
 SHARED_NON_CODE_FILES: frozenset[str] = frozenset({
@@ -36,22 +36,64 @@ SHARED_NON_CODE_FILES: frozenset[str] = frozenset({
     '.github/dependabot.yml',
     '.github/workflows/docs.yml',
     '.github/workflows/clang-format.yml',
-    '.github/workflows/fstest-ntfs.yml',
+})
+
+# Exact paths validated by validate-ci (Linux) in build-and-test.yml that do
+# not affect Windows Dokan builds or VM tests (--mode code returns false).
+VALIDATE_ONLY_FILES: frozenset[str] = frozenset({
+    '.github/workflows/benchmark.yml',
+    '.github/workflows/cleanup-pr-caches.yml',
     '.github/workflows/codeql.yml',
     '.github/workflows/codeql-driver.yml',
-    '.github/workflows/benchmark.yml',
-})
-
-# Additional exact paths ignored only by build-and-test.yml (--mode code).
-CODE_EXTRA_IGNORED: frozenset[str] = frozenset({
+    '.github/workflows/fstest-ntfs.yml',
     '.github/workflows/sonarcloud.yml',
+    'scripts/build_bench.ps1',
+    'scripts/run_bench.ps1',
+    'scripts/sonar-build.ps1',
+    'scripts/ci/build_bench_payload.ps1',
+    'scripts/ci/filter_codeql_sarif.py',
+    'scripts/ci/lint_ifstest_baselines.py',
+    'scripts/ci/vm/run_guest_bench.ps1',
+    'scripts/ci/vm/run_vm_bench.sh',
+    'scripts/ci/vm/write_bench_config.py',
+    'tests/driver_test/KNOWN_ISSUES.md',
 })
 
-# Additional exact paths ignored only by sonarcloud.yml (--mode sonar).
+# Path prefixes that do not affect Windows Dokan builds or VM tests; checked by
+# validate-ci, build-bench (tests/bench/ build sources), or fstest-ntfs.yml
+# (tests/fstest/scripts/). Shared non-code Markdown files under these prefixes
+# remain ignored by --mode validate as well.
+VALIDATE_ONLY_PREFIXES: tuple[str, ...] = (
+    'scripts/ci/test_',
+    'sys/tools/',
+    'tests/bench/',
+    'tests/driver_test/scripts/',
+    'tests/fstest/scripts/',
+)
+
+# Exact non-tests/bench/ files whose changes affect compiling dokan_bench.exe
+# and running bench_self_test.exe (--mode bench).
+BENCH_EXACT_INPUTS: frozenset[str] = frozenset({
+    'scripts/build_bench.ps1',
+    'scripts/build_helper.ps1',
+    'scripts/cmake_test_helper.ps1',
+    'scripts/ci/classify_changes.py',
+    'tests/fstest/CMakeLists.txt',
+    'tests/fstest/deps.json',
+    '.github/workflows/build-and-test.yml',
+})
+
+# Additional exact paths ignored by sonarcloud.yml (--mode sonar) that still
+# run validate-ci or build-and-test.yml (kept disjoint from
+# SHARED_NON_CODE_FILES).
 SONAR_EXTRA_IGNORED: frozenset[str] = frozenset({
     'CHANGELOG.md',
+    '.github/workflows/benchmark.yml',
     '.github/workflows/build-and-test.yml',
     '.github/workflows/cleanup-pr-caches.yml',
+    '.github/workflows/codeql.yml',
+    '.github/workflows/codeql-driver.yml',
+    '.github/workflows/fstest-ntfs.yml',
 })
 
 # Exact non-sys/ files whose changes affect the dokan3.sys WHCP CodeQL build.
@@ -187,13 +229,37 @@ def _is_shared_non_code(path: str) -> bool:
   return p in SHARED_NON_CODE_FILES
 
 
-def _is_code_ignored(path: str) -> bool:
+def _is_validate_ignored(path: str) -> bool:
+  """Returns True when `path` does not need build-and-test.yml validate-ci."""
   p = _normalize(path)
-  # tests/driver_test/KNOWN_ISSUES.md is validated in validate-ci by
-  # tests/driver_test/scripts/check_known_issues.py (SonarCloud ignores it).
-  if p == 'tests/driver_test/KNOWN_ISSUES.md':
+  # Check VALIDATE_ONLY_FILES first so tests/driver_test/KNOWN_ISSUES.md is
+  # still validated despite the tests/driver_test/*.md rule in
+  # _is_shared_non_code.
+  if p in VALIDATE_ONLY_FILES:
     return False
-  return _is_shared_non_code(p) or p in CODE_EXTRA_IGNORED
+  return _is_shared_non_code(p)
+
+
+def _is_code_ignored(path: str) -> bool:
+  """Returns True when `path` does not need Windows Dokan builds or VM tests."""
+  p = _normalize(path)
+  return (
+      _is_shared_non_code(p)
+      or p in VALIDATE_ONLY_FILES
+      or p.startswith(VALIDATE_ONLY_PREFIXES)
+  )
+
+
+def _is_bench_input(path: str) -> bool:
+  """Changes that require building dokan_bench.exe and running bench_self_test."""
+  p = _normalize(path)
+  if p in BENCH_EXACT_INPUTS:
+    return True
+  if p == 'tests/bench/v2_baseline.json':
+    return False
+  if _is_suite_build_source(p, 'tests/bench/'):
+    return True
+  return p.startswith('tests/fstest/core/') and not p.lower().endswith('.md')
 
 
 def _is_sonar_ignored(path: str) -> bool:
@@ -209,6 +275,8 @@ def _is_sonar_ignored(path: str) -> bool:
       or p.startswith('sys/tools/')
       or p.startswith('scripts/ci/')
       or p.startswith('.github/actions/setup-qemu-kvm/')
+      or p.startswith('.github/actions/prepare-vm-image/')
+      or p.startswith('.github/actions/run-vm-test/')
   ):
     return True
   return p in SONAR_EXTRA_IGNORED
@@ -310,7 +378,9 @@ def _is_codeql_actions_input(path: str) -> bool:
 
 
 _MODE_PREDICATES: dict[str, Callable[[str], bool]] = {
+    'validate': lambda p: not _is_validate_ignored(p),
     'code': lambda p: not _is_code_ignored(p),
+    'bench': _is_bench_input,
     'driver': _is_driver_input,
     'sonar': lambda p: not _is_sonar_ignored(p),
     'fstest': _is_fstest_input,

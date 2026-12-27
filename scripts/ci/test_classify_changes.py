@@ -26,42 +26,113 @@ def main() -> int:
         ).decode('utf-8').strip()
         return out
 
-    # --mode code (build-and-test.yml)
-    assert classify('code', ['README.md', 'AGENTS.md', 'RELEASING.md', 'CONTRIBUTING.md', 'documentations/mainpage.md', 'tests/fstest/CONFORMANCE_GAPS.md', 'tests/ifstest/baselines/schema.md', 'tests/driver_test/README.md']) == 'false'
-    assert classify('code', ['scripts/build_and_release.ps1']) == 'true'
-    assert classify('code', ['scripts/sign.ps1']) == 'true'
-    assert classify('code', ['chocolatey/package.ps1']) == 'true'
-    assert classify('code', ['dokan_wix/dokan.ddf']) == 'true'
-    assert classify('code', ['tests/driver_test/KNOWN_ISSUES.md']) == 'true'
-    assert classify('code', ['samples/dokan_memfs/README.md', 'scripts/ci/README.md', '.clang-format', 'license.mit.txt']) == 'false'
-    assert classify('code', ['.github/workflows/codeql.yml', '.github/workflows/codeql-driver.yml', '.github/workflows/docs.yml', '.github/workflows/sonarcloud.yml', '.github/workflows/benchmark.yml', '.github/dependabot.yml']) == 'false'
-    assert classify('code', ['tests/bench/README.md', 'tests/bench/schema.md']) == 'false'
-    assert classify('code', ['tests/bench/src/main.cpp']) == 'true'
-    assert classify('code', ['tests/bench/scripts/compare_bench.py']) == 'true'
-    assert classify('code', ['tests/bench/v2_baseline.json']) == 'true'
-    assert classify('code', ['scripts/run_bench.ps1']) == 'true'
-    assert classify('code', ['CHANGELOG.md']) == 'true'
-    assert classify('code', ['tests/fstest/LICENSE']) == 'true'
-    assert classify('code', ['tests/fstest/baselines/dokan_memfs.json']) == 'true'
-    assert classify('code', ['tests/ifstest/baselines/dokan_memfs.json']) == 'true'
-    assert classify('code', ['scripts/ci/summarize_vm_results.py']) == 'true'
+    # --mode validate / code / bench (build-and-test.yml)
+    docs_only = [
+        'README.md', 'AGENTS.md', 'RELEASING.md', 'CONTRIBUTING.md',
+        'documentations/mainpage.md', 'tests/fstest/CONFORMANCE_GAPS.md',
+        'tests/ifstest/baselines/schema.md', 'tests/driver_test/README.md',
+        'samples/dokan_memfs/README.md', 'scripts/ci/README.md',
+        'tests/bench/README.md', 'tests/bench/schema.md', 'tests/sys_core/README.md',
+        '.clang-format', 'license.mit.txt',
+        '.github/workflows/docs.yml', '.github/workflows/clang-format.yml',
+        '.github/dependabot.yml',
+    ]
+    assert classify('validate', docs_only) == 'false'
+    assert classify('code', docs_only) == 'false'
+    assert classify('bench', docs_only) == 'false'
+
+    # validate-only files run validate-ci without Windows builds, bench, or VMs.
+    for val_only in (
+        '.github/workflows/benchmark.yml',
+        '.github/workflows/cleanup-pr-caches.yml',
+        '.github/workflows/codeql.yml',
+        '.github/workflows/codeql-driver.yml',
+        '.github/workflows/fstest-ntfs.yml',
+        '.github/workflows/sonarcloud.yml',
+        'scripts/run_bench.ps1',
+        'scripts/sonar-build.ps1',
+        'scripts/ci/build_bench_payload.ps1',
+        'scripts/ci/filter_codeql_sarif.py',
+        'scripts/ci/lint_ifstest_baselines.py',
+        'scripts/ci/test_ci_scripts.sh',
+        'scripts/ci/test_ci_powershell.ps1',
+        'scripts/ci/test_classify_changes.py',
+        'scripts/ci/vm/run_guest_bench.ps1',
+        'scripts/ci/vm/run_vm_bench.sh',
+        'scripts/ci/vm/write_bench_config.py',
+        'sys/tools/ci_hygiene_check.py',
+        'tests/driver_test/KNOWN_ISSUES.md',
+        'tests/driver_test/scripts/check_known_issues.py',
+        'tests/fstest/scripts/check_conformance_docs.py',
+        'tests/bench/scripts/compare_bench.py',
+        'tests/bench/v2_baseline.json',
+    ):
+        assert classify('validate', [val_only]) == 'true', val_only
+        assert classify('code', [val_only]) == 'false', val_only
+        assert classify('bench', [val_only]) == 'false', val_only
+
+    # bench-only build sources trigger validate-ci and build-bench, not full code/VMs.
+    for bench_only in (
+        'tests/bench/CMakeLists.txt',
+        'tests/bench/CMakePresets.json',
+        'tests/bench/src/main.cpp',
+        'tests/bench/unit_tests/stats_test.cpp',
+        'scripts/build_bench.ps1',
+    ):
+        assert classify('validate', [bench_only]) == 'true', bench_only
+        assert classify('bench', [bench_only]) == 'true', bench_only
+        assert classify('code', [bench_only]) == 'false', bench_only
+
+    # Shared inputs trigger validate, code, AND bench.
+    for shared_bench in (
+        'tests/fstest/CMakeLists.txt',
+        'tests/fstest/deps.json',
+        'tests/fstest/core/src/path.cpp',
+        'scripts/build_helper.ps1',
+        'scripts/cmake_test_helper.ps1',
+        'scripts/ci/classify_changes.py',
+        '.github/workflows/build-and-test.yml',
+    ):
+        assert classify('validate', [shared_bench]) == 'true', shared_bench
+        assert classify('code', [shared_bench]) == 'true', shared_bench
+        assert classify('bench', [shared_bench]) == 'true', shared_bench
+
+    # Core build/VM inputs trigger validate and code, but not bench.
+    for code_path in (
+        'scripts/build_and_release.ps1',
+        'scripts/sign.ps1',
+        'chocolatey/package.ps1',
+        'dokan_wix/dokan.ddf',
+        'CHANGELOG.md',
+        'tests/fstest/LICENSE',
+        'tests/fstest/baselines/dokan_memfs.json',
+        'tests/ifstest/baselines/dokan_memfs.json',
+        'scripts/ci/summarize_vm_results.py',
+        'scripts/ci/analyze_crash_dumps.ps1',
+        'scripts/ci/vm/run_with_watchdog.py',
+        'scripts/ci/vm/run_vm_tests.sh',
+        'sys/create.c',
+        '.github/actions/restore-wdk-nuget/action.yml',
+        '.github/actions/prepare-vm-image/action.yml',
+        '.github/actions/run-vm-test/action.yml',
+        'tests/driver_test/src/main.cpp',
+        'tests/driver_test/baselines/dokan_driver.json',
+        'tests/sys_core/CMakeLists.txt',
+        'tests/sys_core/irp_math_test.cpp',
+    ):
+        assert classify('validate', [code_path]) == 'true', code_path
+        assert classify('code', [code_path]) == 'true', code_path
+        assert classify('bench', [code_path]) == 'false', code_path
+    assert classify('bench', ['tests/fstest/core/README.md']) == 'false'
     assert classify('code', ['README.md', 'sys/create.c']) == 'true'
-    assert classify('code', ['.github/workflows/build-and-test.yml']) == 'true'
-    assert classify('code', ['.github/actions/restore-wdk-nuget/action.yml']) == 'true'
-    assert classify('code', ['scripts/ci/classify_changes.py']) == 'true'
-    assert classify('code', ['tests/driver_test/src/main.cpp']) == 'true'
-    assert classify('code', ['tests/driver_test/baselines/dokan_driver.json']) == 'true'
-    assert classify('code', ['tests/sys_core/CMakeLists.txt']) == 'true'
-    assert classify('code', ['tests/sys_core/irp_math_test.cpp']) == 'true'
-    assert classify('code', ['tests/sys_core/README.md']) == 'false'
-    assert classify('code', ['sys/tools/ci_hygiene_check.py']) == 'true'
-    assert classify('code', ['scripts/cmake_test_helper.ps1']) == 'true'
+    assert classify('validate', []) == 'true'  # fail-open on empty diff
     assert classify('code', []) == 'true'  # fail-open on empty diff
+    assert classify('bench', []) == 'true'  # fail-open on empty diff
 
     # --mode sonar (sonarcloud.yml)
     assert classify('sonar', ['README.md', 'AGENTS.md', 'RELEASING.md', 'CHANGELOG.md', 'documentations/mainpage.md']) == 'false'
-    assert classify('sonar', ['tests/fstest/core/foo.cpp', 'tests/driver_test/src/main.cpp', 'tests/sys_core/irp_math_test.cpp', 'tests/bench/src/main.cpp', 'tests/bench/README.md', 'tests/bench/schema.md', 'sys/tools/ci_hygiene_check.py', 'tests/ifstest/baselines/dokan_memfs.json', 'tests/ifstest/baselines/schema.md', 'scripts/ci/classify_changes.py', 'scripts/ci/summarize_vm_results.py', '.github/actions/setup-qemu-kvm/action.yml']) == 'false'
-    assert classify('sonar', ['.github/workflows/build-and-test.yml', '.github/workflows/cleanup-pr-caches.yml', '.github/workflows/codeql.yml', '.github/workflows/codeql-driver.yml', '.github/workflows/benchmark.yml']) == 'false'
+    assert classify('sonar', ['tests/fstest/core/foo.cpp', 'tests/driver_test/src/main.cpp', 'tests/sys_core/irp_math_test.cpp', 'tests/bench/src/main.cpp', 'tests/bench/README.md', 'tests/bench/schema.md', 'sys/tools/ci_hygiene_check.py', 'tests/ifstest/baselines/dokan_memfs.json', 'tests/ifstest/baselines/schema.md', 'scripts/ci/classify_changes.py', 'scripts/ci/summarize_vm_results.py', '.github/actions/setup-qemu-kvm/action.yml', '.github/actions/prepare-vm-image/action.yml', '.github/actions/run-vm-test/action.yml']) == 'false'
+    assert classify('sonar', ['.github/workflows/build-and-test.yml', '.github/workflows/cleanup-pr-caches.yml', '.github/workflows/codeql.yml', '.github/workflows/codeql-driver.yml', '.github/workflows/benchmark.yml', '.github/workflows/fstest-ntfs.yml']) == 'false'
     assert classify('sonar', ['scripts/run_bench.ps1']) == 'true'
     assert classify('sonar', ['.github/workflows/sonarcloud.yml']) == 'true'
     assert classify('sonar', ['.github/actions/restore-wdk-nuget/action.yml']) == 'true'
@@ -227,6 +298,8 @@ def main() -> int:
         '.github/workflows/build-and-test.yml',
         '.github/workflows/benchmark.yml',
         '.github/actions/restore-wdk-nuget/action.yml',
+        '.github/actions/prepare-vm-image/action.yml',
+        '.github/actions/run-vm-test/action.yml',
         'scripts/ci/classify_changes.py',
     ):
         assert classify('codeql-actions', [act_path]) == 'true', act_path
@@ -277,7 +350,7 @@ def main() -> int:
         git_run('add', 'documentations')
         git_run('commit', '-m', 'non-ascii doc')
 
-        for mode in ('code', 'driver', 'sonar', 'fstest', 'fstest-build', 'codeql-cpp', 'codeql-wixca', 'codeql-fstest', 'codeql-driver-test', 'codeql-python', 'codeql-actions'):
+        for mode in ('validate', 'code', 'bench', 'driver', 'sonar', 'fstest', 'fstest-build', 'codeql-cpp', 'codeql-wixca', 'codeql-fstest', 'codeql-driver-test', 'codeql-python', 'codeql-actions'):
             assert subprocess.check_output(
                 ['python3', classifier_abs, '--mode', mode, '--event', 'push', '--before-sha', base_sha],
                 cwd=tmp, text=True,
