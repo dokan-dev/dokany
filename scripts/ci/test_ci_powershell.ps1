@@ -578,6 +578,17 @@ if ($combinedSorted.Count -ne $uniqueSorted.Count) {
 if (($combinedSorted -join ',') -ne ($allSorted -join ',')) {
     throw "Union of ($($shardKeys -join ', ')) ($($combinedSorted -join ',')) != all ($($allSorted -join ','))"
 }
+$ciMirrorCfgs = @($allSorted | Where-Object { $_ -like 'mirror:*' } | ForEach-Object { ($_ -split ':')[2] } | Sort-Object -Unique)
+$unknownMirrorCfgs = @($ciMirrorCfgs | Where-Object { $_ -notin $mirrorAllConfigs })
+if ($unknownMirrorCfgs.Count -gt 0) {
+    throw "run_guest_tests.ps1 references unknown mirror_test.ps1 config(s): $($unknownMirrorCfgs -join ', ')"
+}
+$ciMirrorX64Cfgs = @($allSorted | Where-Object { $_ -like 'mirror:x64:*' } | ForEach-Object { ($_ -split ':')[2] } | Sort-Object -Unique)
+$manualOnlyMirrorCfgs = @('driveRemovable')
+$omittedMirrorX64 = @($mirrorAllConfigs | Where-Object { $_ -notin $ciMirrorX64Cfgs } | Sort-Object)
+if (($omittedMirrorX64 -join ',') -ne (($manualOnlyMirrorCfgs | Sort-Object) -join ',')) {
+    throw "Unexpected mirror_test.ps1 x64 configs omitted from CI: ($($omittedMirrorX64 -join ',')) != expected manual-only ($($manualOnlyMirrorCfgs -join ','))"
+}
 Write-Output 'run_guest_tests.ps1 shard partition contract tests passed.'
 
 # build_test_tools.ps1 -Component contract (all/fstest/driver_test, default all, [CmdletBinding()], param guards)

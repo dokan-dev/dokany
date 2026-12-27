@@ -24,11 +24,12 @@
     (CreateProcessWithLogonW) succeed and do not suffer Session 0 desktop/namespace failures.
 
     Shards (balanced across Server 2016-2025 and Windows 11 26H2 under Driver Verifier):
-        shard1: real NTFS --strict gate, driver_test x64, mirror x64 (driveRemovable), mirror x86 (drive)
+        shard1: real NTFS --strict gate, driver_test x64, mirror x64 (driveIpcBatch), mirror x86 (drive)
         shard2: memfs x86, mirror x64 (dirJunction, driveRemovableMntMgr), mirror x86 (netUnc)
         shard3: memfs x64, mirror x64 (drive, driveMntMgr, netUnc)
         driver: driver_test x64 only (for targeted local/manual runs)
-        all:    everything above
+        all:    everything above (driveRemovable stays in samples/mirror_test.ps1 for manual runs;
+                CI covers DOKAN_OPTION_REMOVABLE via RemovableMediaSuite and driveRemovableMntMgr)
 #>
 param(
     [ValidateSet('all', 'shard1', 'shard2', 'shard3', 'driver')]
@@ -937,7 +938,7 @@ try {
     try {
         switch ($Shard) {
             'shard1' {
-                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('driveRemovable') @fsTestArgs
+                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('driveIpcBatch') @fsTestArgs
                 .\mirror_test.ps1 -Mirrors @($mirrorX86) -ConfigNames @('drive') @fsTestArgs
             }
             'shard2' {
@@ -951,7 +952,7 @@ try {
             }
             'all' {
                 .\memfs_test.ps1 -Memfs $memfs @fsTestArgs
-                .\mirror_test.ps1 -Mirrors @($mirrorX64) @fsTestArgs
+                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('drive', 'dirJunction', 'driveIpcBatch', 'driveMntMgr', 'driveRemovableMntMgr', 'netUnc') @fsTestArgs
                 .\mirror_test.ps1 -Mirrors @($mirrorX86) -ConfigNames @('drive', 'netUnc') @fsTestArgs
             }
         }

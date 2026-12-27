@@ -906,7 +906,7 @@ if (`$n -eq 1) {
     }
     $memfsVal = Test-IfsTestBaselineManifest -Path 'tests/ifstest/baselines/dokan_memfs.json'
     $mirrorVal = Test-IfsTestBaselineManifest -Path 'tests/ifstest/baselines/dokan_mirror.json'
-    if ($memfsVal.ConcreteCount -ne 1 -or $mirrorVal.ConcreteCount -ne 5) {
+    if ($memfsVal.ConcreteCount -ne 1 -or $mirrorVal.ConcreteCount -ne 6) {
         throw "Unexpected concrete target counts: memfs=$($memfsVal.ConcreteCount) mirror=$($mirrorVal.ConcreteCount)"
     }
 
