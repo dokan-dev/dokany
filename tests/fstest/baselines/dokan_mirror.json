@@ -663,6 +663,11 @@
       "description": "mirror.exe mounted on a local drive letter (/l M /p)",
       "xfails": {}
     },
+    "mirror_ipc_batch": {
+      "extends": "mirror_base",
+      "description": "mirror.exe mounted on a local drive letter with IPC batching (/l M /g /p)",
+      "xfails": {}
+    },
     "mirror_junction": {
       "extends": "mirror_base",
       "description": "mirror.exe mounted on a directory junction (/l C:\\DokanMount /p)",

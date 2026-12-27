@@ -4,8 +4,8 @@
 
 .DESCRIPTION
     Mounts one or more mirror.exe binaries across selected Dokan mount
-    configurations (drive letter, directory junction, removable, mount manager,
-    UNC network) and executes FSX, dokan_fstest, and HLK IFSTest.
+    configurations (drive letter, directory junction, IPC batching, removable,
+    mount manager, UNC network) and executes FSX, dokan_fstest, and HLK IFSTest.
 
     For local developer runs on machines without Windows HLK installed, pass
     -SkipIfsTest (and optionally -SkipFsx or -ConfigNames) to run only the
@@ -16,8 +16,9 @@
     x64\Release\mirror.exe and/or Win32\Release\mirror.exe under the repo root.
 
 .PARAMETER ConfigNames
-    Optional subset of mount configs to run (drive, dirJunction, driveRemovable,
-    driveMntMgr, driveRemovableMntMgr, netUnc). Defaults to all configs.
+    Optional subset of mount configs to run (drive, dirJunction, driveIpcBatch,
+    driveRemovable, driveMntMgr, driveRemovableMntMgr, netUnc). Defaults to all
+    configs.
 
 .PARAMETER DriveLetter
     Unused drive letter to mount drive-letter and UNC configs on (default: M).
@@ -126,6 +127,12 @@ $Configs = @(
 		"Destination" = $junctionPath;
 		"Name" = "dirJunction";
 		"Target" = "mirror_junction";
+	},
+	@{
+		"MirrorArguments" = "/l $DokanDriverLetter /g /p";
+		"Destination" = "$($DokanDriverLetter):";
+		"Name" = "driveIpcBatch";
+		"Target" = "mirror_ipc_batch";
 	},
 	@{
 		"MirrorArguments" = "/l $DokanDriverLetter /m /p";

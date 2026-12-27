@@ -432,7 +432,7 @@ PowerShell session after installing the Dokan driver:
   -DriveLetter N `
   -SkipFsx -SkipIfsTest
 
-# Full CI-equivalent run (including HLK IFSTest) with JSON scorecards:
+# CI-equivalent x64 run (including HLK IFSTest) with JSON scorecards:
 .\samples\memfs_test.ps1 `
   -Memfs @(".\x64\Release\memfs.exe") `
   -FsTestExe ".\tests\fstest\build\bin\Release\dokan_fstest.exe" `
@@ -442,7 +442,8 @@ PowerShell session after installing the Dokan driver:
 
 .\samples\mirror_test.ps1 `
   -Mirrors @(".\x64\Release\mirror.exe") `
-  -ConfigNames @("drive", "driveMntMgr", "driveRemovableMntMgr", "netUnc") `
+  -ConfigNames @("drive", "dirJunction", "driveIpcBatch", "driveMntMgr",
+                 "driveRemovableMntMgr", "netUnc") `
   -FsTestExe ".\tests\fstest\build\bin\Release\dokan_fstest.exe" `
   -BaselinesDir ".\tests\fstest\baselines" `
   -ResultsDir ".\fstest-results" `
@@ -459,6 +460,7 @@ Supported `-ConfigNames` and baseline targets (default `-DriveLetter M` and
 | `samples/memfs_test.ps1` | `drive` | `/l M` | `memfs_drive` |
 | `samples/mirror_test.ps1` | `drive` | `/l M /p` | `mirror_drive` |
 | `samples/mirror_test.ps1` | `dirJunction` | `/l C:\DokanMount /p` | `mirror_junction` |
+| `samples/mirror_test.ps1` | `driveIpcBatch` | `/l M /g /p` | `mirror_ipc_batch` |
 | `samples/mirror_test.ps1` | `driveRemovable` | `/l M /m /p` | `mirror_removable` |
 | `samples/mirror_test.ps1` | `driveMntMgr` | `/l M /o /p` | `mirror_mntmgr` |
 | `samples/mirror_test.ps1` | `driveRemovableMntMgr` | `/l M /o /m /p` | `mirror_removable_mntmgr` |
@@ -488,8 +490,10 @@ Supported `-ConfigNames` and baseline targets (default `-DriveLetter M` and
   1. Real NTFS `--strict` gate on `C:\fstest_ntfs` (`ntfs_strict.json`,
      skipping `REQUIRE_VOLUME_ROOT()` and legacy-OS/8.3-gated tests).
   2. `samples\memfs_test.ps1` against both x64 and x86 `memfs.exe`.
-  3. `samples\mirror_test.ps1` against x64 `mirror.exe` (all 6 mount configs)
-     and x86 `mirror.exe` (`-ConfigNames @("drive", "netUnc")`).
+  3. `samples\mirror_test.ps1` against x64 `mirror.exe` (6 of the 7 mount
+     configs: `drive`, `dirJunction`, `driveIpcBatch`, `driveMntMgr`,
+     `driveRemovableMntMgr`, and `netUnc`; `driveRemovable` stays available for
+     manual runs) and x86 `mirror.exe` (`-ConfigNames @("drive", "netUnc")`).
   4. Scorecards uploaded in the `vm-logs-<os>-<shard>` artifacts
      (`fstest-results/*.json`).
 

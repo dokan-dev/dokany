@@ -135,18 +135,24 @@ with per-OS Driver Verifier settings active for `dokan3.sys` from first load
 `fltmgr.sys` path for `#1496`/`#1497`, while `win11-26h2` covers a newer
 `26300` desktop build (with `explorer.exe`, `Shell_TrayWnd`, Windows Search,
 and default `NtfsDisableLastAccessUpdate=0x80000002` active; see `#1657`). Each
-OS runs three shards in parallel (`win11-26h2` listed first); together they
-match the full former AppVeyor FsTest coverage:
+OS runs three shards in parallel (`win11-26h2` listed first):
 
 <!-- markdownlint-disable MD013 -->
 
 | Shard | Tests |
 | :--- | :--- |
-| `shard1` | Real NTFS `dokan_fstest --strict` gate; `dokan_driver_test.exe` kernel-integration suite; `samples/mirror_test.ps1` x64 (`driveRemovable`), x86 (`drive`) |
+| `shard1` | Real NTFS `dokan_fstest --strict` gate; `dokan_driver_test.exe` kernel-integration suite; `samples/mirror_test.ps1` x64 (`driveIpcBatch`), x86 (`drive`) |
 | `shard2` | `samples/memfs_test.ps1` (x86); `samples/mirror_test.ps1` x64 (`dirJunction`, `driveRemovableMntMgr`), x86 (`netUnc`) |
 | `shard3` | `samples/memfs_test.ps1` (x64); `samples/mirror_test.ps1` x64 (`drive`, `driveMntMgr`, `netUnc`) |
 
 <!-- markdownlint-enable MD013 -->
+
+`driveIpcBatch` mounts `mirror.exe` with `/g /p`
+(`DOKAN_OPTION_ALLOW_IPC_BATCHING`) in place of `driveRemovable` (`/m /p`).
+`driveRemovable` stays in `samples/mirror_test.ps1` for manual runs, while CI
+checks `DOKAN_OPTION_REMOVABLE` on all five OSes through `driveRemovableMntMgr`
+and `RemovableMediaSuite` in `dokan_driver_test.exe` (fixed vs. removable on
+both drive-letter and Mount Manager mounts).
 
 Every shard ends by unloading `dokan3.sys` with `dokanctl.exe /s` (retrying
 `ERROR_BUSY` for up to 15 s) and failing unless Driver Verifier reports Pool
@@ -381,7 +387,10 @@ alone) exceeds 10 GB decimal and needs a raised repository cache limit.
    `scripts/ci/test_ci_scripts.sh`), the separate `dokan_driver_test.exe`
    gate (`if ($Shard -in @('all', 'shard1', 'driver'))`), and the
    `switch ($Shard)` block (keeping `all` equal to the disjoint union of all
-   shards, which `test_ci_scripts.sh` verifies).
+   shards, which `test_ci_scripts.sh` verifies). Also update
+   `$manualOnlyMirrorCfgs` in
+   [`test_ci_powershell.ps1`](test_ci_powershell.ps1) if you change which
+   `samples/mirror_test.ps1` x64 configs stay manual-only.
 2. Update [`.github/workflows/build-and-test.yml`](../../.github/workflows/build-and-test.yml): update
    `strategy.matrix.shard` on every `vm-test-<os>` job (and the usage comment
    in [`vm/run_vm_tests.sh`](vm/run_vm_tests.sh)).
