@@ -1,0 +1,65 @@
+name: Prepare VM image
+description: Checks or keeps alive a cached Windows VM image for one OS and bakes and saves it on a cache miss.
+
+inputs:
+  os:
+    description: 'VM OS identifier matching scripts/ci/vm/os/<os>.env.'
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Compute VM image cache key
+      id: image-key
+      shell: bash
+      env:
+        OS_ID: ${{ inputs.os }}
+      run: |
+        set -euo pipefail
+        key="$(./scripts/ci/vm/image_cache_key.sh "$OS_ID")"
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+
+    - name: Check / keep alive cached image
+      id: image-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ${{ runner.temp }}/vm-image
+        key: ${{ steps.image-key.outputs.key }}
+        lookup-only: ${{ github.event_name != 'schedule' }}
+
+    - name: Set up QEMU/KVM
+      if: steps.image-cache.outputs.cache-hit != 'true'
+      uses: ./.github/actions/setup-qemu-kvm
+      with:
+        mode: bake
+
+    - name: Install and provision Windows
+      if: steps.image-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        OS_ID: ${{ inputs.os }}
+      run: |
+        set -euo pipefail
+        ./scripts/ci/vm/bake_image.sh "$OS_ID" "$RUNNER_TEMP/vm-image"
+
+    - name: Upload provisioning diagnostics
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: vm-image-diagnostics-${{ inputs.os }}
+        path: |
+          ${{ runner.temp }}/vm-bake-${{ inputs.os }}/serial.log
+          ${{ runner.temp }}/vm-bake-${{ inputs.os }}/diag*/
+        if-no-files-found: ignore
+        retention-days: 7
+
+    - name: Save image to cache
+      if: steps.image-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      env:
+        # actions/cache invokes zstdmt (default level 3) on cache misses only;
+        # level 9 shrinks cached VM images without changing restore flags.
+        ZSTD_CLEVEL: '9'
+      with:
+        path: ${{ runner.temp }}/vm-image
+        key: ${{ steps.image-key.outputs.key }}

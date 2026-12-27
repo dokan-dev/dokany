@@ -1052,7 +1052,7 @@ grep -Fxq 'host,hv_crash=off' "$STATE_3I_OFF/qemu_args" || {
 }
 
 # 3j. simulate=bugcheck exits 0 when MEMORY.DMP.7z is recovered via system_reset, and
-# build-and-test.yml parameterizes both vm-image and crash-selftest on inputs.os (defaulting to server2022).
+# build-and-test.yml parameterizes per-OS vm-image-* and crash-selftest on inputs.os (defaulting to server2022).
 if [[ $rc_3j -ne 0 ]]; then
   echo "FAIL (3j): expected exit code 0 for simulate=bugcheck after dump recovery, got $rc_3j" >&2
   cat "$OUT_3J" >&2
@@ -1065,30 +1065,222 @@ grep -Fxq 'host,-hv_crash' "$STATE_3J/qemu_args" || {
   exit 1
 }
 python3 -B - <<'PY'
+import os
+import re
+import subprocess
+import textwrap
 import xml.etree.ElementTree as ET
 
 with open('.github/workflows/build-and-test.yml', encoding='utf-8') as f:
     wf = f.read()
-vm_img_expr = (
-    "os: ${{ fromJSON((inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) "
-    "|| (inputs.crash_selftest == 'bugcheck' || inputs.crash_selftest == 'hang') && '[\"server2022\"]' "
-    "|| '[\"win11-26h2\",\"server2016\",\"server2019\",\"server2022\",\"server2025\"]') }}"
-)
-vm_test_expr = (
-    "os: ${{ fromJSON((inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) "
-    "|| '[\"win11-26h2\",\"server2016\",\"server2019\",\"server2022\",\"server2025\"]') }}"
-)
-assert vm_img_expr in wf, 'vm-image matrix must prioritize explicit inputs.os and list win11-26h2 first'
-assert vm_test_expr in wf, 'vm-test matrix must include all 5 OS targets with win11-26h2 first'
+with open('.github/actions/prepare-vm-image/action.yml', encoding='utf-8') as f:
+    prep_action = f.read()
+with open('.github/actions/run-vm-test/action.yml', encoding='utf-8') as f:
+    run_action = f.read()
+
+def job_block(name: str) -> str:
+    m = re.search(rf'^  {re.escape(name)}:\r?\n(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)', wf, re.M | re.S)
+    assert m, f'Missing job {name} in build-and-test.yml'
+    return m.group(1)
+
+oses = ('win11-26h2', 'server2016', 'server2019', 'server2022', 'server2025')
+img_positions = [wf.index(f'\n  vm-image-{os_id}:\n') for os_id in oses]
+test_positions = [wf.index(f'\n  vm-test-{os_id}:\n') for os_id in oses]
+assert img_positions == sorted(img_positions), 'vm-image-* jobs must list win11-26h2 first in expected order'
+assert test_positions == sorted(test_positions), 'vm-test-* jobs must list win11-26h2 first in expected order'
+selftest_block = job_block('crash-selftest')
+find_block = job_block('find-crash-dumps')
+assert 'always() && !cancelled()' in selftest_block
+assert '      - changes\n' in selftest_block and '      - build\n' in selftest_block
+assert 'always() && !cancelled()' in find_block
+assert '      - vm-installer-test\n' in find_block and "needs.vm-installer-test.result != 'skipped'" in find_block
+assert '      - crash-selftest\n' in find_block and "needs.crash-selftest.result != 'skipped'" in find_block
+for os_id in oses:
+    ib = job_block(f'vm-image-{os_id}')
+    assert f'    name: Prepare VM image ({os_id})\n' in ib, os_id
+    assert '    needs: [changes]\n' in ib, os_id
+    want_img_to = 90 if os_id == 'win11-26h2' else 60
+    assert f'    timeout-minutes: {want_img_to}\n' in ib, os_id
+    assert 'uses: ./.github/actions/prepare-vm-image' in ib and f'os: {os_id}\n' in ib, os_id
+    if os_id == 'server2022':
+        assert "    if: needs.changes.outputs.code == 'true' && (inputs.os == '' || inputs.os == 'all' || inputs.os == 'server2022')\n" in ib
+    else:
+        assert (
+            f"    if: needs.changes.outputs.code == 'true' && (inputs.os == '{os_id}' || "
+            "((inputs.os == '' || inputs.os == 'all') && inputs.crash_selftest != 'bugcheck' && "
+            "inputs.crash_selftest != 'hang'))\n"
+        ) in ib, os_id
+
+    tb = job_block(f'vm-test-{os_id}')
+    assert f'    name: Test ({os_id}, ${{{{ matrix.shard }}}})\n' in tb, os_id
+    assert f'    needs: [changes, sys-core-test, vm-image-{os_id}, build, build-test-tools, build-driver-test]\n' in tb, os_id
+    assert (
+        "    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule' && "
+        "inputs.crash_selftest != 'bugcheck' && inputs.crash_selftest != 'hang' && "
+        f"(inputs.os == '' || inputs.os == 'all' || inputs.os == '{os_id}')\n"
+    ) in tb, os_id
+    for other in oses:
+        if other != os_id:
+            assert f'vm-image-{other}' not in tb, f'vm-test-{os_id} must not depend on vm-image-{other}'
+    want_test_to = 90 if os_id == 'win11-26h2' else 75
+    assert f'    timeout-minutes: {want_test_to}\n' in tb, os_id
+    assert re.search(r'^        shard: \[[^\]]+\]\n', tb, re.M), os_id
+    assert 'uses: ./.github/actions/run-vm-test' in tb and f'os: {os_id}\n' in tb, os_id
+
+    assert f'      - vm-image-{os_id}\n' in selftest_block, os_id
+    if os_id == 'server2022':
+        assert "((inputs.os == '' || inputs.os == 'all' || inputs.os == 'server2022') && needs.vm-image-server2022.result == 'success')" in selftest_block
+    else:
+        assert f"(inputs.os == '{os_id}' && needs.vm-image-{os_id}.result == 'success')" in selftest_block, os_id
+    assert f'      - vm-test-{os_id}\n' in find_block, os_id
+    assert f"needs.vm-test-{os_id}.result != 'skipped'" in find_block, os_id
+
+inst_block = job_block('vm-installer-test')
+assert '    needs: [changes, vm-image-server2022, build]\n' in inst_block
 assert '          - win11-26h2\n' in wf, 'workflow_dispatch inputs.os.options must include win11-26h2'
-assert "timeout-minutes: ${{ matrix.os == 'win11-26h2' && 90 || 60 }}" in wf, 'vm-image must give win11-26h2 a 90m timeout'
-assert "timeout-minutes: ${{ matrix.os == 'win11-26h2' && 90 || 75 }}" in wf, 'vm-test must give win11-26h2 a 90m timeout'
-assert "BOOT_ATTEMPT_TIMEOUT: ${{ matrix.os == 'win11-26h2' && '120' || '60' }}" in wf, 'vm-test must give win11-26h2 a 120s boot timeout'
-assert "GUEST_TEST_TIMEOUT: ${{ matrix.os == 'win11-26h2' && '2400' || '1800' }}" in wf, 'vm-test must give win11-26h2 a 2400s guest test timeout'
+
+# Critical-path split & cache ownership contracts.
+build_block = job_block('build')
+smoke_block = job_block('smoke-test-packages')
+assert 'Smoke-test CMake package config' not in build_block and 'Smoke-test Chocolatey package build' not in build_block
+assert 'name: dokan-msi-packages' in build_block and 'version: ${{ steps.build.outputs.version }}' in build_block
+assert '    needs: [changes, build]\n' in smoke_block
+assert 'Smoke-test CMake package config' in smoke_block and 'Smoke-test Chocolatey package build' in smoke_block
+assert 'DOKAN_VERSION: ${{ needs.build.outputs.version }}' in smoke_block
+tools_block = job_block('build-test-tools')
+dt_block = job_block('build-driver-test')
+bench_block = job_block('build-bench')
+assert re.search(r"\bComponent\s*=\s*'fstest'", tools_block), 'build-test-tools must pass Component = fstest'
+tools_saves = re.findall(r'uses:\s*actions/cache/save@[^\n]+\n\s+with:\n\s+path:\s*([^\n]+)', tools_block)
+assert '${{ runner.temp }}/fstest-deps' in tools_saves, tools_saves
+assert re.search(r"\bComponent\s*=\s*'driver_test'", dt_block), 'build-driver-test must pass Component = driver_test'
+dt_saves = re.findall(r'uses:\s*actions/cache/save@[^\n]+\n\s+with:\n\s+path:\s*([^\n]+)', dt_block)
+assert dt_block.count('actions/cache/save') == 1 and dt_saves == ['${{ runner.temp }}/driver-test-bin'], dt_saves
+assert 'actions/cache/save' not in bench_block and 'build_bench.ps1' in bench_block
+assert "needs.changes.outputs.validate == 'true'" in job_block('validate-ci')
+assert "needs.changes.outputs.bench == 'true'" in bench_block
+
+# Composite action contracts.
+assert "BOOT_ATTEMPT_TIMEOUT: ${{ inputs.os == 'win11-26h2' && '120' || '60' }}" in run_action
+assert "GUEST_TEST_TIMEOUT: ${{ inputs.os == 'win11-26h2' && '2400' || '1800' }}" in run_action
+for art in ('dokan-test-payload', 'dokan-test-tools', 'dokan-driver-test'):
+    assert f'name: {art}\n' in run_action, f'run-vm-test missing artifact {art}'
 assert "BOOT_ATTEMPT_TIMEOUT: ${{ env.SELFTEST_OS == 'win11-26h2' && '120' || '60' }}" in wf, 'crash-selftest must give win11-26h2 a 120s boot timeout'
-save_idx = wf.index('- name: Save image to cache')
-save_block = wf[save_idx:wf.index('\n  vm-test:', save_idx)]
-assert "ZSTD_CLEVEL: '9'" in save_block, 'vm-image Save image to cache must set ZSTD_CLEVEL=9'
+assert "lookup-only: ${{ github.event_name != 'schedule' }}" in prep_action
+save_idx = prep_action.index('- name: Save image to cache')
+assert "ZSTD_CLEVEL: '9'" in prep_action[save_idx:], 'prepare-vm-image Save image to cache must set ZSTD_CLEVEL=9'
+
+# Behavioral tests for ci-gate Evaluate CI results script.
+gate_block = job_block('ci-gate')
+jobs_section = wf.split('\njobs:\n', 1)[1]
+all_jobs = set(re.findall(r'^  ([A-Za-z0-9_-]+):\r?$', jobs_section, re.M))
+gate_needs_m = re.search(r'^    needs:\r?\n((?:      - [^\r\n]+\r?\n)+)', gate_block, re.M)
+assert gate_needs_m, 'ci-gate must declare a block-style needs list'
+gate_needs = set(re.findall(r'^      - ([A-Za-z0-9_-]+)\r?$', gate_needs_m.group(1), re.M))
+assert gate_needs == all_jobs - {'ci-gate'}, f'ci-gate needs mismatch: missing={all_jobs - {"ci-gate"} - gate_needs} extra={gate_needs - all_jobs}'
+gate_lines = gate_block.splitlines()
+run_idx = next(i for i, l in enumerate(gate_lines) if l.strip() == 'run: |')
+run_indent = len(gate_lines[run_idx]) - len(gate_lines[run_idx].lstrip(' '))
+gate_body = []
+for l in gate_lines[run_idx + 1:]:
+    if l.strip() and (len(l) - len(l.lstrip(' '))) <= run_indent:
+        break
+    gate_body.append(l)
+gate_script = textwrap.dedent('\n'.join(gate_body)) + '\n'
+subprocess.run(['bash', '-n'], input=gate_script, text=True, check=True)
+
+def run_gate(**overrides: str) -> subprocess.CompletedProcess[str]:
+    env = {
+        'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+        'LC_ALL': 'C',
+        'GITHUB_EVENT_NAME': 'pull_request',
+        'VALIDATE_CHANGED': 'false',
+        'CODE_CHANGED': 'false',
+        'BENCH_CHANGED': 'false',
+        'CRASH_SELFTEST': 'none',
+        'TARGET_OS': 'all',
+        'RES_CHANGES': 'success',
+        'RES_VALIDATE': 'skipped',
+        'RES_SYS_CORE': 'skipped',
+        'RES_BUILD': 'skipped',
+        'RES_SMOKE_PACKAGES': 'skipped',
+        'RES_BUILD_DEBUG': 'skipped',
+        'RES_TOOLS': 'skipped',
+        'RES_DRIVER_TEST': 'skipped',
+        'RES_BENCH': 'skipped',
+        'RES_VM_IMAGE_WIN11_26H2': 'skipped',
+        'RES_VM_IMAGE_SERVER2016': 'skipped',
+        'RES_VM_IMAGE_SERVER2019': 'skipped',
+        'RES_VM_IMAGE_SERVER2022': 'skipped',
+        'RES_VM_IMAGE_SERVER2025': 'skipped',
+        'RES_VM_TEST_WIN11_26H2': 'skipped',
+        'RES_VM_TEST_SERVER2016': 'skipped',
+        'RES_VM_TEST_SERVER2019': 'skipped',
+        'RES_VM_TEST_SERVER2022': 'skipped',
+        'RES_VM_TEST_SERVER2025': 'skipped',
+        'RES_VM_INSTALLER': 'skipped',
+        'RES_CRASH_SELFTEST': 'skipped',
+        'RES_FIND_DUMPS': 'skipped',
+        'RES_ANALYZE_DUMPS': 'skipped',
+    }
+    env.update(overrides)
+    return subprocess.run(
+        ['bash', '--noprofile', '--norc', '-e', '-u', '-o', 'pipefail', '-c', gate_script],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+
+assert run_gate().returncode == 0
+assert run_gate(RES_CHANGES='failure').returncode == 1
+assert run_gate(BENCH_CHANGED='').returncode == 1
+assert run_gate(VALIDATE_CHANGED='true', RES_VALIDATE='success').returncode == 0
+assert run_gate(VALIDATE_CHANGED='true', RES_VALIDATE='skipped').returncode == 1
+assert run_gate(VALIDATE_CHANGED='true', RES_VALIDATE='failure').returncode == 1
+assert run_gate(VALIDATE_CHANGED='true', BENCH_CHANGED='true', RES_VALIDATE='success', RES_BENCH='success').returncode == 0
+assert run_gate(VALIDATE_CHANGED='true', BENCH_CHANGED='true', RES_VALIDATE='success', RES_BENCH='skipped').returncode == 1
+all_img_ok = {f'RES_VM_IMAGE_{o.upper().replace("-", "_")}': 'success' for o in oses}
+all_test_ok = {f'RES_VM_TEST_{o.upper().replace("-", "_")}': 'success' for o in oses}
+full_ok = {
+    'VALIDATE_CHANGED': 'true', 'CODE_CHANGED': 'true',
+    'RES_VALIDATE': 'success', 'RES_SYS_CORE': 'success', 'RES_BUILD': 'success',
+    'RES_SMOKE_PACKAGES': 'success', 'RES_BUILD_DEBUG': 'success',
+    'RES_TOOLS': 'success', 'RES_DRIVER_TEST': 'success',
+    'RES_VM_INSTALLER': 'success', 'RES_FIND_DUMPS': 'success',
+    **all_img_ok, **all_test_ok,
+}
+assert run_gate(**full_ok).returncode == 0
+for missing_key in ('RES_SMOKE_PACKAGES', 'RES_DRIVER_TEST', 'RES_SYS_CORE', 'RES_VM_TEST_WIN11_26H2', 'RES_VM_IMAGE_SERVER2016', 'RES_VM_INSTALLER'):
+    assert run_gate(**{**full_ok, missing_key: 'skipped'}).returncode == 1, missing_key
+assert run_gate(**{**full_ok, 'RES_FIND_DUMPS': 'failure'}).returncode == 1
+assert run_gate(**{**full_ok, 'BENCH_CHANGED': 'true'}).returncode == 1
+assert run_gate(**{**full_ok, 'BENCH_CHANGED': 'true', 'RES_BENCH': 'success'}).returncode == 0
+# Single-OS dispatch: win11-26h2 does not require other OSes or vm-installer-test.
+single_win11 = {
+    'GITHUB_EVENT_NAME': 'workflow_dispatch', 'TARGET_OS': 'win11-26h2',
+    'VALIDATE_CHANGED': 'true', 'CODE_CHANGED': 'true', 'BENCH_CHANGED': 'true',
+    'RES_VALIDATE': 'success', 'RES_BENCH': 'success', 'RES_SYS_CORE': 'success',
+    'RES_BUILD': 'success', 'RES_SMOKE_PACKAGES': 'success', 'RES_BUILD_DEBUG': 'success',
+    'RES_TOOLS': 'success', 'RES_DRIVER_TEST': 'success',
+    'RES_VM_IMAGE_WIN11_26H2': 'success', 'RES_VM_TEST_WIN11_26H2': 'success',
+    'RES_FIND_DUMPS': 'success',
+}
+assert run_gate(**single_win11).returncode == 0
+assert run_gate(**{**single_win11, 'TARGET_OS': 'server2022', 'RES_VM_IMAGE_SERVER2022': 'success', 'RES_VM_TEST_SERVER2022': 'success'}).returncode == 1
+assert run_gate(**{**single_win11, 'TARGET_OS': 'bogus'}).returncode == 1
+# Schedule requires all 5 vm-image-* jobs.
+sched_ok = {'GITHUB_EVENT_NAME': 'schedule', 'VALIDATE_CHANGED': 'true', 'CODE_CHANGED': 'true', 'BENCH_CHANGED': 'true', **all_img_ok}
+assert run_gate(**sched_ok).returncode == 0
+assert run_gate(**{**sched_ok, 'RES_VM_IMAGE_SERVER2025': 'skipped'}).returncode == 1
+# crash_selftest checks selected OS (default server2022 when TARGET_OS=all).
+selftest_ok = {
+    'GITHUB_EVENT_NAME': 'workflow_dispatch', 'CRASH_SELFTEST': 'bugcheck', 'TARGET_OS': 'all',
+    'VALIDATE_CHANGED': 'true', 'CODE_CHANGED': 'true', 'BENCH_CHANGED': 'true',
+    'RES_BUILD': 'success', 'RES_VM_IMAGE_SERVER2022': 'success',
+    'RES_CRASH_SELFTEST': 'success', 'RES_FIND_DUMPS': 'success', 'RES_ANALYZE_DUMPS': 'success',
+}
+assert run_gate(**selftest_ok).returncode == 0
+assert run_gate(**{**selftest_ok, 'RES_ANALYZE_DUMPS': 'skipped'}).returncode == 1
+assert run_gate(**{**selftest_ok, 'TARGET_OS': 'win11-26h2'}).returncode == 1
+assert run_gate(**{**selftest_ok, 'TARGET_OS': 'win11-26h2', 'RES_VM_IMAGE_SERVER2022': 'skipped', 'RES_VM_IMAGE_WIN11_26H2': 'success'}).returncode == 0
 ns = {'u': 'urn:schemas-microsoft-com:unattend'}
 for unattend in (
     'scripts/ci/vm/provisioning/autounattend.xml',
@@ -1130,8 +1322,8 @@ assert "SELFTEST_OS: ${{ (inputs.os != '' && inputs.os != 'all') && inputs.os ||
 assert 'image_cache_key.sh "$SELFTEST_OS"' in wf
 assert 'image_cache_key.sh server2022' in wf  # vm-installer-test only
 assert wf.count('image_cache_key.sh server2022') == 1, 'crash-selftest must not hardcode server2022'
-assert wf.count('!${{ runner.temp }}/vm-results/MINIDUMP.DMP.7z') == 3, 'vm-logs uploads must exclude MINIDUMP.DMP.7z'
-assert wf.count('for dump_archive in MEMORY.DMP.7z MINIDUMP.DMP.7z; do') == 3, 'all 3 VM jobs must stage MINIDUMP.DMP.7z'
+assert wf.count('!${{ runner.temp }}/vm-results/MINIDUMP.DMP.7z') == 2 and run_action.count('!${{ runner.temp }}/vm-results/MINIDUMP.DMP.7z') == 1, 'vm-logs uploads must exclude MINIDUMP.DMP.7z'
+assert wf.count('for dump_archive in MEMORY.DMP.7z MINIDUMP.DMP.7z; do') == 2 and run_action.count('for dump_archive in MEMORY.DMP.7z MINIDUMP.DMP.7z; do') == 1, 'all 3 VM runners must stage MINIDUMP.DMP.7z'
 with open('scripts/ci/vm/run_guest_tests.ps1', encoding='utf-8') as f:
     guest_ps = f.read()
 assert "'AlwaysKeepMemoryDump' -Type DWord -Value 1" in guest_ps, 'run_guest_tests.ps1 must set AlwaysKeepMemoryDump=1'
