@@ -803,6 +803,21 @@ typedef struct _DokanFileControlBlock {
   // OverwriteEventLock so cancellation can unlink at <= DISPATCH_LEVEL without
   // acquiring MainResource.
   LIST_ENTRY PendingTruncateList;
+  // Strict leaf spinlock guarding DeferredWriteList and
+  // DeferredWriteWorkerActive so contended non-paging IRP_MJ_WRITE completions
+  // coalesce onto at most one DelayedWorkQueue work item per FCB. Never nest
+  // with SizeLock, OverwriteEventLock, or IrpList->ListLock, and never hold
+  // across allocations, ERESOURCE waits, IRP completion, or logging.
+  KSPIN_LOCK DeferredWriteLock;
+  // FIFO queue of detached IRP_ENTRY nodes (linked via IRP_ENTRY.ListEntry)
+  // awaiting DokanFinishDeferredWrite in DokanCompleteWriteWorkItem. Each
+  // queued entry holds an uncompleted IRP (pinning FileObject/CCB/FCB) and a
+  // Dcb->CancelWorkRundown reference (CancelRundownAcquired == TRUE).
+  LIST_ENTRY DeferredWriteList;
+  // TRUE while a DokanCompleteWriteWorkItem is queued or draining
+  // DeferredWriteList. Cleared under DeferredWriteLock before completing the
+  // last popped IRP_ENTRY so Fcb is never touched after its final IRP finishes.
+  BOOLEAN DeferredWriteWorkerActive;
   // Strict leaf spinlock serializing updates to AdvancedFCBHeader.FileSize,
   // AdvancedFCBHeader.AllocationSize, and SizeEpoch (and the epoch check+store
   // in DokanCompleteQueryInformation). Writers store 64-bit sizes via
@@ -1028,6 +1043,22 @@ static __inline BOOLEAN DokanFCBTryLockRWAt(__in PDokanFCB Fcb,
     }                                                                          \
   } while (0)
 
+// Non-blocking shared acquire never waits, warns, or updates exclusive-owner
+// debug info; DokanResourceUnlockWithDebugInfo inspects
+// ExIsResourceAcquiredExclusiveLite, so pairing with DokanFCBUnlock is
+// symmetric whether or not LockDebugEnabled is set.
+static __inline BOOLEAN DokanResourceTryLockRO(__in PERESOURCE Resource) {
+  KeEnterCriticalRegion();
+  if (ExAcquireResourceSharedLite(Resource, FALSE)) {
+    return TRUE;
+  }
+  KeLeaveCriticalRegion();
+  return FALSE;
+}
+
+#define DokanFCBTryLockRO(fcb) \
+  DokanResourceTryLockRO((fcb)->AdvancedFCBHeader.Resource)
+
 #define DokanFCBUnlock(fcb)                                               \
   do {                                                                    \
     if (DokanLockDebugEnabled((fcb)->Vcb->Dcb)) {                         \
@@ -1158,10 +1189,11 @@ typedef struct _DokanContextControlBlock {
   // decremented it on completion or synchronous unwind.
   BOOLEAN PendingOverwriteCounted;
 
-  // Maximum non-paging write CurrentByteOffset observed by DokanCompleteWrite
-  // while this CCB's PendingOverwriteCounted is TRUE (initialized to 0 at
-  // admission under DokanFCBLockRW, updated via CAS under DokanFCBLockRO, and
-  // capped by any newer successful truncation under DokanFCBLockRW).
+  // Maximum non-paging write end offset observed during write completion
+  // (DokanTryCompleteWrite / DokanFinishDeferredWrite) while this CCB's
+  // PendingOverwriteCounted is TRUE (initialized to 0 at admission under
+  // DokanFCBLockRW, updated via CAS under DokanFCBLockRO, and capped by any
+  // newer successful truncation under DokanFCBLockRW).
   volatile LONG64 OverwriteConcurrentWriteEnd;
 
   // Locking: DokanFCBLockRW(Fcb). TRUE when FsRtlCheckOplock returned
@@ -1406,6 +1438,9 @@ typedef struct _IRP_ENTRY {
   // TRUE while this IRP_ENTRY holds a reference on
   // RequestContext.Dcb->CancelWorkRundown (released by DokanFreeIrpEntry).
   BOOLEAN CancelRundownAcquired;
+  // Validated end offset for a contended non-paging IRP_MJ_WRITE completion
+  // handed to DokanCompleteWriteWorkItem (unused otherwise).
+  LONG64 DeferredWriteEndOffset;
 } IRP_ENTRY, *PIRP_ENTRY;
 
 typedef struct _DRIVER_EVENT_CONTEXT {
@@ -1876,8 +1911,26 @@ _IRQL_requires_max_(DISPATCH_LEVEL) VOID
 VOID DokanCompleteRead(__in PREQUEST_CONTEXT RequestContext,
                        __in PEVENT_INFORMATION EventInfo);
 
-VOID DokanCompleteWrite(__in PREQUEST_CONTEXT RequestContext,
-                        __in PEVENT_INFORMATION EventInfo);
+// Validates an IRP_MJ_WRITE reply, populates Irp->IoStatus, and attempts to
+// finish EOF, flag, and file-pointer updates without blocking on
+// Fcb->MainResource. Returns TRUE when all completion updates ran inline
+// (always TRUE for failed, invalid, zero-byte, paging, and end-offset-less
+// append replies, and whenever MainResource is unneeded or acquired shared
+// without waiting). Returns FALSE with *OutDeferredWriteEnd populated when
+// MainResource was contended; the caller must then invoke
+// DokanFinishDeferredWrite before completing the IRP.
+_IRQL_requires_max_(APC_LEVEL) _Check_return_ BOOLEAN
+    DokanTryCompleteWrite(__in PREQUEST_CONTEXT RequestContext,
+                          __in const EVENT_INFORMATION *EventInfo,
+                          __out PLONG64 OutDeferredWriteEnd);
+
+// Finishes a non-paging IRP_MJ_WRITE completion after DokanTryCompleteWrite
+// returned FALSE: acquires Fcb->MainResource shared (blocking), applies the
+// pending-overwrite/EOF update and size notification, and updates modified
+// flags and synchronous CurrentByteOffset. Does not complete the IRP.
+_IRQL_requires_max_(APC_LEVEL) VOID
+    DokanFinishDeferredWrite(__in PREQUEST_CONTEXT RequestContext,
+                             __in LONG64 WriteEndOffset);
 
 VOID DokanCompleteQueryInformation(__in PREQUEST_CONTEXT RequestContext,
                                    __in PEVENT_INFORMATION EventInfo);

@@ -48,6 +48,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -5010,8 +5011,8 @@ TEST(PagingAndFcbLockSuite, OverwriteCompletionPreservesConcurrentWriteEof) {
   ASSERT_TRUE(gate->WaitForEntries(1, timeout_ms));
 
   // The backing file is now 0 bytes while CREATE_ALWAYS is parked in
-  // kPostCreate. Write 8 KiB via h_existing so DokanCompleteWrite records the
-  // concurrent EOF before DokanCompleteCreate runs.
+  // kPostCreate. Write 8 KiB via h_existing so DokanTryCompleteWrite records
+  // the concurrent EOF before DokanCompleteCreate runs.
   const DWORD kConcurrentWriteLen = kBlockSize * 2;
   const std::vector<uint8_t> concurrent_buf(kConcurrentWriteLen, 0x55u);
   DWORD written = 0;
@@ -5352,6 +5353,11 @@ struct HeldRawEvent {
   std::vector<uint8_t> payload;
 };
 
+struct HeldRawWrite {
+  HeldRawEvent ev;
+  LONGLONG end_offset = 0;
+};
+
 struct RawIoReplyPlan {
   bool armed = false;
   ULONG expected_request_len = 0;
@@ -5369,6 +5375,7 @@ struct RawFcbPumpState {
   fstest::core::UniqueHandle create_held;
   fstest::core::UniqueHandle rename_held;
   fstest::core::UniqueHandle std_info_held;
+  fstest::core::UniqueHandle write_held;
   DWORD self_pid = 0;
   DWORD timeout_ms = 15000;
   bool advertise_named_streams = false;
@@ -5382,6 +5389,7 @@ struct RawFcbPumpState {
   bool hold_target_create = false;
   bool hold_rename = false;
   bool hold_std_info = false;
+  size_t hold_write_count = 0;
   bool src_is_directory = false;
   bool suppress_map_size_queries = false;
   bool suppress_map_size_queries_on_set_eof = false;
@@ -5416,6 +5424,7 @@ struct RawFcbPumpState {
   HeldRawEvent held_create_ev;
   HeldRawEvent held_rename_ev;
   HeldRawEvent held_std_info_ev;
+  std::vector<HeldRawWrite> held_write_evs;
 };
 
 bool InitRawFcbPumpState(RawFcbPumpState *st, fstest::core::UniqueHandle disk,
@@ -5429,9 +5438,11 @@ bool InitRawFcbPumpState(RawFcbPumpState *st, fstest::core::UniqueHandle disk,
   st->create_held.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
   st->rename_held.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
   st->std_info_held.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  st->write_held.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
   return st->pump_ready.valid() && st->dispatch_ready.valid() &&
          st->target_closed.valid() && st->create_held.valid() &&
-         st->rename_held.valid() && st->std_info_held.valid();
+         st->rename_held.valid() && st->std_info_held.valid() &&
+         st->write_held.valid();
 }
 
 void FillRawFixedQueryReply(const EVENT_CONTEXT *ev, const void *payload,
@@ -5759,7 +5770,7 @@ ULONG ClampRawPagingWriteLength(LONGLONG base, ULONG req_len,
   return req_len;
 }
 
-void HandleRawFcbWrite(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
+bool HandleRawFcbWrite(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
                        RawFcbReplyBuffer *reply_buf) {
   // For IRP_MJ_WRITE, BufferLength reports bytes written rather than inline
   // reply payload bytes (StructSize stays sizeof(EVENT_INFORMATION)).
@@ -5770,6 +5781,8 @@ void HandleRawFcbWrite(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
   NTSTATUS status = STATUS_SUCCESS;
   ULONG written = req_len;
   LONGLONG end_offset = base + static_cast<LONGLONG>(req_len);
+  bool held = false;
+  bool signal_write_held = false;
 
   if (ev->Context == kRawFcbMapCtx) {
     std::lock_guard<std::mutex> lock(st->mu);
@@ -5777,7 +5790,14 @@ void HandleRawFcbWrite(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
         st->write_reply_plan.expected_request_len == 0u ||
         st->write_reply_plan.expected_request_len == req_len;
     if (!is_paging && ev->ProcessId == st->self_pid &&
-        st->write_reply_plan.armed && len_matches) {
+        st->hold_write_count > 0u) {
+      --st->hold_write_count;
+      st->held_write_evs.push_back(HeldRawWrite{
+          HeldRawEvent{true, ev->SerialNumber, ev->Context, {}}, end_offset});
+      held = true;
+      signal_write_held = (st->hold_write_count == 0u);
+    } else if (!is_paging && ev->ProcessId == st->self_pid &&
+               st->write_reply_plan.armed && len_matches) {
       status = st->write_reply_plan.status;
       written = st->write_reply_plan.buffer_length;
       end_offset = st->write_reply_plan.current_byte_offset;
@@ -5799,10 +5819,18 @@ void HandleRawFcbWrite(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
     }
   }
 
+  if (held) {
+    if (signal_write_held) {
+      ::SetEvent(st->write_held.get());
+    }
+    return false;
+  }
+
   EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, ev->Context);
   reply->Status = status;
   reply->BufferLength = written;
   reply->Operation.Write.CurrentByteOffset.QuadPart = end_offset;
+  return true;
 }
 
 bool HandleRawFcbSetSize(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
@@ -5855,8 +5883,7 @@ bool DispatchRawFcbEvent(RawFcbPumpState *st, const uint8_t *buf,
     return true;
   }
   if (ev->MajorFunction == kIrpMjWrite) {
-    HandleRawFcbWrite(st, ev, reply_buf);
-    return true;
+    return HandleRawFcbWrite(st, ev, reply_buf);
   }
   if (ev->MajorFunction == kIrpMjQueryInformation) {
     return HandleRawFcbQueryInfo(st, ev, reply_buf);
@@ -6428,6 +6455,18 @@ FsctlOutcome SendHeldRenameReply(HANDLE disk, const HeldRawEvent &held,
                           reply_buf.byte_size, nullptr, 0, timeout_ms);
 }
 
+FsctlOutcome SendHeldWriteReply(HANDLE disk, const HeldRawEvent &held,
+                                NTSTATUS status, ULONG bytes_written,
+                                LONGLONG end_offset, DWORD timeout_ms) {
+  RawFcbReplyBuffer reply_buf;
+  EVENT_INFORMATION *reply = reply_buf.Reset(held.serial, held.context);
+  reply->Status = status;
+  reply->BufferLength = bytes_written;
+  reply->Operation.Write.CurrentByteOffset.QuadPart = end_offset;
+  return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, reply_buf.data(),
+                          reply_buf.byte_size, nullptr, 0, timeout_ms);
+}
+
 struct QueryWaitResult {
   fstest::core::UniqueHandle started;
   fstest::core::UniqueHandle done;
@@ -6466,6 +6505,17 @@ struct DebugLockHandles {
   std::shared_ptr<fstest::core::UniqueHandle> reply_disk;
 };
 
+void CancelHeldWriteReplies(HANDLE disk,
+                            const std::vector<HeldRawWrite> &writes,
+                            DWORD timeout_ms) {
+  for (const HeldRawWrite &w : writes) {
+    if (w.ev.valid) {
+      static_cast<void>(
+          SendHeldWriteReply(disk, w.ev, STATUS_CANCELLED, 0u, 0, timeout_ms));
+    }
+  }
+}
+
 struct HeldRepliesGuard {
   std::shared_ptr<RawFcbPumpState> st;
   HANDLE reply_disk = nullptr;
@@ -6476,6 +6526,7 @@ struct HeldRepliesGuard {
   HeldRawEvent std_info_ev;
   HeldRawEvent rename_ev;
   HeldRawEvent create_ev;
+  std::vector<HeldRawWrite> write_evs;
 
   HeldRepliesGuard(std::shared_ptr<RawFcbPumpState> state, HANDLE disk,
                    DWORD timeout) noexcept
@@ -6490,6 +6541,7 @@ struct HeldRepliesGuard {
       st->hold_std_info = false;
       st->hold_rename = false;
       st->hold_target_create = false;
+      st->hold_write_count = 0u;
       st->map_std_info_eof = 0;
       if (st->held_std_info_ev.valid) {
         if (!std_info_pending) {
@@ -6509,6 +6561,12 @@ struct HeldRepliesGuard {
         create_ev = std::move(st->held_create_ev);
         st->held_create_ev = HeldRawEvent{};
         create_pending = true;
+      }
+      if (!st->held_write_evs.empty()) {
+        write_evs.insert(write_evs.end(),
+                         std::make_move_iterator(st->held_write_evs.begin()),
+                         std::make_move_iterator(st->held_write_evs.end()));
+        st->held_write_evs.clear();
       }
     }
     // Always complete held FileStandardInformation first so NtCreateSection
@@ -6532,6 +6590,7 @@ struct HeldRepliesGuard {
       static_cast<void>(SendHeldCreateReply(reply_disk, create_ev,
                                             STATUS_CANCELLED, timeout_ms));
     }
+    CancelHeldWriteReplies(reply_disk, write_evs, timeout_ms);
   }
 };
 
@@ -9760,7 +9819,7 @@ TEST(PagingAndFcbLockSuite, WriteReplyOversizedBufferLengthRejected) {
   }
 
   // Staged large write (> EVENT_CONTEXT_MAX_SIZE) replied oversized without
-  // FSCTL_EVENT_WRITE: DokanCompleteWrite must still release the staged
+  // FSCTL_EVENT_WRITE: DokanTryCompleteWrite must still release the staged
   // DRIVER_CONTEXT_EVENT payload (verified under Driver Verifier unload).
   std::vector<uint8_t> staged(kStagedLen, 0x42u);
   ArmRawWriteReply(env, kStagedLen, STATUS_SUCCESS, kStagedLen + 1u,
@@ -10342,7 +10401,7 @@ TEST(PagingAndFcbLockSuite, WriteReplyAppendGap45StillSucceeds) {
   // CurrentByteOffset or cached FileSize. Include kGapLen = 6000 with
   // reported = 5999 (-1 + 6000, above initial cached EOF 4096 and above the
   // 5000 positive control below) so forwarding reported or written to
-  // DokanUpdateFileSizeOnWriteComplete would be observable via
+  // DokanApplyWriteEndLocked would be observable via
   // FILE_NOTIFY_CHANGE_SIZE rather than masked by the <= 4096 fast path.
   ArmRawWriteReply(env, kLen, STATUS_SUCCESS, kLen, 9);
   ASSERT_EQ(NtSyncTransferAt(sync_h.get(), kWriteToEof, buf.data(), kLen,
@@ -11440,6 +11499,1397 @@ TEST(PagingAndFcbLockSuite, FlushFileBuffersOnUnmountingFileHandleFails) {
   disk_h.reset();
   fs->ClearHooks();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+struct DeferredWriteSectionHandles {
+  std::shared_ptr<fstest::core::UniqueHandle> map_h;
+  std::shared_ptr<fstest::core::UniqueHandle> write_h;
+  std::shared_ptr<fstest::core::UniqueHandle> probe_h;
+  fstest::core::UniqueHandle sec;
+  fstest::core::UniqueViewOfFile view;
+  bool locked = false;
+
+  DeferredWriteSectionHandles() = default;
+  DeferredWriteSectionHandles(const DeferredWriteSectionHandles &) = delete;
+  DeferredWriteSectionHandles &operator=(const DeferredWriteSectionHandles &) =
+      delete;
+  ~DeferredWriteSectionHandles() { Unmap(); }
+
+  void Unmap() noexcept {
+    if (locked && view.valid()) {
+      static_cast<void>(::VirtualUnlock(view.get(), kFileSize));
+    }
+    locked = false;
+    view.reset();
+    sec.reset();
+  }
+};
+
+void OpenMappedFileForDeferredWrite(const std::wstring &file_path,
+                                    uint8_t dirty_fill,
+                                    DeferredWriteSectionHandles *out) {
+  out->map_h = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateFileW(file_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(out->map_h->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  out->write_h = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateFileW(file_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(out->write_h->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  out->probe_h = std::make_shared<fstest::core::UniqueHandle>(::CreateFileW(
+      file_path.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(out->probe_h->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  out->sec.reset(::CreateFileMappingW(out->map_h->get(), nullptr,
+                                      PAGE_READWRITE, 0, kFileSize, nullptr));
+  ASSERT_TRUE(out->sec.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  out->view.reset(::MapViewOfFile(
+      out->sec.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kFileSize));
+  ASSERT_TRUE(out->view.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  // Fault in and dirty all pages while the pull thread is free, then pin them
+  // in the working set (best effort) so dirty bits stay in active PTEs until
+  // Unmap() transfers them to DataSectionObject after W1 parks.
+  std::memset(out->view.get(), dirty_fill, kFileSize);
+  out->locked = ::VirtualLock(out->view.get(), kFileSize) != FALSE;
+  ASSERT_NO_FATAL_FAILURE(SetCurrentFilePosition(
+      out->write_h->get(), static_cast<LONGLONG>(kFileSize)));
+}
+
+// Polls in-kernel FileNameInformation (which acquires Fcb->MainResource RO
+// without dispatching to user mode) until it stays blocked for 150 ms, proving
+// another thread currently holds Fcb->MainResource RW.
+bool WaitForMainResourceExclusiveHold(
+    const std::shared_ptr<fstest::core::UniqueHandle> &probe_h,
+    HANDLE abort_event, DWORD wait_ms, ScopedWorker *probe_worker,
+    std::shared_ptr<QueryWaitResult> *q_out) {
+  constexpr DWORD kProbeBlockMs = 150u;
+  const ULONGLONG deadline = ::GetTickCount64() + wait_ms;
+  while (::GetTickCount64() < deadline) {
+    if (abort_event != nullptr &&
+        ::WaitForSingleObject(abort_event, 0u) == WAIT_OBJECT_0) {
+      return false;
+    }
+    auto q = std::make_shared<QueryWaitResult>();
+    if (!q->Init() ||
+        !probe_worker->Start([probe_h, q] { RunTimedNameQuery(probe_h, q); }) ||
+        ::WaitForSingleObject(q->started.get(), wait_ms) != WAIT_OBJECT_0) {
+      return false;
+    }
+    if (::WaitForSingleObject(q->done.get(), kProbeBlockMs) == WAIT_TIMEOUT) {
+      *q_out = std::move(q);
+      return true;
+    }
+    if (!probe_worker->Join(wait_ms)) {
+      return false;
+    }
+    WaitBoundedMs(10u);
+  }
+  return false;
+}
+
+struct DeferredWriteGateState {
+  std::shared_ptr<CallbackGate> w1_gate;
+  std::shared_ptr<CallbackGate> pw_gate;
+  std::shared_ptr<CallbackGate> trunc_gate;
+  std::atomic<bool> arm_w1{false};
+  std::atomic<bool> w1_parked{false};
+  std::atomic<bool> arm_pw{false};
+  std::atomic<bool> pw_parked{false};
+  std::atomic<bool> trunc_parked{false};
+  std::atomic<bool> suppress_info{false};
+  std::atomic<int> paging_writes{0};
+
+  bool Init(const std::shared_ptr<ControllableFs> &fs, DWORD safety_ms,
+            bool with_trunc_gate) {
+    w1_gate = CallbackGate::Create(safety_ms);
+    pw_gate = CallbackGate::Create(safety_ms);
+    if (!w1_gate->valid() || !pw_gate->valid()) {
+      return false;
+    }
+    fs->TrackGate(w1_gate);
+    fs->TrackGate(pw_gate);
+    if (with_trunc_gate) {
+      trunc_gate = CallbackGate::Create(safety_ms);
+      if (!trunc_gate->valid()) {
+        return false;
+      }
+      fs->TrackGate(trunc_gate);
+    }
+    return true;
+  }
+};
+
+void InstallDeferredWriteHooks(
+    const std::shared_ptr<ControllableFs> &fs,
+    const std::shared_ptr<DeferredWriteGateState> &state,
+    const std::wstring &norm_key, DWORD self_pid) {
+  // Reject external scanner opens during setup so a later background
+  // IRP_MJ_CLEANUP cannot flush the dirty section ahead of the test's flush.
+  // Callers replace this hook after OpenMappedFileForDeferredWrite returns.
+  fs->SetHook(FsOp::kCreate, [norm_key, self_pid](const OpContext &ctx,
+                                                  NTSTATUS *st) {
+    if (ctx.normalized_path == norm_key &&
+        (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid)) {
+      *st = STATUS_ACCESS_DENIED;
+      return true;
+    }
+    return false;
+  });
+  fs->SetHook(FsOp::kWrite, [state, norm_key, self_pid](const OpContext &ctx,
+                                                        NTSTATUS *) {
+    if (ctx.normalized_path != norm_key || ctx.file_info == nullptr) {
+      return false;
+    }
+    if (ctx.file_info->PagingIo != FALSE) {
+      state->paging_writes.fetch_add(1, std::memory_order_acq_rel);
+      if (state->arm_pw.load(std::memory_order_acquire) &&
+          !state->pw_parked.exchange(true, std::memory_order_acq_rel)) {
+        state->pw_gate->Enter();
+      }
+      return false;
+    }
+    if (state->arm_w1.load(std::memory_order_acquire) &&
+        ctx.file_info->ProcessId == self_pid &&
+        ctx.offset == static_cast<int64_t>(kFileSize) &&
+        ctx.length == kBlockSize &&
+        !state->w1_parked.exchange(true, std::memory_order_acq_rel)) {
+      state->w1_gate->Enter();
+    }
+    return false;
+  });
+  fs->SetHook(FsOp::kGetFileInfo,
+              [state, norm_key](const OpContext &ctx, NTSTATUS *st) {
+                if (state->suppress_info.load(std::memory_order_acquire) &&
+                    ctx.normalized_path == norm_key) {
+                  *st = STATUS_NOT_IMPLEMENTED;
+                  return true;
+                }
+                return false;
+              });
+}
+
+struct SyncWriteOutcome {
+  fstest::core::UniqueHandle done;
+  std::atomic<bool> ok{false};
+  std::atomic<DWORD> err{ERROR_SUCCESS};
+  std::atomic<DWORD> written{0};
+
+  bool Init() {
+    done.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    return done.valid();
+  }
+};
+
+bool StartExtendingWriteWorker(
+    ScopedWorker *worker,
+    const std::shared_ptr<fstest::core::UniqueHandle> &write_h, uint8_t fill,
+    const std::shared_ptr<SyncWriteOutcome> &out) {
+  return worker->Start([write_h, fill, out] {
+    const std::vector<uint8_t> payload(kBlockSize, fill);
+    DWORD written = 0;
+    ::SetLastError(ERROR_SUCCESS);
+    const BOOL ok = ::WriteFile(write_h->get(), payload.data(), kBlockSize,
+                                &written, nullptr);
+    const DWORD err = ok != FALSE ? ERROR_SUCCESS : ::GetLastError();
+    out->written.store(written, std::memory_order_release);
+    out->err.store(err, std::memory_order_release);
+    out->ok.store(ok != FALSE, std::memory_order_release);
+    ::SetEvent(out->done.get());
+  });
+}
+
+// Verifies a SingleThread=TRUE mount does not stall its sole pull/reply thread
+// when an extending non-paging write reply arrives while FlushFileBuffers holds
+// Fcb->MainResource RW inside CcFlushCache waiting on a dirty-section paging
+// write. Both operations must finish well below the 15 s IrpTimeout floor, and
+// the deferred write must update CurrentByteOffset and emit
+// FILE_NOTIFY_CHANGE_SIZE only after MainResource RW is released.
+TEST(PagingAndFcbLockSuite,
+     SingleThreadExtendingWriteReplyDoesNotStallSectionFlush) {
+  constexpr uint8_t kSeedFill = 0x11u;
+  constexpr uint8_t kDirtyFill = 0x55u;
+  constexpr uint8_t kExtendFill = 0xAAu;
+  constexpr DWORD kProbeWaitMs = 5000u;
+  constexpr DWORD kDeferWaitMs = 8000u;
+  constexpr ULONGLONG kMaxElapsedMs = 10000u;
+  constexpr LONGLONG kExpectedEnd =
+      static_cast<LONGLONG>(kFileSize) + static_cast<LONGLONG>(kBlockSize);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  // Leave headroom past DOKAN_IRP_PENDING_TIMEOUT (15 s) + DOKAN_CHECK_INTERVAL
+  // (5 s) so workers still join cleanly if a fault-injected OOM triggers the
+  // synchronous fallback.
+  const DWORD join_ms = (std::max)(timeout_ms, DWORD{30000});
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring node_path = L"\\watch\\defer_flush.bin";
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_path);
+
+  auto fs = ControllableFs::Create(L"DeferWriteFlushVol");
+  fs->SeedDirectory(L"\\watch");
+  fs->SeedFile(node_path, std::vector<uint8_t>(kFileSize, kSeedFill));
+  MountConfig cfg;
+  cfg.single_thread = true;
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  auto state = std::make_shared<DeferredWriteGateState>();
+  ASSERT_TRUE(state->Init(fs, ClampGateSafetyTimeoutMs(timeout_ms),
+                          /*with_trunc_gate=*/false));
+  DeferredWriteSectionHandles handles;
+  ScopedClearHooks clear_hooks(fs);
+  InstallDeferredWriteHooks(fs, state, norm_key, self_pid);
+
+  ASSERT_NO_FATAL_FAILURE(OpenMappedFileForDeferredWrite(
+      mount.Path(L"watch\\defer_flush.bin"), kDirtyFill, &handles));
+  BlockNewCreatesOnKey(fs, norm_key);
+
+  fstest::core::UniqueHandle size_dir;
+  AsyncRequestGuard size_watch;
+  ASSERT_NO_FATAL_FAILURE(ArmSingleDirWatch(
+      mount.Path(L"watch"), FILE_NOTIFY_CHANGE_SIZE, &size_dir, &size_watch));
+
+  auto w1_out = std::make_shared<SyncWriteOutcome>();
+  auto flush_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  auto flush_ok = std::make_shared<std::atomic<bool>>(false);
+  auto flush_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  ASSERT_TRUE(w1_out->Init() && flush_done->valid());
+
+  ScopedWorker w1_worker(join_ms);
+  ScopedWorker flush_worker(join_ms);
+  ScopedWorker probe_worker(join_ms);
+  GateReleaseGuard release_w1(state->w1_gate);
+  GateReleaseGuard release_pw(state->pw_gate);
+
+  // 1. Park extending write W1 [64 KiB, 68 KiB) on the sole pull thread while
+  //    the dirty [0, 64 KiB) view stays mapped (disjoint from W1's flush
+  //    range).
+  state->arm_w1.store(true, std::memory_order_release);
+  ASSERT_TRUE(StartExtendingWriteWorker(&w1_worker, handles.write_h,
+                                        kExtendFill, w1_out));
+  ASSERT_TRUE(state->w1_gate->WaitForEntries(1, timeout_ms));
+  ASSERT_EQ(state->paging_writes.load(std::memory_order_acquire), 0);
+
+  // 2. Unmap to transfer dirty PTE bits onto DataSectionObject, then start
+  //    FlushFileBuffers on a separate handle so DokanFlushAndPurgeFcbRange
+  //    holds MainResource RW while queueing the paging write.
+  state->arm_pw.store(true, std::memory_order_release);
+  handles.Unmap();
+  ASSERT_TRUE(
+      flush_worker.Start([h = handles.map_h, flush_ok, flush_err, flush_done] {
+        ::SetLastError(ERROR_SUCCESS);
+        const BOOL ok = ::FlushFileBuffers(h->get());
+        flush_err->store(ok != FALSE ? ERROR_SUCCESS : ::GetLastError(),
+                         std::memory_order_release);
+        flush_ok->store(ok != FALSE, std::memory_order_release);
+        ::SetEvent(flush_done->get());
+      }));
+  std::shared_ptr<QueryWaitResult> q_probe;
+  ASSERT_TRUE(WaitForMainResourceExclusiveHold(handles.probe_h,
+                                               flush_done->get(), kProbeWaitMs,
+                                               &probe_worker, &q_probe))
+      << "FlushFileBuffers did not hold MainResource RW across paging write";
+
+  // 3. Suppress FileStandardInformation refreshes from background minifilters
+  //    so cached FileSize cannot jump to 68 KiB ahead of the deferred worker
+  //    (#1555), then release W1. On SingleThread=TRUE, the paging write can
+  //    reach pw_gate only if W1's reply deferred instead of blocking.
+  state->suppress_info.store(true, std::memory_order_release);
+  const ULONGLONG t0 = ::GetTickCount64();
+  state->w1_gate->ReleaseAll();
+  ASSERT_TRUE(state->pw_gate->WaitForEntries(1, kDeferWaitMs))
+      << "Single pull thread stalled completing contended extending write";
+
+  // While the paging write stays parked under MainResource RW, W1's IRP and
+  // SIZE notification must both remain deferred.
+  EXPECT_EQ(::WaitForSingleObject(w1_out->done.get(), 50u), WAIT_TIMEOUT);
+  EXPECT_EQ(::WaitForSingleObject(q_probe->done.get(), 0u), WAIT_TIMEOUT);
+  EXPECT_EQ(::WaitForSingleObject(size_watch.req->event.get(), 0u),
+            WAIT_TIMEOUT);
+
+  state->pw_gate->ReleaseAll();
+  ASSERT_TRUE(flush_worker.Join(join_ms));
+  ASSERT_TRUE(w1_worker.Join(join_ms));
+  ASSERT_TRUE(probe_worker.Join(join_ms));
+  const ULONGLONG elapsed_ms = ::GetTickCount64() - t0;
+
+  EXPECT_LT(elapsed_ms, kMaxElapsedMs);
+  EXPECT_TRUE(flush_ok->load(std::memory_order_acquire))
+      << fstest::core::FormatWin32Error(
+             flush_err->load(std::memory_order_acquire));
+  EXPECT_EQ(flush_err->load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_SUCCESS));
+  EXPECT_TRUE(w1_out->ok.load(std::memory_order_acquire))
+      << fstest::core::FormatWin32Error(
+             w1_out->err.load(std::memory_order_acquire));
+  EXPECT_EQ(w1_out->written.load(std::memory_order_acquire), kBlockSize);
+  EXPECT_EQ(q_probe->status.load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             q_probe->status.load(std::memory_order_acquire));
+  EXPECT_EQ(state->w1_gate->SafetyTimeoutCount(), 0);
+  EXPECT_EQ(state->pw_gate->SafetyTimeoutCount(), 0);
+
+  ASSERT_NO_FATAL_FAILURE(
+      AssertCurrentFilePosition(handles.write_h->get(), kExpectedEnd));
+  ASSERT_NO_FATAL_FAILURE(ExpectModifiedWatchEvent(
+      size_dir.get(), &size_watch, timeout_ms, L"defer_flush.bin",
+      "deferred extending write emits FILE_NOTIFY_CHANGE_SIZE"));
+  state->suppress_info.store(false, std::memory_order_release);
+
+  std::vector<uint8_t> stored;
+  ASSERT_TRUE(fs->ReadNodeBytes(node_path, &stored));
+  ASSERT_EQ(stored.size(), static_cast<size_t>(kExpectedEnd));
+  EXPECT_TRUE(AllBytesEqual(
+      std::vector<uint8_t>(stored.begin(), stored.begin() + kFileSize),
+      kDirtyFill));
+  EXPECT_TRUE(AllBytesEqual(
+      std::vector<uint8_t>(stored.begin() + kFileSize, stored.end()),
+      kExtendFill));
+
+  size_dir.reset();
+  fs->ClearHooks();
+  handles.probe_h.reset();
+  handles.write_h.reset();
+  handles.map_h.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+enum class DeferredTruncateKind {
+  kCreateAlways,
+  kFileOverwrite,
+  kSetEndOfFile,
+  kSetAllocationSize,
+};
+
+struct TruncateOutcome {
+  fstest::core::UniqueHandle done;
+  std::atomic<bool> ok{false};
+  std::atomic<DWORD> win32_err{ERROR_SUCCESS};
+  std::atomic<NTSTATUS> nt_status{STATUS_SUCCESS};
+
+  bool Init() {
+    done.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    return done.valid();
+  }
+};
+
+void ExecuteDeferredTruncate(DeferredTruncateKind kind,
+                             const std::wstring &file_path, HANDLE map_h,
+                             fstest::core::UniqueHandle *trunc_h,
+                             TruncateOutcome *out) {
+  ::SetLastError(ERROR_SUCCESS);
+  bool ok = false;
+  DWORD win32_err = ERROR_SUCCESS;
+  NTSTATUS nt_status = STATUS_SUCCESS;
+  if (kind == DeferredTruncateKind::kSetEndOfFile) {
+    // Issue a single FileEndOfFileInformation IRP; Win32 SetEndOfFile follows
+    // it with FileAllocationInformation(0), which would run after W1 completed
+    // and shrink the reconciled cached FileSize back to 0.
+    const auto res = fstest::core::SetEndOfFileNt(map_h, 0);
+    ok = res.ok();
+    nt_status = res.status;
+  } else if (kind == DeferredTruncateKind::kSetAllocationSize) {
+    // Covers the FileAllocationInformation(0) shrink path emitted by Win32
+    // CreateFileW(TRUNCATE_EXISTING) on Windows 11.
+    const auto res = fstest::core::SetAllocationSizeNt(map_h, 0);
+    ok = res.ok();
+    nt_status = res.status;
+  } else if (kind == DeferredTruncateKind::kFileOverwrite) {
+    // Issue a genuine IRP_MJ_CREATE with FILE_OVERWRITE; Win32
+    // CreateFileW(TRUNCATE_EXISTING) emits FILE_OPEN +
+    // FileAllocationInformation(0) on Windows 11, bypassing
+    // DokanCompleteCreate's overwrite path.
+    constexpr ULONG kSyncFile = fstest::nt::kFileNonDirectoryFile |
+                                fstest::nt::kFileSynchronousIoNonalert;
+    auto res = fstest::core::NtCreateFilePath(
+        fstest::core::VerbatimToNtPath(file_path),
+        FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL, kShareAll,
+        fstest::nt::kFileOverwrite, kSyncFile);
+    ok = res.ok();
+    nt_status = res.status;
+    if (ok) {
+      *trunc_h = std::move(*res.value);
+    }
+  } else {
+    trunc_h->reset(::CreateFileW(file_path.c_str(), GENERIC_WRITE, kShareAll,
+                                 nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                 nullptr));
+    ok = trunc_h->valid();
+    win32_err = ok ? ERROR_SUCCESS : ::GetLastError();
+  }
+  out->win32_err.store(win32_err, std::memory_order_release);
+  out->nt_status.store(nt_status, std::memory_order_release);
+  out->ok.store(ok, std::memory_order_release);
+  ::SetEvent(out->done.get());
+}
+
+void InstallTruncateGateHooks(
+    const std::shared_ptr<ControllableFs> &fs,
+    const std::shared_ptr<DeferredWriteGateState> &state,
+    const std::wstring &norm_key, DWORD self_pid, DeferredTruncateKind kind) {
+  if (kind == DeferredTruncateKind::kSetEndOfFile ||
+      kind == DeferredTruncateKind::kSetAllocationSize) {
+    BlockNewCreatesOnKey(fs, norm_key);
+    const FsOp set_op = (kind == DeferredTruncateKind::kSetEndOfFile)
+                            ? FsOp::kSetEndOfFile
+                            : FsOp::kSetAllocationSize;
+    fs->SetHook(
+        set_op, [state, norm_key, self_pid](const OpContext &ctx, NTSTATUS *) {
+          if (ctx.normalized_path == norm_key && ctx.file_info != nullptr &&
+              ctx.file_info->ProcessId == self_pid &&
+              ctx.file_info->PagingIo == FALSE &&
+              !state->trunc_parked.exchange(true, std::memory_order_acq_rel)) {
+            state->trunc_gate->Enter();
+          }
+          return false;
+        });
+    return;
+  }
+  fs->SetHook(
+      FsOp::kCreate, [norm_key, self_pid](const OpContext &ctx, NTSTATUS *st) {
+        if (ctx.normalized_path != norm_key) {
+          return false;
+        }
+        if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
+            !IsDestructiveCreateDisposition(ctx.create_disposition)) {
+          *st = STATUS_ACCESS_DENIED;
+          return true;
+        }
+        return false;
+      });
+  fs->SetHook(FsOp::kPostCreate, [state, norm_key, self_pid](
+                                     const OpContext &ctx, NTSTATUS *) {
+    if (ctx.normalized_path == norm_key && ctx.file_info != nullptr &&
+        ctx.file_info->ProcessId == self_pid &&
+        IsDestructiveCreateDisposition(ctx.create_disposition) &&
+        !state->trunc_parked.exchange(true, std::memory_order_acq_rel)) {
+      state->trunc_gate->Enter();
+    }
+    return false;
+  });
+}
+
+void RunDeferredWriteVsTruncateCase(const std::shared_ptr<ControllableFs> &fs,
+                                    const ScopedMount &mount,
+                                    const std::wstring &leaf,
+                                    DeferredTruncateKind kind, DWORD timeout_ms,
+                                    DWORD neg_ms) {
+  constexpr uint8_t kSeedFill = 0x22u;
+  constexpr uint8_t kDirtyFill = 0x44u;
+  constexpr uint8_t kExtendFill = 0x88u;
+  constexpr DWORD kProbeLen = 512u;
+  constexpr DWORD kProbeWaitMs = 5000u;
+  constexpr DWORD kDeferWaitMs = 8000u;
+  constexpr LONGLONG kExpectedEnd =
+      static_cast<LONGLONG>(kFileSize) + static_cast<LONGLONG>(kBlockSize);
+  const DWORD join_ms = (std::max)(timeout_ms, DWORD{30000});
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring node_path = L"\\watch\\" + leaf;
+  const std::wstring file_path = mount.Path(L"watch\\" + leaf);
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_path);
+  fs->SeedFile(node_path, std::vector<uint8_t>(kFileSize, kSeedFill));
+
+  auto state = std::make_shared<DeferredWriteGateState>();
+  ASSERT_TRUE(state->Init(fs, ClampGateSafetyTimeoutMs(timeout_ms),
+                          /*with_trunc_gate=*/true));
+  DeferredWriteSectionHandles handles;
+  auto trunc_h = std::make_shared<fstest::core::UniqueHandle>();
+  ScopedClearHooks clear_hooks(fs);
+  InstallDeferredWriteHooks(fs, state, norm_key, self_pid);
+
+  ASSERT_NO_FATAL_FAILURE(
+      OpenMappedFileForDeferredWrite(file_path, kDirtyFill, &handles));
+  InstallTruncateGateHooks(fs, state, norm_key, self_pid, kind);
+
+  auto w1_out = std::make_shared<SyncWriteOutcome>();
+  auto trunc_out = std::make_shared<TruncateOutcome>();
+  ASSERT_TRUE(w1_out->Init() && trunc_out->Init());
+
+  {
+    ScopedWorker w1_worker(join_ms);
+    ScopedWorker trunc_worker(join_ms);
+    ScopedWorker probe_worker(join_ms);
+    GateReleaseGuard release_w1(state->w1_gate);
+    GateReleaseGuard release_pw(state->pw_gate);
+    GateReleaseGuard release_trunc(state->trunc_gate);
+
+    // Park at most 2 callbacks concurrently (w1_gate + pw_gate) so 2-vCPU
+    // guests (DOKAN_MAIN_PULL_THREAD_COUNT_MIN == 2) never starve pull threads.
+    state->arm_w1.store(true, std::memory_order_release);
+    ASSERT_TRUE(StartExtendingWriteWorker(&w1_worker, handles.write_h,
+                                          kExtendFill, w1_out));
+    ASSERT_TRUE(state->w1_gate->WaitForEntries(1, timeout_ms));
+    ASSERT_EQ(state->paging_writes.load(std::memory_order_acquire), 0);
+
+    state->arm_pw.store(true, std::memory_order_release);
+    handles.Unmap();
+    ASSERT_TRUE(trunc_worker.Start(
+        [kind, file_path, map_h = handles.map_h, trunc_h, trunc_out] {
+          ExecuteDeferredTruncate(kind, file_path, map_h->get(), trunc_h.get(),
+                                  trunc_out.get());
+        }));
+
+    // Both DokanPrepareAndAdmitCreate and DokanDispatchSetSizeInformation hold
+    // MainResource RW continuously across the checked section flush and
+    // PendingOverwriteCount admission.
+    ASSERT_TRUE(state->pw_gate->WaitForEntries(1, kDeferWaitMs))
+        << "trunc_done="
+        << (::WaitForSingleObject(trunc_out->done.get(), 0u) == WAIT_OBJECT_0)
+        << " trunc_ok=" << trunc_out->ok.load(std::memory_order_acquire)
+        << " win32_err="
+        << fstest::core::FormatWin32Error(
+               trunc_out->win32_err.load(std::memory_order_acquire))
+        << " nt_status="
+        << fstest::core::FormatNtStatus(
+               trunc_out->nt_status.load(std::memory_order_acquire))
+        << " paging_writes="
+        << state->paging_writes.load(std::memory_order_acquire);
+    std::shared_ptr<QueryWaitResult> q_probe;
+    ASSERT_TRUE(WaitForMainResourceExclusiveHold(
+        handles.probe_h, trunc_out->done.get(), kProbeWaitMs, &probe_worker,
+        &q_probe));
+
+    // Suppress size-query refreshes before releasing W1 so a free pull thread
+    // on a >= 3-vCPU host cannot answer a background minifilter size query
+    // after HandleWrite grows the backing file to 68 KiB (while
+    // PendingOverwriteCount is still 0) and let W1 bypass deferral, and so the
+    // SIZE-watch probe after trunc_gate->ReleaseAll() inspects cached FileSize
+    // directly rather than a refreshed 0-byte backing size.
+    // Release W1 while MainResource RW is held so its completion defers onto
+    // DokanCompleteWriteWorkItem (or runs synchronously if IoAllocateWorkItem
+    // fails under Driver Verifier low-resources simulation) instead of
+    // advancing FileSize ahead of PendingOverwriteCount admission.
+    state->suppress_info.store(true, std::memory_order_release);
+    state->w1_gate->ReleaseAll();
+    ASSERT_TRUE(state->w1_gate->WaitForDrain(timeout_ms));
+    EXPECT_EQ(::WaitForSingleObject(w1_out->done.get(), neg_ms), WAIT_TIMEOUT);
+
+    // Release the paging write: the truncate commits PendingOverwriteCount = 1,
+    // drops MainResource RW, and parks in user mode; W1 then finishes under
+    // MainResource RO and must record kExpectedEnd on the pending truncate/CCB.
+    state->pw_gate->ReleaseAll();
+    ASSERT_TRUE(state->trunc_gate->WaitForEntries(1, timeout_ms));
+    ASSERT_TRUE(w1_worker.Join(join_ms));
+    ASSERT_TRUE(probe_worker.Join(join_ms));
+    EXPECT_TRUE(w1_out->ok.load(std::memory_order_acquire))
+        << fstest::core::FormatWin32Error(
+               w1_out->err.load(std::memory_order_acquire));
+    EXPECT_EQ(w1_out->written.load(std::memory_order_acquire), kBlockSize);
+    EXPECT_EQ(q_probe->status.load(std::memory_order_acquire), STATUS_SUCCESS);
+
+    // Complete the truncate with suppress_info still enabled (it bumps
+    // SizeEpoch) so the SIZE-watch probe below observes the reconciled EOF.
+    state->trunc_gate->ReleaseAll();
+    ASSERT_TRUE(trunc_worker.Join(join_ms));
+  }
+
+  ASSERT_TRUE(trunc_out->ok.load(std::memory_order_acquire))
+      << "win32_err="
+      << fstest::core::FormatWin32Error(
+             trunc_out->win32_err.load(std::memory_order_acquire))
+      << " nt_status="
+      << fstest::core::FormatNtStatus(
+             trunc_out->nt_status.load(std::memory_order_acquire));
+  EXPECT_EQ(state->w1_gate->SafetyTimeoutCount(), 0);
+  EXPECT_EQ(state->pw_gate->SafetyTimeoutCount(), 0);
+  EXPECT_EQ(state->trunc_gate->SafetyTimeoutCount(), 0);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertCurrentFilePosition(handles.write_h->get(), kExpectedEnd));
+
+  // If OverwriteConcurrentWriteEnd / PendingTruncate->ConcurrentWriteEnd had
+  // been lost, cached FileSize would be 0 and writing up to kExpectedEnd would
+  // emit FILE_NOTIFY_CHANGE_SIZE; writing past kExpectedEnd must emit it.
+  fstest::core::UniqueHandle size_dir;
+  AsyncRequestGuard size_watch;
+  ASSERT_NO_FATAL_FAILURE(ArmSingleDirWatch(
+      mount.Path(L"watch"), FILE_NOTIFY_CHANGE_SIZE, &size_dir, &size_watch));
+  const std::vector<uint8_t> probe_buf(kProbeLen, 0x66u);
+  DWORD written = 0;
+  ASSERT_NO_FATAL_FAILURE(SetCurrentFilePosition(
+      handles.write_h->get(), kExpectedEnd - static_cast<LONGLONG>(kProbeLen)));
+  ASSERT_NE(::WriteFile(handles.write_h->get(), probe_buf.data(), kProbeLen,
+                        &written, nullptr),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_EQ(written, kProbeLen);
+  EXPECT_EQ(::WaitForSingleObject(size_watch.req->event.get(), neg_ms),
+            WAIT_TIMEOUT)
+      << "Write ending at reconciled EOF must not emit SIZE notification";
+
+  ASSERT_NE(::WriteFile(handles.write_h->get(), probe_buf.data(), kProbeLen,
+                        &written, nullptr),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_EQ(written, kProbeLen);
+  ASSERT_NO_FATAL_FAILURE(ExpectModifiedWatchEvent(
+      size_dir.get(), &size_watch, timeout_ms, leaf,
+      "write past reconciled EOF emits FILE_NOTIFY_CHANGE_SIZE"));
+  state->suppress_info.store(false, std::memory_order_release);
+}
+
+void RunExtendingWriteStressLoop(HANDLE h, uint8_t fill, int iters,
+                                 WorkerErrorCounts *errors,
+                                 const std::atomic<bool> *stop) {
+  const std::vector<uint8_t> buf(kBlockSize, fill);
+  for (int i = 0; i < iters && !stop->load(std::memory_order_acquire); ++i) {
+    LARGE_INTEGER pos{};
+    pos.QuadPart = static_cast<LONGLONG>((i % 8) + 1) * kBlockSize;
+    DWORD written = 0;
+    if (::SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) == FALSE ||
+        ::WriteFile(h, buf.data(), kBlockSize, &written, nullptr) == FALSE) {
+      errors->Record(::GetLastError());
+      return;
+    }
+    if (written != kBlockSize) {
+      errors->Record(ERROR_WRITE_FAULT);
+      return;
+    }
+  }
+}
+
+void RunDestructiveCreateStressLoop(const std::wstring &file_path, int iters,
+                                    WorkerErrorCounts *errors,
+                                    const std::atomic<bool> *stop) {
+  constexpr ULONG kSyncFile = fstest::nt::kFileNonDirectoryFile |
+                              fstest::nt::kFileSynchronousIoNonalert;
+  const std::wstring nt_path = fstest::core::VerbatimToNtPath(file_path);
+  for (int i = 0; i < iters && !stop->load(std::memory_order_acquire); ++i) {
+    if (i % 3 == 2) {
+      auto res = fstest::core::NtCreateFilePath(
+          nt_path, FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+          kShareAll, fstest::nt::kFileOverwrite, kSyncFile);
+      if (!res.ok()) {
+        const DWORD err = (res.status == STATUS_INSUFFICIENT_RESOURCES)
+                              ? ERROR_NO_SYSTEM_RESOURCES
+                          : (res.status == STATUS_IO_TIMEOUT)
+                              ? ERROR_SEM_TIMEOUT
+                              : static_cast<DWORD>(res.status);
+        errors->Record(err);
+        return;
+      }
+      continue;
+    }
+    const DWORD disp = (i % 3 == 0) ? CREATE_ALWAYS : TRUNCATE_EXISTING;
+    fstest::core::UniqueHandle h(::CreateFileW(file_path.c_str(), GENERIC_WRITE,
+                                               kShareAll, nullptr, disp,
+                                               FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!h.valid()) {
+      errors->Record(::GetLastError());
+      return;
+    }
+  }
+}
+
+void RunSetEofStressLoop(HANDLE h, int iters, WorkerErrorCounts *errors,
+                         const std::atomic<bool> *stop) {
+  for (int i = 0; i < iters && !stop->load(std::memory_order_acquire); ++i) {
+    LARGE_INTEGER pos{};
+    pos.QuadPart = (i % 2 == 0) ? 0 : static_cast<LONGLONG>(kBlockSize);
+    if (::SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) == FALSE ||
+        ::SetEndOfFile(h) == FALSE) {
+      errors->Record(::GetLastError());
+      return;
+    }
+  }
+}
+
+void RunConcurrentWriteAndTruncateStress(
+    const std::shared_ptr<ControllableFs> &fs, const ScopedMount &mount,
+    DWORD timeout_ms) {
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring node_path = L"\\watch\\race_stress.bin";
+  const std::wstring file_path = mount.Path(L"watch\\race_stress.bin");
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_path);
+  constexpr int kIters = 40;
+  fs->SeedFile(node_path, std::vector<uint8_t>(kBlockSize, 0x33u));
+
+  ScopedClearHooks clear_hooks(fs);
+  fs->SetHook(
+      FsOp::kCreate, [norm_key, self_pid](const OpContext &ctx, NTSTATUS *st) {
+        if (ctx.normalized_path == norm_key && ctx.file_info != nullptr &&
+            ctx.file_info->ProcessId != self_pid) {
+          *st = STATUS_ACCESS_DENIED;
+          return true;
+        }
+        return false;
+      });
+
+  auto open_rw = [&file_path]() {
+    return std::make_shared<fstest::core::UniqueHandle>(::CreateFileW(
+        file_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  };
+  auto wr_h0 = open_rw();
+  auto wr_h1 = open_rw();
+  auto eof_h = open_rw();
+  ASSERT_TRUE(wr_h0->valid() && wr_h1->valid() && eof_h->valid());
+
+  auto errors = std::make_shared<WorkerErrorCounts>();
+  auto stop = std::make_shared<std::atomic<bool>>(false);
+  const DWORD join_ms = (std::max)(timeout_ms, DWORD{30000});
+  std::vector<ScopedWorker> workers;
+  workers.reserve(4);
+  for (int i = 0; i < 4; ++i) {
+    workers.emplace_back(kBatchWorkerTeardownMs);
+  }
+  RaceStopGuard stop_guard{nullptr, stop};
+
+  ASSERT_TRUE(workers[0].Start([wr_h0, errors, stop] {
+    RunExtendingWriteStressLoop(wr_h0->get(), 0x51u, kIters, errors.get(),
+                                stop.get());
+  }));
+  ASSERT_TRUE(workers[1].Start([wr_h1, errors, stop] {
+    RunExtendingWriteStressLoop(wr_h1->get(), 0x52u, kIters, errors.get(),
+                                stop.get());
+  }));
+  ASSERT_TRUE(workers[2].Start([file_path, errors, stop] {
+    RunDestructiveCreateStressLoop(file_path, kIters, errors.get(), stop.get());
+  }));
+  ASSERT_TRUE(workers[3].Start([eof_h, errors, stop] {
+    RunSetEofStressLoop(eof_h->get(), kIters, errors.get(), stop.get());
+  }));
+
+  const ULONGLONG deadline = ::GetTickCount64() + join_ms;
+  ASSERT_TRUE(JoinWorkersByDeadline(&workers, nullptr, deadline));
+  EXPECT_EQ(errors->timeouts.load(std::memory_order_relaxed), 0);
+  EXPECT_EQ(errors->other.load(std::memory_order_relaxed), 0)
+      << fstest::core::FormatWin32Error(
+             errors->first_other.load(std::memory_order_relaxed));
+}
+
+// Verifies contended extending writes racing CREATE_ALWAYS, FILE_OVERWRITE,
+// FileEndOfFileInformation, and FileAllocationInformation (plus concurrent
+// Win32 CREATE_ALWAYS / TRUNCATE_EXISTING / FILE_OVERWRITE / SetEndOfFile
+// stress) preserve OverwriteConcurrentWriteEnd /
+// PendingTruncate->ConcurrentWriteEnd and complete without deadlock. Clean
+// FSCTL_UNLOAD (ActiveWorkItems == 0 and zero leaked pool allocations) is
+// enforced by UnloadSuite and post-suite dokanctl.exe /s.
+TEST(PagingAndFcbLockSuite,
+     ContendedExtendingWriteRacesDestructiveCreateAndTruncate) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+
+  auto fs = ControllableFs::Create(L"DeferWriteRaceVol");
+  fs->SeedDirectory(L"\\watch");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  {
+    SCOPED_TRACE("create_always");
+    ASSERT_NO_FATAL_FAILURE(RunDeferredWriteVsTruncateCase(
+        fs, mount, L"race_create_always.bin",
+        DeferredTruncateKind::kCreateAlways, timeout_ms, neg_ms));
+  }
+  {
+    SCOPED_TRACE("file_overwrite");
+    ASSERT_NO_FATAL_FAILURE(RunDeferredWriteVsTruncateCase(
+        fs, mount, L"race_file_overwrite.bin",
+        DeferredTruncateKind::kFileOverwrite, timeout_ms, neg_ms));
+  }
+  {
+    SCOPED_TRACE("set_end_of_file");
+    ASSERT_NO_FATAL_FAILURE(RunDeferredWriteVsTruncateCase(
+        fs, mount, L"race_set_eof.bin", DeferredTruncateKind::kSetEndOfFile,
+        timeout_ms, neg_ms));
+  }
+  {
+    SCOPED_TRACE("set_allocation_size");
+    ASSERT_NO_FATAL_FAILURE(RunDeferredWriteVsTruncateCase(
+        fs, mount, L"race_set_alloc.bin",
+        DeferredTruncateKind::kSetAllocationSize, timeout_ms, neg_ms));
+  }
+  {
+    SCOPED_TRACE("concurrent_stress");
+    ASSERT_NO_FATAL_FAILURE(
+        RunConcurrentWriteAndTruncateStress(fs, mount, timeout_ms));
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Runs FSCTL_EVENT_RELEASE on a dedicated worker because DokanEventRelease
+// executes synchronously inside NtFsControlFile (so SendFsctlBounded's wait_ms
+// alone would not bound a leaked CancelWorkRundown wait). Callers must declare
+// release_worker before HeldRepliesGuard and pass a disk handle distinct from
+// guard->reply_disk.
+void ReleaseRawSessionBounded(
+    const std::shared_ptr<fstest::core::UniqueHandle> &release_disk,
+    DWORD wait_ms, ScopedWorker *release_worker, RawFcbMountHarness *env,
+    HeldRepliesGuard *guard) {
+  env->st->stop.store(true, std::memory_order_release);
+  auto release_out = std::make_shared<FsctlOutcome>();
+  ASSERT_TRUE(release_worker->Start([release_disk, wait_ms, release_out] {
+    *release_out = SendFsctlBounded(release_disk->get(), FSCTL_EVENT_RELEASE,
+                                    nullptr, 0, nullptr, 0, wait_ms);
+  }));
+  ASSERT_TRUE(release_worker->Join(wait_ms))
+      << "FSCTL_EVENT_RELEASE blocked past " << wait_ms
+      << " ms (possible leaked CancelWorkRundown reference)";
+  if (release_out->succeeded_strict()) {
+    guard->std_info_pending = false;
+    env->session.MarkReleased();
+    env->release_guard->released = true;
+  }
+  ASSERT_TRUE(release_out->succeeded_strict())
+      << "timed_out=" << release_out->timed_out
+      << " status=" << fstest::core::FormatNtStatus(release_out->status);
+}
+
+void RunDeferredWriteUnmountCase(ULONG64 event_flags, DWORD wait_ms) {
+  constexpr LONGLONG kFirstOffset = static_cast<LONGLONG>(kBlockSize);
+  constexpr LONGLONG kSecondOffset = static_cast<LONGLONG>(kBlockSize) * 2;
+  constexpr LONGLONG kSecondEnd = static_cast<LONGLONG>(kBlockSize) * 3;
+  const std::wstring leaf = L"defer_unmount.bin";
+
+  RawFcbMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(env.Start(event_flags, /*gc_interval_ms=*/0,
+                                    L"defer_unmount_probe.bin", wait_ms));
+
+  fstest::core::UniqueHandle sync_raw;
+  fstest::core::UniqueHandle async_raw;
+  ASSERT_NO_FATAL_FAILURE(OpenRawTrackedRwPair(env, leaf, kBlockSize,
+                                               /*suppress_after_query=*/false,
+                                               &sync_raw, &async_raw));
+  auto write_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(sync_raw));
+  DebugLockHandles handles;
+  handles.map_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(async_raw));
+  auto q_res = OpenNtObject(
+      env.nt_prefix + leaf, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(q_res.ok()) << fstest::core::FormatNtStatus(q_res.status);
+  handles.query1_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*q_res.value));
+
+  auto open_disk = [&env]() {
+    return OpenNtObject(env.disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        /*create_options=*/0);
+  };
+  auto write_disk_res = open_disk();
+  auto reply_disk_res = open_disk();
+  ASSERT_TRUE(write_disk_res.ok())
+      << fstest::core::FormatNtStatus(write_disk_res.status);
+  ASSERT_TRUE(reply_disk_res.ok())
+      << fstest::core::FormatNtStatus(reply_disk_res.status);
+  auto write_disk = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*write_disk_res.value));
+  handles.reply_disk = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*reply_disk_res.value));
+
+  // Exercise the uncontended DokanFCBTryLockRO -> DokanFCBUnlock path first
+  // (including DokanResourceUnlockWithDebugInfo under DOKAN_EVENT_DEBUG_LOCK).
+  {
+    std::vector<uint8_t> first_buf(kBlockSize, 0x31u);
+    ULONG_PTR first_info = 0;
+    ASSERT_EQ(NtSyncTransferAt(write_h->get(), kFirstOffset, first_buf.data(),
+                               kBlockSize, /*is_write=*/true, &first_info),
+              STATUS_SUCCESS);
+    EXPECT_EQ(first_info, static_cast<ULONG_PTR>(kBlockSize));
+    ASSERT_NO_FATAL_FAILURE(
+        AssertCurrentFilePosition(write_h->get(), kSecondOffset));
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    env.st->map_std_info_eof = kSecondOffset;
+  }
+
+  fstest::core::UniqueHandle size_dir;
+  AsyncRequestGuard size_guard;
+  ASSERT_NO_FATAL_FAILURE(
+      OpenOverlappedDirWatchNt(env.nt_prefix, &size_dir, &size_guard));
+  ASSERT_NO_FATAL_FAILURE(
+      ArmDirNotifyFilter(size_dir.get(), FILE_NOTIFY_CHANGE_SIZE, &size_guard));
+
+  auto write_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto write_info = std::make_shared<std::atomic<ULONG_PTR>>(0);
+  auto write_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  auto map_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  auto map_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  auto ack_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto ack_timeout = std::make_shared<std::atomic<bool>>(false);
+  auto ack_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(write_done->valid() && map_done->valid() && ack_done->valid());
+
+  {
+    ScopedWorker write_worker(wait_ms);
+    ScopedWorker map_worker(wait_ms);
+    ScopedWorker query1_worker(wait_ms);
+    ScopedWorker write_reply_worker(wait_ms);
+    ScopedWorker release_worker(DWORD{2000});
+    HeldRepliesGuard guard(env.st, handles.reply_disk->get(), wait_ms);
+
+    // 1. Dispatch and hold extending write W1 [8 KiB, 12 KiB).
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      ::ResetEvent(env.st->write_held.get());
+      env.st->hold_write_count = 1u;
+    }
+    ASSERT_TRUE(
+        write_worker.Start([write_h, write_status, write_info, write_done] {
+          std::vector<uint8_t> buf(kBlockSize, 0x73u);
+          ULONG_PTR info = 0;
+          const NTSTATUS st =
+              NtSyncTransferAt(write_h->get(), kSecondOffset, buf.data(),
+                               kBlockSize, /*is_write=*/true, &info);
+          write_info->store(info, std::memory_order_release);
+          write_status->store(st, std::memory_order_release);
+          ::SetEvent(write_done->get());
+        }));
+    HANDLE write_waits[2] = {env.st->write_held.get(), write_done->get()};
+    ASSERT_EQ(::WaitForMultipleObjects(2, write_waits, FALSE, wait_ms),
+              WAIT_OBJECT_0);
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      guard.write_evs = std::move(env.st->held_write_evs);
+      env.st->held_write_evs.clear();
+    }
+    ASSERT_EQ(guard.write_evs.size(), size_t{1});
+    ASSERT_TRUE(guard.write_evs[0].ev.valid);
+
+    // 2. Hold Fcb->MainResource RW inside NtCreateSection across its pending
+    //    FileStandardInformation query.
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      ::ResetEvent(env.st->std_info_held.get());
+      env.st->hold_std_info = true;
+    }
+    ASSERT_TRUE(map_worker.Start([h = handles.map_h, map_err, map_done] {
+      ::SetLastError(ERROR_SUCCESS);
+      fstest::core::UniqueHandle sec(::CreateFileMappingW(
+          h->get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+      if (!sec.valid()) {
+        map_err->store(::GetLastError(), std::memory_order_release);
+      }
+      ::SetEvent(map_done->get());
+    }));
+    std::shared_ptr<QueryWaitResult> q1;
+    ASSERT_TRUE(WaitForLockedStdInfoHold(env.st, handles, map_done->get(),
+                                         wait_ms, &guard, &query1_worker, &q1))
+        << "CreateFileMappingW did not hold MainResource RW; map_err="
+        << fstest::core::FormatWin32Error(
+               map_err->load(std::memory_order_acquire));
+
+    // 3. Deliver W1's STATUS_SUCCESS reply while MainResource RW is held; the
+    //    reply FSCTL must return immediately while W1 remains deferred.
+    const HeldRawEvent write_ev = guard.write_evs[0].ev;
+    const bool started = write_reply_worker.Start(
+        [write_disk, write_ev, wait_ms, ack_status, ack_timeout, ack_done] {
+          const FsctlOutcome ack =
+              SendHeldWriteReply(write_disk->get(), write_ev, STATUS_SUCCESS,
+                                 kBlockSize, kSecondEnd, wait_ms);
+          ack_timeout->store(ack.timed_out, std::memory_order_release);
+          ack_status->store(ack.status, std::memory_order_release);
+          ::SetEvent(ack_done->get());
+        });
+    if (started) {
+      guard.write_evs.clear();
+    }
+    ASSERT_TRUE(started);
+    const DWORD probe_ms = (std::min)(wait_ms, DWORD{5000});
+    ASSERT_EQ(::WaitForSingleObject(ack_done->get(), probe_ms), WAIT_OBJECT_0)
+        << "Extending write reply blocked on locked Fcb->MainResource";
+    ASSERT_TRUE(write_reply_worker.Join(wait_ms));
+    ASSERT_FALSE(ack_timeout->load(std::memory_order_acquire));
+    ASSERT_EQ(ack_status->load(std::memory_order_acquire), STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(
+               ack_status->load(std::memory_order_acquire));
+    EXPECT_EQ(::WaitForSingleObject(write_done->get(), 50u), WAIT_TIMEOUT);
+    EXPECT_EQ(::WaitForSingleObject(q1->done.get(), 0u), WAIT_TIMEOUT);
+    EXPECT_EQ(::WaitForSingleObject(size_guard.req->event.get(), 0u),
+              WAIT_TIMEOUT);
+
+    // 4. Trigger FSCTL_EVENT_RELEASE without replying to
+    //    FileStandardInformation. DokanEventRelease must cancel the pending
+    //    query first (releasing MainResource RW), then drain
+    //    DokanCompleteWriteWorkItem via CancelWorkRundown before cleaning up
+    //    change-notification waiters. Reuse write_disk (now idle after joining
+    //    write_reply_worker) so ~HeldRepliesGuard keeps exclusive use of
+    //    handles.reply_disk on timeout.
+    ASSERT_NO_FATAL_FAILURE(ReleaseRawSessionBounded(
+        write_disk, wait_ms, &release_worker, &env, &guard));
+
+    ASSERT_TRUE(map_worker.Join(wait_ms));
+    ASSERT_TRUE(write_worker.Join(wait_ms));
+    ASSERT_TRUE(query1_worker.Join(wait_ms));
+  }
+
+  // The backend already reported STATUS_SUCCESS before unmount, so the deferred
+  // write must complete with STATUS_SUCCESS (not STATUS_NO_SUCH_DEVICE) and
+  // deliver FILE_NOTIFY_CHANGE_SIZE before notify-waiter teardown.
+  EXPECT_EQ(write_status->load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             write_status->load(std::memory_order_acquire));
+  EXPECT_EQ(write_info->load(std::memory_order_acquire),
+            static_cast<ULONG_PTR>(kBlockSize));
+  EXPECT_NE(map_err->load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_SUCCESS));
+  ASSERT_NO_FATAL_FAILURE(ExpectModifiedWatchEvent(
+      size_dir.get(), &size_guard, wait_ms, leaf,
+      "deferred write emits SIZE before unmount notify cleanup"));
+
+  size_dir.reset();
+  handles.query1_h.reset();
+  handles.map_h.reset();
+  write_h.reset();
+  write_disk.reset();
+  handles.reply_disk.reset();
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+}
+
+// Verifies FSCTL_EVENT_RELEASE cleanly drains an in-flight deferred
+// IRP_MJ_WRITE completion (with and without DOKAN_EVENT_DEBUG_LOCK) while
+// preserving the backend's STATUS_SUCCESS and SIZE notification.
+// ActiveWorkItems returning to 0 is verified by FSCTL_UNLOAD in UnloadSuite and
+// post-suite dokanctl.exe /s (which reject unload with STATUS_DEVICE_BUSY while
+// ActiveWorkItems != 0).
+TEST(PagingAndFcbLockSuite, DeferredWriteCompletionDrainsAcrossUnmount) {
+  const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  for (const ULONG64 event_flags :
+       {ULONG64{0}, ULONG64{DOKAN_EVENT_DEBUG_LOCK}}) {
+    SCOPED_TRACE(event_flags == 0u ? "default_flags" : "debug_lock");
+    ASSERT_NO_FATAL_FAILURE(RunDeferredWriteUnmountCase(event_flags, wait_ms));
+  }
+}
+
+void IssuePendingOverlappedWriteBurst(
+    HANDLE async_h, size_t count, DWORD write_len, LONGLONG base_offset,
+    std::vector<std::unique_ptr<AsyncRequestGuard>> *writes,
+    std::vector<HANDLE> *events) {
+  writes->reserve(count);
+  events->reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    const uint64_t offset =
+        static_cast<uint64_t>(base_offset) +
+        static_cast<uint64_t>(i) * static_cast<uint64_t>(write_len);
+    auto entry = std::make_unique<AsyncRequestGuard>();
+    entry->handle = async_h;
+    entry->req = std::make_unique<AsyncRequest>(write_len, offset);
+    ASSERT_TRUE(entry->req->valid());
+    std::memset(entry->req->buf.ptr, static_cast<int>(0x40u + (i & 0x3Fu)),
+                write_len);
+    DWORD immediate = 0;
+    ASSERT_FALSE(::WriteFile(async_h, entry->req->buf.ptr, write_len,
+                             &immediate, &entry->req->ov))
+        << "write " << i << " completed synchronously while pump held writes";
+    ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING))
+        << "write " << i;
+    entry->req->pending = true;
+    events->push_back(entry->req->event.get());
+    writes->push_back(std::move(entry));
+  }
+}
+
+void ReplyHeldWriteBurst(HANDLE disk, const std::vector<HeldRawWrite> &held,
+                         ULONG write_len, DWORD wait_ms,
+                         std::atomic<NTSTATUS> *status_out,
+                         std::atomic<bool> *timeout_out) {
+  NTSTATUS first_err = STATUS_SUCCESS;
+  bool timed_out = false;
+  for (const HeldRawWrite &w : held) {
+    const bool ok_so_far = (first_err == STATUS_SUCCESS);
+    const FsctlOutcome ack = SendHeldWriteReply(
+        disk, w.ev, ok_so_far ? STATUS_SUCCESS : STATUS_CANCELLED,
+        ok_so_far ? write_len : 0u, ok_so_far ? w.end_offset : 0, wait_ms);
+    if (ack.timed_out) {
+      timed_out = true;
+      if (ok_so_far) {
+        first_err = ack.status;
+      }
+      break;
+    }
+    if (ok_so_far && ack.status != STATUS_SUCCESS) {
+      first_err = ack.status;
+    }
+  }
+  timeout_out->store(timed_out, std::memory_order_release);
+  status_out->store(first_err, std::memory_order_release);
+}
+
+void WaitForOverlappedWriteBurst(
+    HANDLE async_h,
+    const std::vector<std::unique_ptr<AsyncRequestGuard>> &writes,
+    DWORD write_len, DWORD wait_ms) {
+  const ULONGLONG deadline = ::GetTickCount64() + wait_ms;
+  for (size_t i = 0; i < writes.size(); ++i) {
+    const ULONGLONG now = ::GetTickCount64();
+    const DWORD rem_ms =
+        (now < deadline) ? static_cast<DWORD>(deadline - now) : 0u;
+    DWORD wr_err = ERROR_SUCCESS;
+    DWORD wr_bytes = 0;
+    ASSERT_TRUE(WaitOverlappedError(async_h, writes[i]->req.get(), rem_ms,
+                                    &wr_err, &wr_bytes))
+        << "write " << i << " timed out";
+    EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_SUCCESS))
+        << "write " << i << ": " << fstest::core::FormatWin32Error(wr_err);
+    EXPECT_EQ(wr_bytes, write_len) << "write " << i;
+  }
+}
+
+void AssertRawCachedEofEquals(const RawFcbMountHarness &env, HANDLE sync_h,
+                              std::wstring_view leaf, LONGLONG expected_eof,
+                              DWORD probe_len, DWORD wait_ms, DWORD neg_ms) {
+  // Open a fresh directory watch handle so buffered FILE_NOTIFY_CHANGE_SIZE
+  // records from the preceding burst cannot leak into the boundary probe.
+  fstest::core::UniqueHandle probe_dir;
+  AsyncRequestGuard probe_guard;
+  ASSERT_NO_FATAL_FAILURE(
+      OpenOverlappedDirWatchNt(env.nt_prefix, &probe_dir, &probe_guard));
+  ASSERT_NO_FATAL_FAILURE(ArmDirNotifyFilter(
+      probe_dir.get(), FILE_NOTIFY_CHANGE_SIZE, &probe_guard));
+
+  std::vector<uint8_t> buf(probe_len, 0x5Cu);
+  ULONG_PTR info = 0;
+  ASSERT_EQ(
+      NtSyncTransferAt(sync_h, expected_eof - static_cast<LONGLONG>(probe_len),
+                       buf.data(), probe_len, /*is_write=*/true, &info),
+      STATUS_SUCCESS);
+  EXPECT_EQ(info, static_cast<ULONG_PTR>(probe_len));
+  EXPECT_EQ(::WaitForSingleObject(probe_guard.req->event.get(), neg_ms),
+            WAIT_TIMEOUT)
+      << "Write ending at coalesced EOF must not emit SIZE notification";
+
+  ASSERT_EQ(NtSyncTransferAt(sync_h, expected_eof, buf.data(), probe_len,
+                             /*is_write=*/true, &info),
+            STATUS_SUCCESS);
+  EXPECT_EQ(info, static_cast<ULONG_PTR>(probe_len));
+  ASSERT_NO_FATAL_FAILURE(ExpectModifiedWatchEvent(
+      probe_dir.get(), &probe_guard, wait_ms, leaf,
+      "write past coalesced EOF emits FILE_NOTIFY_CHANGE_SIZE"));
+}
+
+void RunCoalescedDeferredWriteBurstCase(size_t burst_count,
+                                        bool unmount_while_queued,
+                                        DWORD wait_ms, DWORD neg_ms) {
+  ASSERT_LE(burst_count, static_cast<size_t>(MAXIMUM_WAIT_OBJECTS));
+  constexpr DWORD kWriteLen = 16u;
+  constexpr LONGLONG kInitialPos = 123;
+  constexpr LONGLONG kBaseOffset = static_cast<LONGLONG>(kBlockSize);
+  const LONGLONG final_eof = kBaseOffset + static_cast<LONGLONG>(burst_count) *
+                                               static_cast<LONGLONG>(kWriteLen);
+  const std::wstring leaf =
+      unmount_while_queued ? L"defer_burst_unmount.bin" : L"defer_burst.bin";
+
+  RawFcbMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(env.Start(/*event_flags=*/0, /*gc_interval_ms=*/0,
+                                    L"defer_burst_probe.bin", wait_ms));
+
+  fstest::core::UniqueHandle sync_raw;
+  fstest::core::UniqueHandle async_raw;
+  ASSERT_NO_FATAL_FAILURE(OpenRawTrackedRwPair(env, leaf, kBlockSize,
+                                               /*suppress_after_query=*/false,
+                                               &sync_raw, &async_raw));
+  DebugLockHandles handles;
+  handles.map_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(sync_raw));
+  auto async_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(async_raw));
+  ASSERT_NO_FATAL_FAILURE(SetCurrentFilePosition(async_h->get(), kInitialPos));
+
+  auto q_res = OpenNtObject(
+      env.nt_prefix + leaf, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(q_res.ok()) << fstest::core::FormatNtStatus(q_res.status);
+  handles.query1_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*q_res.value));
+
+  auto open_disk = [&env]() {
+    return OpenNtObject(env.disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        /*create_options=*/0);
+  };
+  auto write_disk_res = open_disk();
+  auto reply_disk_res = open_disk();
+  ASSERT_TRUE(write_disk_res.ok())
+      << fstest::core::FormatNtStatus(write_disk_res.status);
+  ASSERT_TRUE(reply_disk_res.ok())
+      << fstest::core::FormatNtStatus(reply_disk_res.status);
+  auto write_disk = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*write_disk_res.value));
+  handles.reply_disk = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*reply_disk_res.value));
+
+  fstest::core::UniqueHandle size_dir;
+  AsyncRequestGuard size_guard;
+  ASSERT_NO_FATAL_FAILURE(
+      OpenOverlappedDirWatchNt(env.nt_prefix, &size_dir, &size_guard));
+  ASSERT_NO_FATAL_FAILURE(
+      ArmDirNotifyFilter(size_dir.get(), FILE_NOTIFY_CHANGE_SIZE, &size_guard));
+
+  auto map_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  auto map_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  auto ack_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto ack_timeout = std::make_shared<std::atomic<bool>>(false);
+  auto ack_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(map_done->valid() && ack_done->valid());
+
+  {
+    std::vector<std::unique_ptr<AsyncRequestGuard>> writes;
+    std::vector<HANDLE> write_events;
+    ScopedWorker map_worker(wait_ms);
+    ScopedWorker query1_worker(wait_ms);
+    ScopedWorker write_reply_worker(wait_ms);
+    ScopedWorker release_worker(DWORD{2000});
+    HeldRepliesGuard guard(env.st, handles.reply_disk->get(), wait_ms);
+
+    // 1. Issue burst_count overlapped extending writes before locking the FCB.
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      ::ResetEvent(env.st->write_held.get());
+      env.st->hold_write_count = burst_count;
+    }
+    ASSERT_NO_FATAL_FAILURE(
+        IssuePendingOverlappedWriteBurst(async_h->get(), burst_count, kWriteLen,
+                                         kBaseOffset, &writes, &write_events));
+    ASSERT_EQ(::WaitForSingleObject(env.st->write_held.get(), wait_ms),
+              WAIT_OBJECT_0);
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      guard.write_evs = std::move(env.st->held_write_evs);
+      env.st->held_write_evs.clear();
+    }
+    ASSERT_EQ(guard.write_evs.size(), burst_count);
+
+    // 2. Hold Fcb->MainResource RW inside NtCreateSection.
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      ::ResetEvent(env.st->std_info_held.get());
+      env.st->hold_std_info = true;
+    }
+    ASSERT_TRUE(map_worker.Start([h = handles.map_h, map_err, map_done] {
+      ::SetLastError(ERROR_SUCCESS);
+      fstest::core::UniqueHandle sec(::CreateFileMappingW(
+          h->get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+      if (!sec.valid()) {
+        map_err->store(::GetLastError(), std::memory_order_release);
+      }
+      ::SetEvent(map_done->get());
+    }));
+    std::shared_ptr<QueryWaitResult> q1;
+    ASSERT_TRUE(WaitForLockedStdInfoHold(env.st, handles, map_done->get(),
+                                         wait_ms, &guard, &query1_worker, &q1))
+        << "CreateFileMappingW did not hold MainResource RW; map_err="
+        << fstest::core::FormatWin32Error(
+               map_err->load(std::memory_order_acquire));
+
+    // 3. Reply STATUS_SUCCESS to every held write while MainResource RW is
+    //    held so writes 2..N coalesce onto Fcb->DeferredWriteList behind the
+    //    single active DokanCompleteWriteWorkItem.
+    std::vector<HeldRawWrite> held_writes = guard.write_evs;
+    const bool started = write_reply_worker.Start(
+        [write_disk, held_writes = std::move(held_writes), wait_ms, ack_status,
+         ack_timeout, ack_done] {
+          ReplyHeldWriteBurst(write_disk->get(), held_writes, kWriteLen,
+                              wait_ms, ack_status.get(), ack_timeout.get());
+          ::SetEvent(ack_done->get());
+        });
+    if (started) {
+      guard.write_evs.clear();
+    }
+    ASSERT_TRUE(started);
+    const DWORD probe_ms = (std::min)(wait_ms, DWORD{5000});
+    ASSERT_EQ(::WaitForSingleObject(ack_done->get(), probe_ms), WAIT_OBJECT_0)
+        << "Coalesced extending write replies blocked on Fcb->MainResource";
+    ASSERT_TRUE(write_reply_worker.Join(wait_ms));
+    ASSERT_FALSE(ack_timeout->load(std::memory_order_acquire));
+    ASSERT_EQ(ack_status->load(std::memory_order_acquire), STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(
+               ack_status->load(std::memory_order_acquire));
+
+    EXPECT_EQ(
+        ::WaitForMultipleObjects(static_cast<DWORD>(write_events.size()),
+                                 write_events.data(), /*bWaitAll=*/FALSE, 50u),
+        WAIT_TIMEOUT);
+    EXPECT_EQ(::WaitForSingleObject(q1->done.get(), 0u), WAIT_TIMEOUT);
+    EXPECT_EQ(::WaitForSingleObject(size_guard.req->event.get(), 0u),
+              WAIT_TIMEOUT);
+
+    // 4. Either unmount while the coalesced queue is active (draining every
+    //    entry's CancelWorkRundown ref) or reply EOF 0 to drop MainResource RW
+    //    without creating a section.
+    if (unmount_while_queued) {
+      ASSERT_NO_FATAL_FAILURE(ReleaseRawSessionBounded(
+          write_disk, wait_ms, &release_worker, &env, &guard));
+    } else {
+      {
+        std::lock_guard<std::mutex> lock(env.st->mu);
+        env.st->suppress_map_size_queries = true;
+      }
+      const FsctlOutcome rel = SendHeldStdInfoReply(
+          handles.reply_disk->get(), guard.std_info_ev, 0, wait_ms);
+      if (rel.succeeded_strict()) {
+        guard.std_info_pending = false;
+      }
+      ASSERT_TRUE(rel.succeeded_strict())
+          << fstest::core::FormatNtStatus(rel.status);
+    }
+
+    ASSERT_TRUE(map_worker.Join(wait_ms));
+    ASSERT_TRUE(query1_worker.Join(wait_ms));
+    ASSERT_NO_FATAL_FAILURE(WaitForOverlappedWriteBurst(async_h->get(), writes,
+                                                        kWriteLen, wait_ms));
+  }
+
+  EXPECT_NE(map_err->load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_SUCCESS));
+  ASSERT_NO_FATAL_FAILURE(ExpectModifiedWatchEvent(
+      size_dir.get(), &size_guard, wait_ms, leaf,
+      "coalesced deferred writes emit FILE_NOTIFY_CHANGE_SIZE"));
+  size_dir.reset();
+
+  if (!unmount_while_queued) {
+    // Non-FO_SYNCHRONOUS_IO deferred writes must leave CurrentByteOffset alone,
+    // and every coalesced entry must have applied its EOF update.
+    ASSERT_NO_FATAL_FAILURE(
+        AssertCurrentFilePosition(async_h->get(), kInitialPos));
+    ASSERT_NO_FATAL_FAILURE(AssertRawCachedEofEquals(env, handles.map_h->get(),
+                                                     leaf, final_eof, kWriteLen,
+                                                     wait_ms, neg_ms));
+  }
+
+  handles.query1_h.reset();
+  handles.map_h.reset();
+  async_h.reset();
+  write_disk.reset();
+  handles.reply_disk.reset();
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+}
+
+// Verifies a burst of 64 overlapped extending writes replied while
+// Fcb->MainResource is held exclusively coalesces onto Fcb->DeferredWriteList
+// without blocking the reply thread, leaves async CurrentByteOffset untouched,
+// advances cached FileSize to the final write end, and drains multiple
+// coalesced entries cleanly across FSCTL_EVENT_RELEASE.
+TEST(PagingAndFcbLockSuite,
+     CoalescedDeferredWriteBurstCompletesWithoutBlockingReply) {
+  constexpr size_t kBurstCount = 64u;
+  constexpr size_t kUnmountBurstCount = 8u;
+  static_assert(kBurstCount <= MAXIMUM_WAIT_OBJECTS);
+  const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  {
+    SCOPED_TRACE("burst_64_release_lock");
+    ASSERT_NO_FATAL_FAILURE(RunCoalescedDeferredWriteBurstCase(
+        kBurstCount, /*unmount_while_queued=*/false, wait_ms, neg_ms));
+  }
+  {
+    SCOPED_TRACE("burst_8_drain_across_unmount");
+    ASSERT_NO_FATAL_FAILURE(RunCoalescedDeferredWriteBurstCase(
+        kUnmountBurstCount, /*unmount_while_queued=*/true, wait_ms, neg_ms));
+  }
 }
 
 }  // namespace
