@@ -13,8 +13,11 @@ name: Cleanup PR Caches
 # 2. On master Build and Test completion / daily schedule / manual dispatch:
 #    prunes superseded Actions caches on refs/heads/master (keeping the newest
 #    entry per logical cache family, or 2 for fstest-tools-bin,
-#    driver-test-bin, and msys2, and never deleting caches accessed in the
-#    last 2 hours) and sweeps any remaining refs/pull/<N>/merge caches
+#    driver-test-bin, and msys2; keeping superseded vm-image-* caches accessed
+#    in the last 48 hours so open stacked PRs avoid duplicate rebakes, and
+#    other caches accessed in the last 2 hours; deferring vm-image-* deletes
+#    while any Build and Test or Benchmark Suite run is active) and sweeps any
+#    remaining refs/pull/<N>/merge caches
 #    belonging to closed/merged PRs (including fork PRs) so obsolete multi-GiB
 #    VM images, CodeQL TRAP caches, and old weekly toolchains do not
 #    accumulate against the repository cache budget. Also evicts
@@ -236,6 +239,10 @@ jobs:
         run: |
           set -euo pipefail
           cutoff=$(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          # Stacked child PRs merge into their parent branch rather than master
+          # and cannot read refs/pull/<parent>/merge caches; keep superseded
+          # master VM images for 48 hours after last access to avoid rebakes.
+          vm_image_cutoff=$(date -u -d '48 hours ago' +%Y-%m-%dT%H:%M:%SZ)
 
           read -r -d '' prune_jq_filter <<'PRUNE_JQ' || true
           def codeql_trap_re:
@@ -269,6 +276,9 @@ jobs:
           def keep_count:
             if . == "fstest-tools-bin" or . == "driver-test-bin" or . == "msys2" then 2 else 1 end;
 
+          def grace_cutoff:
+            if startswith("vm-image-") then $vm_image_cutoff else $cutoff end;
+
           [ .[].actions_caches[]?
             | select(.ref == "refs/heads/master")
             | . + { _family: (.key | family) }
@@ -279,7 +289,7 @@ jobs:
               sort_by(.created_at) | reverse
               | .[((.[0]._family | keep_count)):]
               | .[]
-              | select(((.last_accessed_at // .created_at) | sub("\\.[0-9]+Z$"; "Z")) < $cutoff)
+              | select(((.last_accessed_at // .created_at) | sub("\\.[0-9]+Z$"; "Z")) < (._family | grace_cutoff))
             )
           | .[]
           | [.id, (.size_in_bytes // 0), .key]
@@ -288,18 +298,59 @@ jobs:
 
           candidates=$(
             gh api --paginate "repos/${GH_REPO}/actions/caches?ref=refs/heads/master&per_page=100" |
-              jq -s -r --arg cutoff "$cutoff" "$prune_jq_filter"
+              jq -s -r \
+                --arg cutoff "$cutoff" \
+                --arg vm_image_cutoff "$vm_image_cutoff" \
+                "$prune_jq_filter"
           )
 
           if [[ -z "$candidates" ]]; then
-            echo "No superseded master caches eligible for pruning (cutoff: ${cutoff})."
+            echo "No superseded master caches eligible for pruning (cutoff: ${cutoff}, vm-image cutoff: ${vm_image_cutoff})."
             exit 0
           fi
 
+          # Both Build and Test and Benchmark Suite check VM images with
+          # lookup-only: true and later restore with fail-on-cache-miss: true.
+          # Poll in forward lifecycle order and fail closed on lookup errors to
+          # reduce the race where an active run loses a superseded image between
+          # those steps (best effort; a run can still start before DELETE).
+          ensure_no_active_vm_workflows() {
+            local wf="" st="" count=""
+            for wf in build-and-test.yml benchmark.yml; do
+              for st in requested pending waiting queued in_progress; do
+                if ! count=$(gh api "repos/${GH_REPO}/actions/workflows/${wf}/runs?status=${st}&per_page=1" --jq '.total_count' 2>&1); then
+                  echo "::warning::Failed to query ${wf} runs (status=${st}); deferring superseded VM image pruning: ${count}"
+                  return 1
+                fi
+                if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+                  echo "::warning::Unexpected ${wf} run count '${count}' (status=${st}); deferring superseded VM image pruning."
+                  return 1
+                fi
+                if (( 10#$count > 0 )); then
+                  echo "${wf} has ${count} ${st} run(s); deferring superseded VM image pruning."
+                  return 1
+                fi
+              done
+            done
+          }
+
           deleted=0
           freed_bytes=0
+          defer_vm_images=0
           while IFS=$'\t' read -r cache_id size_bytes cache_key; do
             [[ "$cache_id" =~ ^[0-9]+$ ]] || continue
+            [[ "$size_bytes" =~ ^[0-9]+$ ]] || size_bytes=0
+            if [[ "$cache_key" == vm-image-* ]]; then
+              if (( defer_vm_images == 1 )); then
+                echo "Deferring superseded VM image cache ${cache_id}: ${cache_key}"
+                continue
+              fi
+              if ! ensure_no_active_vm_workflows; then
+                defer_vm_images=1
+                echo "Deferring superseded VM image cache ${cache_id}: ${cache_key}"
+                continue
+              fi
+            fi
             echo "Deleting superseded cache ${cache_id} (${size_bytes} B): ${cache_key}"
             if del_err=$(gh api -X DELETE "repos/${GH_REPO}/actions/caches/${cache_id}" 2>&1); then
               deleted=$((deleted + 1))

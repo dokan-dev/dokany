@@ -5,17 +5,21 @@ Centralizes path filtering across build-and-test.yml (--mode code),
 codeql-driver.yml (--mode driver), codeql.yml (--mode codeql-*),
 sonarcloud.yml (--mode sonar), and fstest-ntfs.yml (--mode fstest /
 fstest-build) so documentation, test-tool, and workflow lists stay in sync in
-one place.
+one place. Also resolves the push diff base (--resolve-push-base, which needs
+gh and a GH_TOKEN with actions: read) and unions per-commit first-parent
+touched paths on push events so dropped or failed runs cannot skip a change.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+import json
 import os
 import re
 import subprocess
 import sys
+import urllib.parse
 
 # Shared non-code files that never affect Windows builds, VM tests, or
 # SonarCloud analysis.
@@ -152,6 +156,9 @@ CODEQL_DRIVER_TEST_SHARED_PREFIXES: tuple[str, ...] = (
 )
 
 _ZERO_SHA_RE = re.compile(r'^0+$')
+_FULL_SHA_RE = re.compile(r'^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$')
+_WORKFLOW_FILE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*\.ya?ml$')
+_REPO_RE = re.compile(r'^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$')
 
 
 def _normalize(path: str) -> str:
@@ -347,14 +354,242 @@ def _git_succeeds(args: list[str]) -> bool:
 
 def _git_diff_names(base_ref: str) -> list[str]:
   try:
-    out = subprocess.check_output(
-        ['git', '-c', 'core.quotePath=false', 'diff', '--name-only', base_ref, 'HEAD'],
-        text=True,
+    raw = subprocess.check_output(
+        [
+            'git', '-c', 'core.quotePath=false', 'diff',
+            '--no-renames', '--name-only', base_ref, 'HEAD',
+        ],
         stderr=subprocess.DEVNULL,
     )
-  except (subprocess.CalledProcessError, OSError):
+    out = raw.decode('utf-8')
+  except (subprocess.CalledProcessError, OSError, UnicodeDecodeError):
     return []
   return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def _git_rev_parse_commit(ref: str) -> str:
+  try:
+    raw = subprocess.check_output(
+        ['git', 'rev-parse', '--verify', '--quiet', f'{ref}^{{commit}}'],
+        stderr=subprocess.DEVNULL,
+    )
+    return raw.decode('utf-8').strip().lower()
+  except (subprocess.CalledProcessError, OSError, UnicodeDecodeError):
+    return ''
+
+
+def _git_first_parent_ancestors(ref: str) -> list[str]:
+  try:
+    raw = subprocess.check_output(
+        ['git', 'rev-list', '--first-parent', ref],
+        stderr=subprocess.DEVNULL,
+    )
+    out = raw.decode('utf-8')
+  except (subprocess.CalledProcessError, OSError, UnicodeDecodeError):
+    return []
+  return [line.strip().lower() for line in out.splitlines() if line.strip()]
+
+
+def _git_push_changed_names(base_sha: str) -> list[str]:
+  """Returns the union of paths touched across first-parent base_sha..HEAD.
+
+  Combines the endpoint diff with per-commit first-parent diffs (including
+  merges against their first parent, with rename detection disabled) so a
+  failed or cancelled push followed by a partial revert cannot cancel out a
+  watched path and leave stale SARIF alerts or build artifacts on the branch.
+  Returns [] to fail open when base_sha is not on HEAD's fetched first-parent
+  history or any git command fails.
+  """
+  resolved = _git_rev_parse_commit(base_sha)
+  if not resolved or resolved not in _git_first_parent_ancestors('HEAD'):
+    return []
+  try:
+    endpoint_raw = subprocess.check_output(
+        [
+            'git', '-c', 'core.quotePath=false', 'diff',
+            '--no-renames', '--name-only', resolved, 'HEAD',
+        ],
+        stderr=subprocess.DEVNULL,
+    )
+    history_raw = subprocess.check_output(
+        [
+            'git', '-c', 'core.quotePath=false', 'log',
+            '--first-parent', '--diff-merges=first-parent',
+            '--no-renames', '--name-only', '--format=',
+            f'{resolved}..HEAD',
+        ],
+        stderr=subprocess.DEVNULL,
+    )
+    endpoint_out = endpoint_raw.decode('utf-8')
+    history_out = history_raw.decode('utf-8')
+  except (subprocess.CalledProcessError, OSError, UnicodeDecodeError):
+    return []
+  seen: dict[str, None] = {}
+  for line in (*endpoint_out.splitlines(), *history_out.splitlines()):
+    item = line.strip()
+    if item:
+      seen[item] = None
+  return list(seen)
+
+
+def resolve_push_base(
+    workflow_file: str,
+    before_sha: str,
+    repo: str,
+    branch: str,
+    self_run_id: str = '',
+) -> str:
+  """Returns the closest successful push-run SHA at or before `before_sha`.
+
+  GitHub Actions keeps only one running and one pending run per concurrency
+  group, so rapid pushes can drop an intermediate run. Diffing from the last
+  successful push run on the branch's first-parent history covers every commit
+  since that run. Returns '' to fail open when no valid ancestor can be
+  verified.
+  """
+  wf = workflow_file.strip()
+  if not _WORKFLOW_FILE_RE.match(wf):
+    raise ValueError(f'Invalid workflow filename: {workflow_file!r}')
+
+  sha = before_sha.strip().lower()
+  if (
+      not sha
+      or _ZERO_SHA_RE.match(sha)
+      or not _FULL_SHA_RE.match(sha)
+      or not _git_succeeds(['cat-file', '-e', f'{sha}^{{commit}}'])
+      or not _git_succeeds(['merge-base', '--is-ancestor', sha, 'HEAD'])
+  ):
+    print(
+        f'WARNING: before_sha {before_sha!r} is missing or not an ancestor of '
+        'HEAD; failing open.',
+        file=sys.stderr,
+    )
+    return ''
+
+  repo_clean = repo.strip()
+  branch_clean = branch.strip()
+  if (
+      not _REPO_RE.match(repo_clean)
+      or any(part in ('.', '..') for part in repo_clean.split('/'))
+      or not branch_clean
+  ):
+    print(
+        f'WARNING: invalid repo {repo!r} or branch {branch!r}; failing open.',
+        file=sys.stderr,
+    )
+    return ''
+
+  head_ancestors = _git_first_parent_ancestors('HEAD')
+  if sha not in head_ancestors:
+    print(
+        f'WARNING: before_sha {before_sha!r} is not on HEAD first-parent '
+        'history; failing open.',
+        file=sys.stderr,
+    )
+    return ''
+  ancestors = head_ancestors[head_ancestors.index(sha):]
+  rank = {commit: idx for idx, commit in enumerate(ancestors)}
+
+  query = urllib.parse.urlencode({
+      'branch': branch_clean,
+      'event': 'push',
+      'status': 'success',
+      'per_page': '50',
+  })
+  endpoint = f'repos/{repo_clean}/actions/workflows/{wf}/runs?{query}'
+  try:
+    res = subprocess.run(
+        ['gh', 'api', endpoint],
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+  except (subprocess.SubprocessError, OSError) as exc:
+    print(
+        f'WARNING: failed to query {wf} push runs ({exc}); failing open.',
+        file=sys.stderr,
+    )
+    return ''
+  if res.returncode != 0:
+    err_text = (res.stderr or res.stdout).decode('utf-8', errors='replace')
+    detail = err_text.strip().splitlines()
+    summary = detail[0] if detail else f'exit {res.returncode}'
+    print(
+        f'WARNING: gh api failed for {wf} ({summary}); failing open.',
+        file=sys.stderr,
+    )
+    return ''
+
+  try:
+    payload = json.loads(res.stdout.decode('utf-8'))
+  except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    print(
+        f'WARNING: invalid UTF-8/JSON from gh api for {wf} ({exc}); '
+        'failing open.',
+        file=sys.stderr,
+    )
+    return ''
+  runs = payload.get('workflow_runs') if isinstance(payload, dict) else None
+  if not isinstance(runs, list):
+    print(
+        f'WARNING: missing workflow_runs list for {wf}; failing open.',
+        file=sys.stderr,
+    )
+    return ''
+
+  self_id = self_run_id.strip()
+  repo_lower = repo_clean.lower()
+  best_rank: int | None = None
+  best_sha = ''
+  for run in runs:
+    if not isinstance(run, dict):
+      continue
+    if self_id and str(run.get('id', '')) == self_id:
+      continue
+    if (
+        run.get('event') != 'push'
+        or run.get('status') != 'completed'
+        or run.get('conclusion') != 'success'
+        or run.get('head_branch') != branch_clean
+    ):
+      continue
+    head_repo = run.get('head_repository')
+    if isinstance(head_repo, dict):
+      full_name = head_repo.get('full_name')
+      if isinstance(full_name, str) and full_name and (
+          full_name.lower() != repo_lower
+      ):
+        continue
+    cand = run.get('head_sha')
+    if not isinstance(cand, str) or not _FULL_SHA_RE.match(cand):
+      continue
+    cand_lower = cand.lower()
+    cand_rank = rank.get(cand_lower)
+    if cand_rank is not None and (best_rank is None or cand_rank < best_rank):
+      best_rank = cand_rank
+      best_sha = cand_lower
+      if best_rank == 0:
+        break
+
+  if not best_sha:
+    print(
+        f'WARNING: no prior successful {wf} push run found among '
+        f'{len(ancestors)} fetched first-parent ancestor(s) of {sha}; '
+        'failing open.',
+        file=sys.stderr,
+    )
+    return ''
+
+  if best_sha == sha:
+    print(f'Push diff base for {wf}: {best_sha} (matches event.before).',
+          file=sys.stderr)
+  else:
+    print(
+        f'Push diff base for {wf}: {best_sha} '
+        f'({best_rank} commit(s) before event.before {sha}).',
+        file=sys.stderr,
+    )
+  return best_sha
 
 
 def collect_changed_files(event_name: str, before_sha: str) -> list[str]:
@@ -366,24 +601,28 @@ def collect_changed_files(event_name: str, before_sha: str) -> list[str]:
 
   if event_name == 'push':
     sha = before_sha.strip()
-    if (
-        not sha
-        or _ZERO_SHA_RE.match(sha)
-        or not _git_succeeds(['cat-file', '-e', f'{sha}^{{commit}}'])
-    ):
+    if not sha or _ZERO_SHA_RE.match(sha):
       return []
-    return _git_diff_names(sha)
+    return _git_push_changed_names(sha)
 
   return []
 
 
 def main(argv: list[str] | None = None) -> int:
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument(
+  action = parser.add_mutually_exclusive_group(required=True)
+  action.add_argument(
       '--mode',
-      required=True,
       choices=tuple(_MODE_PREDICATES),
       help='Workflow classification mode.',
+  )
+  action.add_argument(
+      '--resolve-push-base',
+      metavar='WORKFLOW_FILE',
+      help=(
+          'Print the closest successful push-run SHA at or before '
+          '--before-sha for WORKFLOW_FILE (empty line to fail open).'
+      ),
   )
   parser.add_argument(
       '--event',
@@ -396,6 +635,21 @@ def main(argv: list[str] | None = None) -> int:
       help='Base commit SHA for push events (github.event.before).',
   )
   parser.add_argument(
+      '--repo',
+      default=os.environ.get('GITHUB_REPOSITORY', ''),
+      help='Repository owner/name for --resolve-push-base.',
+  )
+  parser.add_argument(
+      '--branch',
+      default=os.environ.get('GITHUB_REF_NAME', ''),
+      help='Branch name for --resolve-push-base.',
+  )
+  parser.add_argument(
+      '--self-run-id',
+      default=os.environ.get('GITHUB_RUN_ID', ''),
+      help='Current workflow run ID to exclude in --resolve-push-base.',
+  )
+  parser.add_argument(
       '--from-stdin',
       action='store_true',
       help='Read newline-separated changed paths from stdin instead of git.',
@@ -406,6 +660,20 @@ def main(argv: list[str] | None = None) -> int:
       help='If set, append <KEY>=true|false to $GITHUB_OUTPUT.',
   )
   args = parser.parse_args(argv)
+
+  if args.resolve_push_base is not None:
+    try:
+      base = resolve_push_base(
+          workflow_file=args.resolve_push_base,
+          before_sha=args.before_sha,
+          repo=args.repo,
+          branch=args.branch,
+          self_run_id=args.self_run_id,
+      )
+    except ValueError as exc:
+      parser.error(str(exc))
+    print(base)
+    return 0
 
   if args.from_stdin:
     files = [line.strip() for line in sys.stdin.read().splitlines() if line.strip()]

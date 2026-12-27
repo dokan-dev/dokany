@@ -23,14 +23,15 @@
     (WinSta0\Default) via a one-shot Scheduled Task so IFSTest multi-process security tests
     (CreateProcessWithLogonW) succeed and do not suffer Session 0 desktop/namespace failures.
 
-    Shards (minimax-balanced across Server 2016-2025 under Driver Verifier):
-        shard1: memfs x86, mirror x64 (drive, dirJunction, netUnc), mirror x86 (drive)
-        shard2: real NTFS --strict gate, driver_test x64, memfs x64, mirror x64 (driveRemovable, driveMntMgr, driveRemovableMntMgr), mirror x86 (netUnc)
+    Shards (balanced across Server 2016-2025 and Windows 11 26H2 under Driver Verifier):
+        shard1: real NTFS --strict gate, driver_test x64, mirror x64 (driveRemovable), mirror x86 (drive)
+        shard2: memfs x86, mirror x64 (dirJunction, driveRemovableMntMgr), mirror x86 (netUnc)
+        shard3: memfs x64, mirror x64 (drive, driveMntMgr, netUnc)
         driver: driver_test x64 only (for targeted local/manual runs)
         all:    everything above
 #>
 param(
-    [ValidateSet('all', 'shard1', 'shard2', 'driver')]
+    [ValidateSet('all', 'shard1', 'shard2', 'shard3', 'driver')]
     [string]$Shard = 'all',
     # Crash-capture self-tests: crash or hang the guest after Dokan is loaded under Driver Verifier.
     [switch]$SimulateBugCheck,
@@ -853,7 +854,7 @@ try {
     $mirrorX64 = "$env:DokanLibrary3\sample\mirror\mirror.exe"
     $mirrorX86 = "$env:DokanLibrary3\x86\sample\mirror\mirror.exe"
 
-    if ($Shard -in @('all', 'shard2')) {
+    if ($Shard -in @('all', 'shard1')) {
         Write-Host '=== Real NTFS --strict gate (C:\fstest_ntfs) ===' -ForegroundColor Cyan
         $ntfsRoot = 'C:\fstest_ntfs'
         New-Item -ItemType Directory -Force -Path $ntfsRoot | Out-Null
@@ -867,7 +868,7 @@ try {
         }
     }
 
-    if ($Shard -in @('all', 'shard2', 'driver')) {
+    if ($Shard -in @('all', 'shard1', 'driver')) {
         $driverTestExe = 'C:\ci\driver_test\dokan_driver_test.exe'
         if (-not (Test-Path -LiteralPath $driverTestExe -PathType Leaf)) {
             throw "dokan_driver_test.exe not found at $driverTestExe."
@@ -936,14 +937,17 @@ try {
     try {
         switch ($Shard) {
             'shard1' {
-                .\memfs_test.ps1 -Memfs @($memfsX86) @fsTestArgs
-                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('drive', 'dirJunction', 'netUnc') @fsTestArgs
+                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('driveRemovable') @fsTestArgs
                 .\mirror_test.ps1 -Mirrors @($mirrorX86) -ConfigNames @('drive') @fsTestArgs
             }
             'shard2' {
-                .\memfs_test.ps1 -Memfs @($memfsX64) @fsTestArgs
-                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('driveRemovable', 'driveMntMgr', 'driveRemovableMntMgr') @fsTestArgs
+                .\memfs_test.ps1 -Memfs @($memfsX86) @fsTestArgs
+                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('dirJunction', 'driveRemovableMntMgr') @fsTestArgs
                 .\mirror_test.ps1 -Mirrors @($mirrorX86) -ConfigNames @('netUnc') @fsTestArgs
+            }
+            'shard3' {
+                .\memfs_test.ps1 -Memfs @($memfsX64) @fsTestArgs
+                .\mirror_test.ps1 -Mirrors @($mirrorX64) -ConfigNames @('drive', 'driveMntMgr', 'netUnc') @fsTestArgs
             }
             'all' {
                 .\memfs_test.ps1 -Memfs $memfs @fsTestArgs

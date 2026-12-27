@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 
+import datetime
 import json
 import os
 import re
@@ -102,25 +103,34 @@ def main() -> int:
     assert m_prune, 'Failed to extract prune_jq_filter heredoc from cleanup-pr-caches.yml'
     prune_jq_filter = textwrap.dedent(m_prune.group(1))
 
-    h1, h2, h3 = '1' * 64, '2' * 64, '3' * 64
+    h1, h2, h3, h4, h5 = '1' * 64, '2' * 64, '3' * 64, '4' * 64, '5' * 64
     s1, s2, s3, s4 = 'a' * 40, 'b' * 40, 'c' * 40, 'd' * 40
     cache_pages = json.dumps({
         'actions_caches': [
-            # server2022: newest (10) kept; older & stale (11) pruned; older & recently accessed (12) kept
+            # server2022 (48h vm-image cutoff 2026-11-27T20:00:00Z): newest (10) kept;
+            # older entries within 48h (11, 12) and at the exact boundary (14) kept;
+            # older entry strictly before 48h (13) pruned.
             {'id': 10, 'ref': 'refs/heads/master', 'key': f'vm-image-server2022-{h3}',
              'created_at': '2026-11-29T18:00:00.000000000Z', 'last_accessed_at': '2026-11-29T18:30:00.000000000Z', 'size_in_bytes': 3000},
             {'id': 11, 'ref': 'refs/heads/master', 'key': f'vm-image-server2022-{h1}',
              'created_at': '2026-11-28T10:00:00.000000000Z', 'last_accessed_at': '2026-11-29T10:00:00.000000000Z', 'size_in_bytes': 3100},
             {'id': 12, 'ref': 'refs/heads/master', 'key': f'vm-image-server2022-{h2}',
              'created_at': '2026-11-28T12:00:00.000000000Z', 'last_accessed_at': '2026-11-29T19:30:00.000000000Z', 'size_in_bytes': 3200},
+            {'id': 13, 'ref': 'refs/heads/master', 'key': f'vm-image-server2022-{h4}',
+             'created_at': '2026-11-25T10:00:00.000000000Z', 'last_accessed_at': '2026-11-27T19:59:59.999999Z', 'size_in_bytes': 3300},
+            {'id': 14, 'ref': 'refs/heads/master', 'key': f'vm-image-server2022-{h5}',
+             'created_at': '2026-11-26T10:00:00.000000000Z', 'last_accessed_at': '2026-11-27T20:00:00.000000Z', 'size_in_bytes': 3400},
             # server2025: single entry must never be pruned
             {'id': 20, 'ref': 'refs/heads/master', 'key': f'vm-image-server2025-{h1}',
              'created_at': '2026-11-20T00:00:00Z', 'last_accessed_at': '2026-11-20T00:00:00Z', 'size_in_bytes': 4000},
-            # win11-26h2 is its own family: newest (21) kept, older stale (22) pruned
+            # win11-26h2 is its own family: newest (21) and within-48h (22) kept;
+            # older than 48h (23) pruned.
             {'id': 21, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h2}',
              'created_at': '2026-11-29T10:00:00Z', 'last_accessed_at': '2026-11-29T10:00:00Z', 'size_in_bytes': 8000},
             {'id': 22, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h1}',
              'created_at': '2026-11-28T10:00:00Z', 'last_accessed_at': '2026-11-28T10:00:00Z', 'size_in_bytes': 8100},
+            {'id': 23, 'ref': 'refs/heads/master', 'key': f'vm-image-win11-26h2-{h3}',
+             'created_at': '2026-11-25T10:00:00Z', 'last_accessed_at': '2026-11-26T10:00:00Z', 'size_in_bytes': 8200},
             # legacy cygwin-packages superseded by cygwin-installed -> pruned
             {'id': 30, 'ref': 'refs/heads/master', 'key': 'cygwin-installed-2026-w48',
              'created_at': '2026-11-29T12:00:00Z', 'last_accessed_at': '2026-11-29T12:00:00Z', 'size_in_bytes': 200},
@@ -212,12 +222,17 @@ def main() -> int:
     })
 
     prune_out = subprocess.check_output(
-        ['jq', '-s', '-r', '--arg', 'cutoff', '2026-11-29T18:00:00Z', prune_jq_filter],
+        [
+            'jq', '-s', '-r',
+            '--arg', 'cutoff', '2026-11-29T18:00:00Z',
+            '--arg', 'vm_image_cutoff', '2026-11-27T20:00:00Z',
+            prune_jq_filter,
+        ],
         input=cache_pages.encode('utf-8'),
     ).decode('utf-8').splitlines()
     pruned_ids = sorted(line.split('\t')[0] for line in prune_out if line)
     expected_pruned = [
-        '11', '22', '31', '42', '46', '462', '464', '47', '472', '475', '476', '482', '490',
+        '13', '23', '31', '42', '46', '462', '464', '47', '472', '475', '476', '482', '490',
     ]
     assert pruned_ids == expected_pruned, f'Unexpected pruned cache IDs: {pruned_ids}'
 
@@ -552,22 +567,27 @@ def main() -> int:
       cat "$MOCK_EVAL_DIR/caches.json"
       exit 0
     fi
-    if [[ "${1:-}" == "api" && "${2:-}" == repos/dokan-dev/dokany/actions/workflows/build-and-test.yml/runs\\?status=* ]]; then
+    if [[ "${1:-}" == "api" && "${2:-}" =~ ^repos/dokan-dev/dokany/actions/workflows/(build-and-test|benchmark)\\.yml/runs\\?status= ]]; then
+      wf="${BASH_REMATCH[1]}.yml"
       st="${2#*status=}"
       st="${st%%&*}"
-      if [[ "${MOCK_FAIL_STATUS:-}" == "$st" ]]; then
+      if [[ "${MOCK_FAIL_STATUS:-}" == "$st" && ( -z "${MOCK_FAIL_WF:-}" || "${MOCK_FAIL_WF}" == "$wf" ) ]]; then
         echo "gh: HTTP 500 Internal Server Error" >&2
         exit 1
       fi
-      if [[ "${MOCK_NULL_STATUS:-}" == "$st" ]]; then
+      if [[ "${MOCK_NULL_STATUS:-}" == "$st" && ( -z "${MOCK_NULL_WF:-}" || "${MOCK_NULL_WF}" == "$wf" ) ]]; then
         echo "null"
         exit 0
       fi
-      if [[ "${MOCK_ACTIVE_STATUS:-}" == "$st" ]]; then
+      if [[ "${MOCK_ACTIVE_STATUS:-}" == "$st" && ( -z "${MOCK_ACTIVE_WF:-}" || "${MOCK_ACTIVE_WF}" == "$wf" ) ]]; then
         echo "1"
         exit 0
       fi
       if [[ "${MOCK_ACTIVE_AFTER_DELETE:-0}" == "1" && "$st" == "in_progress" && -f "$MOCK_EVAL_DIR/deleted_one" ]]; then
+        echo "2"
+        exit 0
+      fi
+      if [[ -n "${MOCK_ACTIVE_AFTER_DELETE_ID:-}" && "$st" == "in_progress" && -f "$MOCK_EVAL_DIR/deleted_${MOCK_ACTIVE_AFTER_DELETE_ID}" ]]; then
         echo "2"
         exit 0
       fi
@@ -576,6 +596,7 @@ def main() -> int:
     fi
     if [[ "${1:-}" == "api" && "${2:-}" == "-X" && "${3:-}" == "DELETE" && "${4:-}" == repos/dokan-dev/dokany/actions/caches/* ]]; then
       : > "$MOCK_EVAL_DIR/deleted_one"
+      : > "$MOCK_EVAL_DIR/deleted_${4##*/}"
       if [[ "${MOCK_DELETE_404:-0}" == "1" ]]; then
         echo "gh: HTTP 404 Not Found" >&2
         exit 1
@@ -586,7 +607,7 @@ def main() -> int:
     exit 99
     """)
 
-    def run_eval_case(name, caches, extra_env=None):
+    def run_eval_case(name, caches, extra_env=None, script=eval_script):
         with tempfile.TemporaryDirectory() as tmp:
             mock_bin = os.path.join(tmp, 'bin')
             os.makedirs(mock_bin)
@@ -606,7 +627,7 @@ def main() -> int:
             if extra_env:
                 env.update(extra_env)
             proc = subprocess.run(
-                ['bash', '-e', '-u', '-o', 'pipefail', '-c', eval_script],
+                ['bash', '-e', '-u', '-o', 'pipefail', '-c', script],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -679,6 +700,119 @@ def main() -> int:
     assert 'Evicted 1 expiring Windows 11 VM image cache(s), freeing ~1 MiB.' in out
 
     print('cleanup-pr-caches.yml behavioral Win11 eval-eviction tests passed.')
+
+    # Behavioral tests for superseded master cache pruning (active VM workflow guard).
+    prune_script = extract_step_script('Delete superseded caches on refs/heads/master')
+    subprocess.run(['bash', '-n'], input=prune_script, text=True, check=True)
+
+    def run_prune_case(name, caches, extra_env=None):
+        return run_eval_case(f'prune-{name}', caches, extra_env=extra_env, script=prune_script)
+
+    def master_cache(cid, key, ts, size=1048576):
+        return {
+            'id': cid, 'ref': 'refs/heads/master', 'key': key,
+            'created_at': ts, 'last_accessed_at': ts, 'size_in_bytes': size,
+        }
+
+    # Use now - 24h to verify the extracted bash step wires the 2h non-VM and
+    # 48h vm-image-* cutoffs without swapping them.
+    ts_24h_ago = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=24)
+    ).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    # Family sort order: cygwin < vm-image-server2022 < vm-image-win11-26h2 < wix-nuget.
+    non_vm_caches = [
+        master_cache(900, 'cygwin-installed-new', '2099-01-01T00:00:00Z'),
+        master_cache(901, 'cygwin-installed-old', ts_24h_ago),
+        master_cache(910, 'wix-nuget-new', '2099-01-01T00:00:00Z'),
+        master_cache(904, 'wix-nuget-old', '2020-01-01T00:00:00Z'),
+    ]
+    vm_2022_caches = [
+        master_cache(920, f'vm-image-server2022-{h2}', '2099-01-01T00:00:00Z'),
+        master_cache(921, f'vm-image-server2022-{h3}', ts_24h_ago, size=2097152),
+        master_cache(902, f'vm-image-server2022-{h1}', '2020-01-01T00:00:00Z', size=2097152),
+    ]
+    vm_win11_caches = [
+        master_cache(930, f'vm-image-win11-26h2-{h2}', '2099-01-01T00:00:00Z'),
+        master_cache(903, f'vm-image-win11-26h2-{h1}', '2020-01-01T00:00:00Z', size=4194304),
+    ]
+    del_prefix = 'api -X DELETE repos/dokan-dev/dokany/actions/caches/'
+
+    # Non-VM-only candidates skip workflow-run queries completely.
+    out, calls = run_prune_case('non-vm-only', non_vm_caches)
+    assert not [c for c in calls if '/runs?status=' in c], calls
+    assert [c for c in calls if ' -X DELETE ' in c] == [f'{del_prefix}901', f'{del_prefix}904'], calls
+    assert 'Pruned 2 superseded master cache(s), freeing ~2 MiB.' in out and '::warning::' not in out
+
+    # Idle repo checks both workflows (5 statuses each = 10 checks) and deletes VM + non-VM.
+    out, calls = run_prune_case('idle-single-vm', non_vm_caches + vm_2022_caches)
+    bt_checks = [c for c in calls if 'build-and-test.yml/runs?status=' in c]
+    bench_checks = [c for c in calls if 'benchmark.yml/runs?status=' in c]
+    assert len(bt_checks) == 5 and len(bench_checks) == 5, (bt_checks, bench_checks)
+    assert [c for c in calls if ' -X DELETE ' in c] == [
+        f'{del_prefix}901', f'{del_prefix}902', f'{del_prefix}904',
+    ], calls
+    assert '921' not in out, f'24h-old superseded vm-image 921 must be kept: {out}'
+    assert 'Pruned 3 superseded master cache(s), freeing ~4 MiB.' in out and '::warning::' not in out
+
+    # Active build-and-test.yml or benchmark.yml defers all vm-image-* without
+    # re-polling for the second VM image, while still deleting non-VM caches before and after.
+    all_prune_caches = non_vm_caches + vm_2022_caches + vm_win11_caches
+    for wf, st, expected_checks in (
+        ('build-and-test.yml', 'requested', 1),
+        ('benchmark.yml', 'queued', 9),
+    ):
+        out, calls = run_prune_case(
+            f'active-{wf}',
+            all_prune_caches,
+            {'MOCK_ACTIVE_WF': wf, 'MOCK_ACTIVE_STATUS': st},
+        )
+        run_checks = [c for c in calls if '/runs?status=' in c]
+        assert len(run_checks) == expected_checks, (wf, run_checks)
+        assert [c for c in calls if ' -X DELETE ' in c] == [
+            f'{del_prefix}901', f'{del_prefix}904',
+        ], calls
+        assert f'{wf} has 1 {st} run(s); deferring superseded VM image pruning.' in out
+        assert 'Deferring superseded VM image cache 902:' in out
+        assert 'Deferring superseded VM image cache 903:' in out
+        assert '::warning::' not in out
+
+    # API error or null count on either workflow fails closed with ::warning::
+    # for vm-image-* while still pruning non-VM caches.
+    out, calls = run_prune_case(
+        'api-error-benchmark',
+        all_prune_caches,
+        {'MOCK_FAIL_WF': 'benchmark.yml', 'MOCK_FAIL_STATUS': 'pending'},
+    )
+    assert [c for c in calls if ' -X DELETE ' in c] == [f'{del_prefix}901', f'{del_prefix}904'], calls
+    assert '::warning::Failed to query benchmark.yml runs (status=pending)' in out
+    assert len([c for c in calls if '/runs?status=' in c]) == 7, calls
+
+    out, calls = run_prune_case(
+        'null-count-bt',
+        all_prune_caches,
+        {'MOCK_NULL_WF': 'build-and-test.yml', 'MOCK_NULL_STATUS': 'waiting'},
+    )
+    assert [c for c in calls if ' -X DELETE ' in c] == [f'{del_prefix}901', f'{del_prefix}904'], calls
+    assert "::warning::Unexpected build-and-test.yml run count 'null' (status=waiting)" in out
+    assert len([c for c in calls if '/runs?status=' in c]) == 3, calls
+
+    # A run starting after the first vm-image-* delete stops the second VM delete
+    # without skipping a trailing non-VM cache.
+    out, calls = run_prune_case(
+        'race-before-second-vm',
+        all_prune_caches,
+        {'MOCK_ACTIVE_AFTER_DELETE_ID': '902'},
+    )
+    assert [c for c in calls if ' -X DELETE ' in c] == [
+        f'{del_prefix}901', f'{del_prefix}902', f'{del_prefix}904',
+    ], calls
+    assert '921' not in out, f'24h-old superseded vm-image 921 must be kept: {out}'
+    assert 'build-and-test.yml has 2 in_progress run(s); deferring' in out
+    assert 'Deferring superseded VM image cache 903:' in out
+    assert 'Pruned 3 superseded master cache(s), freeing ~4 MiB.' in out
+
+    print('cleanup-pr-caches.yml behavioral master-prune guard tests passed.')
     return 0
 
 
