@@ -259,13 +259,21 @@ static VOID DokanPullCsqRemoveIrp(_In_ PIO_CSQ Csq, _In_ PIRP Irp) {
 static PIRP DokanPullCsqPeekDeliver(__inout PDokanDCB Dcb, __in_opt PIRP Irp,
                                     __inout PDOKAN_PULL_PEEK_CONTEXT PeekCtx) {
   if (!PeekCtx->EventEnqueued && !PeekCtx->EventDropped) {
-    if (ReadAcquire(&Dcb->Condition) >= DcbDeletePending) {
+    const BOOLEAN isLogEvent =
+        (BOOLEAN)(PeekCtx->EventToEnqueue->EventContext.MajorFunction ==
+                  DOKAN_IRP_LOG_MESSAGE);
+    if (ReadAcquire(&Dcb->Condition) >= DcbDeletePending ||
+        (isLogEvent &&
+         Dcb->QueuedLogEventCount >= DOKAN_LOG_MAX_ENTRY_CACHED)) {
       PeekCtx->EventDropped = TRUE;
       Dcb->ActivePullPeek = NULL;
       return NULL;
     }
     InsertTailList(&Dcb->NotifyEvent.ListHead,
                    &PeekCtx->EventToEnqueue->ListEntry);
+    if (isLogEvent) {
+      ++Dcb->QueuedLogEventCount;
+    }
     PeekCtx->EventEnqueued = TRUE;
   }
   if (ReadAcquire(&Dcb->Condition) >= DcbDeletePending ||
@@ -414,6 +422,7 @@ static VOID DokanPullTimeoutDpc(_In_ PKDPC Dpc, _In_opt_ PVOID DeferredContext,
 
 NTSTATUS DokanInitPullIrpQueue(__inout PDokanDCB Dcb) {
   InitializeListHead(&Dcb->PullIrpList);
+  Dcb->QueuedLogEventCount = 0;
   Dcb->PullTimerDeadline = 0;
   Dcb->ActivePullPeek = NULL;
   KeInitializeTimer(&Dcb->PullTimeoutTimer);
@@ -652,23 +661,25 @@ VOID ReleasePendingIrp(__in PIRP_LIST PendingIrp) {
   }
 }
 
-VOID ReleaseNotifyEvent(__in PIRP_LIST NotifyEvent) {
+static VOID ReleaseNotifyEvent(__inout PDokanDCB Dcb) {
+  PIRP_LIST notifyEvent = &Dcb->NotifyEvent;
   PDRIVER_EVENT_CONTEXT driverEventContext;
   PLIST_ENTRY listHead;
   KIRQL oldIrql;
 
   ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
-  KeAcquireSpinLock(&NotifyEvent->ListLock, &oldIrql);
+  KeAcquireSpinLock(&notifyEvent->ListLock, &oldIrql);
 
-  while (!IsListEmpty(&NotifyEvent->ListHead)) {
-    listHead = RemoveHeadList(&NotifyEvent->ListHead);
+  while (!IsListEmpty(&notifyEvent->ListHead)) {
+    listHead = RemoveHeadList(&notifyEvent->ListHead);
     driverEventContext =
         CONTAINING_RECORD(listHead, DRIVER_EVENT_CONTEXT, ListEntry);
     DokanFree(driverEventContext);
   }
+  Dcb->QueuedLogEventCount = 0;
 
-  KeClearEvent(&NotifyEvent->NotEmpty);
-  KeReleaseSpinLock(&NotifyEvent->ListLock, oldIrql);
+  KeClearEvent(&notifyEvent->NotEmpty);
+  KeReleaseSpinLock(&notifyEvent->ListLock, oldIrql);
 }
 
 VOID RetryIrps(__in PIRP_LIST PendingRetryIrp) {
@@ -832,7 +843,7 @@ NTSTATUS DokanEventRelease(__in_opt PREQUEST_CONTEXT RequestContext,
   ReleasePendingIrp(&dcb->PendingIrp);
   DokanReleaseOrphanedPosixRenames(dcb);
   ReleasePendingIrp(&dcb->PendingRetryIrp);
-  ReleaseNotifyEvent(&dcb->NotifyEvent);
+  ReleaseNotifyEvent(dcb);
   DokanStopCheckThread(dcb);
   DokanStopEventNotificationThread(dcb);
   DokanStopFcbGarbageCollectorThread(vcb);
