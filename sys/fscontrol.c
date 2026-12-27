@@ -553,6 +553,10 @@ VOID DokanPullEventsLocked(__in PDokanDCB Dcb, __inout PIRP Irp,
     currentIoctlBufferBytesRemaining -= workItemBytes;
     currentIoctlBuffer += workItemBytes;
     Irp->IoStatus.Information += workItemBytes;
+    if (workItem->EventContext.MajorFunction == DOKAN_IRP_LOG_MESSAGE) {
+      ASSERT(Dcb->QueuedLogEventCount > 0);
+      --Dcb->QueuedLogEventCount;
+    }
     DokanFree(workItem);
     if (!Dcb->AllowIpcBatching) {
       break;

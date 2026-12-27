@@ -49,6 +49,10 @@ typedef struct _DOKAN_LOG_CACHE {
   LIST_ENTRY Log;
 } DOKAN_LOG_CACHE, *PDOKAN_LOG_CACHE;
 
+// Maximum number of entries retained in the global driver log cache, and
+// maximum number of DOKAN_IRP_LOG_MESSAGE events queued per DCB NotifyEvent.
+#define DOKAN_LOG_MAX_ENTRY_CACHED 1024
+
 // Global cache for driver global and specific volume logs.
 extern DOKAN_LOG_CACHE g_DokanLogEntryList;
 
@@ -59,18 +63,19 @@ VOID PushDokanLogEntry(_In_opt_ PVOID RequestContext,
 // Remove all logs attached to a specific volume from the global cache.
 VOID CleanDokanLogEntry(_In_ PVOID Vcb);
 
-// Whether the IRP log should be cached.
-// Used as an early check to unnecessary avoid computing the arguments when it
-// is not needed.
-BOOLEAN IsLogCacheEnabled(_In_opt_ PVOID RequestContext);
+// Whether driver log caching is active (at least one logging volume exists).
+// Used as an early check to avoid computing log arguments when caching is off.
+BOOLEAN IsLogCacheEnabled(VOID);
 
-// Increment the active Volume having the cache log enabled and active the
-// global caching if not already.
-VOID IncrementVcbLogCacheCount();
+// Increment the active volume count for driver log caching (paired once per
+// mount via Dcb->LogCacheCounted), enabling caching on 0 -> 1. Must be called
+// at <= APC_LEVEL.
+_IRQL_requires_max_(APC_LEVEL) VOID IncrementVcbLogCacheCount(VOID);
 
 // Decrement the active volume count for driver log caching (paired once per
-// mount via Dcb->LogCacheCounted).
-VOID DecrementVcbLogCacheCount(VOID);
+// mount via Dcb->LogCacheCounted). On 1 -> 0, disables caching and drains
+// cached global (Vcb == NULL) entries. Must be called at <= APC_LEVEL.
+_IRQL_requires_max_(APC_LEVEL) VOID DecrementVcbLogCacheCount(VOID);
 
 // Disable driver log caching, free any queued entries, and delete the global
 // log cache resource. Must be called at PASSIVE_LEVEL during DriverUnload or
@@ -112,7 +117,7 @@ VOID DokanShutdownLogCache(VOID);
     if (g_Debug) {                                                      \
       DDbgPrint("[%d]" Format, Kirql __VA_OPT__(, ) __VA_ARGS__)        \
     }                                                                   \
-    if (Kirql == PASSIVE_LEVEL && IsLogCacheEnabled(RequestContext)) {  \
+    if (Kirql == PASSIVE_LEVEL && IsLogCacheEnabled()) {                \
       DOKAN_PUSH_LOG(RequestContext, Format __VA_OPT__(, ) __VA_ARGS__) \
     }                                                                   \
   }

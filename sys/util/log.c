@@ -35,29 +35,33 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include DOKAN_MSG_HEADER
 
 ULONG g_Debug = DOKAN_INITIAL_DEBUG_MODE;
-// Has any mount since startup has requested to cache driver logs. It is only at
-// this moment that we will start to record global logs.
-BOOLEAN g_DokanDriverLogCacheEnabled = FALSE;
-// Number of current Dokan Volume having Drive log caching enabled.
-LONG g_DokanVcbDriverLogCacheCount = 0;
+// Number of active Dokan volumes with driver log caching enabled. Updated
+// exclusively under g_DokanLogEntryList.Resource via WriteRelease and read
+// lock-free via ReadAcquire in IsLogCacheEnabled; global (Vcb == NULL) logs are
+// cached only while this count is > 0 and are drained on the 1 -> 0 transition.
+static volatile LONG g_DokanVcbDriverLogCacheCount = 0;
 DOKAN_LOG_CACHE g_DokanLogEntryList;
 
 VOID PopDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PDokanVCB Vcb);
 #ifdef ALLOC_PRAGMA
-#pragma alloc_text(PAGE, DokanGetIoctlStr)
 #pragma alloc_text(PAGE, PushDokanLogEntry)
 #pragma alloc_text(PAGE, PopDokanLogEntry)
 #pragma alloc_text(PAGE, CleanDokanLogEntry)
 #pragma alloc_text(PAGE, DokanShutdownLogCache)
 #endif
 
-#define DOKAN_LOG_MAX_ENTRY_CACHED 1024
-
 #define DOKAN_LOG_MAX_CHAR_COUNT 2048
 #define DOKAN_LOG_MAX_PACKET_BYTES \
   (ERROR_LOG_MAXIMUM_SIZE - sizeof(IO_ERROR_LOG_PACKET))
 #define DOKAN_LOG_MAX_PACKET_NONNULL_CHARS \
   (DOKAN_LOG_MAX_PACKET_BYTES / sizeof(WCHAR) - 1)
+
+// Guard the UCHAR packetCharCount/packetSize math in DokanPrintToSysLog (and
+// prevent unsigned underflow in DOKAN_LOG_MAX_PACKET_NONNULL_CHARS).
+C_ASSERT(ERROR_LOG_MAXIMUM_SIZE <= MAXUCHAR);
+C_ASSERT(sizeof(IO_ERROR_LOG_PACKET) < ERROR_LOG_MAXIMUM_SIZE);
+C_ASSERT(DOKAN_LOG_MAX_PACKET_BYTES >= 2 * sizeof(WCHAR));
+C_ASSERT(DOKAN_LOG_MAX_PACKET_NONNULL_CHARS > 0);
 
 static VOID DokanPrintToSysLog(__in_opt PDRIVER_OBJECT DriverObject,
                                __in UCHAR MajorFunctionCode,
@@ -520,10 +524,9 @@ VOID PushDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PCSTR Format, ...) {
 
   __try {
     DokanResourceLockRW(&(g_DokanLogEntryList.Resource));
-    if (!IsLogCacheEnabled(requestContext) ||
-        (requestContext && requestContext->Vcb &&
-         (IsVcbUnmountingQuiet(requestContext->Vcb) ||
-          !requestContext->Vcb->DispatchDriverLogs))) {
+    if (!IsLogCacheEnabled() || (requestContext && requestContext->Vcb &&
+                                 (IsVcbUnmountingQuiet(requestContext->Vcb) ||
+                                  !requestContext->Vcb->DispatchDriverLogs))) {
       __leave;
     }
     if (g_DokanLogEntryList.NumberOfCachedEntries >=
@@ -585,6 +588,10 @@ VOID PopDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PDokanVCB Vcb) {
 
   PAGED_CODE();
 
+  if (RequestContext == NULL) {
+    return;
+  }
+
   listEntry = g_DokanLogEntryList.Log.Flink;
   while (listEntry != &(g_DokanLogEntryList.Log)) {
     logEntry = CONTAINING_RECORD(listEntry, DOKAN_LOG_ENTRY, ListEntry);
@@ -607,9 +614,7 @@ VOID PopDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PDokanVCB Vcb) {
     dokanLogString = (PDOKAN_LOG_MESSAGE)((PCHAR)(PCHAR)eventContext +
                                           sizeof(EVENT_CONTEXT));
     RtlCopyMemory(dokanLogString, &logEntry->Log, messageFullSize);
-    if (RequestContext) {
-      DokanEventNotification(Vcb->Dcb, eventContext);
-    }
+    DokanEventNotification(Vcb->Dcb, eventContext);
 
     nextListEntry = listEntry->Flink;
     RemoveEntryList(listEntry);
@@ -619,37 +624,58 @@ VOID PopDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PDokanVCB Vcb) {
   }
 }
 
-// Is it a global log (NULL IRP) and we have the global cache enabled or it is a
-// volume log (Valid IRP) with an active volume having the cache log enabled.
-BOOLEAN IsLogCacheEnabled(_In_opt_ PVOID RequestContext) {
-  if (RequestContext == NULL) {
-    return ReadAcquire8((CHAR const volatile *)&g_DokanDriverLogCacheEnabled) !=
-           FALSE;
-  }
-  return ReadAcquire(&g_DokanVcbDriverLogCacheCount) > 0;
-}
-
-VOID IncrementVcbLogCacheCount() {
-  InterlockedIncrement(&g_DokanVcbDriverLogCacheCount);
-  WriteRelease8((CHAR volatile *)&g_DokanDriverLogCacheEnabled, (CHAR)TRUE);
-}
-
-VOID DecrementVcbLogCacheCount(VOID) {
-  LONG prev = ReadAcquire(&g_DokanVcbDriverLogCacheCount);
-  while (prev > 0) {
-    LONG observed = InterlockedCompareExchange(&g_DokanVcbDriverLogCacheCount,
-                                               prev - 1, prev);
-    if (observed == prev) {
-      return;
+// Removes and frees every cached log entry whose Vcb equals Vcb (pass NULL to
+// drain global entries). Caller must hold g_DokanLogEntryList.Resource RW.
+static VOID RemoveDokanLogEntriesLocked(_In_opt_ PVOID Vcb) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&g_DokanLogEntryList.Resource));
+  PLIST_ENTRY listEntry = g_DokanLogEntryList.Log.Flink;
+  while (listEntry != &g_DokanLogEntryList.Log) {
+    PLIST_ENTRY nextListEntry = listEntry->Flink;
+    PDOKAN_LOG_ENTRY logEntry =
+        CONTAINING_RECORD(listEntry, DOKAN_LOG_ENTRY, ListEntry);
+    if (logEntry->Vcb == Vcb) {
+      RemoveEntryList(listEntry);
+      DokanFree(logEntry);
+      ASSERT(g_DokanLogEntryList.NumberOfCachedEntries > 0);
+      --g_DokanLogEntryList.NumberOfCachedEntries;
     }
-    prev = observed;
+    listEntry = nextListEntry;
   }
+}
+
+// Returns TRUE while at least one active volume has driver log caching enabled.
+// Both global (RequestContext == NULL or Vcb == NULL) and per-volume logs share
+// this gate; PushDokanLogEntry re-checks it under g_DokanLogEntryList.Resource
+// and filters per-volume DispatchDriverLogs.
+BOOLEAN IsLogCacheEnabled(VOID) {
+  return (BOOLEAN)(ReadAcquire(&g_DokanVcbDriverLogCacheCount) > 0);
+}
+
+_IRQL_requires_max_(APC_LEVEL) VOID IncrementVcbLogCacheCount(VOID) {
+  ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
+  DokanResourceLockRW(&g_DokanLogEntryList.Resource);
+  LONG prev = ReadAcquire(&g_DokanVcbDriverLogCacheCount);
+  ASSERT(prev >= 0 && prev < MAXLONG);
+  WriteRelease(&g_DokanVcbDriverLogCacheCount, prev + 1);
+  DokanResourceUnlock(&g_DokanLogEntryList.Resource);
+}
+
+_IRQL_requires_max_(APC_LEVEL) VOID DecrementVcbLogCacheCount(VOID) {
+  ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
+  DokanResourceLockRW(&g_DokanLogEntryList.Resource);
+  LONG prev = ReadAcquire(&g_DokanVcbDriverLogCacheCount);
+  ASSERT(prev >= 0);
+  if (prev > 0) {
+    LONG next = prev - 1;
+    WriteRelease(&g_DokanVcbDriverLogCacheCount, next);
+    if (next == 0) {
+      RemoveDokanLogEntriesLocked(NULL);
+    }
+  }
+  DokanResourceUnlock(&g_DokanLogEntryList.Resource);
 }
 
 VOID CleanDokanLogEntry(_In_ PVOID Vcb) {
-  PLIST_ENTRY listEntry;
-  PLIST_ENTRY nextListEntry;
-  PDOKAN_LOG_ENTRY logEntry;
   PDokanVCB vcb = Vcb;
 
   PAGED_CODE();
@@ -660,21 +686,7 @@ VOID CleanDokanLogEntry(_In_ PVOID Vcb) {
 
   __try {
     DokanResourceLockRW(&(g_DokanLogEntryList.Resource));
-    listEntry = g_DokanLogEntryList.Log.Flink;
-    while (listEntry != &(g_DokanLogEntryList.Log)) {
-      logEntry = CONTAINING_RECORD(listEntry, DOKAN_LOG_ENTRY, ListEntry);
-
-      if (logEntry->Vcb != Vcb) {
-        listEntry = listEntry->Flink;
-        continue;
-      }
-
-      nextListEntry = listEntry->Flink;
-      RemoveEntryList(listEntry);
-      DokanFree(logEntry);
-      --g_DokanLogEntryList.NumberOfCachedEntries;
-      listEntry = nextListEntry;
-    }
+    RemoveDokanLogEntriesLocked(Vcb);
   } __finally {
     DokanResourceUnlock(&(g_DokanLogEntryList.Resource));
   }
@@ -683,11 +695,9 @@ VOID CleanDokanLogEntry(_In_ PVOID Vcb) {
 VOID DokanShutdownLogCache(VOID) {
   PAGED_CODE();
 
-  WriteRelease8((CHAR volatile *)&g_DokanDriverLogCacheEnabled, (CHAR)FALSE);
-  InterlockedExchange(&g_DokanVcbDriverLogCacheCount, 0);
-
   __try {
     DokanResourceLockRW(&(g_DokanLogEntryList.Resource));
+    WriteRelease(&g_DokanVcbDriverLogCacheCount, 0);
     while (!IsListEmpty(&g_DokanLogEntryList.Log)) {
       PLIST_ENTRY listEntry = RemoveHeadList(&g_DokanLogEntryList.Log);
       PDOKAN_LOG_ENTRY logEntry =
@@ -695,6 +705,7 @@ VOID DokanShutdownLogCache(VOID) {
       DokanFree(logEntry);
       --g_DokanLogEntryList.NumberOfCachedEntries;
     }
+    ASSERT(g_DokanLogEntryList.NumberOfCachedEntries == 0);
   } __finally {
     DokanResourceUnlock(&(g_DokanLogEntryList.Resource));
   }

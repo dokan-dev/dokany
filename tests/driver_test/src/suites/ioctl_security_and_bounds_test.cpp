@@ -15378,5 +15378,1544 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
 }
 
+// Matches DOKAN_LOG_MAX_ENTRY_CACHED in kernel-only sys/util/log.h.
+constexpr size_t kExpectedMaxQueuedLogEvents = 1024u;
+
+struct DokaPoolTagSnapshot {
+  bool available = false;
+  bool found = false;
+  NTSTATUS status = STATUS_UNSUCCESSFUL;
+  ULONG non_paged_allocs = 0;
+  ULONG non_paged_frees = 0;
+  uint64_t non_paged_used = 0;
+
+  uint64_t live_non_paged_allocs() const noexcept {
+    return static_cast<uint64_t>(
+        static_cast<ULONG>(non_paged_allocs - non_paged_frees));
+  }
+};
+
+struct VerifierDokanPoolSnapshot {
+  bool special_pool_active = false;
+  bool pool_tracking_active = false;
+  bool has_total_succeeded = false;
+  bool has_np_allocs = false;
+  bool has_np_bytes = false;
+  uint64_t total_succeeded = 0;
+  uint64_t current_np_allocs = 0;
+  uint64_t current_np_bytes = 0;
+  std::string detail;
+
+  bool has_pool_stats() const noexcept {
+    return has_total_succeeded && has_np_allocs && has_np_bytes;
+  }
+};
+
+struct DokaPoolSample {
+  DokaPoolTagSnapshot tag;
+  VerifierDokanPoolSnapshot verifier;
+};
+
+struct DokaPoolCheckMode {
+  bool check_pool_tag = false;
+  bool check_verifier = false;
+};
+
+#if defined(_WIN64)
+// Positive-control floor for live allocation growth when filling NotifyEvent
+// from empty to 1,024 queued log events (leaves margin for incidental logs
+// queued just before the baseline snapshot or lazy teardown of prior tests).
+constexpr uint64_t kMinSaturationLiveAllocGrowth =
+    kExpectedMaxQueuedLogEvents / 2u;
+// 1,024 queued log events stay well below 6 MiB even if Special Pool charges a
+// full 4 KiB page per allocation. The 32-allocation / 128 KiB slack matches
+// 32 * 4 KiB for incidental pending IRPs (and stays far below the ~1.4 MiB
+// growth of an uncapped 1,500-query / ~4,500-log burst).
+constexpr uint64_t kMaxTotalPoolGrowthBytes = 6u * 1024u * 1024u;
+constexpr uint64_t kMaxLiveAllocSlack = 32u;
+constexpr uint64_t kMaxPoolSlackBytes = kMaxLiveAllocSlack * 4096u;
+
+// Matches TAG ((ULONG)'AKOD') in sys/dokan.h ("DOKA" in little-endian memory).
+constexpr ULONG kDokaPoolTag = 0x414B4F44u;
+constexpr ULONG kSystemPoolTagInformation = 22u;
+
+struct SystemPoolTagEntry {
+  ULONG tag_ulong;
+  ULONG paged_allocs;
+  ULONG paged_frees;
+  SIZE_T paged_used;
+  ULONG non_paged_allocs;
+  ULONG non_paged_frees;
+  SIZE_T non_paged_used;
+};
+
+struct SystemPoolTagInfoHeader {
+  ULONG count;
+  SystemPoolTagEntry tag_info[1];
+};
+
+static_assert(sizeof(SystemPoolTagEntry) == 40u);
+static_assert(offsetof(SystemPoolTagInfoHeader, tag_info) == 8u);
+
+bool ExtractDokaPoolTag(const uint8_t *raw, size_t valid_bytes,
+                        DokaPoolTagSnapshot *snap) {
+  constexpr size_t kHeaderBytes = offsetof(SystemPoolTagInfoHeader, tag_info);
+  if (valid_bytes < kHeaderBytes) {
+    return false;
+  }
+  ULONG count = 0;
+  std::memcpy(&count, raw, sizeof(count));
+  const size_t max_entries =
+      (valid_bytes - kHeaderBytes) / sizeof(SystemPoolTagEntry);
+  if (static_cast<size_t>(count) > max_entries) {
+    return false;
+  }
+  snap->available = true;
+  for (ULONG i = 0; i < count; ++i) {
+    SystemPoolTagEntry entry{};
+    std::memcpy(&entry,
+                raw + kHeaderBytes +
+                    static_cast<size_t>(i) * sizeof(SystemPoolTagEntry),
+                sizeof(entry));
+    if (entry.tag_ulong == kDokaPoolTag) {
+      snap->found = true;
+      snap->non_paged_allocs = entry.non_paged_allocs;
+      snap->non_paged_frees = entry.non_paged_frees;
+      snap->non_paged_used = static_cast<uint64_t>(entry.non_paged_used);
+      break;
+    }
+  }
+  return true;
+}
+#endif  // defined(_WIN64)
+
+DokaPoolTagSnapshot QueryDokaPoolTag() {
+  DokaPoolTagSnapshot snap;
+#if defined(_WIN64)
+  using NtQuerySystemInformationFn =
+      NTSTATUS(NTAPI *)(ULONG, PVOID, ULONG, PULONG);
+  const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+  if (ntdll == nullptr) {
+    return snap;
+  }
+  const FARPROC proc = ::GetProcAddress(ntdll, "NtQuerySystemInformation");
+  if (proc == nullptr) {
+    return snap;
+  }
+  NtQuerySystemInformationFn query_fn = nullptr;
+  static_assert(sizeof(query_fn) == sizeof(FARPROC));
+  std::memcpy(&query_fn, &proc, sizeof(query_fn));
+
+  constexpr size_t kMaxBufBytes = 16u * 1024u * 1024u;
+  size_t buf_bytes = 64u * 1024u;
+  while (buf_bytes <= kMaxBufBytes) {
+    std::vector<uint64_t> buf(buf_bytes / sizeof(uint64_t), 0u);
+    const size_t actual_bytes = buf.size() * sizeof(uint64_t);
+    ULONG ret_len = 0;
+    const NTSTATUS st = query_fn(kSystemPoolTagInformation, buf.data(),
+                                 static_cast<ULONG>(actual_bytes), &ret_len);
+    snap.status = st;
+    if (st == STATUS_INFO_LENGTH_MISMATCH) {
+      const size_t hinted = static_cast<size_t>(ret_len);
+      const size_t next = (hinted > actual_bytes)
+                              ? ((hinted + 4095u) & ~size_t{4095u})
+                              : (actual_bytes * 2u);
+      if (next <= actual_bytes) {
+        break;
+      }
+      buf_bytes = next;
+      continue;
+    }
+    if (st != STATUS_SUCCESS) {
+      return snap;
+    }
+    const size_t valid_bytes =
+        (ret_len > 0u && static_cast<size_t>(ret_len) <= actual_bytes)
+            ? static_cast<size_t>(ret_len)
+            : actual_bytes;
+    if (!ExtractDokaPoolTag(reinterpret_cast<const uint8_t *>(buf.data()),
+                            valid_bytes, &snap)) {
+      snap.status = STATUS_INFO_LENGTH_MISMATCH;
+    }
+    return snap;
+  }
+#endif  // defined(_WIN64)
+  return snap;
+}
+
+#if defined(_WIN64)
+std::string ToLowerAscii(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const char ch : text) {
+    out.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + 32) : ch);
+  }
+  return out;
+}
+
+std::string_view TrimLeftSpace(std::string_view s) noexcept {
+  const size_t pos = s.find_first_not_of(" \t");
+  return (pos == std::string_view::npos) ? std::string_view{} : s.substr(pos);
+}
+
+bool ParseLeadingUint64(std::string_view s, unsigned base, uint64_t *value_out,
+                        std::string_view *rest_out) noexcept {
+  uint64_t value = 0;
+  size_t i = 0;
+  while (i < s.size()) {
+    const char ch = s[i];
+    unsigned digit = base;
+    if (ch >= '0' && ch <= '9') {
+      digit = static_cast<unsigned>(ch - '0');
+    } else if (base == 16u && ch >= 'a' && ch <= 'f') {
+      digit = static_cast<unsigned>(ch - 'a' + 10);
+    }
+    if (digit >= base) {
+      break;
+    }
+    if (value > (UINT64_MAX - digit) / base) {
+      return false;
+    }
+    value = value * base + digit;
+    ++i;
+  }
+  if (i == 0u) {
+    return false;
+  }
+  *value_out = value;
+  *rest_out = s.substr(i);
+  return true;
+}
+
+bool ParseVerifierFlagsLine(std::string_view line, uint64_t *flags_out) {
+  constexpr std::string_view kPrefix = "verifier flags:";
+  std::string_view rest = TrimLeftSpace(line.substr(kPrefix.size()));
+  if (!rest.starts_with("0x")) {
+    return false;
+  }
+  std::string_view tail;
+  uint64_t flags = 0;
+  if (!ParseLeadingUint64(rest.substr(2u), 16u, &flags, &tail) ||
+      !TrimLeftSpace(tail).empty()) {
+    return false;
+  }
+  *flags_out = flags;
+  return true;
+}
+
+bool ParseVerifierNonPagedPair(std::string_view line, std::string_view prefix,
+                               uint64_t *value_out) {
+  if (!line.starts_with(prefix)) {
+    return false;
+  }
+  std::string_view rest = TrimLeftSpace(line.substr(prefix.size()));
+  if (!rest.starts_with('(')) {
+    return false;
+  }
+  std::string_view tail;
+  uint64_t value = 0;
+  if (!ParseLeadingUint64(TrimLeftSpace(rest.substr(1u)), 10u, &value, &tail) ||
+      !TrimLeftSpace(tail).starts_with('/')) {
+    return false;
+  }
+  *value_out = value;
+  return true;
+}
+
+bool VerifierModuleLineMatches(std::string_view line,
+                               std::string_view lower_module) noexcept {
+  constexpr std::string_view kPrefix = "module:";
+  std::string_view after = line.substr(kPrefix.size());
+  if (after.empty() || (after.front() != ' ' && after.front() != '\t')) {
+    return false;
+  }
+  after = TrimLeftSpace(after);
+  if (!after.starts_with(lower_module)) {
+    return false;
+  }
+  const std::string_view tail = after.substr(lower_module.size());
+  return tail.empty() || tail.front() == ' ' || tail.front() == '\t';
+}
+
+void ParseVerifierDokanPool(std::string_view output,
+                            std::string_view lower_module,
+                            VerifierDokanPoolSnapshot *snap) {
+  constexpr uint64_t kSpecialPoolBit = 0x00000001ULL;
+  constexpr uint64_t kPoolTrackingBit = 0x00000008ULL;
+  constexpr std::string_view kSucceededPrefix = "pool allocations succeeded:";
+  const std::string lower = ToLowerAscii(output);
+  bool has_flags = false;
+  bool module_found = false;
+  bool in_target = false;
+  uint64_t flags = 0;
+  size_t pos = 0;
+  while (pos < lower.size()) {
+    const size_t nl = lower.find_first_of("\r\n", pos);
+    const std::string_view raw_line =
+        (nl == std::string_view::npos)
+            ? std::string_view(lower).substr(pos)
+            : std::string_view(lower).substr(pos, nl - pos);
+    pos = (nl == std::string_view::npos) ? lower.size() : nl + 1u;
+    const std::string_view line = TrimLeftSpace(raw_line);
+    if (line.starts_with("verifier flags:")) {
+      if (has_flags) {
+        break;
+      }
+      has_flags = ParseVerifierFlagsLine(line, &flags);
+      in_target = false;
+    } else if (line.starts_with(kSucceededPrefix)) {
+      std::string_view tail;
+      uint64_t value = 0;
+      if (ParseLeadingUint64(
+              TrimLeftSpace(line.substr(kSucceededPrefix.size())), 10u, &value,
+              &tail) &&
+          TrimLeftSpace(tail).empty()) {
+        snap->total_succeeded = value;
+        snap->has_total_succeeded = true;
+      }
+    } else if (line.starts_with("module:")) {
+      in_target = VerifierModuleLineMatches(line, lower_module);
+      module_found = module_found || in_target;
+    } else if (in_target &&
+               ParseVerifierNonPagedPair(line, "current pool allocations:",
+                                         &snap->current_np_allocs)) {
+      snap->has_np_allocs = true;
+    } else if (in_target &&
+               ParseVerifierNonPagedPair(
+                   line, "current pool bytes:", &snap->current_np_bytes)) {
+      snap->has_np_bytes = true;
+    }
+  }
+  snap->special_pool_active =
+      has_flags && module_found && (flags & kSpecialPoolBit) != 0ULL;
+  snap->pool_tracking_active =
+      has_flags && module_found && (flags & kPoolTrackingBit) != 0ULL;
+  if (!snap->has_pool_stats()) {
+    snap->detail = "missing verifier.exe /query stats (flags=" +
+                   std::to_string(has_flags) +
+                   " module=" + std::to_string(module_found) +
+                   " succeeded=" + std::to_string(snap->has_total_succeeded) +
+                   " np_allocs=" + std::to_string(snap->has_np_allocs) +
+                   " np_bytes=" + std::to_string(snap->has_np_bytes) + ")";
+  }
+}
+
+// Queries live Driver Verifier state and per-driver NonPaged pool counters via
+// `verifier.exe /query` (matching unload_test.cpp and verifier_helpers.ps1) so
+// pool bounds remain observable when Special Pool (0x1) redirects sub-page
+// allocations away from SystemPoolTagInformation's PoolTrackTable.
+VerifierDokanPoolSnapshot QueryVerifierDokanPool(DWORD timeout_ms) {
+  VerifierDokanPoolSnapshot snap;
+  wchar_t sys_dir[MAX_PATH] = {};
+  const UINT len =
+      ::GetSystemDirectoryW(sys_dir, static_cast<UINT>(std::size(sys_dir)));
+  if (len == 0u || len >= std::size(sys_dir)) {
+    snap.detail = "GetSystemDirectoryW failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return snap;
+  }
+  const std::wstring verifier = std::wstring(sys_dir, len) + L"\\verifier.exe";
+  DWORD exit_code = 0;
+  std::string output;
+  std::string error;
+  if (!RunConsoleCommand(verifier, L"\"verifier.exe\" /query", timeout_ms,
+                         &exit_code, &output, &error)) {
+    snap.detail = "verifier.exe /query failed to run: " + error;
+    return snap;
+  }
+  if (exit_code != 0u) {
+    snap.detail =
+        "verifier.exe /query exited with " + std::to_string(exit_code);
+    return snap;
+  }
+  const std::string lower_target = ToLowerAscii(
+      fstest::core::WideToUtf8(L"dokan" DOKAN_MAJOR_API_VERSION L".sys"));
+  ParseVerifierDokanPool(output, lower_target, &snap);
+  return snap;
+}
+#endif  // defined(_WIN64)
+
+DokaPoolSample QueryDokaPoolSample(bool query_verifier, DWORD timeout_ms) {
+  DokaPoolSample sample;
+  sample.tag = QueryDokaPoolTag();
+#if defined(_WIN64)
+  if (query_verifier) {
+    sample.verifier = QueryVerifierDokanPool(timeout_ms);
+  }
+#else
+  static_cast<void>(query_verifier);
+  static_cast<void>(timeout_ms);
+#endif
+  return sample;
+}
+
+std::wstring DeviceLeafName(std::wstring_view device_nt_path) {
+  const size_t slash = device_nt_path.find_last_of(L'\\');
+  if (slash == std::wstring_view::npos) {
+    return std::wstring(device_nt_path);
+  }
+  return std::wstring(device_nt_path.substr(slash + 1u));
+}
+
+bool IsDeviceObjectPresent(std::wstring_view leaf_name, bool *present_out,
+                           std::string *error_out) {
+  *present_out = false;
+  std::vector<std::wstring> entries;
+  if (!ListNtObjectDirectory(L"\\Device", &entries, error_out)) {
+    return false;
+  }
+  const std::wstring leaf(leaf_name);
+  const std::wstring link_prefix = leaf + L" -> ";
+  for (const auto &entry : entries) {
+    if (::_wcsicmp(entry.c_str(), leaf.c_str()) == 0 ||
+        (entry.size() >= link_prefix.size() &&
+         ::_wcsnicmp(entry.c_str(), link_prefix.c_str(), link_prefix.size()) ==
+             0)) {
+      *present_out = true;
+      return true;
+    }
+  }
+  return true;
+}
+
+void PokeDismountedVcbScan(HANDLE global_handle,
+                           fstest::core::UniqueHandle *owned_global,
+                           bool *open_attempted,
+                           std::vector<uint8_t> *scratch) {
+  HANDLE handle = global_handle;
+  if (handle == nullptr && !*open_attempted) {
+    *open_attempted = true;
+    auto opened = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+    if (opened.ok()) {
+      *owned_global = std::move(*opened.value);
+    }
+  }
+  if (handle == nullptr && owned_global->valid()) {
+    handle = owned_global->get();
+  }
+  if (handle == nullptr) {
+    return;
+  }
+  if (scratch->empty()) {
+    scratch->resize(4096u);
+  }
+  static_cast<void>(SendFsctlBounded(
+      handle, FSCTL_EVENT_MOUNTPOINT_LIST, nullptr, 0u, scratch->data(),
+      static_cast<ULONG>(scratch->size()), 1000u));
+}
+
+// Waits until the named disk DEVICE_OBJECT disappears from \Device. In
+// DokanDeleteDcb (sys/init.c), DecrementVcbLogCacheCount runs strictly before
+// IoDeleteDevice, so absence proves DCB teardown and any 1 -> 0 global log
+// cache drain have completed. Polls \Device every 25 ms (zero Dokan logs) and
+// throttles FSCTL_EVENT_MOUNTPOINT_LIST pokes on a reused global handle to once
+// per 500 ms so triggering DokanScanForDismountedVcb for a late VPB reference
+// drop cannot FIFO-evict the 1,024-entry global log cache.
+bool WaitUntilDiskDeviceObjectDeleted(const std::wstring &device_nt_path,
+                                      HANDLE global_handle, DWORD timeout_ms,
+                                      std::string *error_out) {
+  constexpr ULONGLONG kPokeIntervalMs = 500u;
+  const std::wstring leaf = DeviceLeafName(device_nt_path);
+  if (leaf.empty()) {
+    *error_out = "Empty device leaf name";
+    return false;
+  }
+  const ULONGLONG start = ::GetTickCount64();
+  const ULONGLONG deadline = start + timeout_ms;
+  ULONGLONG next_poke = start;
+  fstest::core::UniqueHandle owned_global;
+  bool open_attempted = false;
+  std::vector<uint8_t> scratch;
+  for (;;) {
+    bool present = false;
+    if (!IsDeviceObjectPresent(leaf, &present, error_out)) {
+      return false;
+    }
+    if (!present) {
+      return true;
+    }
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= deadline) {
+      *error_out = "Timed out waiting for \\Device\\" +
+                   fstest::core::WideToUtf8(leaf) + " deletion";
+      return false;
+    }
+    if (now >= next_poke) {
+      PokeDismountedVcbScan(global_handle, &owned_global, &open_attempted,
+                            &scratch);
+      next_poke = ::GetTickCount64() + kPokeIntervalMs;
+    }
+    const ULONGLONG after_poke = ::GetTickCount64();
+    if (after_poke < deadline) {
+      WaitBoundedMs(
+          static_cast<DWORD>(std::min<ULONGLONG>(25u, deadline - after_poke)));
+    }
+  }
+}
+
+// Opens the volume root before HasEventWait is armed so IopParseDevice routes
+// through the VPB to the VCB while DokanHandlePreStartCreate (and any
+// minifilter post-create volume query) completes synchronously in kernel mode.
+bool OpenPreStartVolumeRoot(const std::wstring &device_nt_path,
+                            fstest::core::UniqueHandle *handle_out,
+                            std::string *error_out) {
+  const std::wstring root_nt = device_nt_path + L"\\";
+  auto opened = OpenNtObject(root_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+  if (!opened.ok()) {
+    *error_out = "Failed to open pre-start volume root '" +
+                 fstest::core::WideToUtf8(root_nt) +
+                 "': " + fstest::core::FormatNtStatus(opened.status);
+    return false;
+  }
+  *handle_out = std::move(*opened.value);
+  return true;
+}
+
+// Issues synchronous FSCTL_VOLUME_LABEL requests against a VCB handle to emit
+// 3 VCB-tagged cached log lines per call (begin, DOKAN_LOG_IOCTL, end) and
+// trigger PopDokanLogEntry without pending to user mode. Unlike
+// FileFsDeviceInformation (which the NT I/O Manager answers directly from
+// DEVICE_OBJECT on non-network file systems without dispatching an IRP), this
+// Dokan-private FSCTL always reaches DokanVolumeUserFsRequest (sys/fscontrol.c)
+// and returns L"DOKAN" only when RequestContext->Vcb != NULL.
+::testing::AssertionResult IssueVolumeLabelQueries(HANDLE vol_handle,
+                                                   size_t count) {
+  constexpr wchar_t kExpectedLabel[] = L"DOKAN";
+  constexpr ULONG kExpectedBytes = static_cast<ULONG>(sizeof(kExpectedLabel));
+  static_assert(kExpectedBytes == 12u);
+  const auto &ntdll = fstest::core::Ntdll();
+  for (size_t i = 0; i < count; ++i) {
+    fstest::nt::IoStatusBlock iosb{};
+    std::array<wchar_t, 6> label{};
+    const NTSTATUS st = ntdll.NtFsControlFile(
+        vol_handle, nullptr, nullptr, nullptr, &iosb, FSCTL_VOLUME_LABEL,
+        nullptr, 0u, label.data(),
+        static_cast<ULONG>(label.size() * sizeof(wchar_t)));
+    if (st != STATUS_SUCCESS || iosb.information != kExpectedBytes ||
+        std::memcmp(label.data(), kExpectedLabel, kExpectedBytes) != 0) {
+      return ::testing::AssertionFailure()
+             << "FSCTL_VOLUME_LABEL query " << i
+             << " failed: status=" << fstest::core::FormatNtStatus(st)
+             << " info=" << iosb.information;
+    }
+  }
+  return ::testing::AssertionSuccess();
+}
+
+struct DrainedRawEvents {
+  size_t log_count = 0;
+  size_t malformed_logs = 0;
+  bool single_pull_emptied = false;
+  std::vector<std::string> log_messages;
+  std::vector<EVENT_CONTEXT> other_events;
+};
+
+void RecordRawLogFrame(const uint8_t *frame, size_t frame_len,
+                       bool keep_messages, DrainedRawEvents *out) {
+  constexpr size_t kMsgHeader =
+      sizeof(EVENT_CONTEXT) + offsetof(DOKAN_LOG_MESSAGE, Message);
+  if (frame_len < kMsgHeader) {
+    ++out->malformed_logs;
+    return;
+  }
+  ULONG msg_len = 0;
+  std::memcpy(&msg_len,
+              frame + sizeof(EVENT_CONTEXT) +
+                  offsetof(DOKAN_LOG_MESSAGE, MessageLength),
+              sizeof(msg_len));
+  if (static_cast<size_t>(msg_len) > frame_len - kMsgHeader) {
+    ++out->malformed_logs;
+    return;
+  }
+  ++out->log_count;
+  if (keep_messages) {
+    out->log_messages.emplace_back(
+        reinterpret_cast<const char *>(frame + kMsgHeader),
+        static_cast<size_t>(msg_len));
+  }
+}
+
+bool ParseRawEventBatch(const uint8_t *raw, size_t total_bytes,
+                        bool keep_messages, DrainedRawEvents *out,
+                        std::string *error_out) {
+  size_t offset = 0;
+  while (offset < total_bytes) {
+    if (total_bytes - offset < sizeof(EVENT_CONTEXT)) {
+      *error_out = "Truncated EVENT_CONTEXT header in pull buffer";
+      return false;
+    }
+    EVENT_CONTEXT ev{};
+    std::memcpy(&ev, raw + offset, sizeof(ev));
+    const size_t frame_len = static_cast<size_t>(ev.Length);
+    if (frame_len < sizeof(EVENT_CONTEXT) || frame_len > total_bytes - offset) {
+      *error_out = "Invalid EVENT_CONTEXT.Length: " + std::to_string(ev.Length);
+      return false;
+    }
+    if (ev.MajorFunction == DOKAN_IRP_LOG_MESSAGE) {
+      RecordRawLogFrame(raw + offset, frame_len, keep_messages, out);
+    } else {
+      out->other_events.push_back(ev);
+    }
+    offset += frame_len;
+  }
+  return true;
+}
+
+bool DrainRawEventsNonBlocking(HANDLE disk_handle, size_t buffer_bytes,
+                               bool batched_single_snapshot, bool keep_messages,
+                               size_t max_pulls, DWORD timeout_ms,
+                               DrainedRawEvents *out, std::string *error_out) {
+  *out = DrainedRawEvents{};
+  const size_t word_count =
+      (buffer_bytes + sizeof(uint64_t) - 1u) / sizeof(uint64_t);
+  const size_t actual_bytes = word_count * sizeof(uint64_t);
+  std::vector<uint64_t> out_buf(word_count, 0u);
+  const auto *raw = reinterpret_cast<const uint8_t *>(out_buf.data());
+  const EVENT_INFORMATION pull_in = MakeNonBlockingProbe();
+
+  for (size_t pull_idx = 0; pull_idx < max_pulls; ++pull_idx) {
+    const FsctlOutcome pull =
+        SendFsctlBounded(disk_handle, FSCTL_EVENT_PROCESS_N_PULL, &pull_in,
+                         static_cast<ULONG>(sizeof(pull_in)), out_buf.data(),
+                         static_cast<ULONG>(actual_bytes), timeout_ms);
+    if (!pull.succeeded_strict()) {
+      *error_out = "Non-blocking pull failed: timed_out=" +
+                   std::to_string(pull.timed_out) +
+                   " status=" + fstest::core::FormatNtStatus(pull.status);
+      return false;
+    }
+    if (pull.information == 0u) {
+      if (batched_single_snapshot && pull_idx == 0u) {
+        out->single_pull_emptied = true;
+      }
+      return true;
+    }
+    if (pull.information > actual_bytes) {
+      *error_out = "Non-blocking pull exceeded output buffer";
+      return false;
+    }
+    const size_t got = static_cast<size_t>(pull.information);
+    if (!ParseRawEventBatch(raw, got, keep_messages, out, error_out)) {
+      return false;
+    }
+    // With AllowIpcBatching enabled, DokanPullEventsLocked stops early only
+    // when the remaining buffer cannot fit the next queued item (at most
+    // EVENT_CONTEXT_MAX_SIZE). Stopping here proves this pull emptied the
+    // queue; the combined result is an atomic snapshot under a single
+    // NotifyEvent.ListLock acquisition only when single_pull_emptied is true
+    // (pull_idx == 0).
+    if (batched_single_snapshot &&
+        actual_bytes - got >= static_cast<size_t>(EVENT_CONTEXT_MAX_SIZE)) {
+      out->single_pull_emptied = (pull_idx == 0u);
+      return true;
+    }
+  }
+  *error_out = "Exceeded max_pulls (" + std::to_string(max_pulls) +
+               ") while draining NotifyEvent";
+  return false;
+}
+
+void ReplyToRawEventStatus(HANDLE disk_handle, const EVENT_CONTEXT &ev,
+                           NTSTATUS status, DWORD timeout_ms) {
+  if (ev.MajorFunction == kIrpMjClose || ev.SerialNumber == 0u) {
+    return;
+  }
+  const EVENT_INFORMATION reply =
+      MakeSimpleReply(ev.SerialNumber, status, ev.Context);
+  const FsctlOutcome ack = SendFsctlBounded(
+      disk_handle, FSCTL_EVENT_PROCESS_N_PULL, &reply,
+      static_cast<ULONG>(sizeof(reply)), nullptr, 0u, timeout_ms);
+  if (!ack.succeeded_strict() && ack.status != STATUS_NO_SUCH_DEVICE) {
+    ADD_FAILURE() << "Reply to raw event serial=" << ev.SerialNumber
+                  << " mj=" << static_cast<unsigned>(ev.MajorFunction)
+                  << " failed: " << fstest::core::FormatNtStatus(ack.status);
+  }
+}
+
+void ReplyToUnexpectedRawEvents(HANDLE disk_handle,
+                                const std::vector<EVENT_CONTEXT> &events,
+                                DWORD timeout_ms) {
+  for (const EVENT_CONTEXT &ev : events) {
+    NTSTATUS status = STATUS_NOT_IMPLEMENTED;
+    if (ev.MajorFunction == kIrpMjCreate) {
+      status = STATUS_OBJECT_NAME_NOT_FOUND;
+    } else if (ev.MajorFunction == kIrpMjCleanup) {
+      status = STATUS_SUCCESS;
+    }
+    ReplyToRawEventStatus(disk_handle, ev, status, timeout_ms);
+  }
+}
+
+struct SizeQueryProbeState {
+  fstest::core::UniqueHandle vol;
+  std::atomic<bool> done{false};
+  std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
+};
+
+// Issues a non-blocking pull sized to exact sizeof(EVENT_CONTEXT). Every
+// DOKAN_IRP_LOG_MESSAGE is strictly larger (header + MessageLength + timestamp
+// prefix), so DokanPullEventsLocked rotates all queued log events without
+// removing them and returns STATUS_BUFFER_TOO_SMALL until a fixed-size
+// EVENT_CONTEXT (such as FileFsSizeInformation) is queued.
+bool PullExactEventContextOnce(HANDLE disk_handle, DWORD timeout_ms,
+                               FsctlOutcome *outcome_out,
+                               EVENT_CONTEXT *ev_out) {
+  static_assert((sizeof(EVENT_CONTEXT) % sizeof(uint64_t)) == 0u);
+  const EVENT_INFORMATION pull_in = MakeNonBlockingProbe();
+  alignas(8) EVENT_CONTEXT out_ev{};
+  *outcome_out =
+      SendFsctlBounded(disk_handle, FSCTL_EVENT_PROCESS_N_PULL, &pull_in,
+                       static_cast<ULONG>(sizeof(pull_in)), &out_ev,
+                       static_cast<ULONG>(sizeof(out_ev)), timeout_ms);
+  if (outcome_out->succeeded_strict() &&
+      outcome_out->information == sizeof(EVENT_CONTEXT)) {
+    *ev_out = out_ev;
+    return true;
+  }
+  return false;
+}
+
+bool WaitForExactSizeQueryWhileLogsCapped(
+    HANDLE disk_handle, const std::shared_ptr<SizeQueryProbeState> &probe,
+    DWORD timeout_ms, EVENT_CONTEXT *matched_out,
+    std::vector<EVENT_CONTEXT> *deferred_other, std::string *error_out) {
+  const ULONG self_pid = ::GetCurrentProcessId();
+  const ULONG kSizeClass =
+      static_cast<ULONG>(fstest::nt::FsInfoClass::FileFsSizeInformation);
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  for (;;) {
+    FsctlOutcome out;
+    EVENT_CONTEXT ev{};
+    if (PullExactEventContextOnce(disk_handle, timeout_ms, &out, &ev)) {
+      if (ev.MajorFunction == DOKAN_IRP_LOG_MESSAGE) {
+        *error_out = "Unexpected DOKAN_IRP_LOG_MESSAGE fit in EVENT_CONTEXT";
+        return false;
+      }
+      if (ev.MajorFunction == kIrpMjQueryVolumeInformation &&
+          ev.Operation.Volume.FsInformationClass == kSizeClass &&
+          ev.ProcessId == self_pid) {
+        *matched_out = ev;
+        return true;
+      }
+      deferred_other->push_back(ev);
+      continue;
+    }
+    if (out.timed_out || out.status != STATUS_BUFFER_TOO_SMALL) {
+      *error_out = "Exact-size pull returned timed_out=" +
+                   std::to_string(out.timed_out) +
+                   " status=" + fstest::core::FormatNtStatus(out.status) +
+                   " info=" + std::to_string(out.information);
+      return false;
+    }
+    if (probe->done.load(std::memory_order_acquire)) {
+      *error_out = "FileFsSizeInformation completed before delivery: " +
+                   fstest::core::FormatNtStatus(
+                       probe->status.load(std::memory_order_acquire));
+      return false;
+    }
+    if (::GetTickCount64() >= deadline) {
+      *error_out = "Timed out waiting for FileFsSizeInformation while capped";
+      return false;
+    }
+    WaitBoundedMs(5u);
+  }
+}
+
+bool RotateCappedLogsExpectTooSmall(HANDLE disk_handle, DWORD timeout_ms,
+                                    std::vector<EVENT_CONTEXT> *deferred_other,
+                                    std::string *error_out) {
+  for (size_t attempt = 0; attempt < 64u; ++attempt) {
+    FsctlOutcome out;
+    EVENT_CONTEXT ev{};
+    if (PullExactEventContextOnce(disk_handle, timeout_ms, &out, &ev)) {
+      if (ev.MajorFunction == DOKAN_IRP_LOG_MESSAGE) {
+        *error_out = "Unexpected DOKAN_IRP_LOG_MESSAGE fit in EVENT_CONTEXT";
+        return false;
+      }
+      deferred_other->push_back(ev);
+      continue;
+    }
+    if (!out.timed_out && out.status == STATUS_BUFFER_TOO_SMALL &&
+        out.information == 0u) {
+      return true;
+    }
+    *error_out = "Expected STATUS_BUFFER_TOO_SMALL on rotation probe, got " +
+                 fstest::core::FormatNtStatus(out.status) +
+                 " info=" + std::to_string(out.information);
+    return false;
+  }
+  *error_out = "Too many non-log events drained during rotation probe";
+  return false;
+}
+
+#if defined(_WIN64)
+uint64_t VerifierCounterDelta(uint64_t earlier, uint64_t later) noexcept {
+  if (later >= earlier) {
+    return later - earlier;
+  }
+  // PoolAllocationsSucceeded is a 32-bit ULONG and may wrap on a long boot.
+  return static_cast<uint64_t>(static_cast<uint32_t>(later) -
+                               static_cast<uint32_t>(earlier));
+}
+
+void ExpectPoolSaturationAndPlateau(uint64_t before_live, uint64_t mid_live,
+                                    uint64_t after_live, uint64_t before_bytes,
+                                    uint64_t mid_bytes, uint64_t after_bytes,
+                                    uint64_t mid_alloc_delta,
+                                    uint64_t second_alloc_delta,
+                                    const char *source) {
+  // Positive controls: confirm the chosen counter actually observed both
+  // 1,500-query bursts (~4,500 log lines each) and the initial saturation.
+  EXPECT_GE(mid_alloc_delta, kExpectedMaxQueuedLogEvents) << source;
+  EXPECT_GE(second_alloc_delta, kExpectedMaxQueuedLogEvents) << source;
+  EXPECT_GE(mid_live, before_live + kMinSaturationLiveAllocGrowth) << source;
+  EXPECT_GT(mid_bytes, before_bytes) << source;
+  // Upper bounds: the second burst must not grow NonPagedPoolNx linearly.
+  EXPECT_LE(after_bytes, before_bytes + kMaxTotalPoolGrowthBytes) << source;
+  EXPECT_LE(after_bytes, mid_bytes + kMaxPoolSlackBytes) << source;
+  EXPECT_LE(after_live,
+            before_live + kExpectedMaxQueuedLogEvents + kMaxLiveAllocSlack)
+      << source;
+  EXPECT_LE(after_live, mid_live + kMaxLiveAllocSlack) << source;
+}
+
+void CheckPoolTagBounded(const DokaPoolTagSnapshot &before,
+                         const DokaPoolTagSnapshot &mid,
+                         const DokaPoolTagSnapshot &after) {
+  if (!before.available || !mid.available || !after.available) {
+    return;
+  }
+  EXPECT_TRUE(before.found) << "DOKA pool tag missing at baseline";
+  EXPECT_TRUE(mid.found) << "DOKA pool tag missing after first burst";
+  EXPECT_TRUE(after.found) << "DOKA pool tag missing after second burst";
+  if (!before.found || !mid.found || !after.found) {
+    return;
+  }
+  const uint64_t mid_delta = static_cast<uint64_t>(
+      static_cast<ULONG>(mid.non_paged_allocs - before.non_paged_allocs));
+  const uint64_t second_delta = static_cast<uint64_t>(
+      static_cast<ULONG>(after.non_paged_allocs - mid.non_paged_allocs));
+  ExpectPoolSaturationAndPlateau(
+      before.live_non_paged_allocs(), mid.live_non_paged_allocs(),
+      after.live_non_paged_allocs(), before.non_paged_used, mid.non_paged_used,
+      after.non_paged_used, mid_delta, second_delta, "pool_tag");
+}
+
+void CheckVerifierPoolBounded(const VerifierDokanPoolSnapshot &before,
+                              const VerifierDokanPoolSnapshot &mid,
+                              const VerifierDokanPoolSnapshot &after) {
+  EXPECT_TRUE(before.has_pool_stats()) << before.detail;
+  EXPECT_TRUE(mid.has_pool_stats()) << mid.detail;
+  EXPECT_TRUE(after.has_pool_stats()) << after.detail;
+  if (!before.has_pool_stats() || !mid.has_pool_stats() ||
+      !after.has_pool_stats()) {
+    return;
+  }
+  const uint64_t mid_delta =
+      VerifierCounterDelta(before.total_succeeded, mid.total_succeeded);
+  const uint64_t second_delta =
+      VerifierCounterDelta(mid.total_succeeded, after.total_succeeded);
+  ::testing::Test::RecordProperty("dv_np_allocs_before",
+                                  std::to_string(before.current_np_allocs));
+  ::testing::Test::RecordProperty("dv_np_allocs_mid",
+                                  std::to_string(mid.current_np_allocs));
+  ::testing::Test::RecordProperty("dv_np_allocs_after",
+                                  std::to_string(after.current_np_allocs));
+  ::testing::Test::RecordProperty("dv_np_bytes_before",
+                                  std::to_string(before.current_np_bytes));
+  ::testing::Test::RecordProperty("dv_np_bytes_mid",
+                                  std::to_string(mid.current_np_bytes));
+  ::testing::Test::RecordProperty("dv_np_bytes_after",
+                                  std::to_string(after.current_np_bytes));
+  ::testing::Test::RecordProperty("dv_succeeded_mid_delta",
+                                  std::to_string(mid_delta));
+  ::testing::Test::RecordProperty("dv_succeeded_second_delta",
+                                  std::to_string(second_delta));
+  ExpectPoolSaturationAndPlateau(
+      before.current_np_allocs, mid.current_np_allocs, after.current_np_allocs,
+      before.current_np_bytes, mid.current_np_bytes, after.current_np_bytes,
+      mid_delta, second_delta, "verifier_query");
+}
+#endif  // defined(_WIN64)
+
+DokaPoolCheckMode CheckDokaPoolBounded(const DokaPoolSample &before,
+                                       const DokaPoolSample &mid,
+                                       const DokaPoolSample &after) {
+  DokaPoolCheckMode mode;
+  ::testing::Test::RecordProperty(
+      "dv_special_pool_active",
+      before.verifier.special_pool_active ? "1" : "0");
+  ::testing::Test::RecordProperty(
+      "dv_pool_tracking_active",
+      before.verifier.pool_tracking_active ? "1" : "0");
+  ::testing::Test::RecordProperty("doka_pool_available",
+                                  before.tag.available ? "1" : "0");
+  ::testing::Test::RecordProperty("doka_pool_found",
+                                  after.tag.found ? "1" : "0");
+#if !defined(_WIN64)
+  static_cast<void>(mid);
+  ::testing::Test::RecordProperty("doka_pool_check", "unsupported_win32");
+  return mode;
+#else
+  EXPECT_TRUE(before.tag.available)
+      << fstest::core::FormatNtStatus(before.tag.status);
+  EXPECT_TRUE(mid.tag.available)
+      << fstest::core::FormatNtStatus(mid.tag.status);
+  EXPECT_TRUE(after.tag.available)
+      << fstest::core::FormatNtStatus(after.tag.status);
+  bool tag_observed = false;
+  if (before.tag.available && mid.tag.available && after.tag.available) {
+    const ULONG mid_delta = static_cast<ULONG>(mid.tag.non_paged_allocs -
+                                               before.tag.non_paged_allocs);
+    const ULONG second_delta = static_cast<ULONG>(after.tag.non_paged_allocs -
+                                                  mid.tag.non_paged_allocs);
+    const ULONG allocs_delta = static_cast<ULONG>(after.tag.non_paged_allocs -
+                                                  before.tag.non_paged_allocs);
+    ::testing::Test::RecordProperty("doka_pool_allocs_delta",
+                                    std::to_string(allocs_delta));
+    ::testing::Test::RecordProperty(
+        "doka_pool_live_before",
+        std::to_string(before.tag.live_non_paged_allocs()));
+    ::testing::Test::RecordProperty(
+        "doka_pool_live_mid", std::to_string(mid.tag.live_non_paged_allocs()));
+    ::testing::Test::RecordProperty(
+        "doka_pool_live_after",
+        std::to_string(after.tag.live_non_paged_allocs()));
+    ::testing::Test::RecordProperty("doka_pool_used_before",
+                                    std::to_string(before.tag.non_paged_used));
+    ::testing::Test::RecordProperty("doka_pool_used_mid",
+                                    std::to_string(mid.tag.non_paged_used));
+    ::testing::Test::RecordProperty("doka_pool_used_after",
+                                    std::to_string(after.tag.non_paged_used));
+    tag_observed = before.tag.found && mid.tag.found && after.tag.found &&
+                   mid_delta >= kExpectedMaxQueuedLogEvents &&
+                   second_delta >= kExpectedMaxQueuedLogEvents;
+  }
+  if (!before.verifier.special_pool_active) {
+    if (!before.verifier.detail.empty()) {
+      ::testing::Test::RecordProperty("dv_query_detail",
+                                      before.verifier.detail);
+    }
+    ::testing::Test::RecordProperty("doka_pool_check", "pool_tag");
+    mode.check_pool_tag = true;
+    CheckPoolTagBounded(before.tag, mid.tag, after.tag);
+    return mode;
+  }
+  if (before.verifier.pool_tracking_active) {
+    ::testing::Test::RecordProperty("doka_pool_check", "verifier_query");
+    mode.check_verifier = true;
+    CheckVerifierPoolBounded(before.verifier, mid.verifier, after.verifier);
+    return mode;
+  }
+  if (tag_observed) {
+    ::testing::Test::RecordProperty("doka_pool_check", "pool_tag");
+    mode.check_pool_tag = true;
+    CheckPoolTagBounded(before.tag, mid.tag, after.tag);
+    return mode;
+  }
+  ::testing::Test::RecordProperty("doka_pool_check",
+                                  "unsupported_special_pool_no_tracking");
+  return mode;
+#endif  // !defined(_WIN64)
+}
+
+void CheckDokaPoolReturnedToBaseline(const DokaPoolSample &before,
+                                     const DokaPoolSample &snap,
+                                     const DokaPoolCheckMode &mode,
+                                     const char *label) {
+#if !defined(_WIN64)
+  static_cast<void>(before);
+  static_cast<void>(snap);
+  static_cast<void>(mode);
+  static_cast<void>(label);
+#else
+  EXPECT_TRUE(snap.tag.available)
+      << label << ": " << fstest::core::FormatNtStatus(snap.tag.status);
+  if (snap.tag.available) {
+    ::testing::Test::RecordProperty(
+        std::string("doka_pool_live_") + label,
+        std::to_string(snap.tag.live_non_paged_allocs()));
+    ::testing::Test::RecordProperty(std::string("doka_pool_used_") + label,
+                                    std::to_string(snap.tag.non_paged_used));
+  }
+  if (mode.check_pool_tag && before.tag.available && snap.tag.available) {
+    EXPECT_TRUE(snap.tag.found) << label;
+    if (before.tag.found && snap.tag.found) {
+      EXPECT_LE(snap.tag.non_paged_used,
+                before.tag.non_paged_used + kMaxPoolSlackBytes)
+          << label;
+      EXPECT_LE(snap.tag.live_non_paged_allocs(),
+                before.tag.live_non_paged_allocs() + kMaxLiveAllocSlack)
+          << label;
+    }
+  }
+  if (mode.check_verifier) {
+    EXPECT_TRUE(snap.verifier.has_pool_stats())
+        << label << ": " << snap.verifier.detail;
+    if (before.verifier.has_pool_stats() && snap.verifier.has_pool_stats()) {
+      ::testing::Test::RecordProperty(
+          std::string("dv_np_allocs_") + label,
+          std::to_string(snap.verifier.current_np_allocs));
+      ::testing::Test::RecordProperty(
+          std::string("dv_np_bytes_") + label,
+          std::to_string(snap.verifier.current_np_bytes));
+      EXPECT_LE(snap.verifier.current_np_bytes,
+                before.verifier.current_np_bytes + kMaxPoolSlackBytes)
+          << label;
+      EXPECT_LE(snap.verifier.current_np_allocs,
+                before.verifier.current_np_allocs + kMaxLiveAllocSlack)
+          << label;
+    }
+  }
+#endif  // !defined(_WIN64)
+}
+
+bool ContainsAsciiCaseInsensitive(std::string_view haystack,
+                                  std::string_view needle) {
+  if (needle.empty()) {
+    return true;
+  }
+  const auto it = std::search(
+      haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+      [](char a, char b) {
+        const char la = (a >= 'A' && a <= 'Z') ? static_cast<char>(a + 32) : a;
+        const char lb = (b >= 'A' && b <= 'Z') ? static_cast<char>(b + 32) : b;
+        return la == lb;
+      });
+  return it != haystack.end();
+}
+
+bool AnyLogContains(const std::vector<std::string> &logs,
+                    std::string_view needle) {
+  return std::any_of(logs.begin(), logs.end(),
+                     [needle](const std::string &line) {
+                       return ContainsAsciiCaseInsensitive(line, needle);
+                     });
+}
+
+bool AnyLogContainsBoth(const std::vector<std::string> &logs,
+                        std::string_view first, std::string_view second) {
+  return std::any_of(logs.begin(), logs.end(),
+                     [first, second](const std::string &line) {
+                       return ContainsAsciiCaseInsensitive(line, first) &&
+                              ContainsAsciiCaseInsensitive(line, second);
+                     });
+}
+
+std::string MakeUniqueLogMarker(std::string_view tag) {
+  return "dokan_log_probe_" + std::string(tag) + "_" +
+         std::to_string(::GetCurrentProcessId()) + "_" +
+         std::to_string(::GetTickCount64());
+}
+
+// Emits a deterministic global (Vcb == NULL, RequestContext != NULL) log entry
+// via DokanGlobalEventRelease's not-found branch without mutating driver state.
+::testing::AssertionResult EmitGlobalLogMarker(HANDLE global_handle,
+                                               std::string_view marker_ascii,
+                                               DWORD timeout_ms) {
+  std::wstring path = L"C:\\";
+  for (const char ch : marker_ascii) {
+    path.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+  }
+  const FsctlOutcome res =
+      ReleaseMountByNameRaw(global_handle, path, timeout_ms);
+  if (res.timed_out || res.status != STATUS_BUFFER_TOO_SMALL) {
+    return ::testing::AssertionFailure()
+           << "Expected STATUS_BUFFER_TOO_SMALL for marker '" << marker_ascii
+           << "', got timed_out=" << res.timed_out
+           << " status=" << fstest::core::FormatNtStatus(res.status);
+  }
+  return ::testing::AssertionSuccess();
+}
+
+bool ReleaseAndWaitForDiskDeletion(RawDriverSession *session,
+                                   const std::wstring &mount_point,
+                                   const std::wstring &device_nt_path,
+                                   HANDLE global_handle, DWORD timeout_ms,
+                                   std::string *error_out) {
+  if (!session->Release(timeout_ms)) {
+    *error_out = "RawDriverSession::Release failed for " +
+                 fstest::core::WideToUtf8(device_nt_path);
+    return false;
+  }
+  // Wait for IoDeleteDevice first via zero-log \Device polling (with throttled
+  // dismount-scan pokes). DokanEventRelease removes the mount entry before
+  // DokanCheckForDismount/DokanDeleteDcb, so the two checks below succeed on
+  // the first query without 25 ms mount-list retries churning the log cache.
+  if (!WaitUntilDiskDeviceObjectDeleted(device_nt_path, global_handle,
+                                        timeout_ms, error_out)) {
+    return false;
+  }
+  if (!WaitUntilMountAbsent(mount_point, timeout_ms)) {
+    *error_out =
+        "Mount point stayed present: " + fstest::core::WideToUtf8(mount_point);
+    return false;
+  }
+  if (!WaitUntilMountDeviceAbsent(device_nt_path, timeout_ms)) {
+    *error_out = "Mount entry stayed present: " +
+                 fstest::core::WideToUtf8(device_nt_path);
+    return false;
+  }
+  return true;
+}
+
+// Mounts and unmounts a non-logging disk volume so
+// DokanDisableDeviceInterfacesAndSymlink emits a unique RequestContext == NULL
+// DOKAN_LOG_("Delete Symbolic Name: ...") entry containing its Volume{GUID}.
+bool StartAndUnmountNonLoggingVolume(const std::wstring &mount_point,
+                                     HANDLE global_handle, DWORD timeout_ms,
+                                     std::string *leaf_utf8_out,
+                                     std::string *error_out) {
+  RawDriverSession session;
+  if (!session.Start(mount_point, /*event_flags=*/0ULL, /*gc_interval_ms=*/0u,
+                     timeout_ms, error_out)) {
+    return false;
+  }
+  const std::wstring dev_nt = KernelDeviceToNtPath(session.info().device_name);
+  const std::wstring leaf = DeviceLeafName(dev_nt);
+  bool present = false;
+  if (!IsDeviceObjectPresent(leaf, &present, error_out) || !present) {
+    if (error_out->empty()) {
+      *error_out = "Expected non-logging device in \\Device: " +
+                   fstest::core::WideToUtf8(leaf);
+    }
+    return false;
+  }
+  *leaf_utf8_out = fstest::core::WideToUtf8(leaf);
+  return ReleaseAndWaitForDiskDeletion(&session, mount_point, dev_nt,
+                                       global_handle, timeout_ms, error_out);
+}
+
+bool FlushAndDrainRawVolumeLogs(HANDLE disk_handle, HANDLE vol_handle,
+                                DWORD timeout_ms, DrainedRawEvents *out,
+                                std::string *error_out) {
+  const auto query = IssueVolumeLabelQueries(vol_handle, 1u);
+  if (!query) {
+    *error_out = query.message();
+    return false;
+  }
+  if (!DrainRawEventsNonBlocking(
+          disk_handle, static_cast<size_t>(EVENT_CONTEXT_MAX_SIZE),
+          /*batched_single_snapshot=*/false, /*keep_messages=*/true,
+          /*max_pulls=*/4096u, timeout_ms, out, error_out)) {
+    return false;
+  }
+  ReplyToUnexpectedRawEvents(disk_handle, out->other_events, timeout_ms);
+  return true;
+}
+
+// Verifies per-DCB DOKAN_IRP_LOG_MESSAGE events queued in Dcb->NotifyEvent are
+// capped at DOKAN_LOG_MAX_ENTRY_CACHED (1,024) when a logging mount stops
+// pulling, undersized-pull rotation preserves QueuedLogEventCount, normal IRP
+// events queued while capped are still delivered, DOKA NonPagedPoolNx stays
+// bounded, and draining/unmounting restores and releases queued log entries.
+// Post-test FSCTL_UNLOAD with zero leaks is verified by UnloadSuite (which runs
+// after this suite in full runs, keeping driver reloads confined there) and
+// the end-of-run dokanctl.exe /s gate.
+TEST(IoctlSecurityAndBoundsSuite,
+     StalledLogDispatchMountBoundsQueuedLogEvents) {
+  ASSERT_NE(fstest::core::Ntdll().NtFsControlFile, nullptr);
+  ASSERT_NE(fstest::core::Ntdll().NtQueryVolumeInformationFile, nullptr);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::string error;
+
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring mp = slot.mount_point();
+
+  std::vector<MountEntrySnapshot> before_mounts;
+  ASSERT_TRUE(SnapshotActiveMountEntries(&before_mounts, &error)) << error;
+  const std::vector<std::wstring> before_devices =
+      ExtractDeviceNames(before_mounts);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(
+      mp, DOKAN_EVENT_DISPATCH_DRIVER_LOGS | DOKAN_EVENT_ALLOW_IPC_BATCHING,
+      /*gc_interval_ms=*/0u, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  const std::wstring dev_nt = KernelDeviceToNtPath(session.info().device_name);
+  bool present = false;
+  ASSERT_TRUE(IsDeviceObjectPresent(DeviceLeafName(dev_nt), &present, &error))
+      << error;
+  ASSERT_TRUE(present) << fstest::core::WideToUtf8(dev_nt);
+
+  fstest::core::UniqueHandle vol_h;
+  ASSERT_TRUE(OpenPreStartVolumeRoot(dev_nt, &vol_h, &error)) << error;
+  auto probe_state = std::make_shared<SizeQueryProbeState>();
+  ASSERT_TRUE(OpenPreStartVolumeRoot(dev_nt, &probe_state->vol, &error))
+      << error;
+
+  // Declare ScopedWorker before RawSessionStopGuard so early ASSERT returns
+  // release the session and cancel any pended probe IRP before joining.
+  ScopedWorker probe_worker(timeout_ms);
+  RawSessionStopGuard session_guard(&session, /*stop_flag=*/nullptr,
+                                    timeout_ms);
+
+  const FsctlOutcome arm = ArmRawSession(session.disk_handle(), timeout_ms);
+  ASSERT_TRUE(arm.succeeded_strict())
+      << fstest::core::FormatNtStatus(arm.status);
+
+  // Flush and drain pre-arm mount logs to establish a clean pool baseline.
+  constexpr size_t kBatchedDrainBytes = 1024u * 1024u;
+  ASSERT_TRUE(IssueVolumeLabelQueries(vol_h.get(), 1u));
+  DrainedRawEvents initial;
+  ASSERT_TRUE(DrainRawEventsNonBlocking(
+      session.disk_handle(), kBatchedDrainBytes,
+      /*batched_single_snapshot=*/false, /*keep_messages=*/false,
+      /*max_pulls=*/64u, timeout_ms, &initial, &error))
+      << error;
+  ReplyToUnexpectedRawEvents(session.disk_handle(), initial.other_events,
+                             timeout_ms);
+  ::testing::Test::RecordProperty("initial_log_count",
+                                  std::to_string(initial.log_count));
+  EXPECT_EQ(initial.malformed_logs, 0u);
+  EXPECT_GT(initial.log_count, 0u);
+
+  const DokaPoolSample pool_before =
+      QueryDokaPoolSample(/*query_verifier=*/true, timeout_ms);
+  const bool track_verifier = pool_before.verifier.special_pool_active &&
+                              pool_before.verifier.pool_tracking_active;
+
+  // Issue 3,000 (> 2,500) synchronous FSCTL_VOLUME_LABEL queries without
+  // pulling (~3 cached log lines each, ~9,000 total).
+  ASSERT_TRUE(IssueVolumeLabelQueries(vol_h.get(), 1500u));
+  const DokaPoolSample pool_mid =
+      QueryDokaPoolSample(track_verifier, timeout_ms);
+  ASSERT_TRUE(IssueVolumeLabelQueries(vol_h.get(), 1500u));
+  const DokaPoolSample pool_after =
+      QueryDokaPoolSample(track_verifier, timeout_ms);
+  const DokaPoolCheckMode pool_mode =
+      CheckDokaPoolBounded(pool_before, pool_mid, pool_after);
+
+  // Rotate all queued log events via an exact sizeof(EVENT_CONTEXT) pull, then
+  // enqueue a normal FileFsSizeInformation IRP while the log queue is capped
+  // and retrieve it via the same exact-size pull without draining any logs.
+  std::vector<EVENT_CONTEXT> deferred_other;
+  ASSERT_TRUE(RotateCappedLogsExpectTooSmall(session.disk_handle(), timeout_ms,
+                                             &deferred_other, &error))
+      << error;
+
+  ASSERT_TRUE(probe_worker.Start([probe_state] {
+    fstest::nt::IoStatusBlock iosb{};
+    fstest::nt::FileFsSizeInfo size_info{};
+    const NTSTATUS st = fstest::core::Ntdll().NtQueryVolumeInformationFile(
+        probe_state->vol.get(), &iosb, &size_info,
+        static_cast<ULONG>(sizeof(size_info)),
+        fstest::nt::FsInfoClass::FileFsSizeInformation);
+    probe_state->status.store(st, std::memory_order_release);
+    probe_state->done.store(true, std::memory_order_release);
+  }));
+
+  EVENT_CONTEXT probe_ev{};
+  ASSERT_TRUE(WaitForExactSizeQueryWhileLogsCapped(
+      session.disk_handle(), probe_state, timeout_ms, &probe_ev,
+      &deferred_other, &error))
+      << error;
+
+  // Flood again after rotation to verify rotation did not decrement
+  // Dcb->QueuedLogEventCount below the cap.
+  ASSERT_TRUE(IssueVolumeLabelQueries(vol_h.get(), 500u));
+
+  DrainedRawEvents drained;
+  ASSERT_TRUE(DrainRawEventsNonBlocking(
+      session.disk_handle(), kBatchedDrainBytes,
+      /*batched_single_snapshot=*/true, /*keep_messages=*/false,
+      /*max_pulls=*/64u, timeout_ms, &drained, &error))
+      << error;
+  ::testing::Test::RecordProperty("drained_log_count",
+                                  std::to_string(drained.log_count));
+  ::testing::Test::RecordProperty("single_pull_emptied",
+                                  drained.single_pull_emptied ? "1" : "0");
+  ::testing::Test::RecordProperty(
+      "pending_other_at_drain",
+      std::to_string(deferred_other.size() + drained.other_events.size()));
+  EXPECT_EQ(drained.malformed_logs, 0u);
+  EXPECT_TRUE(drained.single_pull_emptied);
+  EXPECT_EQ(drained.log_count, kExpectedMaxQueuedLogEvents);
+
+  const DokaPoolSample pool_drained =
+      QueryDokaPoolSample(track_verifier, timeout_ms);
+  CheckDokaPoolReturnedToBaseline(pool_before, pool_drained, pool_mode,
+                                  "drained");
+
+  ReplyToRawEventStatus(session.disk_handle(), probe_ev, STATUS_NOT_IMPLEMENTED,
+                        timeout_ms);
+  ReplyToUnexpectedRawEvents(session.disk_handle(), deferred_other, timeout_ms);
+  ReplyToUnexpectedRawEvents(session.disk_handle(), drained.other_events,
+                             timeout_ms);
+  ASSERT_TRUE(probe_worker.Join(timeout_ms));
+  EXPECT_EQ(probe_state->status.load(std::memory_order_acquire),
+            STATUS_NOT_IMPLEMENTED);
+
+  // Confirm draining decremented QueuedLogEventCount so new logs resume.
+  ASSERT_TRUE(IssueVolumeLabelQueries(vol_h.get(), 5u));
+  DrainedRawEvents resumed;
+  ASSERT_TRUE(DrainRawEventsNonBlocking(
+      session.disk_handle(), kBatchedDrainBytes,
+      /*batched_single_snapshot=*/false, /*keep_messages=*/true,
+      /*max_pulls=*/64u, timeout_ms, &resumed, &error))
+      << error;
+  ReplyToUnexpectedRawEvents(session.disk_handle(), resumed.other_events,
+                             timeout_ms);
+  EXPECT_EQ(resumed.malformed_logs, 0u);
+  EXPECT_GE(resumed.log_count, 5u);
+  EXPECT_TRUE(AnyLogContains(resumed.log_messages, "FSCTL_VOLUME_LABEL"));
+
+  // Re-saturate NotifyEvent and unmount without draining to exercise
+  // ReleaseNotifyEvent freeing queued log events and resetting the counter.
+  ASSERT_TRUE(IssueVolumeLabelQueries(vol_h.get(), 1200u));
+  probe_state->vol.reset();
+  vol_h.reset();
+
+  session_guard.released = true;
+  ASSERT_TRUE(ReleaseAndWaitForDiskDeletion(&session, mp, dev_nt,
+                                            /*global_handle=*/nullptr,
+                                            timeout_ms, &error))
+      << error;
+
+  const DokaPoolSample pool_unmounted =
+      QueryDokaPoolSample(track_verifier, timeout_ms);
+  CheckDokaPoolReturnedToBaseline(pool_before, pool_unmounted, pool_mode,
+                                  "unmounted");
+
+  ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+  slot_guard.Disarm();
+}
+
+// Verifies global (Vcb == NULL) driver log caching stays active across a
+// 2 -> 1 unmount of overlapping logging mounts, drains and disables on the
+// 1 -> 0 unmount (dropping both pre-unmount entries and idle-period
+// RequestContext == NULL / non-NULL global logs), and re-enables on 0 -> 1.
+TEST(IoctlSecurityAndBoundsSuite,
+     GlobalLogCacheDrainsWhenLastLoggingMountUnmounts) {
+  ASSERT_NE(fstest::core::Ntdll().NtFsControlFile, nullptr);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::string error;
+
+  std::vector<MountEntrySnapshot> before_mounts;
+  ASSERT_TRUE(SnapshotActiveMountEntries(&before_mounts, &error)) << error;
+  for (const auto &entry : before_mounts) {
+    ASSERT_EQ(entry.mount_options & DOKAN_EVENT_DISPATCH_DRIVER_LOGS, 0ULL)
+        << "Pre-existing logging mount prevents testing 1 -> 0 drain: "
+        << fstest::core::WideToUtf8(entry.device_name);
+  }
+  const std::vector<std::wstring> before_devices =
+      ExtractDeviceNames(before_mounts);
+
+  MountSlot slot_a;
+  MountSlot slot_b;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot_a, &error)) << error;
+  SlotAbandonGuard guard_a(&slot_a);
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot_b, &error)) << error;
+  SlotAbandonGuard guard_b(&slot_b);
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  // Phase 1: overlapping logging mounts (2 -> 1) must not drain cached global
+  // entries or disable global caching.
+  RawDriverSession vol1;
+  ASSERT_TRUE(vol1.Start(slot_a.mount_point(), DOKAN_EVENT_DISPATCH_DRIVER_LOGS,
+                         /*gc_interval_ms=*/0u, timeout_ms, &error))
+      << error;
+  const std::wstring vol1_dev_nt =
+      KernelDeviceToNtPath(vol1.info().device_name);
+  const std::string vol1_leaf =
+      fstest::core::WideToUtf8(DeviceLeafName(vol1_dev_nt));
+  bool present = false;
+  ASSERT_TRUE(
+      IsDeviceObjectPresent(DeviceLeafName(vol1_dev_nt), &present, &error))
+      << error;
+  ASSERT_TRUE(present) << vol1_leaf;
+
+  RawDriverSession vol2;
+  ASSERT_TRUE(vol2.Start(slot_b.mount_point(), DOKAN_EVENT_DISPATCH_DRIVER_LOGS,
+                         /*gc_interval_ms=*/0u, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(vol2.OpenDiskDevice(&error)) << error;
+  const std::wstring vol2_dev_nt =
+      KernelDeviceToNtPath(vol2.info().device_name);
+  const std::string vol2_leaf =
+      fstest::core::WideToUtf8(DeviceLeafName(vol2_dev_nt));
+  ASSERT_NE(vol1_leaf, vol2_leaf);
+  ASSERT_TRUE(
+      IsDeviceObjectPresent(DeviceLeafName(vol2_dev_nt), &present, &error))
+      << error;
+  ASSERT_TRUE(present) << vol2_leaf;
+
+  fstest::core::UniqueHandle vol2_query_h;
+  ASSERT_TRUE(OpenPreStartVolumeRoot(vol2_dev_nt, &vol2_query_h, &error))
+      << error;
+
+  // Neither vol1 nor vol2 has armed HasEventWait yet, so overlap_marker stays
+  // in g_DokanLogEntryList.Log across vol1's unmount (2 -> 1).
+  const std::string overlap_marker = MakeUniqueLogMarker("overlap");
+  ASSERT_TRUE(
+      EmitGlobalLogMarker(global.value->get(), overlap_marker, timeout_ms));
+  ASSERT_TRUE(ReleaseAndWaitForDiskDeletion(&vol1, slot_a.mount_point(),
+                                            vol1_dev_nt, global.value->get(),
+                                            timeout_ms, &error))
+      << error;
+
+  // Arm and drain vol2 right after vol1 deletion so the subsequent non-logging
+  // mount cycle does not share the 1,024-entry global cache window with
+  // overlap_marker and vol1's teardown logs.
+  const FsctlOutcome arm2 = ArmRawSession(vol2.disk_handle(), timeout_ms);
+  ASSERT_TRUE(arm2.succeeded_strict())
+      << fstest::core::FormatNtStatus(arm2.status);
+
+  DrainedRawEvents vol2_logs;
+  ASSERT_TRUE(FlushAndDrainRawVolumeLogs(vol2.disk_handle(), vol2_query_h.get(),
+                                         timeout_ms, &vol2_logs, &error))
+      << error;
+  ::testing::Test::RecordProperty("phase1_log_count",
+                                  std::to_string(vol2_logs.log_count));
+  EXPECT_EQ(vol2_logs.malformed_logs, 0u);
+  EXPECT_LT(vol2_logs.log_count, kExpectedMaxQueuedLogEvents);
+  EXPECT_TRUE(AnyLogContains(vol2_logs.log_messages, overlap_marker))
+      << "2 -> 1 transition prematurely drained pre-unmount global log entry";
+  EXPECT_TRUE(AnyLogContainsBoth(vol2_logs.log_messages, "Delete Symbolic Name",
+                                 vol1_leaf))
+      << "2 -> 1 transition lost vol1 RequestContext == NULL teardown log";
+
+  const std::string after_2to1_marker = MakeUniqueLogMarker("after2to1");
+  ASSERT_TRUE(
+      EmitGlobalLogMarker(global.value->get(), after_2to1_marker, timeout_ms));
+  std::string nonlog1_leaf;
+  ASSERT_TRUE(StartAndUnmountNonLoggingVolume(slot_a.mount_point(),
+                                              global.value->get(), timeout_ms,
+                                              &nonlog1_leaf, &error))
+      << error;
+  ASSERT_NE(nonlog1_leaf, vol1_leaf);
+  ASSERT_NE(nonlog1_leaf, vol2_leaf);
+
+  DrainedRawEvents vol2_post_logs;
+  ASSERT_TRUE(FlushAndDrainRawVolumeLogs(vol2.disk_handle(), vol2_query_h.get(),
+                                         timeout_ms, &vol2_post_logs, &error))
+      << error;
+  ::testing::Test::RecordProperty("phase1_post_log_count",
+                                  std::to_string(vol2_post_logs.log_count));
+  EXPECT_EQ(vol2_post_logs.malformed_logs, 0u);
+  EXPECT_LT(vol2_post_logs.log_count, kExpectedMaxQueuedLogEvents);
+  EXPECT_TRUE(AnyLogContains(vol2_post_logs.log_messages, after_2to1_marker))
+      << "Global CDO logging stopped after 2 -> 1 transition";
+  EXPECT_TRUE(AnyLogContainsBoth(vol2_post_logs.log_messages,
+                                 "Delete Symbolic Name", nonlog1_leaf))
+      << "RequestContext == NULL logging stopped after 2 -> 1 transition";
+
+  // Close vol2's VCB handle before emitting the pre-drain marker so
+  // cleanup/close logging does not pop that marker into vol2's NotifyEvent.
+  vol2_query_h.reset();
+
+  // Emit a pre-unmount global marker, then unmount the last logging mount
+  // (1 -> 0). vol2's own "Delete Symbolic Name" log is emitted after
+  // VcbDismountInProgress, so it can only be cleared by the 1 -> 0 drain in
+  // DecrementVcbLogCacheCount.
+  const std::string pre_drain_marker = MakeUniqueLogMarker("predrain");
+  ASSERT_TRUE(
+      EmitGlobalLogMarker(global.value->get(), pre_drain_marker, timeout_ms));
+  ASSERT_TRUE(ReleaseAndWaitForDiskDeletion(&vol2, slot_b.mount_point(),
+                                            vol2_dev_nt, global.value->get(),
+                                            timeout_ms, &error))
+      << error;
+
+  // Generate idle-period global logs while zero logging mounts exist (both
+  // RequestContext != NULL via global CDO and RequestContext == NULL via a
+  // non-logging mount/unmount).
+  const std::string idle_marker = MakeUniqueLogMarker("idle");
+  ASSERT_TRUE(
+      EmitGlobalLogMarker(global.value->get(), idle_marker, timeout_ms));
+  std::string idle_nonlog_leaf;
+  ASSERT_TRUE(StartAndUnmountNonLoggingVolume(slot_a.mount_point(),
+                                              global.value->get(), timeout_ms,
+                                              &idle_nonlog_leaf, &error))
+      << error;
+  ASSERT_NE(idle_nonlog_leaf, vol2_leaf);
+
+  // Mount a fresh logging volume (0 -> 1) and verify no stale pre-unmount or
+  // idle-period global entries are delivered, while new global logs are.
+  RawDriverSession vol3;
+  ASSERT_TRUE(vol3.Start(slot_b.mount_point(), DOKAN_EVENT_DISPATCH_DRIVER_LOGS,
+                         /*gc_interval_ms=*/0u, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(vol3.OpenDiskDevice(&error)) << error;
+  const std::wstring vol3_dev_nt =
+      KernelDeviceToNtPath(vol3.info().device_name);
+  const std::string vol3_leaf =
+      fstest::core::WideToUtf8(DeviceLeafName(vol3_dev_nt));
+  ASSERT_NE(vol3_leaf, vol2_leaf);
+  ASSERT_NE(vol3_leaf, idle_nonlog_leaf);
+
+  fstest::core::UniqueHandle vol3_query_h;
+  ASSERT_TRUE(OpenPreStartVolumeRoot(vol3_dev_nt, &vol3_query_h, &error))
+      << error;
+
+  const std::string post_remount_marker = MakeUniqueLogMarker("postremount");
+  ASSERT_TRUE(EmitGlobalLogMarker(global.value->get(), post_remount_marker,
+                                  timeout_ms));
+
+  const FsctlOutcome arm3 = ArmRawSession(vol3.disk_handle(), timeout_ms);
+  ASSERT_TRUE(arm3.succeeded_strict())
+      << fstest::core::FormatNtStatus(arm3.status);
+
+  DrainedRawEvents vol3_logs;
+  ASSERT_TRUE(FlushAndDrainRawVolumeLogs(vol3.disk_handle(), vol3_query_h.get(),
+                                         timeout_ms, &vol3_logs, &error))
+      << error;
+  ::testing::Test::RecordProperty("phase2_log_count",
+                                  std::to_string(vol3_logs.log_count));
+  EXPECT_EQ(vol3_logs.malformed_logs, 0u);
+  EXPECT_GT(vol3_logs.log_count, 0u);
+  EXPECT_LT(vol3_logs.log_count, kExpectedMaxQueuedLogEvents);
+  EXPECT_TRUE(AnyLogContains(vol3_logs.log_messages, "FSCTL_VOLUME_LABEL"));
+  EXPECT_TRUE(AnyLogContains(vol3_logs.log_messages, post_remount_marker))
+      << "0 -> 1 transition did not re-enable global CDO log caching";
+  EXPECT_FALSE(AnyLogContains(vol3_logs.log_messages, pre_drain_marker))
+      << "Stale pre-unmount global log entry survived 1 -> 0 drain";
+  EXPECT_FALSE(AnyLogContains(vol3_logs.log_messages, vol2_leaf))
+      << "Stale vol2 teardown log survived 1 -> 0 drain";
+  EXPECT_FALSE(AnyLogContains(vol3_logs.log_messages, idle_marker))
+      << "Idle-period global CDO log was cached with zero logging mounts";
+  EXPECT_FALSE(AnyLogContains(vol3_logs.log_messages, idle_nonlog_leaf))
+      << "Idle-period RequestContext == NULL log was cached with zero logging "
+         "mounts";
+  // Record (rather than assert) the untargeted "Deleting VCB" line because a
+  // lazily deleted VCB from an earlier test may legitimately log after vol3
+  // increments the cache count; vol2_leaf above checks vol2's 1 -> 0 drain.
+  ::testing::Test::RecordProperty(
+      "phase2_saw_deleting_vcb",
+      AnyLogContains(vol3_logs.log_messages, "Deleting VCB") ? "1" : "0");
+
+  // Confirm RequestContext == NULL logging also re-enabled on 0 -> 1.
+  std::string post_nonlog_leaf;
+  ASSERT_TRUE(StartAndUnmountNonLoggingVolume(slot_a.mount_point(),
+                                              global.value->get(), timeout_ms,
+                                              &post_nonlog_leaf, &error))
+      << error;
+  DrainedRawEvents vol3_post_logs;
+  ASSERT_TRUE(FlushAndDrainRawVolumeLogs(vol3.disk_handle(), vol3_query_h.get(),
+                                         timeout_ms, &vol3_post_logs, &error))
+      << error;
+  ::testing::Test::RecordProperty("phase2_post_log_count",
+                                  std::to_string(vol3_post_logs.log_count));
+  EXPECT_EQ(vol3_post_logs.malformed_logs, 0u);
+  EXPECT_LT(vol3_post_logs.log_count, kExpectedMaxQueuedLogEvents);
+  EXPECT_TRUE(AnyLogContainsBoth(vol3_post_logs.log_messages,
+                                 "Delete Symbolic Name", post_nonlog_leaf))
+      << "0 -> 1 transition did not re-enable RequestContext == NULL logging";
+
+  vol3_query_h.reset();
+  ASSERT_TRUE(ReleaseAndWaitForDiskDeletion(&vol3, slot_b.mount_point(),
+                                            vol3_dev_nt, global.value->get(),
+                                            timeout_ms, &error))
+      << error;
+  ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+  guard_b.Disarm();
+  guard_a.Disarm();
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

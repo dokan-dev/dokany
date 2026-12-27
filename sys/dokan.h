@@ -355,6 +355,9 @@ typedef struct _DokanDiskControlBlock {
   LIST_ENTRY OrphanedPosixRenames;
   // Pending IRPs waiting to be dispatched to userland
   IRP_LIST NotifyEvent;
+  // Exact count of DOKAN_IRP_LOG_MESSAGE entries currently queued in
+  // NotifyEvent.ListHead. Guarded by NotifyEvent.ListLock.
+  ULONG QueuedLogEventCount;
   // Cancel-safe LIFO queue for pended FSCTL_EVENT_PROCESS_N_PULL IRPs and its
   // earliest-deadline expiry timer/DPC, sharing NotifyEvent.ListLock.
   IO_CSQ PullIrpCsq;
