@@ -405,6 +405,63 @@ TEST(WireValidateTest, ValidateMountDevNameBoundariesAndAlignment) {
   EXPECT_FALSE(DokanCoreValidateMountDevName(kMaxU32 - 1u, kMaxU32, 0u));
 }
 
+TEST(WireValidateTest, ValidateQueryPathRequestBoundaries) {
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  constexpr uint32_t kMaxU16 = std::numeric_limits<uint16_t>::max();
+  constexpr uint32_t kMaxEvenU16 = kMaxU16 - 1u;  // 65534
+  // FIELD_OFFSET(QUERY_PATH_REQUEST, FilePathName) on 64-bit (sizeof is 24).
+  constexpr uint32_t kPathOff = 16u;
+
+  // Buffer shorter than path_offset fails even for zero-length paths.
+  EXPECT_FALSE(DokanCoreValidateQueryPathRequest(0u, kPathOff, 0u));
+  EXPECT_FALSE(DokanCoreValidateQueryPathRequest(15u, kPathOff, 0u));
+
+  // Header-only and 1-3 UTF-16 code unit buffers (16-22 bytes, below sizeof 24)
+  // as well as 24-byte and padded buffers.
+  EXPECT_TRUE(DokanCoreValidateQueryPathRequest(16u, kPathOff, 0u));
+  EXPECT_FALSE(DokanCoreValidateQueryPathRequest(16u, kPathOff, 2u));
+  EXPECT_TRUE(DokanCoreValidateQueryPathRequest(17u, kPathOff, 0u));
+  EXPECT_FALSE(DokanCoreValidateQueryPathRequest(17u, kPathOff, 2u));
+  EXPECT_TRUE(DokanCoreValidateQueryPathRequest(18u, kPathOff, 2u));
+  EXPECT_FALSE(DokanCoreValidateQueryPathRequest(18u, kPathOff, 4u));
+  EXPECT_TRUE(DokanCoreValidateQueryPathRequest(20u, kPathOff, 4u));
+  EXPECT_TRUE(DokanCoreValidateQueryPathRequest(22u, kPathOff, 6u));
+  EXPECT_FALSE(DokanCoreValidateQueryPathRequest(22u, kPathOff, 8u));
+  EXPECT_TRUE(DokanCoreValidateQueryPathRequest(24u, kPathOff, 8u));
+  EXPECT_FALSE(DokanCoreValidateQueryPathRequest(24u, kPathOff, 10u));
+  EXPECT_TRUE(DokanCoreValidateQueryPathRequest(64u, kPathOff, 8u));
+
+  // Odd UTF-16 byte lengths are always rejected, even when the buffer fits.
+  for (uint32_t odd_len : {1u, 3u, 5u, kMaxEvenU16 - 1u}) {
+    SCOPED_TRACE(odd_len);
+    EXPECT_FALSE(DokanCoreValidateQueryPathRequest(kMaxU32, kPathOff, odd_len));
+  }
+
+  // Largest even 16-bit length (65534) succeeds when it fits and fails 1 byte
+  // short.
+  EXPECT_TRUE(DokanCoreValidateQueryPathRequest(kPathOff + kMaxEvenU16,
+                                                kPathOff, kMaxEvenU16));
+  EXPECT_TRUE(
+      DokanCoreValidateQueryPathRequest(kMaxU32, kPathOff, kMaxEvenU16));
+  EXPECT_FALSE(DokanCoreValidateQueryPathRequest(kPathOff + kMaxEvenU16 - 1u,
+                                                 kPathOff, kMaxEvenU16));
+
+  // Lengths above 65534 fail without truncating to uint16_t or overflowing
+  // uint32_t (including 65536/65538, whose low 16 bits are 0/2).
+  for (uint32_t bad_len : {kMaxU16, 65536u, 65538u, kMaxU32 - kPathOff + 1u,
+                           kMaxU32 - 1u, kMaxU32}) {
+    SCOPED_TRACE(bad_len);
+    EXPECT_FALSE(DokanCoreValidateQueryPathRequest(24u, kPathOff, bad_len));
+    EXPECT_FALSE(DokanCoreValidateQueryPathRequest(kMaxU32, kPathOff, bad_len));
+  }
+
+  // High buffer_len and path_offset near UINT32_MAX without wraparound.
+  EXPECT_TRUE(DokanCoreValidateQueryPathRequest(kMaxU32, kMaxU32, 0u));
+  EXPECT_FALSE(DokanCoreValidateQueryPathRequest(kMaxU32, kMaxU32, 2u));
+  EXPECT_TRUE(DokanCoreValidateQueryPathRequest(kMaxU32, kMaxU32 - 2u, 2u));
+  EXPECT_FALSE(DokanCoreValidateQueryPathRequest(kMaxU32 - 1u, kMaxU32, 0u));
+}
+
 TEST(WireValidateTest, ValidateCountedUtf16LEAlignmentEmptyAndEmbeddedNul) {
   // Empty input reads zero bytes (even with NULL pointer) and obeys
   // allow_empty.

@@ -198,10 +198,12 @@ static NTSTATUS DokanBuildCreateFileName(
   } else {
     RtlCopyMemory(fileName, FileObject->FileName.Buffer,
                   FileObject->FileName.Length);
+    // Strip a leading UNCName prefix only when RelatedFileName is NULL:
+    // FCB-relative names are already volume-relative, while
+    // FO_DIRECT_DEVICE_OPEN leaves RelatedFileName NULL so rooted
+    // direct-device-relative UNC opens still strip.
+    DokanStripUncPrefix(RequestContext->Dcb, fileName, &fileNameLength);
   }
-
-  // Remove possible UNCName prefix
-  DokanStripUncPrefix(RequestContext->Dcb, fileName, &fileNameLength);
 
   if (!DokanCoreValidateCreatePath((const uint16_t *)fileName,
                                    fileNameLength) ||

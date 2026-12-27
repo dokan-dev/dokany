@@ -53,12 +53,14 @@ VOID DokanMaybeRegisterUncProvider(__in PDokanDCB Dcb);
 VOID DokanMaybeDeregisterUncProvider(__in PDokanDCB Dcb);
 
 // Handles IOCTL_REDIR_QUERY_PATH and IOCTL_REDIR_QUERY_PATH_EX from MUP.
-// Returns STATUS_INVALID_DEVICE_REQUEST when network support is disabled.
+// Returns STATUS_INVALID_DEVICE_REQUEST when network support is disabled, Dcb
+// is not a network volume, Dcb->UNCName is empty, or the caller is not
+// KernelMode.
 NTSTATUS DokanHandleQueryPathIoctl(__in PREQUEST_CONTEXT RequestContext,
                                    __in PDokanDCB Dcb);
 
 // Strips Dcb->UNCName from FileName in place when network filesystem support
-// is enabled and UNCName is non-empty.
+// is enabled, Dcb is a network volume, and Dcb->UNCName is non-empty.
 VOID DokanStripUncPrefix(__in PDokanDCB Dcb,
                          _Inout_updates_bytes_(*FileNameLength + sizeof(WCHAR))
                              PWCHAR FileName,
