@@ -69,6 +69,9 @@ BOOLEAN DokanInitializeFcb(__in PREQUEST_CONTEXT RequestContext,
   KeInitializeSpinLock(&Fcb->OverwriteEventLock);
   KeInitializeEvent(&Fcb->OverwriteDoneEvent, NotificationEvent, TRUE);
   InitializeListHead(&Fcb->PendingTruncateList);
+  KeInitializeSpinLock(&Fcb->DeferredWriteLock);
+  InitializeListHead(&Fcb->DeferredWriteList);
+  Fcb->DeferredWriteWorkerActive = FALSE;
   KeInitializeSpinLock(&Fcb->SizeLock);
   Fcb->SizeEpoch = 0;
 
@@ -523,6 +526,8 @@ VOID DokanDeleteFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
   ASSERT(!Fcb->HasOpenOrPendingCreate);
   ASSERT(Fcb->PendingOverwriteCount == 0);
   ASSERT(IsListEmpty(&Fcb->PendingTruncateList));
+  ASSERT(IsListEmpty(&Fcb->DeferredWriteList));
+  ASSERT(!Fcb->DeferredWriteWorkerActive);
   ASSERT(Fcb->PendingCleanupCount == 0);
   ASSERT(Fcb->OpenCount == 0);
   ASSERT(Fcb->RefCount == 0);

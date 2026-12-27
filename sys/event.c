@@ -1214,6 +1214,175 @@ static BOOLEAN DokanDispatchSetInfoCompletion(
   return FALSE;
 }
 
+// Pops the next coalesced deferred write from Fcb->DeferredWriteList, or clears
+// Fcb->DeferredWriteWorkerActive and returns NULL when the list is empty.
+static _IRQL_requires_max_(DISPATCH_LEVEL) _IRQL_requires_same_ _Ret_maybenull_
+    PIRP_ENTRY DokanPopNextDeferredWrite(__inout PDokanFCB Fcb) {
+  KIRQL oldIrql;
+  PIRP_ENTRY nextEntry = NULL;
+  KeAcquireSpinLock(&Fcb->DeferredWriteLock, &oldIrql);
+  if (IsListEmpty(&Fcb->DeferredWriteList)) {
+    Fcb->DeferredWriteWorkerActive = FALSE;
+  } else {
+    PLIST_ENTRY link = RemoveHeadList(&Fcb->DeferredWriteList);
+    nextEntry = CONTAINING_RECORD(link, IRP_ENTRY, ListEntry);
+  }
+  KeReleaseSpinLock(&Fcb->DeferredWriteLock, oldIrql);
+  return nextEntry;
+}
+
+// Drains non-paging IRP_MJ_WRITE completions coalesced onto
+// Fcb->DeferredWriteList (at most one active work item per contended FCB). Owns
+// IoWorkItem and every popped IRP_ENTRY (whose DokanFreeIrpEntry releases
+// Dcb->CancelWorkRundown after completion). Never reads IrpEntry->EventInfo
+// (cleared to NULL before enqueueing).
+static IO_WORKITEM_ROUTINE_EX DokanCompleteWriteWorkItem;
+static VOID DokanCompleteWriteWorkItem(_In_ PVOID IoObject,
+                                       _In_opt_ PVOID Context,
+                                       _In_ PIO_WORKITEM IoWorkItem) {
+  UNREFERENCED_PARAMETER(IoObject);
+  IoFreeWorkItem(IoWorkItem);
+  PDokanFCB fcb = (PDokanFCB)Context;
+  if (fcb == NULL) {
+    ASSERT(FALSE);
+    return;
+  }
+  // At least one uncompleted IRP_ENTRY is queued before this work item starts,
+  // keeping fcb, fcb->Vcb, and Dcb->CancelWorkRundown alive until that entry's
+  // IRP is completed and freed. Cache dokanGlobal before completing any entry.
+  PDOKAN_GLOBAL dokanGlobal =
+      DokanGetDcbGlobal(fcb->Vcb != NULL ? fcb->Vcb->Dcb : NULL);
+  PIRP_ENTRY irpEntry = DokanPopNextDeferredWrite(fcb);
+  ASSERT(irpEntry != NULL);
+
+  while (irpEntry != NULL) {
+    PREQUEST_CONTEXT reqCtx = &irpEntry->RequestContext;
+    FsRtlEnterFileSystem();
+    // Preserve the backend's already-reported IoStatus even if unmount started
+    // while queued: DokanEventRelease drains pending IRPs before waiting on
+    // CancelWorkRundown (unblocking any MainResource RW holder waiting on user
+    // mode) and cleans up change-notification waiters only afterward.
+    DokanFinishDeferredWrite(reqCtx, irpEntry->DeferredWriteEndOffset);
+    NTSTATUS finalStatus = reqCtx->Irp->IoStatus.Status;
+    if (finalStatus == STATUS_PENDING) {
+      finalStatus = STATUS_DRIVER_INTERNAL_ERROR;
+      reqCtx->Irp->IoStatus.Status = finalStatus;
+      reqCtx->Irp->IoStatus.Information = 0;
+    }
+    // Pop the next entry (or clear DeferredWriteWorkerActive) strictly before
+    // completing and freeing irpEntry: irpEntry's uncompleted IRP keeps fcb
+    // alive across this lock acquisition, and once nextEntry is NULL this
+    // worker must never touch fcb again.
+    PIRP_ENTRY nextEntry = DokanPopNextDeferredWrite(fcb);
+    DOKAN_LOG_END_MJ(reqCtx, finalStatus);
+    FsRtlExitFileSystem();
+
+    DokanFreeIrpEntry(irpEntry);
+    irpEntry = nextEntry;
+  }
+
+  DokanReleaseWorkItemRef(dokanGlobal);
+}
+
+// Enqueues IrpEntry onto Fcb->DeferredWriteList, starting a single tracked
+// DokanCompleteWriteWorkItem on the FALSE -> TRUE transition of
+// Fcb->DeferredWriteWorkerActive. Returns TRUE if the worker now owns IrpEntry
+// (caller must not touch IrpEntry afterward), or FALSE on rundown or
+// IoAllocateWorkItem failure (IrpEntry stays caller-owned with
+// CancelRundownAcquired == FALSE).
+static _IRQL_requires_max_(APC_LEVEL)
+    _IRQL_requires_same_ _Check_return_ BOOLEAN
+    DokanTryEnqueueDeferredWrite(__inout PDokanDCB Dcb,
+                                 __in PDEVICE_OBJECT DeviceObject,
+                                 __inout PDokanFCB Fcb,
+                                 __inout PIRP_ENTRY IrpEntry,
+                                 __in LONG64 DeferredWriteEnd) {
+  if (!ExAcquireRundownProtection(&Dcb->CancelWorkRundown)) {
+    return FALSE;
+  }
+  // Prepare IrpEntry before publishing it under DeferredWriteLock. The
+  // FSCTL_EVENT_PROCESS_N_PULL input buffer is transient and may be
+  // overwritten or freed once DokanCompleteIrp returns.
+  IrpEntry->CancelRundownAcquired = TRUE;
+  IrpEntry->DeferredWriteEndOffset = DeferredWriteEnd;
+  IrpEntry->EventInfo = NULL;
+
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Fcb->DeferredWriteLock, &oldIrql);
+  if (Fcb->DeferredWriteWorkerActive) {
+    InsertTailList(&Fcb->DeferredWriteList, &IrpEntry->ListEntry);
+    KeReleaseSpinLock(&Fcb->DeferredWriteLock, oldIrql);
+    return TRUE;
+  }
+  KeReleaseSpinLock(&Fcb->DeferredWriteLock, oldIrql);
+
+  // Allocate outside the leaf spinlock; even on OOM, re-check under the lock so
+  // this entry can still coalesce onto a worker started concurrently.
+  PIO_WORKITEM workItem = IoAllocateWorkItem(DeviceObject);
+  BOOLEAN coalesced = FALSE;
+  BOOLEAN queueWorker = FALSE;
+  KeAcquireSpinLock(&Fcb->DeferredWriteLock, &oldIrql);
+  if (Fcb->DeferredWriteWorkerActive) {
+    InsertTailList(&Fcb->DeferredWriteList, &IrpEntry->ListEntry);
+    coalesced = TRUE;
+  } else if (workItem != NULL) {
+    InsertTailList(&Fcb->DeferredWriteList, &IrpEntry->ListEntry);
+    Fcb->DeferredWriteWorkerActive = TRUE;
+    queueWorker = TRUE;
+  }
+  KeReleaseSpinLock(&Fcb->DeferredWriteLock, oldIrql);
+
+  if (queueWorker) {
+    DokanQueueTrackedWorkItem(DokanGetDcbGlobal(Dcb), workItem,
+                              DokanCompleteWriteWorkItem, DelayedWorkQueue,
+                              Fcb);
+    return TRUE;
+  }
+  if (workItem != NULL) {
+    IoFreeWorkItem(workItem);
+  }
+  if (coalesced) {
+    return TRUE;
+  }
+  IrpEntry->CancelRundownAcquired = FALSE;
+  ExReleaseRundownProtection(&Dcb->CancelWorkRundown);
+  return FALSE;
+}
+
+// Returns TRUE if write completion finished synchronously (caller completes the
+// IRP and frees IrpEntry), or FALSE if a contended non-paging write was
+// coalesced onto the FCB's tracked PASSIVE_LEVEL drain work item (which now
+// owns IrpEntry and completes the IRP).
+static _IRQL_requires_max_(APC_LEVEL) _Check_return_ BOOLEAN
+    DokanDispatchWriteCompletion(__inout PIRP_ENTRY IrpEntry,
+                                 __in const EVENT_INFORMATION *EventInfo) {
+  PREQUEST_CONTEXT reqCtx = &IrpEntry->RequestContext;
+  LONG64 deferredWriteEnd = 0;
+  if (DokanTryCompleteWrite(reqCtx, EventInfo, &deferredWriteEnd)) {
+    return TRUE;
+  }
+
+  ASSERT(IrpEntry->CancelWorkItem == NULL);
+  ASSERT(!IrpEntry->CancelRundownAcquired);
+  PFILE_OBJECT fileObject = reqCtx->IrpSp->FileObject;
+  const DokanCCB *ccb =
+      fileObject != NULL ? (const DokanCCB *)fileObject->FsContext2 : NULL;
+  PDokanFCB fcb = ccb != NULL ? ccb->Fcb : NULL;
+  PDokanDCB dcb = reqCtx->Dcb;
+  if (dcb != NULL && reqCtx->DeviceObject != NULL && fcb != NULL &&
+      fcb->Vcb != NULL && fcb->Vcb->Dcb == dcb &&
+      ReadAcquire(&dcb->Condition) < DcbDeletePending &&
+      DokanTryEnqueueDeferredWrite(dcb, reqCtx->DeviceObject, fcb, IrpEntry,
+                                   deferredWriteEnd)) {
+    return FALSE;
+  }
+
+  // Fall back synchronously on teardown, rundown, or IoAllocateWorkItem OOM so
+  // the uncontended write hot path avoids pre-allocating a work item per IRP.
+  DokanFinishDeferredWrite(reqCtx, deferredWriteEnd);
+  return TRUE;
+}
+
 static BOOLEAN DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
                                        __in PIRP_ENTRY irpEntry,
                                        __inout PEVENT_INFORMATION eventInfo) {
@@ -1249,7 +1418,9 @@ static BOOLEAN DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
     DokanCompleteRead(&irpEntry->RequestContext, eventInfo);
     break;
   case IRP_MJ_WRITE:
-    DokanCompleteWrite(&irpEntry->RequestContext, eventInfo);
+    if (!DokanDispatchWriteCompletion(irpEntry, eventInfo)) {
+      return FALSE;
+    }
     break;
   case IRP_MJ_QUERY_INFORMATION:
     DokanCompleteQueryInformation(&irpEntry->RequestContext, eventInfo);
@@ -2977,7 +3148,7 @@ DokanEventWrite(__in PREQUEST_CONTEXT RequestContext) {
       status = CopyPendingWriteEvent(RequestContext, eventContext,
                                      irpEntry->SerialNumber, &info);
       // Only consume the staged payload on success so recoverable transfer
-      // failures can be retried; otherwise DokanCompleteWrite, cancel, or
+      // failures can be retried; otherwise DokanTryCompleteWrite, cancel, or
       // timeout owns cleanup.
       if (NT_SUCCESS(status)) {
         eventContextToFree = eventContext;
