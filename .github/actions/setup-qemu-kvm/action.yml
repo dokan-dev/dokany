@@ -52,18 +52,39 @@ runs:
           done
         }
 
+        # Bound network-facing APT steps under sudo so timeout can signal the
+        # root-owned apt-get process group on throttled mirrors. Download first
+        # and unpack with --no-download so a timeout never interrupts dpkg.
+        apt_opts=(
+          -o Acquire::Retries=2
+          -o Acquire::http::Timeout=15
+          -o Acquire::https::Timeout=15
+          -o DPkg::Lock::Timeout=30
+        )
         for attempt in 1 2 3; do
-          if sudo DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 \
-              && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Acquire::Retries=3 \
-                "${pkgs[@]}"; then
-            break
+          install_started=false
+          if sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15 90 \
+                apt-get update "${apt_opts[@]}" \
+              && sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15 120 \
+                apt-get install -y -qq --no-install-recommends --download-only \
+                "${apt_opts[@]}" "${pkgs[@]}"; then
+            install_started=true
+            if sudo DEBIAN_FRONTEND=noninteractive \
+                apt-get install -y -qq --no-install-recommends --no-download \
+                -o DPkg::Lock::Timeout=60 "${pkgs[@]}"; then
+              break
+            fi
           fi
           if [[ $attempt -eq 3 ]]; then
             echo "ERROR: apt-get failed after 3 attempts (mode=${MODE}, pkgs=${pkgs[*]})." >&2
             exit 1
           fi
-          echo "WARNING: apt-get attempt $attempt failed; clearing /var/lib/apt/lists/* and retrying in 10s..." >&2
-          sudo rm -rf /var/lib/apt/lists/*
+          echo "WARNING: apt-get attempt $attempt failed; clearing APT lists/partial archives and retrying in 10s..." >&2
+          if [[ "$install_started" == true ]]; then
+            sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true
+          fi
+          # Expand globs as root because archives/partial is mode 0700 (_apt:root).
+          sudo sh -c 'rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/partial/*'
           if [[ $attempt -eq 1 ]]; then
             fallback_to_canonical_ubuntu_mirrors
           fi

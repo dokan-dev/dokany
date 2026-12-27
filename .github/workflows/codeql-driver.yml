@@ -27,8 +27,11 @@ on:
 permissions: {}
 
 concurrency:
+  # Only cancel superseded PR runs so a later non-driver master push cannot
+  # cancel an in-flight WHCP scan; changes diffs pushes from the last successful
+  # master push run so dropped pending runs never skip a driver change.
   group: codeql-driver-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.event_name == 'schedule' && 'schedule' || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # WHCP 26H1 pinned versions (microsoft/Windows-Driver-Developer-Supplemental-Tools).
@@ -41,6 +44,7 @@ jobs:
   changes:
     name: Detect driver changes
     permissions:
+      actions: read
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -51,23 +55,30 @@ jobs:
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: ${{ github.event_name == 'push' && 20 || 2 }}
+          fetch-depth: ${{ github.event_name == 'push' && 100 || 2 }}
           persist-credentials: false
 
       - name: Check whether kernel driver inputs changed
         id: detect
         env:
           BEFORE_SHA: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" != "pull_request" && "$GITHUB_EVENT_NAME" != "push" ]]; then
             echo "driver=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          base_sha="$BEFORE_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            base_sha="$(python3 scripts/ci/classify_changes.py \
+              --resolve-push-base codeql-driver.yml \
+              --before-sha "$BEFORE_SHA")"
+          fi
           python3 scripts/ci/classify_changes.py \
             --mode driver \
             --event "$GITHUB_EVENT_NAME" \
-            --before-sha "$BEFORE_SHA" \
+            --before-sha "$base_sha" \
             --github-output driver
 
   analyze:

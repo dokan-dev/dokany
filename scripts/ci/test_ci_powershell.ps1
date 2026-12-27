@@ -475,7 +475,7 @@ $mixedOrder = (Get-BenchRoundTargetOrder -TargetList @('NTFS', 'dokan3_memfs') -
 if ($mixedOrder -ne 'ntfs,dokan3_memfs') { throw "Mixed-case targets should not duplicate: $mixedOrder" }
 Write-Output 'run_bench.ps1 and run_guest_bench.ps1 helper unit tests passed.'
 
-# Shard partition invariant: shard1 U shard2 == all with zero duplicates
+# Shard partition invariant: shard1 U shard2 U ... == all with zero duplicates
 $guestAst = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/ci/vm/run_guest_tests.ps1').Path, [ref]$null, [ref]$null)
 $mirrorAst = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'samples/mirror_test.ps1').Path, [ref]$null, [ref]$null)
 $mirrorAllConfigs = @()
@@ -549,6 +549,23 @@ $shardItems[$driverGateShard] += 'driver_test'
 $shardItems['all'] += 'driver_test'
 $shardKeys = @($shardItems.Keys | Where-Object { $_ -ne 'all' } | Sort-Object)
 if ($shardKeys.Count -lt 1) { throw 'No non-all shards found in switch ($Shard)' }
+$shardParam = $guestAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'Shard' } | Select-Object -First 1
+if ($null -eq $shardParam) { throw 'Could not find $Shard parameter in run_guest_tests.ps1' }
+$validateSetAttr = $shardParam.Attributes | Where-Object { $_.TypeName.Name -eq 'ValidateSet' } | Select-Object -First 1
+if ($null -eq $validateSetAttr) { throw 'Could not find [ValidateSet] on $Shard in run_guest_tests.ps1' }
+$validateSetShards = @($validateSetAttr.PositionalArguments | ForEach-Object { $_.SafeGetValue() } | Where-Object { $_ -match '^shard\d+$' } | Sort-Object)
+if (($validateSetShards -join ',') -ne ($shardKeys -join ',')) {
+    throw "run_guest_tests.ps1 ValidateSet shards ($($validateSetShards -join ',')) != switch (`$Shard) keys ($($shardKeys -join ','))"
+}
+$wfText = Get-Content -LiteralPath (Resolve-Path '.github/workflows/build-and-test.yml').Path -Raw
+$wfShardMatches = [regex]::Matches($wfText, '(?m)^\s+shard:\s*\[([^\]]+)\]')
+if ($wfShardMatches.Count -lt 1) { throw 'Could not find matrix shard list in .github/workflows/build-and-test.yml' }
+foreach ($m in $wfShardMatches) {
+    $wfShards = @($m.Groups[1].Value -split ',' | ForEach-Object { $_.Trim().Trim("'", '"') } | Where-Object { $_ } | Sort-Object)
+    if (($wfShards -join ',') -ne ($shardKeys -join ',')) {
+        throw "build-and-test.yml matrix shard list ($($wfShards -join ',')) != switch (`$Shard) keys ($($shardKeys -join ','))"
+    }
+}
 $combined = @()
 foreach ($sk in $shardKeys) { $combined += @($shardItems[$sk]) }
 $combinedSorted = @($combined | Sort-Object)

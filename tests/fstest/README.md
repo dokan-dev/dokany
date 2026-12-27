@@ -484,7 +484,7 @@ Supported `-ConfigNames` and baseline targets (default `-DriveLetter M` and
 - **`Test (<os>, <shard>)` jobs:** Boot Windows Server 2016, 2019, 2022, and
   2025 and Windows 11 26H2 VMs (QEMU/KVM on Linux runners), install
   `DokanSetup.exe` with Driver Verifier enabled on `dokan3.sys`, and run the
-  test matrix split across two shards per OS (see `scripts/ci/README.md`):
+  test matrix split across three shards per OS (see `scripts/ci/README.md`):
   1. Real NTFS `--strict` gate on `C:\fstest_ntfs` (`ntfs_strict.json`,
      skipping `REQUIRE_VOLUME_ROOT()` and legacy-OS/8.3-gated tests).
   2. `samples\memfs_test.ps1` against both x64 and x86 `memfs.exe`.

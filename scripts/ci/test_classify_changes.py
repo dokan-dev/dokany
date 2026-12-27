@@ -4,9 +4,13 @@
 from __future__ import annotations
 
 
+import json
 import os
+import re
+import stat
 import subprocess
 import tempfile
+import textwrap
 import sys
 from pathlib import Path
 
@@ -302,8 +306,354 @@ def main() -> int:
                 cwd=tmp, text=True,
             ).strip() == 'true'
 
+    _test_resolve_push_base(classifier_abs)
+    _test_workflow_push_base_contract()
+
     print('scripts/ci/classify_changes.py unit tests passed.')
     return 0
+
+
+def _test_resolve_push_base(classifier_abs: str) -> None:
+    """Tests --resolve-push-base against a temp git repo and stub gh CLI."""
+    gh_stub = textwrap.dedent("""\
+        #!/usr/bin/env python3
+        import json
+        import os
+        import sys
+
+        cfg_path = os.environ['MOCK_GH_CFG']
+        log_path = os.environ['MOCK_GH_LOG']
+        with open(log_path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(sys.argv[1:]) + '\\n')
+        with open(cfg_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        if 'raw_stdout_hex' in cfg:
+            sys.stdout.buffer.write(bytes.fromhex(cfg['raw_stdout_hex']))
+        elif 'raw_stdout' in cfg:
+            sys.stdout.write(cfg['raw_stdout'])
+        elif 'payload' in cfg:
+            sys.stdout.write(json.dumps(cfg['payload']))
+        if cfg.get('stderr'):
+            sys.stderr.write(cfg['stderr'])
+        sys.exit(cfg.get('rc', 0))
+    """)
+
+    def make_run(run_id: int, sha: str, **overrides: object) -> dict[str, object]:
+        run: dict[str, object] = {
+            'id': run_id,
+            'event': 'push',
+            'status': 'completed',
+            'conclusion': 'success',
+            'head_branch': 'master',
+            'head_repository': {'full_name': 'dokan-dev/dokany'},
+            'head_sha': sha,
+        }
+        run.update(overrides)
+        return run
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo_dir = os.path.join(tmp, 'repo')
+        bin_dir = os.path.join(tmp, 'bin')
+        os.makedirs(repo_dir)
+        os.makedirs(bin_dir)
+        gh_path = os.path.join(bin_dir, 'gh')
+        with open(gh_path, 'w', encoding='utf-8') as f:
+            f.write(gh_stub)
+        os.chmod(gh_path, os.stat(gh_path).st_mode | stat.S_IXUSR)
+        cfg_path = os.path.join(tmp, 'gh_cfg.json')
+        log_path = os.path.join(tmp, 'gh_calls.jsonl')
+
+        def git_run(*args: str) -> str:
+            return subprocess.check_output(
+                ['git', *args], cwd=repo_dir, text=True, stderr=subprocess.DEVNULL
+            ).strip()
+
+        def commit_file(rel: str, content: str, msg: str) -> str:
+            full = os.path.join(repo_dir, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, 'w', encoding='utf-8') as f:
+                f.write(content)
+            git_run('add', rel)
+            git_run('commit', '-m', msg)
+            return git_run('rev-parse', 'HEAD')
+
+        git_run('init', '-b', 'master')
+        git_run('config', 'user.email', 'ci-test@example.com')
+        git_run('config', 'user.name', 'CI Test')
+        c0 = commit_file('README.md', 'v0\n', 'c0')
+        git_run('checkout', '-b', 'side')
+        s1 = commit_file('documentations/side.md', 'side\n', 's1')
+        git_run('checkout', 'master')
+        c1 = commit_file('README.md', 'v1\n', 'c1')
+        git_run('merge', '--no-ff', '-m', 'c2 merge side', 'side')
+        c2 = git_run('rev-parse', 'HEAD')
+        c3 = commit_file('dokan_wix/WiXCA/CustomAction.cpp', '// wixca\n', 'c3')
+        c4 = commit_file('README.md', 'v4\n', 'c4')
+        c5 = commit_file('README.md', 'v5\n', 'c5')
+        git_run('checkout', '--detach', c4)
+
+        def run_resolve(
+            before: str,
+            cfg: dict[str, object],
+            *,
+            wf: str = 'codeql.yml',
+            extra_args: list[str] | None = None,
+            extra_env: dict[str, str] | None = None,
+            use_default_flags: bool = True,
+        ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+            with open(cfg_path, 'w', encoding='utf-8') as f:
+                json.dump(cfg, f)
+            if os.path.exists(log_path):
+                os.remove(log_path)
+            env = os.environ.copy()
+            for key in (
+                'GITHUB_REPOSITORY',
+                'GITHUB_REF_NAME',
+                'GITHUB_RUN_ID',
+                'BEFORE_SHA',
+                'GITHUB_EVENT_NAME',
+            ):
+                env.pop(key, None)
+            env.update({
+                'PATH': bin_dir + os.pathsep + env['PATH'],
+                'GH_TOKEN': 'dummy-token',
+                'MOCK_GH_CFG': cfg_path,
+                'MOCK_GH_LOG': log_path,
+            })
+            if extra_env:
+                env.update(extra_env)
+            cmd = [
+                'python3', classifier_abs,
+                '--resolve-push-base', wf,
+                '--before-sha', before,
+            ]
+            if use_default_flags:
+                cmd.extend(['--repo', 'dokan-dev/dokany', '--branch', 'master'])
+            if extra_args:
+                cmd.extend(extra_args)
+            proc = subprocess.run(
+                cmd, cwd=repo_dir, env=env, capture_output=True, text=True, check=False
+            )
+            calls: list[list[str]] = []
+            if os.path.exists(log_path):
+                with open(log_path, encoding='utf-8') as f:
+                    calls = [json.loads(line) for line in f if line.strip()]
+            return proc, calls
+
+        # Normal case: event.before itself succeeded.
+        proc, calls = run_resolve(c3, {'payload': {'workflow_runs': [make_run(30, c3)]}})
+        assert proc.returncode == 0 and proc.stdout.strip() == c3, (proc.stdout, proc.stderr)
+        assert calls == [[
+            'api',
+            'repos/dokan-dev/dokany/actions/workflows/codeql.yml/runs'
+            '?branch=master&event=push&status=success&per_page=50',
+        ]], calls
+
+        # Dropped middle run: C1 succeeded, C2 failed, C3 cancelled -> returns C1,
+        # and classifying C1..C4 catches C3's WiXCA edit (whereas C3..C4 misses it).
+        proc, _ = run_resolve(c3, {'payload': {'workflow_runs': [
+            make_run(30, c3, conclusion='cancelled'),
+            make_run(20, c2, conclusion='failure'),
+            make_run(10, c1),
+        ]}})
+        assert proc.returncode == 0 and proc.stdout.strip() == c1, (proc.stdout, proc.stderr)
+        for sha, expected in ((c1, 'true'), (c3, 'false'), ('', 'true')):
+            got = subprocess.check_output(
+                [
+                    'python3', classifier_abs,
+                    '--mode', 'codeql-wixca',
+                    '--event', 'push',
+                    '--before-sha', sha,
+                ],
+                cwd=repo_dir,
+                text=True,
+            ).strip()
+            assert got == expected, (sha, got, expected)
+
+        # Inverted API order still picks the closest first-parent ancestor.
+        proc, _ = run_resolve(c3, {'payload': {'workflow_runs': [
+            make_run(1, c0),
+            make_run(10, c1),
+        ]}})
+        assert proc.returncode == 0 and proc.stdout.strip() == c1
+
+        # Rerun after newer C5 succeeded + self_run_id exclusion + env defaults.
+        proc, _ = run_resolve(
+            c3,
+            {'payload': {'workflow_runs': [
+                make_run(50, c5),
+                make_run(30, c3),
+                make_run(10, c1),
+            ]}},
+            use_default_flags=False,
+            extra_env={
+                'GITHUB_REPOSITORY': 'dokan-dev/dokany',
+                'GITHUB_REF_NAME': 'master',
+                'GITHUB_RUN_ID': '30',
+            },
+        )
+        assert proc.returncode == 0 and proc.stdout.strip() == c1, (proc.stdout, proc.stderr)
+
+        # Filters out invalid/mismatched runs; accepts uppercase SHA & repo casing.
+        proc, _ = run_resolve(c3, {'payload': {'workflow_runs': [
+            'not-a-dict',
+            make_run(31, c3, event='pull_request'),
+            make_run(32, c3, status='in_progress'),
+            make_run(33, c3, conclusion='skipped'),
+            make_run(34, c3, head_branch='release'),
+            make_run(35, c3, head_repository={'full_name': 'fork/dokany'}),
+            make_run(36, 'deadbeef'),
+            make_run(20, c2.upper(), head_repository={'full_name': 'Dokan-Dev/Dokany'}),
+        ]}})
+        assert proc.returncode == 0 and proc.stdout.strip() == c2, (proc.stdout, proc.stderr)
+
+        # Side-branch commit S1 (2nd parent of C2) is ignored in favor of C0.
+        proc, _ = run_resolve(c3, {'payload': {'workflow_runs': [
+            make_run(5, s1),
+            make_run(1, c0),
+        ]}})
+        assert proc.returncode == 0 and proc.stdout.strip() == c0
+
+        # Fail-open (empty stdout, exit 0) on bad before_sha, repo/branch, or gh errors.
+        for bad_sha in ('', '0' * 40, 'f' * 40, c5, s1):
+            proc, calls = run_resolve(bad_sha, {'payload': {'workflow_runs': []}})
+            assert proc.returncode == 0 and proc.stdout.strip() == '' and not calls, (bad_sha, calls)
+
+        for bad_args in (
+            ['--repo', '../dokany', '--branch', 'master'],
+            ['--repo', 'dokan-dev/..', '--branch', 'master'],
+            ['--repo', 'invalid', '--branch', 'master'],
+            ['--repo', 'dokan-dev/dokany', '--branch', ''],
+        ):
+            proc, calls = run_resolve(
+                c3, {'payload': {'workflow_runs': []}},
+                use_default_flags=False, extra_args=bad_args,
+            )
+            assert proc.returncode == 0 and proc.stdout.strip() == '' and not calls, (bad_args, calls)
+
+        for bad_cfg in (
+            {'payload': {'workflow_runs': []}},
+            {'payload': {'unexpected': []}},
+            {'rc': 1, 'stderr': 'gh: HTTP 503\n'},
+            {'raw_stdout': '{not json'},
+            {'raw_stdout_hex': 'fffe7b7d'},
+        ):
+            proc, _ = run_resolve(c3, bad_cfg)
+            assert proc.returncode == 0 and proc.stdout.strip() == '', (bad_cfg, proc.stdout)
+
+        # Non-first-parent and non-ancestor before_sha fail open in --mode push.
+        for bad_push_sha in (s1, c5):
+            got = subprocess.check_output(
+                [
+                    'python3', classifier_abs,
+                    '--mode', 'driver',
+                    '--event', 'push',
+                    '--before-sha', bad_push_sha,
+                ],
+                cwd=repo_dir,
+                text=True,
+            ).strip()
+            assert got == 'true', (bad_push_sha, got)
+
+        # Failed run followed by partial revert must NOT cancel out a watched
+        # path in the push diff (even when an unrelated README.md edit remains).
+        git_run('checkout', '-b', 'revert-case', c4)
+        r_base = c4
+        r_bad = commit_file('sys/create.c', '/* bad */\n', 'add driver edit')
+        r_doc = commit_file('README.md', 'v4-doc\n', 'doc edit')
+        git_run('rm', 'sys/create.c')
+        git_run('commit', '-m', 'revert driver edit')
+        assert git_run('diff', '--name-only', r_base, 'HEAD') == 'README.md'
+        proc, _ = run_resolve(
+            r_doc,
+            {'payload': {'workflow_runs': [
+                make_run(62, r_doc, conclusion='cancelled', head_branch='revert-case'),
+                make_run(61, r_bad, conclusion='failure', head_branch='revert-case'),
+                make_run(60, r_base, head_branch='revert-case'),
+            ]}},
+            wf='codeql-driver.yml',
+            use_default_flags=False,
+            extra_args=['--repo', 'dokan-dev/dokany', '--branch', 'revert-case'],
+        )
+        assert proc.returncode == 0 and proc.stdout.strip() == r_base, (proc.stdout, proc.stderr)
+        for mode in ('driver', 'code', 'codeql-cpp'):
+            got = subprocess.check_output(
+                [
+                    'python3', classifier_abs,
+                    '--mode', mode,
+                    '--event', 'push',
+                    '--before-sha', r_base,
+                ],
+                cwd=repo_dir,
+                text=True,
+            ).strip()
+            assert got == 'true', (mode, got)
+
+        # Merge commit adding a watched file, then reverted alongside a doc edit.
+        m_base = git_run('rev-parse', 'HEAD')
+        git_run('checkout', '-b', 'drv-side')
+        commit_file('sys/merged.c', '/* merged */\n', 'side driver')
+        git_run('checkout', 'revert-case')
+        git_run('merge', '--no-ff', '-m', 'merge drv-side', 'drv-side')
+        git_run('rm', 'sys/merged.c')
+        with open(os.path.join(repo_dir, 'README.md'), 'w', encoding='utf-8') as f:
+            f.write('v4-after-merge-revert\n')
+        git_run('add', 'README.md')
+        git_run('commit', '-m', 'revert merged driver + doc')
+        assert git_run('diff', '--name-only', m_base, 'HEAD') == 'README.md'
+        got = subprocess.check_output(
+            ['python3', classifier_abs, '--mode', 'driver', '--event', 'push', '--before-sha', m_base],
+            cwd=repo_dir, text=True,
+        ).strip()
+        assert got == 'true', got
+
+        # Renaming a watched file into an ignored doc path retains the source path.
+        commit_file('sys/old.c', '/* identical content for rename detection */\n' * 10, 'add old.c')
+        ren_base = git_run('rev-parse', 'HEAD')
+        git_run('mv', 'sys/old.c', 'documentations/old.md')
+        git_run('commit', '-m', 'rename out of sys')
+        got = subprocess.check_output(
+            ['python3', classifier_abs, '--mode', 'driver', '--event', 'push', '--before-sha', ren_base],
+            cwd=repo_dir, text=True,
+        ).strip()
+        assert got == 'true', got
+
+        # Invalid workflow filename or conflicting --mode exits 2.
+        for bad_wf in ('../foo.yml', 'foo.txt', '.yml'):
+            proc, calls = run_resolve(c3, {'payload': {'workflow_runs': []}}, wf=bad_wf)
+            assert proc.returncode == 2 and not calls, (bad_wf, proc.returncode)
+        proc, calls = run_resolve(
+            c3, {'payload': {'workflow_runs': []}}, extra_args=['--mode', 'code']
+        )
+        assert proc.returncode == 2 and not calls
+
+
+def _test_workflow_push_base_contract() -> None:
+    """Checks all 5 path-filtered workflows keep push concurrency & base lookup aligned."""
+    workflows = (
+        'build-and-test.yml',
+        'codeql.yml',
+        'codeql-driver.yml',
+        'sonarcloud.yml',
+        'fstest-ntfs.yml',
+    )
+    for wf in workflows:
+        text = (REPO_ROOT / '.github' / 'workflows' / wf).read_text(encoding='utf-8')
+        assert "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n" in text, wf
+        m_changes = re.search(r'^  changes:\r?\n(.*?)(?=^  \S|\Z)', text, re.M | re.S)
+        assert m_changes, f'Missing changes job in {wf}'
+        changes_job = m_changes.group(1)
+        m_perms = re.search(r'^    permissions:\r?\n((?:      [^\r\n]+\r?\n)+)', changes_job, re.M)
+        assert m_perms, f'Missing changes.permissions in {wf}'
+        perms = sorted(line.strip() for line in m_perms.group(1).splitlines() if line.strip())
+        assert perms == ['actions: read', 'contents: read'], f'{wf}: {perms}'
+        assert "fetch-depth: ${{ github.event_name == 'push' && 100 || 2 }}" in changes_job, wf
+        assert "GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}" in changes_job, wf
+        assert f'--resolve-push-base {wf}' in changes_job, wf
+        mode_count = changes_job.count('--mode ')
+        assert mode_count >= 1, wf
+        assert changes_job.count('--before-sha "$base_sha"') == mode_count, wf
+        assert changes_job.count('--before-sha "$BEFORE_SHA"') == 1, wf
 
 
 if __name__ == '__main__':

@@ -318,7 +318,7 @@ PATH="$MOCK_BIN:$PATH" \
   MOCK_STATE="$STATE_3A" \
   MOCK_SUCCEED_ON_BOOT=2 \
   BOOT_MAX_ATTEMPTS=4 \
-  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_ATTEMPT_TIMEOUT=2 \
   BOOT_STALL_DIAG_DELAY=0 \
   ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3A" shard1 > "$OUT_3A" 2>&1
 
@@ -407,7 +407,7 @@ PATH="$MOCK_BIN:$PATH" \
   MOCK_STATE="$STATE_3A_AMD" \
   MOCK_SUCCEED_ON_BOOT=1 \
   BOOT_MAX_ATTEMPTS=2 \
-  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_ATTEMPT_TIMEOUT=10 \
   BOOT_STALL_DIAG_DELAY=0 \
   ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG_ID" "$MOCK_PAY" "$RES_3A_AMD" shard1 > "$OUT_3A_AMD" 2>&1
 grep -Fxq 'Broadwell-noTSX,vendor=GenuineIntel,-vmx,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_vpindex,hv_tlbflush,hv_crash' "$STATE_3A_AMD/qemu_args" || {
@@ -668,7 +668,7 @@ PATH="$MOCK_BIN:$PATH" \
   MOCK_STATE="$STATE_3E" \
   MOCK_SUCCEED_ON_BOOT=1 \
   BOOT_MAX_ATTEMPTS=2 \
-  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_ATTEMPT_TIMEOUT=10 \
   BOOT_STALL_DIAG_DELAY=0 \
   INSTALLER_REBOOT_TIMEOUT=5 \
   ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_INST_PAY" "$RES_3E" installer > "$OUT_3E" 2>&1
@@ -724,7 +724,7 @@ PATH="$MOCK_BIN:$PATH" \
   MOCK_SUCCEED_ON_BOOT=1 \
   MOCK_UNEXPECTED_REBOOT=1 \
   BOOT_MAX_ATTEMPTS=2 \
-  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_ATTEMPT_TIMEOUT=10 \
   BOOT_STALL_DIAG_DELAY=0 \
   POST_CRASH_SSH_TIMEOUT=1 \
   INSTALLER_REBOOT_TIMEOUT=5 \
@@ -750,7 +750,7 @@ PATH="$MOCK_BIN:$PATH" \
   MOCK_SUCCEED_ON_BOOT=1 \
   MOCK_FAIL_SCP=1 \
   BOOT_MAX_ATTEMPTS=2 \
-  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_ATTEMPT_TIMEOUT=10 \
   BOOT_STALL_DIAG_DELAY=0 \
   POST_CRASH_SSH_TIMEOUT=1 \
   ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_INST_PAY" "$RES_3G" installer > "$OUT_3G" 2>&1 || rc_3g=$?
@@ -768,6 +768,8 @@ fi
 # retries system_reset on the same persisted overlay (without restarting QEMU), and recovers MEMORY.DMP.7z
 # and guest_tests.log.
 # Launch 3h-3n concurrently (disjoint state/results dirs and SSH ports) to keep suite latency low.
+# Use BOOT_ATTEMPT_TIMEOUT=10 on MOCK_SUCCEED_ON_BOOT=1 cases so the first SSH probe cannot race
+# the backgrounded qemu-system-x86_64 stub writing qemu_starts across a 1-second clock boundary.
 STATE_3H="$VM_TEST_DIR/state-3h"
 RES_3H="$VM_TEST_DIR/results-3h"
 mkdir -p "$STATE_3H" "$RES_3H"
@@ -781,7 +783,7 @@ PATH="$MOCK_BIN:$PATH" \
   MOCK_HAS_DUMP=1 \
   MOCK_WRITE_GUEST_LOG=1 \
   MOCK_BLOCKSTATS_SEQ="0:0,0:0,0:0,0:0,0:0,0:0,100:1,200:2,200:2,200:2" \
-  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_ATTEMPT_TIMEOUT=10 \
   BOOT_STALL_DIAG_DELAY=0 \
   POST_CRASH_SSH_TIMEOUT=1 \
   POST_NMI_SSH_TIMEOUT=1 \
@@ -804,7 +806,7 @@ PATH="$MOCK_BIN:$PATH" \
   MOCK_SSH_FAIL_UNTIL_RESET=99 \
   MOCK_BLOCKSTATS_INC=1 \
   MOCK_HV_CRASH_LINE="HV crash parameters: (0xdeaddead 0x0 0x0 0x0 0x0)" \
-  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_ATTEMPT_TIMEOUT=10 \
   BOOT_STALL_DIAG_DELAY=0 \
   POST_CRASH_SSH_TIMEOUT=1 \
   POST_NMI_SSH_TIMEOUT=1 \
@@ -827,7 +829,7 @@ PATH="$MOCK_BIN:$PATH" \
   MOCK_GUEST_EXIT_CODE=255 \
   MOCK_SSH_FAIL_UNTIL_RESET=1 \
   MOCK_HAS_DUMP=1 \
-  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_ATTEMPT_TIMEOUT=10 \
   BOOT_STALL_DIAG_DELAY=0 \
   POST_CRASH_SSH_TIMEOUT=1 \
   POST_NMI_SSH_TIMEOUT=1 \
@@ -849,7 +851,7 @@ PATH="$MOCK_BIN:$PATH" \
   MOCK_SSH_FAIL_UNTIL_RESET=1 \
   MOCK_MINIDUMP_NAME="121326-5703-01.dmp" \
   MOCK_HV_CRASH_LINE="HV crash parameters: (0xdeaddead 0x0 0x0 0x0 0x0)" \
-  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_ATTEMPT_TIMEOUT=10 \
   BOOT_STALL_DIAG_DELAY=0 \
   POST_CRASH_SSH_TIMEOUT=1 \
   POST_NMI_SSH_TIMEOUT=1 \
@@ -869,7 +871,7 @@ PATH="$MOCK_BIN:$PATH" \
   MOCK_SUCCEED_ON_BOOT=1 \
   MOCK_GUEST_EXIT_CODE=255 \
   MOCK_MINIDUMP_NAME="121326-9999-01.DMP" \
-  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_ATTEMPT_TIMEOUT=10 \
   BOOT_STALL_DIAG_DELAY=0 \
   POST_CRASH_SSH_TIMEOUT=1 \
   POST_NMI_SSH_TIMEOUT=1 \
@@ -886,7 +888,7 @@ PATH="$MOCK_BIN:$PATH" \
   MOCK_SUCCEED_ON_BOOT=1 \
   MOCK_GUEST_EXIT_CODE=255 \
   MOCK_MINIDUMP_NAME="../evil.dmp" \
-  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_ATTEMPT_TIMEOUT=10 \
   BOOT_STALL_DIAG_DELAY=0 \
   POST_CRASH_SSH_TIMEOUT=1 \
   POST_NMI_SSH_TIMEOUT=1 \
@@ -907,7 +909,7 @@ PATH="$MOCK_BIN:$PATH" \
   MOCK_FAIL_DUMP_SCP=1 \
   MOCK_MINIDUMP_NAME="121326-7777-01.dmp" \
   MOCK_HV_CRASH_LINE="HV crash parameters: (0xdeaddead 0x0 0x0 0x0 0x0)" \
-  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_ATTEMPT_TIMEOUT=10 \
   BOOT_STALL_DIAG_DELAY=0 \
   POST_CRASH_SSH_TIMEOUT=1 \
   POST_NMI_SSH_TIMEOUT=1 \
@@ -938,6 +940,7 @@ if [[ $rc_3h -eq 0 ]]; then
 fi
 if [[ "$(cat "$STATE_3H/qemu_starts")" != "1" ]]; then
   echo "FAIL (3h): expected persisted overlay (1 QEMU start), got $(cat "$STATE_3H/qemu_starts")" >&2
+  cat "$OUT_3H" >&2
   exit 1
 fi
 if [[ "$(cat "$STATE_3H/reset_count")" != "2" ]]; then
@@ -1039,7 +1042,7 @@ PATH="$MOCK_BIN:$PATH" \
   QEMU_CPU="host,hv_crash=off" \
   MOCK_STATE="$STATE_3I_OFF" \
   MOCK_SUCCEED_ON_BOOT=1 \
-  BOOT_ATTEMPT_TIMEOUT=1 \
+  BOOT_ATTEMPT_TIMEOUT=10 \
   BOOT_STALL_DIAG_DELAY=0 \
   ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3I_OFF" shard1 >/dev/null 2>&1
 grep -Fxq 'host,hv_crash=off' "$STATE_3I_OFF/qemu_args" || {
@@ -1069,14 +1072,14 @@ with open('.github/workflows/build-and-test.yml', encoding='utf-8') as f:
 vm_img_expr = (
     "os: ${{ fromJSON((inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) "
     "|| (inputs.crash_selftest == 'bugcheck' || inputs.crash_selftest == 'hang') && '[\"server2022\"]' "
-    "|| '[\"server2016\",\"server2019\",\"server2022\",\"server2025\",\"win11-26h2\"]') }}"
+    "|| '[\"win11-26h2\",\"server2016\",\"server2019\",\"server2022\",\"server2025\"]') }}"
 )
 vm_test_expr = (
     "os: ${{ fromJSON((inputs.os != '' && inputs.os != 'all') && format('[{0}]', toJSON(inputs.os)) "
-    "|| '[\"server2016\",\"server2019\",\"server2022\",\"server2025\",\"win11-26h2\"]') }}"
+    "|| '[\"win11-26h2\",\"server2016\",\"server2019\",\"server2022\",\"server2025\"]') }}"
 )
-assert vm_img_expr in wf, 'vm-image matrix must prioritize explicit inputs.os ahead of crash_selftest default'
-assert vm_test_expr in wf, 'vm-test matrix must include all 5 OS targets including win11-26h2'
+assert vm_img_expr in wf, 'vm-image matrix must prioritize explicit inputs.os and list win11-26h2 first'
+assert vm_test_expr in wf, 'vm-test matrix must include all 5 OS targets with win11-26h2 first'
 assert '          - win11-26h2\n' in wf, 'workflow_dispatch inputs.os.options must include win11-26h2'
 assert "timeout-minutes: ${{ matrix.os == 'win11-26h2' && 90 || 60 }}" in wf, 'vm-image must give win11-26h2 a 90m timeout'
 assert "timeout-minutes: ${{ matrix.os == 'win11-26h2' && 90 || 75 }}" in wf, 'vm-test must give win11-26h2 a 90m timeout'
@@ -1558,6 +1561,171 @@ for fail_spec in "qemu:$rc_bf_q:$BAKE_RTF_Q:$BAKE_OUTF_Q" "convert:$rc_bf_c:$BAK
   }
 done
 echo "bake_image.sh unit tests passed."
+
+echo "=== 4c. setup-qemu-kvm/action.yml apt-get timeout & retry tests ==="
+python3 -B - <<'PY'
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import textwrap
+
+with open('.github/actions/setup-qemu-kvm/action.yml', encoding='utf-8') as f:
+    lines = f.read().splitlines()
+
+step_idx = next(i for i, l in enumerate(lines) if l.strip() == '- name: Install QEMU and helper tools')
+run_idx = next(i for i in range(step_idx + 1, len(lines)) if lines[i].strip() == 'run: |')
+run_indent = len(lines[run_idx]) - len(lines[run_idx].lstrip(' '))
+body = []
+for line in lines[run_idx + 1:]:
+    if line.strip() and (len(line) - len(line.lstrip(' '))) <= run_indent:
+        break
+    body.append(line)
+script = textwrap.dedent('\n'.join(body)) + '\n'
+subprocess.run(['bash', '-n'], input=script, text=True, check=True)
+
+sudo_stub = textwrap.dedent("""\
+    #!/usr/bin/env python3
+    import json
+    import os
+    import sys
+
+    args = sys.argv[1:]
+    if args and args[0] == 'tee':
+        sys.stdin.read()
+    state = os.environ['MOCK_APT_DIR']
+    with open(os.path.join(state, 'sudo.jsonl'), 'a', encoding='utf-8') as f:
+        f.write(json.dumps(args) + '\\n')
+    with open(os.path.join(state, 'cfg.json'), encoding='utf-8') as f:
+        cfg = json.load(f)
+    kind = ''
+    if 'apt-get' in args and 'update' in args:
+        kind = 'update'
+    elif 'apt-get' in args and '--download-only' in args:
+        kind = 'download'
+    elif 'apt-get' in args and '--no-download' in args:
+        kind = 'install'
+    if kind:
+        cnt_path = os.path.join(state, f'cnt_{kind}')
+        cnt = int(open(cnt_path, encoding='utf-8').read()) if os.path.exists(cnt_path) else 0
+        cnt += 1
+        with open(cnt_path, 'w', encoding='utf-8') as f:
+            f.write(str(cnt))
+        rcs = cfg.get(kind, [])
+        if cnt <= len(rcs):
+            sys.exit(rcs[cnt - 1])
+    sys.exit(0)
+""")
+
+
+def run_case(mode: str, cfg: dict[str, list[int]]):
+    with tempfile.TemporaryDirectory() as tmp:
+        bin_dir = os.path.join(tmp, 'bin')
+        os.makedirs(bin_dir)
+        for name, content in (
+            ('sudo', sudo_stub),
+            ('sleep', '#!/usr/bin/env bash\nexit 0\n'),
+        ):
+            p = os.path.join(bin_dir, name)
+            with open(p, 'w', encoding='utf-8') as f:
+                f.write(content)
+            os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR)
+        with open(os.path.join(tmp, 'cfg.json'), 'w', encoding='utf-8') as f:
+            json.dump(cfg, f)
+        sudo_path = os.path.join(bin_dir, 'sudo')
+        sleep_path = os.path.join(bin_dir, 'sleep')
+        # Pass a minimal environment (no inherited BASH_FUNC_*, BASH_ENV, or ENV)
+        # and verify sudo/sleep resolve to the exact stubs before executing the
+        # extracted APT step on a developer's machine.
+        env = {
+            'PATH': bin_dir + os.pathsep + os.environ.get('PATH', '/usr/bin:/bin'),
+            'HOME': tmp,
+            'LC_ALL': 'C',
+            'MOCK_APT_DIR': tmp,
+            'MODE': mode,
+            'EXPECTED_SUDO': sudo_path,
+            'EXPECTED_SLEEP': sleep_path,
+        }
+        guard = (
+            'unset -f sudo sleep 2>/dev/null || true\n'
+            '[[ "$(type -t sudo)" == "file" && "$(command -v sudo)" == "$EXPECTED_SUDO" ]] '
+            '|| { echo "sudo did not resolve to stub" >&2; exit 98; }\n'
+            '[[ "$(type -t sleep)" == "file" && "$(command -v sleep)" == "$EXPECTED_SLEEP" ]] '
+            '|| { echo "sleep did not resolve to stub" >&2; exit 98; }\n'
+        )
+        proc = subprocess.run(
+            ['bash', '--noprofile', '--norc', '-e', '-u', '-o', 'pipefail', '-c', guard + script],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+        log_path = os.path.join(tmp, 'sudo.jsonl')
+        calls = []
+        if os.path.exists(log_path):
+            with open(log_path, encoding='utf-8') as f:
+                calls = [json.loads(line) for line in f if line.strip()]
+        return proc, calls
+
+
+clear_cmd = ['sh', '-c', 'rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/partial/*']
+dpkg_cmd = ['DEBIAN_FRONTEND=noninteractive', 'dpkg', '--configure', '-a']
+fallback_msg = 'Switching APT mirrors to canonical archive.ubuntu.com / security.ubuntu.com...'
+
+# MODE=run happy path: timeout runs inside sudo for update/download, not for --no-download.
+proc, calls = run_case('run', {})
+assert proc.returncode == 0 and len(calls) == 3, (proc.returncode, proc.stderr, calls)
+assert calls[0][:6] == ['DEBIAN_FRONTEND=noninteractive', 'timeout', '--kill-after=15', '90', 'apt-get', 'update'], calls[0]
+assert calls[1][:6] == ['DEBIAN_FRONTEND=noninteractive', 'timeout', '--kill-after=15', '120', 'apt-get', 'install'], calls[1]
+assert '--download-only' in calls[1] and 'genisoimage' not in calls[1], calls[1]
+assert calls[2][:3] == ['DEBIAN_FRONTEND=noninteractive', 'apt-get', 'install'], calls[2]
+assert '--no-download' in calls[2] and 'timeout' not in calls[2], calls[2]
+
+# MODE=bake includes genisoimage and libxml2-utils.
+proc, calls = run_case('bake', {})
+assert proc.returncode == 0 and len(calls) == 3, (proc.returncode, calls)
+assert 'genisoimage' in calls[1] and 'libxml2-utils' in calls[1], calls[1]
+assert 'genisoimage' in calls[2] and 'libxml2-utils' in calls[2], calls[2]
+
+# Download timeout (124) on attempt 1 clears lists/partial as root and falls back
+# to canonical mirrors without calling dpkg --configure -a.
+proc, calls = run_case('run', {'download': [124, 0]})
+assert proc.returncode == 0, (proc.returncode, proc.stderr)
+assert clear_cmd in calls and dpkg_cmd not in calls, calls
+assert proc.stderr.count(fallback_msg) == 1, proc.stderr
+
+# Unpack (--no-download) failure runs dpkg --configure -a before clearing and retrying.
+proc, calls = run_case('run', {'install': [100, 0]})
+assert proc.returncode == 0, (proc.returncode, proc.stderr)
+assert calls.index(dpkg_cmd) < calls.index(clear_cmd), calls
+
+# Exhausting all 3 attempts exits 1 and switches mirrors only once.
+proc, calls = run_case('run', {'update': [124, 124, 124]})
+assert proc.returncode == 1 and 'ERROR: apt-get failed after 3 attempts' in proc.stderr, proc.stderr
+assert proc.stderr.count(fallback_msg) == 1, proc.stderr
+
+# Invalid mode exits 2 with zero sudo calls.
+proc, calls = run_case('invalid', {})
+assert proc.returncode == 2 and not calls, (proc.returncode, calls)
+
+# Inherited exported sudo function and BASH_ENV must not bypass the stub.
+with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.sh') as hook:
+    hook.write('echo SENTINEL_BASH_ENV_LEAK >&2\nexit 96\n')
+    hook.flush()
+    saved = {k: os.environ.get(k) for k in ('BASH_FUNC_sudo%%', 'BASH_ENV', 'ENV')}
+    try:
+        os.environ['BASH_FUNC_sudo%%'] = '() { echo SENTINEL_SUDO_LEAK >&2; exit 97; }'
+        os.environ['BASH_ENV'] = hook.name
+        os.environ['ENV'] = hook.name
+        proc, calls = run_case('run', {})
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    assert proc.returncode == 0 and len(calls) == 3, (proc.returncode, proc.stderr, calls)
+    assert 'SENTINEL_' not in proc.stdout and 'SENTINEL_' not in proc.stderr, (proc.stdout, proc.stderr)
+PY
+echo "setup-qemu-kvm/action.yml unit tests passed."
 
 echo "=== 5. Shared scripts/ci/classify_changes.py path classifier ==="
 python3 -B scripts/ci/test_classify_changes.py

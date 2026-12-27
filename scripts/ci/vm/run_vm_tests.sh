@@ -3,7 +3,7 @@
 # runs one test shard, and collects logs, fstest scorecards and crash dumps.
 #
 # Usage: run_vm_tests.sh <image_dir> <payload_dir> <results_dir> [shard] [simulate]
-#   shard:    all | shard1 | shard2 | driver | installer (default: all)
+#   shard:    all | shard1 | shard2 | shard3 | driver | installer (default: all)
 #   simulate: none | bugcheck | hang (default: none; crash-capture self-test; disallowed for installer)
 #
 # <payload_dir> must contain DokanSetup.exe (plus DokanSetup_v2.exe when shard=installer,
