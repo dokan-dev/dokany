@@ -46,7 +46,7 @@
           "gap": "GAP-05"
         },
         "DataIoTest.MemoryMappedUnflushedViewWriteVisibleToReadFile": {
-          "reason": "dokan3.sys DokanDispatchRead (sys/read.c) reads from user mode after DokanFlushAndPurgeFcb calls CcFlushCache (sys/fileinfo.c) instead of reading through the Cache Manager, leaving unflushed dirty user-mapped view bytes invisible to ReadFile",
+          "reason": "dokan3.sys DokanDispatchRead (sys/read.c) reads from user mode after DokanFlushAndPurgeFcbRange calls CcFlushCache (sys/fileinfo.c) instead of reading through the Cache Manager, leaving unflushed dirty user-mapped view bytes invisible to ReadFile",
           "gap": "GAP-08"
         },
         "DataIoTest.MemoryMappedWriteFileVisibleInView": {

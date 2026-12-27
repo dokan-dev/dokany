@@ -180,9 +180,13 @@ Return Value:
     }
 
     if (!isPagingIo && (fileObject->SectionObjectPointer != NULL)) {
-      DokanFlushAndPurgeFcb(RequestContext, fcb, /*FileObject=*/NULL,
-                            &byteOffset, bufferLength, /*Purge=*/FALSE,
-                            /*FlushImageSection=*/FALSE);
+      status = DokanFlushAndPurgeFcbRange(
+          RequestContext, fcb, /*FileObject=*/NULL, &byteOffset, bufferLength,
+          /*Purge=*/FALSE, /*FlushImageSection=*/FALSE);
+      if (!NT_SUCCESS(status)) {
+        RequestContext->Irp->IoStatus.Information = 0;
+        __leave;
+      }
     }
 
     eventLength = sizeof(EVENT_CONTEXT);

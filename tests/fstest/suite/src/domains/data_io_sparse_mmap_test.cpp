@@ -846,6 +846,80 @@ TEST_F(DataIoTest, MemoryMappedFlushViewOfFileReachesUnbufferedReader) {
   EXPECT_EQ(std::memcmp(actual.data(), expected.data(), map_size), 0);
 }
 
+// Spec: [MS-FSA] 2.1.5.7 / Win32 FlushFileBuffers -- FlushFileBuffers succeeds
+// on a writable file handle after dirtying a PAGE_READWRITE view both once the
+// view is unmapped (without calling FlushViewOfFile or closing the file handle)
+// and while the view remains mapped. Once unmapped, modified pages are returned
+// by both FILE_FLAG_NO_BUFFERING and cached readers; while still mapped, the
+// view retains its modified bytes without requiring FlushFileBuffers alone to
+// harvest process-PTE dirty bits (Win32 requires FlushViewOfFile or unmap for
+// that; non-cached reads also perform an implicit pre-read cache flush).
+TEST_F(DataIoTest, MemoryMappedFlushFileBuffersAfterUnmapAndWhileMapped) {
+  const size_t sector = EffectiveSectorSize();
+  ASSERT_GE(sector, 512u);
+  const size_t stride = ((4096u + sector - 1u) / sector) * sector;
+  const size_t map_size = stride * 3u;
+  constexpr char kInitByte = 'B';
+  const std::string mark0 = "FFB_PAGE_0_DATA";
+  const std::string mark2 = "FFB_PAGE_2_DATA";
+
+  std::string expected(map_size, kInitByte);
+  expected.replace(0, mark0.size(), mark0);
+  expected.replace(stride * 2u, mark2.size(), mark2);
+
+  // 1. Unmapped dirty view, file handle still open.
+  {
+    const std::wstring path = TestPath(L"mmap_ffb_unmapped.dat");
+    ASSERT_WIN32_OK(
+        core::WriteFileContents(path, std::string(map_size, kInitByte)));
+
+    MappedFileView mv;
+    ASSERT_WIN32_OK(
+        OpenMappedView(path, GENERIC_READ | GENERIC_WRITE, PAGE_READWRITE,
+                       FILE_MAP_READ | FILE_MAP_WRITE, map_size, &mv));
+    std::memcpy(mv.bytes(), mark0.data(), mark0.size());
+    std::memcpy(mv.bytes() + stride * 2u, mark2.data(), mark2.size());
+    mv.UnmapAndCloseMapping();
+
+    ASSERT_WIN32_TRUE(::FlushFileBuffers(mv.file.get()));
+
+    std::string actual;
+    ASSERT_TRUE(ReadFileUnbuffered(path, map_size, &actual));
+    EXPECT_EQ(std::memcmp(actual.data(), expected.data(), map_size), 0);
+
+    ASSERT_WIN32_TRUE(SeekBegin(mv.file.get(), 0));
+    auto cached = core::ReadAllBytes(mv.file.get());
+    ASSERT_WIN32_OK(cached);
+    EXPECT_EQ(*cached.value, expected);
+    mv.Reset();
+  }
+
+  // 2. Still-mapped dirty view, then unmap and flush again.
+  {
+    const std::wstring path = TestPath(L"mmap_ffb_mapped.dat");
+    ASSERT_WIN32_OK(
+        core::WriteFileContents(path, std::string(map_size, kInitByte)));
+
+    MappedFileView mv;
+    ASSERT_WIN32_OK(
+        OpenMappedView(path, GENERIC_READ | GENERIC_WRITE, PAGE_READWRITE,
+                       FILE_MAP_READ | FILE_MAP_WRITE, map_size, &mv));
+    std::memcpy(mv.bytes(), mark0.data(), mark0.size());
+    std::memcpy(mv.bytes() + stride * 2u, mark2.data(), mark2.size());
+
+    ASSERT_WIN32_TRUE(::FlushFileBuffers(mv.file.get()));
+    EXPECT_EQ(std::memcmp(mv.bytes(), expected.data(), map_size), 0);
+
+    mv.UnmapAndCloseMapping();
+    ASSERT_WIN32_TRUE(::FlushFileBuffers(mv.file.get()));
+
+    std::string actual;
+    ASSERT_TRUE(ReadFileUnbuffered(path, map_size, &actual));
+    EXPECT_EQ(std::memcmp(actual.data(), expected.data(), map_size), 0);
+    mv.Reset();
+  }
+}
+
 // Spec: Win32 MapViewOfFile / UnmapViewOfFile -- pages dirtied through a
 // PAGE_READWRITE view are not lost when the view is unmapped, the section is
 // closed, and the file handle is then closed WITHOUT calling FlushViewOfFile.

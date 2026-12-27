@@ -338,11 +338,12 @@ mask.
 address space—and forwards writes directly to user mode rather than updating
 the Cache Manager via `CcCopyWrite`, leaving active mapped views stale. In the
 reverse direction, `DokanDispatchRead` (`sys/read.c`) calls
-`DokanFlushAndPurgeFcb(..., Purge=FALSE)` (`sys/fileinfo.c`, invoking
-`CcFlushCache` with a null `IoStatus` block) and then reads from user mode
-instead of reading through the Cache Manager; unflushed dirty writes made
-through a `PAGE_READWRITE` mapped view are not pushed down and remain invisible
-to `ReadFile` on both the mapped handle and concurrent handles. For
+`DokanFlushAndPurgeFcbRange(..., Purge=FALSE)` (`sys/fileinfo.c`, invoking
+`CcFlushCache` with a checked `IoStatus` block and propagating writeback
+errors) and then reads from user mode instead of reading through the Cache
+Manager; unflushed dirty writes made through a `PAGE_READWRITE` mapped view are
+not pushed down and remain invisible to `ReadFile` on both the mapped handle
+and concurrent handles. For
 `FILE_FLAG_NO_BUFFERING`, Dokan reports `FILE_BYTE_ALIGNMENT` (`0`), which is
 valid for a software virtual device (the suite's
 `NoBufferingBufferAddressHonorsAlignmentRequirement` test gates buffer-address

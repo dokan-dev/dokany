@@ -2265,6 +2265,14 @@ VOID DokanFlushAndPurgeFcb(__in PREQUEST_CONTEXT RequestContext,
                            __in ULONG Length, __in BOOLEAN Purge,
                            __in BOOLEAN FlushImageSection);
 
+_IRQL_requires_max_(APC_LEVEL) _Check_return_ NTSTATUS
+    DokanFlushAndPurgeFcbRange(__in PREQUEST_CONTEXT RequestContext,
+                               __in PDokanFCB Fcb,
+                               __in_opt PFILE_OBJECT FileObject,
+                               __in_opt PLARGE_INTEGER FileOffset,
+                               __in ULONG Length, __in BOOLEAN Purge,
+                               __in BOOLEAN FlushImageSection);
+
 NTSTATUS DokanFlushAndPurgeFcbChecked(__in PREQUEST_CONTEXT RequestContext,
                                       __in PDokanFCB Fcb);
 
