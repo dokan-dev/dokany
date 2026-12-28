@@ -43,6 +43,7 @@ def main() -> int:
 
     # validate-only files run validate-ci without Windows builds, bench, or VMs.
     for val_only in (
+        'CHANGELOG.md',
         '.github/workflows/benchmark.yml',
         '.github/workflows/cleanup-pr-caches.yml',
         '.github/workflows/codeql.yml',
@@ -103,7 +104,6 @@ def main() -> int:
         'scripts/sign.ps1',
         'chocolatey/package.ps1',
         'dokan_wix/dokan.ddf',
-        'CHANGELOG.md',
         'tests/fstest/LICENSE',
         'tests/fstest/baselines/dokan_memfs.json',
         'tests/ifstest/baselines/dokan_memfs.json',

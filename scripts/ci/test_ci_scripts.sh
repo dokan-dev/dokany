@@ -1256,6 +1256,33 @@ assert run_gate(**full_ok).returncode == 0
 for missing_key in ('RES_SMOKE_PACKAGES', 'RES_DRIVER_TEST', 'RES_SYS_CORE', 'RES_VM_TEST_WIN11_26H2', 'RES_VM_IMAGE_SERVER2016', 'RES_VM_INSTALLER'):
     assert run_gate(**{**full_ok, missing_key: 'skipped'}).returncode == 1, missing_key
 assert run_gate(**{**full_ok, 'RES_FIND_DUMPS': 'failure'}).returncode == 1
+# Multi-failure accumulation: report every invalid flag and every failed/skipped job without duplicates.
+bad_flags = run_gate(VALIDATE_CHANGED='maybe', CODE_CHANGED='', BENCH_CHANGED='false')
+assert bad_flags.returncode == 1
+assert "::error::Unexpected changes output 'validate=maybe'" in bad_flags.stdout, bad_flags.stdout
+assert "::error::Unexpected changes output 'code='" in bad_flags.stdout, bad_flags.stdout
+assert 'Non-code/docs-only' not in bad_flags.stdout, bad_flags.stdout
+mixed_fail = run_gate(VALIDATE_CHANGED='true', CODE_CHANGED='', BENCH_CHANGED='false', RES_VALIDATE='failure')
+assert mixed_fail.returncode == 1
+assert [ln for ln in mixed_fail.stdout.splitlines() if ln.startswith('::error::')] == [
+    "::error::Unexpected changes output 'code='",
+    "::error::Job 'validate-ci' ended with status 'failure'",
+], mixed_fail.stdout
+multi_fail = run_gate(**{
+    **full_ok,
+    'RES_VM_TEST_WIN11_26H2': 'failure',
+    'RES_VM_TEST_SERVER2019': 'failure',
+    'RES_VM_TEST_SERVER2022': 'cancelled',
+    'RES_VM_INSTALLER': 'skipped',
+})
+assert multi_fail.returncode == 1
+err_lines = [ln for ln in multi_fail.stdout.splitlines() if ln.startswith('::error::')]
+assert err_lines == [
+    "::error::Job 'vm-test-win11-26h2' ended with status 'failure'",
+    "::error::Job 'vm-test-server2019' ended with status 'failure'",
+    "::error::Job 'vm-test-server2022' ended with status 'cancelled'",
+    "::error::Required CI job 'vm-installer-test' did not succeed (skipped)",
+], err_lines
 assert run_gate(**{**full_ok, 'BENCH_CHANGED': 'true'}).returncode == 1
 assert run_gate(**{**full_ok, 'BENCH_CHANGED': 'true', 'RES_BENCH': 'success'}).returncode == 0
 # Single-OS dispatch: win11-26h2 does not require other OSes or vm-installer-test.

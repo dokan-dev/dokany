@@ -23,8 +23,10 @@ import urllib.parse
 
 # Shared non-code files that never affect validate-ci, Windows builds, VM
 # tests, or SonarCloud analysis.
-# Note: CHANGELOG.md is NOT listed here because scripts/set_assembly_version.ps1
-# parses it during build-and-test.yml (SonarCloud ignores it separately below).
+# Note: CHANGELOG.md is in VALIDATE_ONLY_FILES (not here) because validate-ci
+# checks scripts/set_assembly_version.ps1 against the unmodified file, while
+# build_and_package.ps1 stamps the CI version from dokan_wix/version.xml and
+# does not package CHANGELOG.md (SonarCloud ignores it separately below).
 SHARED_NON_CODE_FILES: frozenset[str] = frozenset({
     'AGENTS.md',
     'CONTRIBUTING.md',
@@ -41,6 +43,7 @@ SHARED_NON_CODE_FILES: frozenset[str] = frozenset({
 # Exact paths validated by validate-ci (Linux) in build-and-test.yml that do
 # not affect Windows Dokan builds or VM tests (--mode code returns false).
 VALIDATE_ONLY_FILES: frozenset[str] = frozenset({
+    'CHANGELOG.md',
     '.github/workflows/benchmark.yml',
     '.github/workflows/cleanup-pr-caches.yml',
     '.github/workflows/codeql.yml',

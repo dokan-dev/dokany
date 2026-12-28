@@ -89,7 +89,7 @@ try {
     #IFSTest does not return error for wrong param so we need to analyse stderr
     & $ifstest_exe @nativeIfsArgs 2>&1 | Tee-Object -Variable allOutput | ForEach-Object {
         if ($_ -is [System.Management.Automation.ErrorRecord]) {
-            Write-Host $_.Exception.Message -ForegroundColor Red
+            Write-Host "[stderr] $($_.Exception.Message)" -ForegroundColor Red
         }
         else {
             $_
@@ -101,37 +101,10 @@ try {
 }
 $stopwatch.Stop()
 
-$stderr = @($allOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
-if ($stderr.Count -gt 0) {
-    Write-Error 'IFSTest printed error' -ErrorAction Continue
-    Exit 1
-}
-
-if ($ifstestExitCode -ne 0) {
-    Write-Error "Non-zero exit-code: $ifstestExitCode" -ErrorAction Continue
-    Exit $ifstestExitCode
-}
-
-if (-not $useBaseline) {
-    # Ad-hoc runs without -Baseline still fail closed on recorded test failures,
-    # guarded C0000095 setup regressions, zero parsed tests, truncated groups,
-    # and malformed records; pass -FailurePolicy warn to downgrade non-unmaskable
-    # test failures to warnings.
-    $parsedAdHoc = ConvertFrom-IfsTestOutput -OutputLines $allOutput
-    $adHocEval = Invoke-IfsTestAdHocEvaluation -ParsedOutput $parsedAdHoc -FailurePolicy $FailurePolicy -AllowMissingGroupEnd:$hasTestFilter
-    foreach ($warning in @($adHocEval.Warnings)) {
-        Write-Warning $warning
-    }
-    if ($adHocEval.ExitCode -ne 0) {
-        Write-Error $adHocEval.ErrorSummary -ErrorAction Continue
-        Exit $adHocEval.ExitCode
-    }
-    Exit 0
-}
-
-$parsed = ConvertFrom-IfsTestOutput -OutputLines $allOutput
-$evalArgs = @{
-    ParsedOutput         = $parsed
+$completeArgs = @{
+    AllOutput            = $allOutput
+    NativeExitCode       = $ifstestExitCode
+    UseBaseline          = [bool]$useBaseline
     ResolvedBaseline     = $resolvedBaseline
     XpassPolicy          = $XpassPolicy
     FailurePolicy        = $FailurePolicy
@@ -140,26 +113,22 @@ $evalArgs = @{
     OsBuild              = [uint32]$os_version.Build
     Arch                 = $effectiveArch
     DurationMs           = $stopwatch.ElapsedMilliseconds
-    IsFilteredRun        = $isFilteredRun
-    AllowMissingGroupEnd = $hasTestFilter
+    IsFilteredRun        = [bool]$isFilteredRun
+    AllowMissingGroupEnd = [bool]$hasTestFilter
     ExcludedGroups       = $excludedGroups
     ExcludedTests        = $excludedTests
+    JsonOut              = $JsonOut
 }
-$evaluation = Invoke-IfsTestEvaluation @evalArgs
+$runResult = Complete-IfsTestRun @completeArgs
 
-Write-Output (Format-IfsTestScorecardTable -Evaluation $evaluation)
-
-if (-not [string]::IsNullOrWhiteSpace($JsonOut)) {
-    Write-IfsTestScorecardJson -Path $JsonOut -Evaluation $evaluation
+if ($null -ne $runResult.Table) {
+    Write-Output $runResult.Table
 }
-
-foreach ($warning in @($evaluation.Warnings)) {
+foreach ($warning in @($runResult.Warnings)) {
     Write-Warning $warning
 }
-
-if ($evaluation.ExitCode -ne 0) {
-    Write-Error $evaluation.ErrorSummary -ErrorAction Continue
-    Exit $evaluation.ExitCode
+foreach ($errMsg in @($runResult.Errors)) {
+    Write-Error $errMsg -ErrorAction Continue
 }
 
-Exit 0
+Exit $runResult.ExitCode

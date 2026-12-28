@@ -274,6 +274,37 @@ def run_synthetic_tests() -> None:
     assert 'Exited with code `2` (zero parsed test results).' in md
     assert '#### Unreadable Scorecards' in md and 'zz_corrupt.json' in md and 'zz_bad_utf8.json' in md
 
+    # 2b. Native non-zero ifstest.exe exit code 3 must render as FAIL (exit 3), not XPASS or UNOBSERVED.
+    native_dir = os.path.join(tmp, 'native-exit-results')
+    os.makedirs(native_dir)
+    with open(os.path.join(native_dir, 'ifstest_native3_clean.json'), 'w', encoding='utf-8') as f:
+      json.dump({
+          'schema_version': 1, 'suite': 'hlk_ifstest', 'mode': 'baseline',
+          'target': 'native3_clean', 'target_arch': 'x64',
+          'xpass_policy': 'fail', 'failure_policy': 'enforce', 'filtered_run': False,
+          'exit_code': 3, 'native_exit_code': 3,
+          'summary': {'total': 5, 'pass': 5, 'xfail': 0, 'xpass': 0, 'xpass_allowed': 0, 'fail': 0, 'unobserved_xfails': 0, 'score_pct': 100.0},
+          'tests': [],
+      }, f)
+    with open(os.path.join(native_dir, 'ifstest_native3_filtered.json'), 'w', encoding='utf-8') as f:
+      json.dump({
+          'schema_version': 1, 'suite': 'hlk_ifstest', 'mode': 'baseline',
+          'target': 'native3_filtered', 'target_arch': 'x64',
+          'xpass_policy': 'fail', 'failure_policy': 'enforce', 'filtered_run': True,
+          'exit_code': 3, 'native_exit_code': 3,
+          'summary': {'total': 1, 'pass': 1, 'xfail': 0, 'xpass': 0, 'xpass_allowed': 0, 'fail': 0, 'unobserved_xfails': 1, 'score_pct': 100.0},
+          'unobserved_xfails': ['FileInformation.FileInformation'],
+          'tests': [],
+      }, f)
+    native_md = subprocess.check_output(
+        [sys.executable, str(SUMMARIZER), '--results-dir', native_dir, '--title', 'Native Exit'],
+        text=True,
+    )
+    assert '| `native3_clean` | x64 | enforce/fail | 5 | 5 | 0 | 0 | 0 | 100.0% | FAIL (exit 3) |' in native_md, native_md
+    assert '| `native3_filtered` | x64 | enforce/fail | 1 | 1 | 0 | 0 | 0 | 100.0% | FAIL (exit 3) |' in native_md, native_md
+    assert native_md.count('- Native process exited with code `3`.') == 2, native_md
+    assert 'XPASS (exit 3)' not in native_md and 'UNOBSERVED (exit 3)' not in native_md, native_md
+
     # 3. Installer & coexistence scorecards (PASS, FAIL with check detail + escaping, non-zero exit without FAIL check)
     inst_dir = os.path.join(tmp, 'installer-results')
     os.makedirs(inst_dir)

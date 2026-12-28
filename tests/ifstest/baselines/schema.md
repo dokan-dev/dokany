@@ -213,8 +213,15 @@ exits `1` on any recorded test failure or guarded `C0000095` setup failure (or
 `2` on zero parsed tests, truncated groups, or malformed records); pass
 `-FailurePolicy warn` to downgrade non-unmaskable test failures to warnings.
 
-Non-zero `ifstest.exe` exit codes and stderr output always fail immediately
-before baseline evaluation, regardless of `-FailurePolicy`.
+Stderr output and non-zero `ifstest.exe` exit codes always fail the run
+regardless of `-FailurePolicy`, but stdout is still parsed and evaluated first
+(with stderr records filtered out and streamed with a `[stderr] ` prefix).
+Stderr output overrides the final exit code to `1`; otherwise a non-zero
+`ifstest.exe` exit code overrides the evaluated exit code as is (and is
+recorded in `native_exit_code` so formatters label it as a failure rather than
+`XPASS` or `UNOBSERVED`, even when the native code is `3`). With `-Baseline`,
+the console scorecard and any `-JsonOut` report are written with that final
+exit code before `run_ifstest.ps1` exits.
 
 Active baseline entries that do not appear in the run output are always listed
 under `unobserved_xfails` in the console scorecard, warnings, and JSON report.
