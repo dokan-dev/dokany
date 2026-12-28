@@ -57,7 +57,7 @@ VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext,
 
   // Unlock all outstanding byte-range locks under Fcb->MainResource before
   // DokanCheckOplock so in-flight DokanDispatchLock calls serialize behind
-  // cleanup and any parked non-paging read resumed inline by
+  // cleanup and any parked non-paging read or write resumed inline by
   // DokanOplockComplete when this handle closes does not observe stale locks.
   (VOID) FsRtlFastUnlockAll(&fcb->FileLock, fileObject,
                             IoGetRequestorProcess(RequestContext->Irp), NULL);

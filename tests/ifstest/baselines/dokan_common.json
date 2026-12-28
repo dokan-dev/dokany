@@ -78,18 +78,6 @@
           ],
           "allow_xpass": true
         },
-        "FileLocking.LockRangeTest": {
-          "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess, allowing Process B to write into a conflicting byte-range lock (#894)",
-          "expected_statuses": [
-            "C000001E"
-          ]
-        },
-        "OpLocks.LockOplockBreakTest": {
-          "reason": "dokan3.sys lock-control oplock break path fails in Process D under Dokan's FCB allocation-size / oplock-check logic (#1390, #1456)",
-          "expected_statuses": [
-            "40000008"
-          ]
-        },
         "OpLocks.OplockBreakIItoNoneTest": {
           "reason": "Intermittent multi-process Level I -> Level II -> None oplock break timing race in Process D read/write verification (#1456)",
           "expected_statuses": [

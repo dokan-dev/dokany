@@ -57,7 +57,6 @@ manifests under `baselines/`.
 | [GAP-04](#gap-04-path-keyed-fcb-aliasing-on-mapped-rename) | Path-Keyed FCB Aliasing on Mapped Rename | `mirror` | Semantic Bug |
 | [GAP-05](#gap-05-deleting-image-mapped-and-user-mapped-files) | Deleting Image-Mapped and User-Mapped Files | `memfs`, `mirror` | Semantic Bug |
 | [GAP-06](#gap-06-maximum-allowed-granted-access-not-narrowed) | `MAXIMUM_ALLOWED` Granted Access Not Narrowed | `memfs`, `mirror` | Semantic Bug |
-| [GAP-07](#gap-07-missing-write-path-byte-range-lock-enforcement) | Missing Write-Path Byte-Range Lock Enforcement | `memfs`, `mirror` | Semantic Bug |
 | [GAP-08](#gap-08-mapped-view-coherence-and-no-buffering-alignment) | Mapped-View Coherence and `NO_BUFFERING` Alignment | `memfs`, `mirror`, `mirror_unc` | Semantic Bug |
 | [GAP-09](#gap-09-initial-allocationsize-and-directory-read-write-status) | Initial `AllocationSize` and Directory Read-Write Status | `memfs`, `mirror` | Semantic Bug |
 | [GAP-11](#gap-11-oplock-breaks-batch-ordering-and-allocationsize) | Oplock Breaks, Batch Ordering, and `AllocationSize` | `memfs`, `mirror` | Semantic Bug |
@@ -282,40 +281,6 @@ rules previously tracked here are now enforced in user mode by both `memfs` and
   (`memfs`, `mirror`)
 - `SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights`
   (`memfs`, `mirror`)
-
-### GAP-07: Missing Write-Path Byte-Range Lock Enforcement
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`, `mirror`
-- **Tracking Issue:**
-  [#894](https://github.com/dokan-dev/dokany/issues/894)
-  (see also `GAP-31` in `tests/driver_test/KNOWN_ISSUES.md`)
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.4 (Write) and 2.1.5.8 (Byte-Range Lock)][ms-fsa-events],
-[`FsRtlCheckLockForWriteAccess`][wdk-check-write-lock], and
-[`LockFileEx`][win32-lockfileex], both exclusive and shared byte-range locks
-must block conflicting writes from other handles (and shared locks must block
-writes even from the locking handle) with `STATUS_FILE_LOCK_CONFLICT`
-(`ERROR_LOCK_VIOLATION`), tracked independently per stream.
-
-**Observed Dokan Behavior:**
-`DokanCommonLockControl` (`sys/lock.c`) stores kernel-mode locks in
-`fcb->FileLock` via `FsRtlProcessFileLock`, and `DokanDispatchRead`
-(`sys/read.c:223`) calls `FsRtlCheckLockForReadAccess`, but
-`DokanDispatchWrite` (`sys/write.c`) never calls
-`FsRtlCheckLockForWriteAccess`. As a result, `WriteFile` succeeds across
-conflicting exclusive and shared locks on both main and alternate streams on
-both `memfs` and `mirror`.
-
-**Covered Tests:**
-
-- `LocksOplocksTest.ExclusiveLockBlocksOverlappingWriteFromOtherHandle`
-  (`memfs`, `mirror`)
-- `LocksOplocksTest.SharedLocksBlockWritesOnAllHandles` (`memfs`, `mirror`)
-- `LocksOplocksTest.ZeroLengthByteRangeLockBlocksStraddlingWrite`
-  (`memfs`, `mirror`)
-- `StreamsTest.StreamByteRangeLockBlocksConflictingWrite` (`memfs`, `mirror`)
 
 ### GAP-08: Mapped-View Coherence and No-Buffering Alignment
 
@@ -1333,7 +1298,12 @@ passes `Offset` by value with no out-parameter for the resolved end offset, so
 `0 <= reported < writtenLength` append replies succeeding for compatibility
 while skipping the `fileObject->CurrentByteOffset` and
 `AdvancedFCBHeader.FileSize` updates, leaving both stale instead of advancing to
-the new EOF (tracked in #1555).
+the new EOF (tracked in #1555). Because cached `FileSize` also starts at `4096`
+(`sys/util/fcb.c`) with no validity flag (#1390), `DokanCheckWriteByteRangeLock`
+(`sys/write.c`) returns `TRUE` for non-paging `FILE_WRITE_TO_END_OF_FILE` (`-1`)
+writes (including `FILE_APPEND_DATA`-only handles) to avoid false conflicts, so
+append writes still bypass locks at EOF and whole-file locks such as
+`[0, UINT64_MAX)` until authoritative EOF tracking lands.
 
 **Covered Tests:**
 
@@ -1533,7 +1503,6 @@ on rename. `fs_filenodes::move` accepts
 [win32-reparse]: https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-points
 [win32-compression]: https://learn.microsoft.com/en-us/windows/win32/fileio/file-compression-and-decompression
 [wdk-mmflushimage]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmflushimagesection
-[wdk-check-write-lock]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlchecklockforwriteaccess
 [wdk-querydir-ex]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfileex
 [wdk-zwcreatefile]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwcreatefile
 [wdk-disp-ex]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_disposition_information_ex

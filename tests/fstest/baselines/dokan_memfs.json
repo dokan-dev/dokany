@@ -544,10 +544,6 @@
           "reason": "dokan3.sys does not break directory RH oplocks on child file creation (#1456)",
           "gap": "GAP-11"
         },
-        "LocksOplocksTest.ExclusiveLockBlocksOverlappingWriteFromOtherHandle": {
-          "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess (unlike DokanDispatchRead, which checks FsRtlCheckLockForReadAccess), allowing conflicting WriteFile across exclusive byte-range locks (#894)",
-          "gap": "GAP-07"
-        },
         "LocksOplocksTest.FilterOplockBrokenByShareConflictOpen": {
           "reason": "dokan3.sys evaluates share access before FsRtlCheckOplock and calls only FsRtlOplockBreakH on STATUS_SHARING_VIOLATION, leaving legacy Filter oplocks unbroken on conflicting ShareMode=0 opens (#1456)",
           "gap": "GAP-11"
@@ -564,14 +560,6 @@
         "LocksOplocksTest.ReserveOpfilterRejectedWhenAnotherHandleOpen": {
           "reason": "dokan3.sys DokanDispatchCreate handles only FILE_OPEN_REQUIRING_OPLOCK and ignores FILE_RESERVE_OPFILTER, returning STATUS_SUCCESS instead of STATUS_OPLOCK_NOT_GRANTED when another handle is already open",
           "gap": "GAP-11"
-        },
-        "LocksOplocksTest.SharedLocksBlockWritesOnAllHandles": {
-          "reason": "dokan3.sys DokanDispatchWrite omits FsRtlCheckLockForWriteAccess, allowing WriteFile on handles holding shared byte-range locks (#894)",
-          "gap": "GAP-07"
-        },
-        "LocksOplocksTest.ZeroLengthByteRangeLockBlocksStraddlingWrite": {
-          "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) omits FsRtlCheckLockForWriteAccess, allowing WriteFile straddling a zero-length exclusive byte-range lock (#894)",
-          "gap": "GAP-07"
         },
         "NamingPathsTest.PerDirectoryCaseSensitivityFlag": {
           "reason": "dokan3.dll DokanEndDispatchGetFileInformation (dokan/fileinfo.c) and DispatchSetInformation (dokan/setfile.c) do not implement FileCaseSensitiveInformation (returning STATUS_INVALID_PARAMETER)",
@@ -632,10 +620,6 @@
         "StreamsTest.SparseNamedStreamZeroDataAndAllocatedRanges": {
           "reason": "Dokan does not support sparse files or sparse alternate data streams",
           "gap": "GAP-24"
-        },
-        "StreamsTest.StreamByteRangeLockBlocksConflictingWrite": {
-          "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) omits FsRtlCheckLockForWriteAccess, allowing WriteFile across conflicting exclusive byte-range locks on alternate data streams (#894)",
-          "gap": "GAP-07"
         },
         "StreamsTest.StreamNormalizedNameReturnsStoredCasing": {
           "reason": "dokan3.sys DokanDispatchQueryInformation (sys/fileinfo.c) routes FileNormalizedNameInformation to FillNameInformation, returning caller-supplied stream casing instead of canonical stored casing",
