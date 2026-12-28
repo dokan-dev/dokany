@@ -121,18 +121,9 @@ DokanDispatchFlush(__in PREQUEST_CONTEXT RequestContext) {
 
 VOID DokanCompleteFlush(__in PREQUEST_CONTEXT RequestContext,
                         __in PEVENT_INFORMATION EventInfo) {
-  PDokanCCB ccb;
-  PFILE_OBJECT fileObject;
-
-  fileObject = RequestContext->IrpSp->FileObject;
-
-  DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
-
-  ccb = fileObject->FsContext2;
-  ASSERT(ccb != NULL);
-
-  ccb->UserContext = EventInfo->Context;
-  DOKAN_LOG_FINE_IRP(RequestContext, "Set Context %X", (ULONG)ccb->UserContext);
+  ASSERT(RequestContext->IrpSp->FileObject != NULL);
+  DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p",
+                     RequestContext->IrpSp->FileObject);
 
   RequestContext->Irp->IoStatus.Status = EventInfo->Status;
 }

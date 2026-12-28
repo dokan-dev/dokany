@@ -130,8 +130,11 @@ typedef struct _DOKAN_OPEN_INFO {
   BOOLEAN MoreItems;
   /** Logical 0-based directory index of DirList[0] for chunked directory streaming */
   ULONG BaseIndex;
-  /** User Context see DOKAN_FILE_INFO.Context */
-  LONG64 UserContext;
+  /**
+   * User context (see DOKAN_FILE_INFO.Context). Written once in DispatchCreate
+   * before publishing this open and immutable until recycled.
+   */
+  ULONG64 UserContext;
   /** Event Id */
   ULONG EventId;
   /** DOKAN_OPTIONS linked to the mount */
@@ -143,7 +146,8 @@ typedef struct _DOKAN_OPEN_INFO {
   /** Whether IRP_MJ_CLOSE arrived and should invoke CloseFile once OpenCount
    * hits 0. */
   BOOLEAN ClosePending;
-  LONG64 CloseUserContext;
+  /** ProcessId from the IRP_MJ_CLOSE event, forwarded to CloseFile. */
+  ULONG CloseProcessId;
   /** Event context */
   PEVENT_CONTEXT EventContext;
 } DOKAN_OPEN_INFO, *PDOKAN_OPEN_INFO;

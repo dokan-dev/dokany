@@ -32,9 +32,10 @@ These functions are typically invoked in this sequence:
 4. \ref DOKAN_OPERATIONS.CloseFile
 
 Before file access operations (listing directory entries, reading file
-attributes, etc.), DOKAN_OPERATIONS.ZwCreateFile is always invoked. On the other hand, the function DOKAN_OPERATIONS.Cleanup always
-gets called by the Dokan file system driver when the file is closed by
-the \c CloseHandle Windows API.
+attributes, etc.), DOKAN_OPERATIONS.ZwCreateFile is always invoked. Normally,
+DOKAN_OPERATIONS.Cleanup is called when the last user-mode handle for the file
+object is closed via \c CloseHandle; see "Dokan File Info Life Time" below for
+exceptions where \c CloseFile runs without a prior \c Cleanup.
 
 Each function should return \c STATUS_SUCCESS when the operation succeeds, otherwise if an error occurs, return the proper and most precise \c NTSTATUS (https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55).
 For example, when ZwCreateFile can't open a file (Win32 error \c ERROR_FILE_NOT_FOUND), it should return \c STATUS_OBJECT_NAME_NOT_FOUND.
@@ -43,43 +44,52 @@ Dokan has an exported helper that can be used to convert Win32 Error to \c NTSTA
 There is a case with DOKAN_OPERATIONS.ZwCreateFile that should return \c STATUS_OBJECT_NAME_COLLISION instead of \c STATUS_SUCCESS when the
 param CreationDisposition is \c CREATE_ALWAYS or \c OPEN_ALWAYS and the file requested successfully opened already existed. 
 
-Note: when applications make use of memory mapped
-files, WriteFile or ReadFile functions may be invoked after Cleanup in
-order to complete the I/O operations. The file system application
-should also properly work in this case.
+Note: when applications make use of memory mapped files, WriteFile or ReadFile
+functions may be invoked concurrently with or after Cleanup in order to complete
+the I/O operations. The file system application should also properly work in
+this case.
 
 ### Dokan File Info Life Time
 
-The last parameter of each DOKAN_OPERATIONS functions is a DOKAN_FILE_INFO struct.
-Each file handle from user mode is associated with a DOKAN_FILE_INFO
-struct. Hence, the content of the struct does not change if the same
-file handle is used. The struct is created when the file is opened by
-\c CreateFile system call and destroyed when the file is closed by
-\c CloseHandle system call. It stores all file information on the current operation.
+The last parameter of each DOKAN_OPERATIONS function is a DOKAN_FILE_INFO
+struct. Each callback borrows a per-request DOKAN_FILE_INFO descriptor valid
+only for the duration of that call, carrying the open's shared fields alongside
+flags for the current operation; the library may reuse the same descriptor
+across sequential callbacks dispatched for a single request. Only
+DOKAN_OPERATIONS.ZwCreateFile receives a mutable `PDOKAN_FILE_INFO`; all other
+callbacks (as well as \ref PFillFindData, \ref DokanResetTimeout, and
+\ref DokanOpenRequestorToken) receive `const DOKAN_FILE_INFO *`.
 
-DOKAN_FILE_INFO.Context is an arbitrary value assigned by the file system
-application. File system applications can freely use this variable to
-store values that are constant in a file access session (the period
-from \c CreateFile to \c CloseFile), such as file handle, etc.
+DOKAN_FILE_INFO.Context is a write-once value assigned by the file system
+application in DOKAN_OPERATIONS.ZwCreateFile. The stored per-open value remains
+fixed until DOKAN_OPERATIONS.CloseFile; mutating it from any other callback
+(including through a cast or FFI binding) is unsupported and is never persisted
+to the open across requests or to `IRP_MJ_CLOSE`.
+Because callbacks on the same handle can run concurrently with each other and
+both concurrently with and after Cleanup, store an immutable identifier or a
+pointer to a per-open struct holding its own synchronization (for example, an
+`SRWLOCK` guarding a backing `HANDLE`, as in `samples/dokan_mirror`), and free
+that struct in CloseFile. Do not store a raw `HANDLE`, pointer, or managed
+handle (such as a `GCHandle`) directly in Context if Cleanup closes or frees
+it.
 
-When the DOKAN_FILE_INFO.IsDirectory is set to \c TRUE, the file under the
-operation is a directory. When it is \c FALSE, the file system
-application programmers are required to set the variable to \c TRUE if
-the current operation acts on a directory. If the value is \c FALSE and
-the current operation is not acting on a directory, the programmers
-should not change the variable. Note that setting the variable to \c TRUE
-when a directory is accessed is very important for the Dokan
-library. If it is not set correctly, the library does not know the
-operation is acting on a directory and many problems may occur.
+In DOKAN_OPERATIONS.ZwCreateFile, when DOKAN_FILE_INFO.IsDirectory is set to
+\c TRUE, the request targets a directory. When it is \c FALSE, the file system
+application must set it to \c TRUE if the opened object is a directory, and
+leave it \c FALSE otherwise. Setting \c IsDirectory accurately in ZwCreateFile
+is required so the Dokan library and driver know the open refers to a
+directory; on later callbacks the field is read-only.
 
-DOKAN_OPERATIONS.Cleanup is invoked when the function CloseHandle in the Windows API is
-executed. If the file system application stored a file handle in the
-Context variable when the function DOKAN_OPERATIONS.ZwCreateFile is invoked, this should
-be closed in the \c Cleanup function, not in \c CloseFile function. If the
-user application calls CloseHandle and subsequently opens the same
-file, the \c CloseFile function of the file system application may not be
-invoked before the \c CreateFile API is called and therefore may cause a sharing
-violation error since the \c HANDLE has not been closed. 
+DOKAN_OPERATIONS.Cleanup is invoked when the last user-mode handle for the
+file object is closed via CloseHandle. Any backing OS file handle held inside
+your per-open context struct should be closed in \c Cleanup (while holding the
+struct's lock, then marking the inner handle invalid), not deferred to
+\c CloseFile. If the user application calls CloseHandle and immediately
+reopens the same file, \c CloseFile may not have run yet, which would cause a
+sharing violation if the backing \c HANDLE were still open. Keep the per-open
+context struct itself alive until \c CloseFile, and close any still-open
+backing handle there as a fallback because \c CloseFile can run without a prior
+\c Cleanup if `IRP_MJ_CLEANUP` was skipped, canceled, or timed out.
 
 ### Find Files
 

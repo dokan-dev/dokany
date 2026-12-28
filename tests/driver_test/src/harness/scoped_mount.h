@@ -25,6 +25,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/mount_allocator.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -48,6 +49,10 @@ struct MountConfig {
   ULONG sector_size = 512;
   bool single_thread = false;
   std::vector<uint8_t> volume_security_descriptor;
+  // Optional hook invoked on the DOKAN_OPERATIONS built by ControllableFs
+  // immediately before DokanCreateFileSystem, allowing tests to wrap or install
+  // individual callbacks while keeping ScopedMount's lifecycle guarantees.
+  std::function<void(DOKAN_OPERATIONS *)> customize_ops;
 };
 
 // RAII owner for an in-process DokanCreateFileSystem mount backed by a

@@ -80,7 +80,8 @@ static __inline HANDLE MirrorGetOpenerToken(
   return (Ctx != NULL) ? Ctx->OpenerToken : INVALID_HANDLE_VALUE;
 }
 
-PMIRROR_HANDLE_CONTEXT MirrorGetContext(_In_ PDOKAN_FILE_INFO DokanFileInfo);
+PMIRROR_HANDLE_CONTEXT MirrorGetContext(
+    _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
 // Initializes NTFS backend I/O state before DokanInit / DokanMain. Under /p,
 // opens and caches a backing handle to the mirrored root directory ("\\") under
@@ -111,12 +112,13 @@ BOOL MirrorIsUnsupportedInfoClassStatus(_In_ NTSTATUS Status);
 // Returns the power-of-two alignment threshold (at least 4096, or
 // DokanOptions->SectorSize rounded up to a power of two when larger) used for
 // NoBuffering bounce buffers and EOF-clamped paging-write alignment checks.
-size_t MirrorGetNoBufferingBounceAlignment(_In_ PDOKAN_FILE_INFO DokanFileInfo);
+size_t MirrorGetNoBufferingBounceAlignment(
+    _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
 // Allocates an aligned bounce buffer when NoBuffering is TRUE and UserBuffer
 // is not aligned to MirrorGetNoBufferingBounceAlignment. Sets *OutBounceBuf to
 // NULL when no bounce buffer is needed.
-NTSTATUS MirrorAllocNoBufferingBounce(_In_ PDOKAN_FILE_INFO DokanFileInfo,
+NTSTATUS MirrorAllocNoBufferingBounce(_In_ const DOKAN_FILE_INFO *DokanFileInfo,
                                       _In_ BOOL NoBuffering,
                                       _In_opt_ LPCVOID UserBuffer,
                                       _In_ DWORD Length, _In_ BOOL CopyFromUser,

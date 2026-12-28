@@ -4495,7 +4495,7 @@ int RunNetMountExitHelper(const std::vector<std::wstring> &args) {
   static decltype(ops.Mounted) g_orig_mounted = nullptr;
   g_ready_handle = ready_ev.get();
   g_orig_mounted = ops.Mounted;
-  ops.Mounted = [](LPCWSTR mp, PDOKAN_FILE_INFO info) -> NTSTATUS {
+  ops.Mounted = [](LPCWSTR mp, const DOKAN_FILE_INFO *info) -> NTSTATUS {
     const NTSTATUS st =
         (g_orig_mounted != nullptr) ? g_orig_mounted(mp, info) : STATUS_SUCCESS;
     if (g_ready_handle != nullptr) {

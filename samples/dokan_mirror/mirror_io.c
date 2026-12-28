@@ -77,7 +77,8 @@ VOID MirrorShutdownIo(void) {
 
 HANDLE MirrorGetRootDirectoryHandle(void) { return gRootDirHandle; }
 
-PMIRROR_HANDLE_CONTEXT MirrorGetContext(_In_ PDOKAN_FILE_INFO DokanFileInfo) {
+PMIRROR_HANDLE_CONTEXT MirrorGetContext(
+    _In_ const DOKAN_FILE_INFO *DokanFileInfo) {
   if (DokanFileInfo == NULL || DokanFileInfo->Context == 0) {
     return NULL;
   }
@@ -108,7 +109,7 @@ BOOL MirrorIsUnsupportedInfoClassStatus(_In_ NTSTATUS Status) {
 }
 
 size_t MirrorGetNoBufferingBounceAlignment(
-    _In_ PDOKAN_FILE_INFO DokanFileInfo) {
+    _In_ const DOKAN_FILE_INFO *DokanFileInfo) {
   size_t align = 4096;
   if (DokanFileInfo != NULL && DokanFileInfo->DokanOptions != NULL &&
       DokanFileInfo->DokanOptions->SectorSize > align) {
@@ -124,7 +125,7 @@ size_t MirrorGetNoBufferingBounceAlignment(
   return align;
 }
 
-NTSTATUS MirrorAllocNoBufferingBounce(_In_ PDOKAN_FILE_INFO DokanFileInfo,
+NTSTATUS MirrorAllocNoBufferingBounce(_In_ const DOKAN_FILE_INFO *DokanFileInfo,
                                       _In_ BOOL NoBuffering,
                                       _In_opt_ LPCVOID UserBuffer,
                                       _In_ DWORD Length, _In_ BOOL CopyFromUser,

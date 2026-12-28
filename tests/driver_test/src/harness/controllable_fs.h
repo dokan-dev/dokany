@@ -67,7 +67,10 @@ struct OpContext {
   std::wstring normalized_path;
   LPCWSTR raw_file_name = nullptr;
   PDOKAN_IO_SECURITY_CONTEXT security_context = nullptr;
-  PDOKAN_FILE_INFO file_info = nullptr;
+  const DOKAN_FILE_INFO *file_info = nullptr;
+  // Populated only for FsOp::kCreate and FsOp::kPostCreate, where ZwCreateFile
+  // receives a mutable DOKAN_FILE_INFO.
+  PDOKAN_FILE_INFO mutable_file_info = nullptr;
   ACCESS_MASK desired_access = 0;
   ULONG create_options = 0;
   ULONG create_disposition = 0;
@@ -129,6 +132,12 @@ class ControllableFs {
   void ClearHooks();
   void DisarmAndReleaseAllHooks();
 
+  // Attaches opaque per-instance state for custom DOKAN_OPERATIONS wrappers
+  // (for example via MountConfig::customize_ops). Retained across ClearHooks()
+  // and DisarmAndReleaseAllHooks() so wrappers remain valid through unmount.
+  void SetUserData(std::shared_ptr<void> user_data);
+  static std::shared_ptr<void> UserDataFromInfo(const DOKAN_FILE_INFO *info);
+
   int ActiveCallbacks(FsOp op) const noexcept;
   std::string FormatActiveCallbacks() const;
   std::vector<CleanupRecord> SnapshotCleanupRecords() const;
@@ -164,23 +173,23 @@ class ControllableFs {
 
   explicit ControllableFs(std::wstring volume_label);
 
-  static ControllableFs *FromInfo(PDOKAN_FILE_INFO info) noexcept;
+  static ControllableFs *FromInfo(const DOKAN_FILE_INFO *info) noexcept;
   static LARGE_INTEGER CurrentFileTime() noexcept;
   static std::wstring ParentKey(std::wstring_view normalized_key);
   static std::wstring LeafName(std::wstring_view display_path);
 
-  bool RunHook(FsOp op, LPCWSTR raw_path, PDOKAN_FILE_INFO info,
-               NTSTATUS *status_out, ACCESS_MASK desired_access = 0,
-               ULONG create_options = 0, int64_t offset = 0,
-               uint32_t length = 0, ULONG rename_flags = 0,
-               PDOKAN_IO_SECURITY_CONTEXT security_context = nullptr,
-               ULONG create_disposition = 0);
+  OpHook LookupHook(FsOp op) const;
+  static OpContext MakeOpContext(FsOp op, LPCWSTR raw_path,
+                                 const DOKAN_FILE_INFO *info);
+  bool RunHook(FsOp op, LPCWSTR raw_path, const DOKAN_FILE_INFO *info,
+               NTSTATUS *status_out, int64_t offset = 0, uint32_t length = 0,
+               ULONG rename_flags = 0);
   void ReleaseNodeRefLocked(uint64_t node_id);
   bool DirectoryHasChildrenLocked(std::wstring_view dir_key) const;
   void RelocateDescendantsLocked(std::wstring_view old_key,
                                  std::wstring_view old_display,
                                  std::wstring_view new_display);
-  Node *ResolveNodeLocked(LPCWSTR raw_path, PDOKAN_FILE_INFO info);
+  Node *ResolveNodeLocked(LPCWSTR raw_path, const DOKAN_FILE_INFO *info);
   NTSTATUS OpenExistingNodeLocked(Node *node, ULONG file_attributes,
                                   ULONG create_disposition, bool want_dir,
                                   bool want_non_dir, PDOKAN_FILE_INFO info);
@@ -194,114 +203,113 @@ class ControllableFs {
                         ACCESS_MASK desired_access, ULONG file_attributes,
                         ULONG share_access, ULONG create_disposition,
                         ULONG create_options, PDOKAN_FILE_INFO info);
-  void HandleCleanup(LPCWSTR file_name, PDOKAN_FILE_INFO info);
-  void HandleClose(LPCWSTR file_name, PDOKAN_FILE_INFO info);
+  void HandleCleanup(LPCWSTR file_name, const DOKAN_FILE_INFO *info);
+  void HandleClose(LPCWSTR file_name, const DOKAN_FILE_INFO *info);
   NTSTATUS HandleRead(LPCWSTR file_name, LPVOID buffer, DWORD buffer_length,
                       LPDWORD read_length, LONGLONG offset,
-                      PDOKAN_FILE_INFO info);
+                      const DOKAN_FILE_INFO *info);
   NTSTATUS HandleWrite(LPCWSTR file_name, LPCVOID buffer, DWORD bytes_to_write,
                        LPDWORD bytes_written, LONGLONG offset,
-                       PDOKAN_FILE_INFO info);
-  NTSTATUS HandleFlush(LPCWSTR file_name, PDOKAN_FILE_INFO info);
+                       const DOKAN_FILE_INFO *info);
+  NTSTATUS HandleFlush(LPCWSTR file_name, const DOKAN_FILE_INFO *info);
   NTSTATUS HandleGetFileInfo(LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer,
-                             PDOKAN_FILE_INFO info);
+                             const DOKAN_FILE_INFO *info);
   NTSTATUS HandleFindFiles(LPCWSTR file_name, PFillFindData fill_find_data,
-                           ULONG find_flags, PDOKAN_FILE_INFO info);
+                           ULONG find_flags, const DOKAN_FILE_INFO *info);
   NTSTATUS HandleGetFileSecurity(LPCWSTR file_name,
                                  PSECURITY_INFORMATION security_info,
                                  PSECURITY_DESCRIPTOR security_descriptor,
                                  ULONG buffer_length, PULONG length_needed,
-                                 PDOKAN_FILE_INFO info);
+                                 const DOKAN_FILE_INFO *info);
   NTSTATUS HandleSetBasicInfo(LPCWSTR file_name,
                               const DOKAN_BASIC_INFORMATION *basic_info,
-                              PDOKAN_FILE_INFO info);
+                              const DOKAN_FILE_INFO *info);
   NTSTATUS HandleSetDisposition(LPCWSTR file_name, ULONG disposition_flags,
-                                PDOKAN_FILE_INFO info);
+                                const DOKAN_FILE_INFO *info);
   NTSTATUS HandleMoveFile(LPCWSTR file_name, LPCWSTR new_file_name,
-                          ULONG rename_flags, PDOKAN_FILE_INFO info);
+                          ULONG rename_flags, const DOKAN_FILE_INFO *info);
   NTSTATUS HandleSetEndOfFile(LPCWSTR file_name, LONGLONG byte_offset,
-                              PDOKAN_FILE_INFO info);
+                              const DOKAN_FILE_INFO *info);
   NTSTATUS HandleSetAllocationSize(LPCWSTR file_name, LONGLONG alloc_size,
-                                   PDOKAN_FILE_INFO info);
+                                   const DOKAN_FILE_INFO *info);
   NTSTATUS HandleLockOp(FsOp op, LPCWSTR file_name, LONGLONG byte_offset,
-                        LONGLONG length, PDOKAN_FILE_INFO info);
+                        LONGLONG length, const DOKAN_FILE_INFO *info);
   NTSTATUS HandleLockFile(LPCWSTR file_name, LONGLONG byte_offset,
-                          LONGLONG length, PDOKAN_FILE_INFO info);
+                          LONGLONG length, const DOKAN_FILE_INFO *info);
   NTSTATUS HandleUnlockFile(LPCWSTR file_name, LONGLONG byte_offset,
-                            LONGLONG length, PDOKAN_FILE_INFO info);
+                            LONGLONG length, const DOKAN_FILE_INFO *info);
   NTSTATUS HandleGetDiskFreeSpace(PULONGLONG free_bytes, PULONGLONG total_bytes,
                                   PULONGLONG total_free_bytes,
-                                  PDOKAN_FILE_INFO info);
+                                  const DOKAN_FILE_INFO *info);
   NTSTATUS HandleGetVolumeInfo(LPWSTR volume_name, DWORD volume_name_size,
                                LPDWORD volume_serial, LPDWORD max_component,
                                LPDWORD fs_flags, LPWSTR fs_name,
-                               DWORD fs_name_size, PDOKAN_FILE_INFO info);
-  NTSTATUS HandleMounted(LPCWSTR mount_point, PDOKAN_FILE_INFO info);
-  NTSTATUS HandleUnmounted(PDOKAN_FILE_INFO info);
+                               DWORD fs_name_size, const DOKAN_FILE_INFO *info);
+  NTSTATUS HandleMounted(LPCWSTR mount_point, const DOKAN_FILE_INFO *info);
+  NTSTATUS HandleUnmounted(const DOKAN_FILE_INFO *info);
 
   static NTSTATUS DOKAN_CALLBACK ThunkCreate(
       LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
       ACCESS_MASK desired_access, ULONG file_attributes, ULONG share_access,
       ULONG create_disposition, ULONG create_options, PDOKAN_FILE_INFO info);
   static void DOKAN_CALLBACK ThunkCleanup(LPCWSTR file_name,
-                                          PDOKAN_FILE_INFO info);
+                                          const DOKAN_FILE_INFO *info);
   static void DOKAN_CALLBACK ThunkClose(LPCWSTR file_name,
-                                        PDOKAN_FILE_INFO info);
+                                        const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkRead(LPCWSTR file_name, LPVOID buffer,
                                            DWORD buffer_length,
                                            LPDWORD read_length, LONGLONG offset,
-                                           PDOKAN_FILE_INFO info);
+                                           const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkWrite(LPCWSTR file_name, LPCVOID buffer,
                                             DWORD bytes_to_write,
                                             LPDWORD bytes_written,
                                             LONGLONG offset,
-                                            PDOKAN_FILE_INFO info);
+                                            const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkFlush(LPCWSTR file_name,
-                                            PDOKAN_FILE_INFO info);
-  static NTSTATUS DOKAN_CALLBACK ThunkGetFileInfo(
-      LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer, PDOKAN_FILE_INFO info);
+                                            const DOKAN_FILE_INFO *info);
+  static NTSTATUS DOKAN_CALLBACK
+  ThunkGetFileInfo(LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer,
+                   const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkFindFiles(LPCWSTR file_name,
                                                 PFillFindData fill_find_data,
                                                 ULONG find_flags,
-                                                PDOKAN_FILE_INFO info);
+                                                const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkGetFileSecurity(
       LPCWSTR file_name, PSECURITY_INFORMATION security_info,
       PSECURITY_DESCRIPTOR security_descriptor, ULONG buffer_length,
-      PULONG length_needed, PDOKAN_FILE_INFO info);
+      PULONG length_needed, const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkSetBasicInfo(
       LPCWSTR file_name, const DOKAN_BASIC_INFORMATION *basic_info,
-      PDOKAN_FILE_INFO info);
-  static NTSTATUS DOKAN_CALLBACK ThunkSetDisposition(LPCWSTR file_name,
-                                                     ULONG disposition_flags,
-                                                     PDOKAN_FILE_INFO info);
+      const DOKAN_FILE_INFO *info);
+  static NTSTATUS DOKAN_CALLBACK ThunkSetDisposition(
+      LPCWSTR file_name, ULONG disposition_flags, const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkMoveFile(LPCWSTR file_name,
                                                LPCWSTR new_file_name,
                                                ULONG rename_flags,
-                                               PDOKAN_FILE_INFO info);
+                                               const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkSetEndOfFile(LPCWSTR file_name,
                                                    LONGLONG byte_offset,
-                                                   PDOKAN_FILE_INFO info);
-  static NTSTATUS DOKAN_CALLBACK ThunkSetAllocationSize(LPCWSTR file_name,
-                                                        LONGLONG alloc_size,
-                                                        PDOKAN_FILE_INFO info);
+                                                   const DOKAN_FILE_INFO *info);
+  static NTSTATUS DOKAN_CALLBACK ThunkSetAllocationSize(
+      LPCWSTR file_name, LONGLONG alloc_size, const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkLockFile(LPCWSTR file_name,
                                                LONGLONG byte_offset,
                                                LONGLONG length,
-                                               PDOKAN_FILE_INFO info);
+                                               const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkUnlockFile(LPCWSTR file_name,
                                                  LONGLONG byte_offset,
                                                  LONGLONG length,
-                                                 PDOKAN_FILE_INFO info);
-  static NTSTATUS DOKAN_CALLBACK
-  ThunkGetDiskFreeSpace(PULONGLONG free_bytes, PULONGLONG total_bytes,
-                        PULONGLONG total_free_bytes, PDOKAN_FILE_INFO info);
+                                                 const DOKAN_FILE_INFO *info);
+  static NTSTATUS DOKAN_CALLBACK ThunkGetDiskFreeSpace(
+      PULONGLONG free_bytes, PULONGLONG total_bytes,
+      PULONGLONG total_free_bytes, const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkGetVolumeInfo(
       LPWSTR volume_name, DWORD volume_name_size, LPDWORD volume_serial,
       LPDWORD max_component, LPDWORD fs_flags, LPWSTR fs_name,
-      DWORD fs_name_size, PDOKAN_FILE_INFO info);
+      DWORD fs_name_size, const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkMounted(LPCWSTR mount_point,
-                                              PDOKAN_FILE_INFO info);
-  static NTSTATUS DOKAN_CALLBACK ThunkUnmounted(PDOKAN_FILE_INFO info);
+                                              const DOKAN_FILE_INFO *info);
+  static NTSTATUS DOKAN_CALLBACK ThunkUnmounted(const DOKAN_FILE_INFO *info);
 
   mutable SRWLOCK data_lock_ = SRWLOCK_INIT;
   std::wstring volume_label_;
@@ -315,6 +323,7 @@ class ControllableFs {
   bool hooks_disarmed_ = false;
   OpHook hooks_[static_cast<size_t>(FsOp::kCount)];
   std::vector<std::weak_ptr<CallbackGate>> tracked_gates_;
+  std::shared_ptr<void> user_data_;
 
   std::atomic<int> active_ops_[static_cast<size_t>(FsOp::kCount)]{};
   std::atomic<int> mounted_count_{0};

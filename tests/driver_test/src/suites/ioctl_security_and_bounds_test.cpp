@@ -2445,7 +2445,8 @@ void CaptureRequestorTokenOnCreate(
     const std::function<void()> &trigger_open,
     const std::shared_ptr<TokenProbeResult> &probe,
     const std::function<void(HANDLE)> &extra_probe = {},
-    const std::function<HANDLE(PDOKAN_FILE_INFO, DWORD *)> &open_fn = {}) {
+    const std::function<HANDLE(const DOKAN_FILE_INFO *, DWORD *)> &open_fn =
+        {}) {
   const DWORD self_pid = ::GetCurrentProcessId();
   ScopedClearHooks clear_hooks{fs};
   fs->SetHook(FsOp::kCreate, [probe, self_pid, expected_key, extra_probe,
@@ -3713,7 +3714,7 @@ TEST(IoctlSecurityAndBoundsSuite, RequestorTokenOpenNoRecallAndThreadLevels) {
   }
 }
 
-HANDLE OpenRequestorTokenWhileImpersonating(PDOKAN_FILE_INFO file_info,
+HANDLE OpenRequestorTokenWhileImpersonating(const DOKAN_FILE_INFO *file_info,
                                             HANDLE imp_token,
                                             DWORD *error_out) {
   ScopedThreadImpersonation imp;
@@ -3793,12 +3794,13 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
-  auto open_as_no_imp_worker = [admin_no_imp](PDOKAN_FILE_INFO fi,
+  auto open_as_no_imp_worker = [admin_no_imp](const DOKAN_FILE_INFO *fi,
                                               DWORD *err_out) {
     return OpenRequestorTokenWhileImpersonating(fi, admin_no_imp->get(),
                                                 err_out);
   };
-  auto open_with_proc_imp_disabled = [](PDOKAN_FILE_INFO fi, DWORD *err_out) {
+  auto open_with_proc_imp_disabled = [](const DOKAN_FILE_INFO *fi,
+                                        DWORD *err_out) {
     fstest::core::ScopedPrivilege guard(SE_IMPERSONATE_NAME, /*enable=*/false);
     if (!guard.active()) {
       *err_out =
@@ -3893,7 +3895,7 @@ TEST(IoctlSecurityAndBoundsSuite,
                                  });
           },
           probe, {},
-          [wrk_no_users](PDOKAN_FILE_INFO fi, DWORD *err_out) {
+          [wrk_no_users](const DOKAN_FILE_INFO *fi, DWORD *err_out) {
             return OpenRequestorTokenWhileImpersonating(fi, wrk_no_users->get(),
                                                         err_out);
           });
@@ -3914,7 +3916,7 @@ TEST(IoctlSecurityAndBoundsSuite,
           ASSERT_TRUE(OpenProbeReadOnly(target, &d)) << d;
         },
         probe, {},
-        [wr_imp](PDOKAN_FILE_INFO fi, DWORD *err_out) {
+        [wr_imp](const DOKAN_FILE_INFO *fi, DWORD *err_out) {
           return OpenRequestorTokenWhileImpersonating(fi, wr_imp->get(),
                                                       err_out);
         });
@@ -3999,9 +4001,9 @@ TEST(IoctlSecurityAndBoundsSuite,
                                  });
           },
           probe, {},
-          on_worker ? std::function<HANDLE(PDOKAN_FILE_INFO, DWORD *)>(
+          on_worker ? std::function<HANDLE(const DOKAN_FILE_INFO *, DWORD *)>(
                           open_as_no_imp_worker)
-                    : std::function<HANDLE(PDOKAN_FILE_INFO, DWORD *)>(
+                    : std::function<HANDLE(const DOKAN_FILE_INFO *, DWORD *)>(
                           open_with_proc_imp_disabled));
       ASSERT_NO_FATAL_FAILURE(AssertRequestorTokenRestrictedValid(*probe));
     }
@@ -4033,7 +4035,7 @@ TEST(IoctlSecurityAndBoundsSuite,
               ASSERT_TRUE(OpenProbeReadOnly(target, &d)) << d;
             },
             probe, {},
-            [imp_tok](PDOKAN_FILE_INFO fi, DWORD *err_out) {
+            [imp_tok](const DOKAN_FILE_INFO *fi, DWORD *err_out) {
               return OpenRequestorTokenWhileImpersonating(fi, imp_tok->get(),
                                                           err_out);
             });
@@ -4049,7 +4051,7 @@ TEST(IoctlSecurityAndBoundsSuite,
 std::atomic<std::atomic<LONG> *> g_vdl_call_counter{nullptr};
 
 NTSTATUS DOKAN_CALLBACK StubSetValidDataLength(LPCWSTR, LONGLONG,
-                                               PDOKAN_FILE_INFO) {
+                                               const DOKAN_FILE_INFO *) {
   std::atomic<LONG> *counter =
       g_vdl_call_counter.load(std::memory_order_acquire);
   if (counter != nullptr) {
@@ -4214,7 +4216,7 @@ bool BuildSharedIpcSecurityAttributes(
   return true;
 }
 
-void RecordHostProbe(PDOKAN_FILE_INFO file_info, bool self_is_system,
+void RecordHostProbe(const DOKAN_FILE_INFO *file_info, bool self_is_system,
                      HostProbeRecord *rec) {
   ::SetLastError(ERROR_SUCCESS);
   HANDLE raw = GetDokanApi().OpenRequestorToken(file_info);
@@ -4998,7 +5000,8 @@ TEST(IoctlSecurityAndBoundsSuite, RequestorTokenStandardLocalUserMountOwner) {
       << error;
   const std::wstring dev_nt = KernelDeviceToNtPath(dev_name);
 
-  auto open_as_user_worker = [user_imp](PDOKAN_FILE_INFO fi, DWORD *err_out) {
+  auto open_as_user_worker = [user_imp](const DOKAN_FILE_INFO *fi,
+                                        DWORD *err_out) {
     return OpenRequestorTokenWhileImpersonating(fi, user_imp->get(), err_out);
   };
   auto run_case = [&](const char *label, const wchar_t *name,

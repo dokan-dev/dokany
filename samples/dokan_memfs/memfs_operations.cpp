@@ -44,7 +44,7 @@ namespace {
 constexpr DWORD kVolumeSerial = 0x19831116;
 constexpr ULONG kDefaultAllocationUnitSize = 4096;
 
-memfs* get_memfs(PDOKAN_FILE_INFO dokan_file_info) {
+memfs *get_memfs(const DOKAN_FILE_INFO *dokan_file_info) {
   if (dokan_file_info == nullptr || dokan_file_info->DokanOptions == nullptr) {
     return nullptr;
   }
@@ -52,7 +52,7 @@ memfs* get_memfs(PDOKAN_FILE_INFO dokan_file_info) {
       static_cast<uintptr_t>(dokan_file_info->DokanOptions->GlobalContext));
 }
 
-fs_filenodes* get_fs(PDOKAN_FILE_INFO dokan_file_info) {
+fs_filenodes *get_fs(const DOKAN_FILE_INFO *dokan_file_info) {
   memfs* instance = get_memfs(dokan_file_info);
   if (instance == nullptr) {
     return nullptr;
@@ -62,7 +62,7 @@ fs_filenodes* get_fs(PDOKAN_FILE_INFO dokan_file_info) {
 
 // Resolves dokan_file_info->Context and enforces the invariant that every valid
 // open_handle pins non-null node and stream references.
-open_handle* get_open_handle(PDOKAN_FILE_INFO dokan_file_info) {
+open_handle *get_open_handle(const DOKAN_FILE_INFO *dokan_file_info) {
   if (dokan_file_info == nullptr || dokan_file_info->Context == 0) {
     return nullptr;
   }
@@ -74,7 +74,7 @@ open_handle* get_open_handle(PDOKAN_FILE_INFO dokan_file_info) {
   return handle;
 }
 
-ULONG get_allocation_unit_size(PDOKAN_FILE_INFO dokan_file_info) {
+ULONG get_allocation_unit_size(const DOKAN_FILE_INFO *dokan_file_info) {
   if (dokan_file_info != nullptr && dokan_file_info->DokanOptions != nullptr &&
       dokan_file_info->DokanOptions->AllocationUnitSize != 0) {
     return dokan_file_info->DokanOptions->AllocationUnitSize;
@@ -149,10 +149,10 @@ memfs_createfile(LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
 // IRP_MJ_CLEANUP contract: runs when the last user handle closes. Immediately
 // releases share reservations and unlinks delete-pending objects when the last
 // handle closes (delegating unlink timestamps and tunneling to fs_filenodes),
-// while keeping dokan_file_info->Context alive for post-cleanup PagingIo until
-// CloseFile.
-static void DOKAN_CALLBACK memfs_cleanup(LPCWSTR file_name,
-                                         PDOKAN_FILE_INFO dokan_file_info) {
+// while keeping dokan_file_info->Context alive for concurrent and post-cleanup
+// PagingIo until CloseFile.
+static void DOKAN_CALLBACK
+memfs_cleanup(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info) {
   fs_filenodes* fs = get_fs(dokan_file_info);
   if (fs == nullptr) {
     return;
@@ -168,20 +168,20 @@ static void DOKAN_CALLBACK memfs_cleanup(LPCWSTR file_name,
 // IRP_MJ_CLOSE contract: runs once all kernel references (including memory
 // manager sections) drop. Releases the pinned filenode/file_stream and frees
 // the open_handle stored in dokan_file_info->Context.
-static void DOKAN_CALLBACK memfs_closefile(LPCWSTR file_name,
-                                           PDOKAN_FILE_INFO dokan_file_info) {
+static void DOKAN_CALLBACK
+memfs_closefile(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info) {
   spdlog::info(L"CloseFile: {}", file_name);
   // Re-adopt the open_handle released into Context by memfs_createfile.
   std::unique_ptr<open_handle> handle(get_open_handle(dokan_file_info));
   if (handle == nullptr) {
     return;
   }
-  dokan_file_info->Context = 0;
   fs_filenodes* fs = get_fs(dokan_file_info);
   if (fs != nullptr) {
     // Idempotent fallback in case CloseFile runs after abnormal teardown
-    // without a prior Cleanup.
-    fs->cleanup_handle(handle.get(), dokan_file_info->DeletePending != 0);
+    // without a prior Cleanup. CloseFile receives a descriptor with
+    // per-request flags cleared, so DeletePending is always 0 here.
+    fs->cleanup_handle(handle.get(), /*kernel_delete_pending=*/false);
   }
 }
 
@@ -190,7 +190,7 @@ static void DOKAN_CALLBACK memfs_closefile(LPCWSTR file_name,
 // LastAccessTime when host policy enables last-access updates.
 static NTSTATUS DOKAN_CALLBACK memfs_readfile(
     LPCWSTR file_name, LPVOID buffer, DWORD buffer_length, LPDWORD read_length,
-    LONGLONG offset, PDOKAN_FILE_INFO dokan_file_info) {
+    LONGLONG offset, const DOKAN_FILE_INFO *dokan_file_info) {
   open_handle* handle = get_open_handle(dokan_file_info);
   if (handle == nullptr) {
     return STATUS_INVALID_HANDLE;
@@ -218,7 +218,7 @@ static NTSTATUS DOKAN_CALLBACK memfs_readfile(
 static NTSTATUS DOKAN_CALLBACK
 memfs_writefile(LPCWSTR file_name, LPCVOID buffer,
                 DWORD number_of_bytes_to_write, LPDWORD number_of_bytes_written,
-                LONGLONG offset, PDOKAN_FILE_INFO dokan_file_info) {
+                LONGLONG offset, const DOKAN_FILE_INFO *dokan_file_info) {
   open_handle* handle = get_open_handle(dokan_file_info);
   if (handle == nullptr) {
     return STATUS_INVALID_HANDLE;
@@ -244,8 +244,8 @@ memfs_writefile(LPCWSTR file_name, LPCVOID buffer,
 // FlushFileBuffers contract: validates the open handle and succeeds without
 // mutating timestamps; in-memory writes commit data and unfrozen timestamps
 // synchronously, so flushing must preserve per-handle frozen timestamps.
-static NTSTATUS DOKAN_CALLBACK
-memfs_flushfilebuffers(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info) {
+static NTSTATUS DOKAN_CALLBACK memfs_flushfilebuffers(
+    LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info) {
   spdlog::info(L"FlushFileBuffers: {}", file_name);
   open_handle* handle = get_open_handle(dokan_file_info);
   if (handle == nullptr) {
@@ -261,7 +261,7 @@ memfs_flushfilebuffers(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info) {
 // against the node's security descriptor via AccessCheck(..., MAXIMUM_ALLOWED).
 static NTSTATUS DOKAN_CALLBACK
 memfs_getfileinformation(LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer,
-                         PDOKAN_FILE_INFO dokan_file_info) {
+                         const DOKAN_FILE_INFO *dokan_file_info) {
   if (buffer == nullptr) {
     return STATUS_INVALID_PARAMETER;
   }
@@ -290,7 +290,7 @@ memfs_getfileinformation(LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer,
 // returns non-zero.
 static NTSTATUS DOKAN_CALLBACK
 memfs_findfiles(LPCWSTR file_name, PFillFindData fill_find_data,
-                ULONG /*find_flags*/, PDOKAN_FILE_INFO dokan_file_info) {
+                ULONG /*find_flags*/, const DOKAN_FILE_INFO *dokan_file_info) {
   if (fill_find_data == nullptr) {
     return STATUS_INVALID_PARAMETER;
   }
@@ -336,8 +336,8 @@ memfs_findfiles(LPCWSTR file_name, PFillFindData fill_find_data,
 // value and freezes that field; bumps unfrozen ChangeTime when attributes or
 // another timestamp are set and ChangeTime <= 0.
 static NTSTATUS DOKAN_CALLBACK memfs_setfilebasicinformation(
-    LPCWSTR file_name, const DOKAN_BASIC_INFORMATION* basic_info,
-    PDOKAN_FILE_INFO dokan_file_info) {
+    LPCWSTR file_name, const DOKAN_BASIC_INFORMATION *basic_info,
+    const DOKAN_FILE_INFO *dokan_file_info) {
   if (basic_info == nullptr) {
     return STATUS_INVALID_PARAMETER;
   }
@@ -359,7 +359,7 @@ static NTSTATUS DOKAN_CALLBACK memfs_setfilebasicinformation(
 // delete_pending; actual unlinking runs in Cleanup when the last handle closes.
 static NTSTATUS DOKAN_CALLBACK
 memfs_setfiledisposition(LPCWSTR file_name, ULONG disposition_flags,
-                         PDOKAN_FILE_INFO dokan_file_info) {
+                         const DOKAN_FILE_INFO *dokan_file_info) {
   fs_filenodes* fs = get_fs(dokan_file_info);
   if (fs == nullptr) {
     return STATUS_INVALID_PARAMETER;
@@ -385,7 +385,7 @@ memfs_setfiledisposition(LPCWSTR file_name, ULONG disposition_flags,
 // implemented in fs_filenodes::finish_move_metadata_locked.
 static NTSTATUS DOKAN_CALLBACK
 memfs_movefile(LPCWSTR file_name, LPCWSTR new_file_name, ULONG rename_flags,
-               PDOKAN_FILE_INFO dokan_file_info) {
+               const DOKAN_FILE_INFO *dokan_file_info) {
   if (new_file_name == nullptr) {
     return STATUS_INVALID_PARAMETER;
   }
@@ -402,8 +402,9 @@ memfs_movefile(LPCWSTR file_name, LPCWSTR new_file_name, ULONG rename_flags,
 // SetEndOfFile contract: resizes the pinned stream and, on non-PagingIo size
 // changes, notes data modification (unfrozen LastWriteTime/ChangeTime,
 // policy-gated LastAccessTime, and FILE_ATTRIBUTE_ARCHIVE on regular files).
-static NTSTATUS DOKAN_CALLBACK memfs_setendoffile(
-    LPCWSTR file_name, LONGLONG byte_offset, PDOKAN_FILE_INFO dokan_file_info) {
+static NTSTATUS DOKAN_CALLBACK
+memfs_setendoffile(LPCWSTR file_name, LONGLONG byte_offset,
+                   const DOKAN_FILE_INFO *dokan_file_info) {
   spdlog::info(L"SetEndOfFile: {} ByteOffset={}", file_name, byte_offset);
   open_handle* handle = get_open_handle(dokan_file_info);
   if (handle == nullptr) {
@@ -427,8 +428,9 @@ static NTSTATUS DOKAN_CALLBACK memfs_setendoffile(
 // on non-PagingIo allocation or EOF changes, notes data modification (unfrozen
 // LastWriteTime/ChangeTime, policy-gated LastAccessTime, and
 // FILE_ATTRIBUTE_ARCHIVE on regular files).
-static NTSTATUS DOKAN_CALLBACK memfs_setallocationsize(
-    LPCWSTR file_name, LONGLONG alloc_size, PDOKAN_FILE_INFO dokan_file_info) {
+static NTSTATUS DOKAN_CALLBACK
+memfs_setallocationsize(LPCWSTR file_name, LONGLONG alloc_size,
+                        const DOKAN_FILE_INFO *dokan_file_info) {
   spdlog::info(L"SetAllocationSize: {} AllocSize={}", file_name, alloc_size);
   open_handle* handle = get_open_handle(dokan_file_info);
   if (handle == nullptr) {
@@ -452,7 +454,7 @@ static NTSTATUS DOKAN_CALLBACK memfs_setallocationsize(
 // data length does not update timestamps or FILE_ATTRIBUTE_ARCHIVE.
 static NTSTATUS DOKAN_CALLBACK
 memfs_setvaliddatalength(LPCWSTR file_name, LONGLONG valid_data_length,
-                         PDOKAN_FILE_INFO dokan_file_info) {
+                         const DOKAN_FILE_INFO *dokan_file_info) {
   spdlog::info(L"SetValidDataLength: {} Vdl={}", file_name, valid_data_length);
   open_handle* handle = get_open_handle(dokan_file_info);
   if (handle == nullptr) {
@@ -463,7 +465,7 @@ memfs_setvaliddatalength(LPCWSTR file_name, LONGLONG valid_data_length,
 
 static NTSTATUS DOKAN_CALLBACK
 memfs_lockfile(LPCWSTR file_name, LONGLONG byte_offset, LONGLONG length,
-               PDOKAN_FILE_INFO /*dokan_file_info*/) {
+               const DOKAN_FILE_INFO * /*dokan_file_info*/) {
   spdlog::info(L"LockFile: {} ByteOffset={} Length={}", file_name, byte_offset,
                length);
   return STATUS_NOT_IMPLEMENTED;
@@ -471,7 +473,7 @@ memfs_lockfile(LPCWSTR file_name, LONGLONG byte_offset, LONGLONG length,
 
 static NTSTATUS DOKAN_CALLBACK
 memfs_unlockfile(LPCWSTR file_name, LONGLONG byte_offset, LONGLONG length,
-                 PDOKAN_FILE_INFO /*dokan_file_info*/) {
+                 const DOKAN_FILE_INFO * /*dokan_file_info*/) {
   spdlog::info(L"UnlockFile: {} ByteOffset={} Length={}", file_name,
                byte_offset, length);
   return STATUS_NOT_IMPLEMENTED;
@@ -480,7 +482,7 @@ memfs_unlockfile(LPCWSTR file_name, LONGLONG byte_offset, LONGLONG length,
 static NTSTATUS DOKAN_CALLBACK memfs_getdiskfreespace(
     PULONGLONG free_bytes_available, PULONGLONG total_number_of_bytes,
     PULONGLONG total_number_of_free_bytes,
-    PDOKAN_FILE_INFO /*dokan_file_info*/) {
+    const DOKAN_FILE_INFO * /*dokan_file_info*/) {
   spdlog::info(L"GetDiskFreeSpace");
   if (free_bytes_available != nullptr) {
     *free_bytes_available = static_cast<ULONGLONG>(512ULL * 1024ULL * 1024ULL);
@@ -502,7 +504,7 @@ static NTSTATUS DOKAN_CALLBACK memfs_getvolumeinformation(
     LPWSTR volume_name_buffer, DWORD volume_name_size,
     LPDWORD volume_serial_number, LPDWORD maximum_component_length,
     LPDWORD filesystem_flags, LPWSTR filesystem_name_buffer,
-    DWORD filesystem_name_size, PDOKAN_FILE_INFO /*dokan_file_info*/) {
+    DWORD filesystem_name_size, const DOKAN_FILE_INFO * /*dokan_file_info*/) {
   spdlog::info(L"GetVolumeInformation");
   if (volume_name_buffer != nullptr && volume_name_size > 0) {
     wcscpy_s(volume_name_buffer, volume_name_size, L"Dokan MemFS");
@@ -524,8 +526,8 @@ static NTSTATUS DOKAN_CALLBACK memfs_getvolumeinformation(
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS DOKAN_CALLBACK memfs_mounted(LPCWSTR mount_point,
-                                             PDOKAN_FILE_INFO dokan_file_info) {
+static NTSTATUS DOKAN_CALLBACK
+memfs_mounted(LPCWSTR mount_point, const DOKAN_FILE_INFO *dokan_file_info) {
   spdlog::info(L"Mounted as {}", mount_point);
   memfs* instance = get_memfs(dokan_file_info);
   if (instance != nullptr) {
@@ -535,7 +537,7 @@ static NTSTATUS DOKAN_CALLBACK memfs_mounted(LPCWSTR mount_point,
 }
 
 static NTSTATUS DOKAN_CALLBACK
-memfs_unmounted(PDOKAN_FILE_INFO /*dokan_file_info*/) {
+memfs_unmounted(const DOKAN_FILE_INFO * /*dokan_file_info*/) {
   spdlog::info(L"Unmounted");
   return STATUS_SUCCESS;
 }
@@ -547,7 +549,7 @@ memfs_unmounted(PDOKAN_FILE_INFO /*dokan_file_info*/) {
 static NTSTATUS DOKAN_CALLBACK memfs_getfilesecurity(
     LPCWSTR file_name, PSECURITY_INFORMATION security_information,
     PSECURITY_DESCRIPTOR security_descriptor, ULONG buffer_length,
-    PULONG length_needed, PDOKAN_FILE_INFO dokan_file_info) {
+    PULONG length_needed, const DOKAN_FILE_INFO *dokan_file_info) {
   if (security_information == nullptr || length_needed == nullptr) {
     return STATUS_INVALID_PARAMETER;
   }
@@ -569,7 +571,7 @@ static NTSTATUS DOKAN_CALLBACK memfs_getfilesecurity(
 static NTSTATUS DOKAN_CALLBACK memfs_setfilesecurity(
     LPCWSTR file_name, PSECURITY_INFORMATION security_information,
     PSECURITY_DESCRIPTOR security_descriptor, ULONG /*buffer_length*/,
-    PDOKAN_FILE_INFO dokan_file_info) {
+    const DOKAN_FILE_INFO *dokan_file_info) {
   if (security_information == nullptr || security_descriptor == nullptr) {
     return STATUS_INVALID_PARAMETER;
   }
@@ -587,9 +589,9 @@ static NTSTATUS DOKAN_CALLBACK memfs_setfilesecurity(
 // ":name:$DATA" alternate streams on the owning filenode. Returns
 // STATUS_SUCCESS with zero entries for directories without named streams, and
 // STATUS_BUFFER_OVERFLOW when fill_find_stream_data returns FALSE.
-static NTSTATUS DOKAN_CALLBACK
-memfs_findstreams(LPCWSTR file_name, PFillFindStreamData fill_find_stream_data,
-                  PVOID find_stream_context, PDOKAN_FILE_INFO dokan_file_info) {
+static NTSTATUS DOKAN_CALLBACK memfs_findstreams(
+    LPCWSTR file_name, PFillFindStreamData fill_find_stream_data,
+    PVOID find_stream_context, const DOKAN_FILE_INFO *dokan_file_info) {
   if (fill_find_stream_data == nullptr) {
     return STATUS_INVALID_PARAMETER;
   }

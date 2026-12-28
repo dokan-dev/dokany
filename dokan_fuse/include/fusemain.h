@@ -68,193 +68,233 @@ private:
 /*
 	FUSE filesystem context
 */
-class impl_fuse_context
-{
-	friend class impl_chain_guard;
+class impl_fuse_context {
+  friend class impl_chain_guard;
 
-	struct fuse_operations ops_;
-	fuse_conn_info conn_info_;
-	void *user_data_;
-	fuse *fuse_;
-	bool debug_;
+  struct fuse_operations ops_;
+  fuse_conn_info conn_info_;
+  void *user_data_;
+  fuse *fuse_;
+  bool debug_;
 
-	unsigned int filemask_;
-	unsigned int dirmask_;
-	const char *fsname_, *volname_, *uncname_;
-	unsigned long max_read_;
+  unsigned int filemask_;
+  unsigned int dirmask_;
+  const char *fsname_, *volname_, *uncname_;
+  unsigned long max_read_;
 
-	impl_file_locks file_locks;
-public:
-	impl_fuse_context(fuse *fuse, const struct fuse_operations *ops,
-			void *user_data, bool debug, unsigned int filemask,
-			unsigned int dirmask, const char *fsname,
-			const char *volname, const char *uncname,
-			unsigned long max_read);
+  impl_file_locks file_locks;
 
-	bool debug() const {return debug_;}
+ public:
+  impl_fuse_context(fuse *fuse, const struct fuse_operations *ops,
+                    void *user_data, bool debug, unsigned int filemask,
+                    unsigned int dirmask, const char *fsname,
+                    const char *volname, const char *uncname,
+                    unsigned long max_read);
 
-	////////////////////////////////////Methods///////////////////////////////
-	static int cast_from_longlong(LONGLONG src, FUSE_OFF_T *res);
+  bool debug() const { return debug_; }
 
-	int do_open_dir(LPCWSTR FileName, PDOKAN_FILE_INFO DokanFileInfo);
+  ////////////////////////////////////Methods///////////////////////////////
+  static int cast_from_longlong(LONGLONG src, FUSE_OFF_T *res);
 
-	int do_open_file(LPCWSTR FileName, DWORD share_mode, DWORD Flags, PDOKAN_FILE_INFO DokanFileInfo);
+  int do_open_dir(LPCWSTR FileName, PDOKAN_FILE_INFO DokanFileInfo);
 
-	int do_create_file(LPCWSTR FileName, DWORD Disposition, DWORD share_mode, DWORD Flags,
-		PDOKAN_FILE_INFO DokanFileInfo);
+  int do_open_file(LPCWSTR FileName, DWORD share_mode, DWORD Flags,
+                   PDOKAN_FILE_INFO DokanFileInfo);
 
-    int do_delete_directory(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info);
+  int do_create_file(LPCWSTR FileName, DWORD Disposition, DWORD share_mode,
+                     DWORD Flags, PDOKAN_FILE_INFO DokanFileInfo);
 
-    int do_delete_file(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info);
+  int do_delete_directory(LPCWSTR file_name,
+                          const DOKAN_FILE_INFO *dokan_file_info);
 
-    static int convert_flags(DWORD Flags);
+  int do_delete_file(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info);
 
-	int resolve_symlink(const std::string &name, std::string *res);
-	int check_and_resolve(std::string *name);
+  static int convert_flags(DWORD Flags);
 
-    typedef int(*PWalkDirectoryWithSetFuseContext)(PDOKAN_FILE_INFO DokanFileInfo, void *buf, const char *name,
-        const struct FUSE_STAT *stbuf,
-        FUSE_OFF_T off);
+  int resolve_symlink(const std::string &name, std::string *res);
+  int check_and_resolve(std::string *name);
 
-	struct walk_data
-	{
-		impl_fuse_context *ctx = nullptr;
-		std::string dirname;
-		PDOKAN_FILE_INFO DokanFileInfo = nullptr;
-		PFillFindData delegate = nullptr;
-		PWalkDirectoryWithSetFuseContext delegateSetFuseContext = nullptr;
-		std::vector<std::string> getdir_data; //Used only in walk_directory_getdir()
-	};
-	static int walk_directory(void *buf, const char *name,
-		const struct FUSE_STAT *stbuf, FUSE_OFF_T off);
-	static int walk_directory_getdir(fuse_dirh_t hndl, const char *name, int type,ino_t ino);
+  typedef int (*PWalkDirectoryWithSetFuseContext)(
+      const DOKAN_FILE_INFO *DokanFileInfo, void *buf, const char *name,
+      const struct FUSE_STAT *stbuf, FUSE_OFF_T off);
 
-	static int readdir_filler_set_has_files(void *buf, const char *name,
-		const struct FUSE_STAT *stbuf, FUSE_OFF_T off);
-	static int getdir_filler_set_has_files(fuse_dirh_t hndl, const char *name,
-		int type, ino_t ino);
+  struct walk_data {
+    impl_fuse_context *ctx = nullptr;
+    std::string dirname;
+    const DOKAN_FILE_INFO *DokanFileInfo = nullptr;
+    PFillFindData delegate = nullptr;
+    PWalkDirectoryWithSetFuseContext delegateSetFuseContext = nullptr;
+    std::vector<std::string>
+        getdir_data;  // Used only in walk_directory_getdir()
+  };
+  static int walk_directory(void *buf, const char *name,
+                            const struct FUSE_STAT *stbuf, FUSE_OFF_T off);
+  static int walk_directory_getdir(fuse_dirh_t hndl, const char *name, int type,
+                                   ino_t ino);
 
-	///////////////////////////////////Delegates//////////////////////////////
-	int find_files(LPCWSTR file_name, PFillFindData fill_find_data,
-        PWalkDirectoryWithSetFuseContext walk_set_fuse_context,
-		PDOKAN_FILE_INFO dokan_file_info);
+  static int readdir_filler_set_has_files(void *buf, const char *name,
+                                          const struct FUSE_STAT *stbuf,
+                                          FUSE_OFF_T off);
+  static int getdir_filler_set_has_files(fuse_dirh_t hndl, const char *name,
+                                         int type, ino_t ino);
 
-	int open_directory(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info);
+  ///////////////////////////////////Delegates//////////////////////////////
+  int find_files(LPCWSTR file_name, PFillFindData fill_find_data,
+                 PWalkDirectoryWithSetFuseContext walk_set_fuse_context,
+                 const DOKAN_FILE_INFO *dokan_file_info);
 
-	int cleanup(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info);
+  int open_directory(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info);
 
-	int create_directory(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info);
+  int cleanup(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info);
 
-	int delete_directory(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info);
+  int create_directory(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info);
 
-	win_error create_file(LPCWSTR file_name, DWORD access_mode, DWORD share_mode,
-		DWORD creation_disposition, DWORD flags_and_attributes, ULONG CreateOptions,
-		PDOKAN_FILE_INFO dokan_file_info);
+  int delete_directory(LPCWSTR file_name,
+                       const DOKAN_FILE_INFO *dokan_file_info);
 
-	int close_file(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info);
+  win_error create_file(LPCWSTR file_name, DWORD access_mode, DWORD share_mode,
+                        DWORD creation_disposition, DWORD flags_and_attributes,
+                        ULONG CreateOptions, PDOKAN_FILE_INFO dokan_file_info);
 
-	int read_file(LPCWSTR file_name, LPVOID buffer, DWORD num_bytes_to_read,
-		LPDWORD	read_bytes, LONGLONG offset, PDOKAN_FILE_INFO dokan_file_info);
+  int close_file(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info);
 
-	int write_file(LPCWSTR file_name, LPCVOID buffer, 
-		DWORD num_bytes_to_write,LPDWORD num_bytes_written, 
-		LONGLONG offset, PDOKAN_FILE_INFO dokan_file_info);
+  int read_file(LPCWSTR file_name, LPVOID buffer, DWORD num_bytes_to_read,
+                LPDWORD read_bytes, LONGLONG offset,
+                const DOKAN_FILE_INFO *dokan_file_info);
 
-	int flush_file_buffers(LPCWSTR file_name, 
-		PDOKAN_FILE_INFO dokan_file_info);
+  int write_file(LPCWSTR file_name, LPCVOID buffer, DWORD num_bytes_to_write,
+                 LPDWORD num_bytes_written, LONGLONG offset,
+                 const DOKAN_FILE_INFO *dokan_file_info);
 
-	int get_file_information(LPCWSTR file_name,
-		PDOKAN_FILE_INFORMATION handle_file_information,
-		PDOKAN_FILE_INFO dokan_file_info);
+  int flush_file_buffers(LPCWSTR file_name,
+                         const DOKAN_FILE_INFO *dokan_file_info);
 
-	int delete_file(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info);
+  int get_file_information(LPCWSTR file_name,
+                           PDOKAN_FILE_INFORMATION handle_file_information,
+                           const DOKAN_FILE_INFO *dokan_file_info);
 
-	int move_file(LPCWSTR file_name, LPCWSTR new_file_name, 
-		BOOL replace_existing, PDOKAN_FILE_INFO dokan_file_info);
+  int delete_file(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info);
 
-	int lock_file(LPCWSTR file_name, LONGLONG byte_offset, LONGLONG length,
-		PDOKAN_FILE_INFO dokan_file_info);
+  int move_file(LPCWSTR file_name, LPCWSTR new_file_name, BOOL replace_existing,
+                const DOKAN_FILE_INFO *dokan_file_info);
 
-	int unlock_file(LPCWSTR file_name, LONGLONG byte_offset, LONGLONG length,
-		PDOKAN_FILE_INFO dokan_file_info);
+  int lock_file(LPCWSTR file_name, LONGLONG byte_offset, LONGLONG length,
+                const DOKAN_FILE_INFO *dokan_file_info);
 
-	int set_end_of_file(LPCWSTR	file_name, LONGLONG byte_offset, 
-		PDOKAN_FILE_INFO dokan_file_info);
+  int unlock_file(LPCWSTR file_name, LONGLONG byte_offset, LONGLONG length,
+                  const DOKAN_FILE_INFO *dokan_file_info);
 
-	int set_file_attributes(LPCWSTR	file_name, DWORD file_attributes, 
-		PDOKAN_FILE_INFO dokan_file_info);
+  int set_end_of_file(LPCWSTR file_name, LONGLONG byte_offset,
+                      const DOKAN_FILE_INFO *dokan_file_info);
 
-	int helper_set_time_struct(const FILETIME* filetime, const time_t backup,
-		time_t *dest);
+  int set_file_attributes(LPCWSTR file_name, DWORD file_attributes,
+                          const DOKAN_FILE_INFO *dokan_file_info);
 
-	int set_file_time(PCWSTR file_name, const FILETIME* creation_time,
-		const FILETIME* last_access_time, const FILETIME* last_write_time,
-		PDOKAN_FILE_INFO dokan_file_info);
+  int helper_set_time_struct(const FILETIME *filetime, const time_t backup,
+                             time_t *dest);
 
-	int get_disk_free_space(PULONGLONG free_bytes_available, 
-		PULONGLONG number_of_bytes, PULONGLONG number_of_free_bytes,
-		PDOKAN_FILE_INFO dokan_file_info);
+  int set_file_time(PCWSTR file_name, const FILETIME *creation_time,
+                    const FILETIME *last_access_time,
+                    const FILETIME *last_write_time,
+                    const DOKAN_FILE_INFO *dokan_file_info);
 
-	int get_volume_information(LPWSTR volume_name_buffer,DWORD volume_name_size,
-		LPWSTR file_system_name_buffer, DWORD file_system_name_size, 
-		PDOKAN_FILE_INFO dokan_file_info, LPDWORD volume_flags);
+  int get_disk_free_space(PULONGLONG free_bytes_available,
+                          PULONGLONG number_of_bytes,
+                          PULONGLONG number_of_free_bytes,
+                          const DOKAN_FILE_INFO *dokan_file_info);
 
-	int mounted(PDOKAN_FILE_INFO DokanFileInfo);
+  int get_volume_information(LPWSTR volume_name_buffer, DWORD volume_name_size,
+                             LPWSTR file_system_name_buffer,
+                             DWORD file_system_name_size,
+                             const DOKAN_FILE_INFO *dokan_file_info,
+                             LPDWORD volume_flags);
 
-	int unmounted(PDOKAN_FILE_INFO DokanFileInfo);
+  int mounted(const DOKAN_FILE_INFO *DokanFileInfo);
+
+  int unmounted(const DOKAN_FILE_INFO *DokanFileInfo);
 };
 
+class impl_file_lock {
+  friend class impl_file_handle;
+  friend class impl_file_locks;
+  std::shared_ptr<const std::string> name_;
+  impl_file_locks *locks;
+  impl_file_handle *first;
+  mutable CRITICAL_SECTION lock;
 
-class impl_file_lock
-{
-	friend class impl_file_handle;
-	friend class impl_file_locks;
-	std::string name_;
-	impl_file_locks* locks;
-	impl_file_handle *first;
-	CRITICAL_SECTION lock;
+  void add_file_unlocked(impl_file_handle *file);
+  int lock_file(impl_file_handle *file, long long start, long long len,
+                bool mark = true);
+  int unlock_file(impl_file_handle *file, long long start, long long len);
 
-	void add_file_unlocked(impl_file_handle *file);
-	int lock_file(impl_file_handle *file, long long start, long long len, bool mark=true);
-	int unlock_file(impl_file_handle *file, long long start, long long len);
-public:
-	impl_file_lock(impl_file_locks* _locks, const std::string& name): name_(name), locks(_locks), first(nullptr) { InitializeCriticalSection(&lock); }
-	~impl_file_lock() { DeleteCriticalSection(&lock); };
-	impl_file_lock(impl_file_lock &other) = delete;
-	impl_file_lock &operator=(const impl_file_lock &other) = delete;
-	void remove_file(impl_file_handle *file);
-	const std::string& get_name() const {return name_;}
+ public:
+  impl_file_lock(impl_file_locks *_locks, const std::string &name)
+      : name_(std::make_shared<std::string>(name)),
+        locks(_locks),
+        first(nullptr) {
+    InitializeCriticalSection(&lock);
+  }
+  ~impl_file_lock() { DeleteCriticalSection(&lock); };
+  impl_file_lock(impl_file_lock &other) = delete;
+  impl_file_lock &operator=(const impl_file_lock &other) = delete;
+  void remove_file(impl_file_handle *file);
+  std::shared_ptr<const std::string> get_name() const noexcept;
 };
 
+class impl_file_handle {
+  friend class impl_file_lock;
+  friend class impl_file_locks;
+  bool is_dir_;
+  bool closed_;
+  int open_flags_;
+  uint64_t fh_;
+  impl_file_handle *next_file;
+  impl_file_lock *file_lock;
+  DWORD shared_mode_;
+  // Guards closed_, fh_ use, and file_lock detachment (lock order:
+  // state_lock_ -> file_lock->lock).
+  SRWLOCK state_lock_;
+  typedef std::map<long long, long long> locks_t;
+  locks_t locks;
+  impl_file_handle(bool is_dir, DWORD shared_mode);
 
-class impl_file_handle
-{	
-	friend class impl_file_lock;
-	friend class impl_file_locks;
-	bool is_dir_;
-	int open_flags_;
-	uint64_t fh_;
-	impl_file_handle *next_file;
-	impl_file_lock *file_lock;
-	DWORD shared_mode_;
-	typedef std::map<long long, long long> locks_t;
-	locks_t locks;
-	impl_file_handle(bool is_dir, DWORD shared_mode);
-public:
-	~impl_file_handle();
-	impl_file_handle(impl_file_handle &other) = delete;
-	impl_file_handle &operator=(const impl_file_handle &other) = delete;
+ public:
+  // Holds shared state_lock_ while the handle remains open so close() cannot
+  // release fh_ or detach file_lock mid-operation.
+  class scoped_use {
+    impl_file_handle *handle_;
 
-	bool is_dir() const {return is_dir_;}
-	int close(const struct fuse_operations *ops);
-	fuse_file_info make_finfo();
-	const std::string &get_name() const { return file_lock->get_name(); }
-	void set_open_flags(int open_flags) { open_flags_ = open_flags; };
-	int open_flags() { return open_flags_; };
-	void set_finfo(const fuse_file_info& finfo) { fh_ = finfo.fh; };
-	int check_lock(long long start, long long len) { return file_lock->lock_file(this, start, len, false); }
-	int lock(long long start, long long len) { return file_lock->lock_file(this, start, len); }
-	int unlock(long long start, long long len) { return file_lock->unlock_file(this, start, len); }
+   public:
+    explicit scoped_use(impl_file_handle *handle);
+    ~scoped_use();
+    scoped_use(const scoped_use &) = delete;
+    scoped_use &operator=(const scoped_use &) = delete;
+    explicit operator bool() const { return handle_ != nullptr; }
+    impl_file_handle *operator->() const { return handle_; }
+  };
+
+  ~impl_file_handle();
+  impl_file_handle(impl_file_handle &other) = delete;
+  impl_file_handle &operator=(const impl_file_handle &other) = delete;
+
+  bool is_dir() const { return is_dir_; }
+  int close(const struct fuse_operations *ops);
+  fuse_file_info make_finfo();
+  std::shared_ptr<const std::string> get_name() const noexcept {
+    return file_lock->get_name();
+  }
+  void set_open_flags(int open_flags) { open_flags_ = open_flags; };
+  int open_flags() { return open_flags_; };
+  void set_finfo(const fuse_file_info &finfo) { fh_ = finfo.fh; };
+  int check_lock(long long start, long long len) {
+    return file_lock->lock_file(this, start, len, false);
+  }
+  int lock(long long start, long long len) {
+    return file_lock->lock_file(this, start, len);
+  }
+  int unlock(long long start, long long len) {
+    return file_lock->unlock_file(this, start, len);
+  }
 };
 
-#endif // FUSEMAIN_H_
+#endif  // FUSEMAIN_H_

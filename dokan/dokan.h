@@ -559,13 +559,30 @@ typedef struct _DOKAN_OPTIONS {
 
 /**
  * \struct DOKAN_FILE_INFO
- * \brief Dokan file information on the current operation.
+ * \brief Per-request Dokan file information for the current operation.
+ *
+ * Each request provides a per-request \c DOKAN_FILE_INFO descriptor borrowed
+ * only for the duration of the callback; the library may reuse the same
+ * descriptor across sequential callbacks dispatched for a single request. Only
+ * \ref DOKAN_OPERATIONS.ZwCreateFile receives a mutable pointer (to populate
+ * \ref Context and \ref IsDirectory); all other callbacks receive a pointer to
+ * \c const \c DOKAN_FILE_INFO.
  */
 typedef struct _DOKAN_FILE_INFO {
   /**
-   * Context that can be used to carry information between operations.
-   * The context can carry whatever type like \c HANDLE, struct, int,
-   * internal reference that will help the implementation understand the request context of the event.
+   * Write-once per-open context value shared across operations on the same
+   * handle. Set this field only in \ref DOKAN_OPERATIONS.ZwCreateFile; the
+   * stored per-open value remains fixed until \ref DOKAN_OPERATIONS.CloseFile.
+   * Mutating this field in any other callback (for example via a cast or FFI
+   * binding) is unsupported and is never persisted to the open across requests
+   * or to \c IRP_MJ_CLOSE.
+   *
+   * Because callbacks on the same handle can run concurrently with each other
+   * and both concurrently with and after \ref DOKAN_OPERATIONS.Cleanup, store
+   * an immutable identifier or a pointer to a per-open synchronized or
+   * reference-counted struct freed in \ref DOKAN_OPERATIONS.CloseFile. Do not
+   * store a raw \c HANDLE, pointer, or managed handle (such as a \c GCHandle)
+   * directly here if \ref DOKAN_OPERATIONS.Cleanup closes or frees it.
    */
   ULONG64 Context;
   /** Reserved. Used internally by Dokan library. Never modify. */
@@ -756,7 +773,7 @@ typedef struct _DOKAN_FIND_DATA {
  * \return 1 if memory allocation failed or the entry is invalid, otherwise 0.
  */
 typedef int(WINAPI *PFillFindData)(_In_ const DOKAN_FIND_DATA *FindData,
-                                   _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+                                   _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
 /**
  * \struct DOKAN_STREAM_DATA
@@ -823,12 +840,14 @@ typedef struct _DOKAN_OPERATIONS {
   * On the other hand, if DOKAN_FILE_INFO.IsDirectory is set to \c TRUE
   * but the path targets a file, \c STATUS_NOT_A_DIRECTORY must be returned.
   *
-  * DOKAN_FILE_INFO.Context can be used to store per-open state (like a \c HANDLE
-  * or a heap-allocated context struct) that can be retrieved in all other requests
-  * related to the handle. Any underlying OS file handle should be closed in
-  * \ref DOKAN_OPERATIONS.Cleanup so share modes are released synchronously on
-  * \c CloseHandle, while heap-allocated Context memory must remain valid for
-  * post-cleanup paging I/O and be freed in \ref DOKAN_OPERATIONS.CloseFile.
+  * \ref DOKAN_FILE_INFO.Context is write-once and may be set here to store an
+  * immutable identifier or a pointer to a per-open context struct retrieved in
+  * all later requests on the handle (see \ref DOKAN_FILE_INFO.Context). Close
+  * any underlying OS file handle in \ref DOKAN_OPERATIONS.Cleanup under
+  * synchronization inside that struct so share modes release on \c CloseHandle
+  * without racing concurrent callbacks. Keep the context struct itself valid
+  * for concurrent and post-cleanup callbacks (such as paging I/O) and free it
+  * in \ref DOKAN_OPERATIONS.CloseFile.
   *
   * \param FileName File path requested by the Kernel on the FileSystem.
   * \param SecurityContext SecurityContext, see https://msdn.microsoft.com/en-us/library/windows/hardware/ff550613(v=vs.85).aspx
@@ -882,28 +901,43 @@ typedef struct _DOKAN_OPERATIONS {
   * lookup succeeds) and must not clear or undo a deletion already confirmed or
   * performed by the concurrent \c DeletePending Cleanup.
   *
+  * Other callbacks on the same handle (including overlapped I/O and paging
+  * \ref ReadFile or \ref WriteFile) may run concurrently with and after
+  * Cleanup. Synchronize any mutable state inside the object referenced by
+  * \ref DOKAN_FILE_INFO.Context, and keep that object allocated until
+  * \ref CloseFile.
+  *
   * \param FileName File path requested by the Kernel on the FileSystem.
   * \param DokanFileInfo Information about the file or directory.
   * \see SetFileDisposition
   */
   void(DOKAN_CALLBACK *Cleanup)(
       _In_ LPCWSTR FileName,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief CloseFile Dokan API callback
   *
-  * Clean remaining Context
+  * Release the per-open state referenced by \ref DOKAN_FILE_INFO.Context.
   *
-  * CloseFile is called at the end of the life of the context.
-  * Anything remaining in \ref DOKAN_FILE_INFO.Context must be cleared before returning.
+  * CloseFile runs after \c IRP_MJ_CLOSE arrives and all already-started
+  * user-mode callbacks on the same handle have returned. On \c IRP_MJ_CLOSE, it
+  * receives a fresh descriptor carrying the open's \ref DOKAN_FILE_INFO.Context,
+  * \c IsDirectory, \c DokanOptions, and the close event's \c ProcessId, with
+  * per-request flags cleared. Do not call \ref DokanResetTimeout or
+  * \ref DokanOpenRequestorToken from CloseFile.
+  *
+  * CloseFile may run without a prior \ref Cleanup if \c IRP_MJ_CLEANUP was
+  * skipped (for example on allocation failure or unmount), canceled, or timed
+  * out, so release any remaining backing resources here before freeing the
+  * context object.
   *
   * \param FileName File path requested by the Kernel on the FileSystem.
   * \param DokanFileInfo Information about the file or directory.
   */
   void(DOKAN_CALLBACK *CloseFile)(
       _In_ LPCWSTR FileName,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief ReadFile Dokan API callback
@@ -912,7 +946,7 @@ typedef struct _DOKAN_OPERATIONS {
   * It can be called by different threads at the same time, so the read/context has to be thread safe.
   * 
   * When apps make use of memory mapped files, DOKAN_OPERATIONS.WriteFile or DOKAN_OPERATIONS.ReadFile
-  * functions may be invoked after DOKAN_OPERATIONS.Cleanup in order to complete the I/O operations.
+  * functions may be invoked concurrently with or after DOKAN_OPERATIONS.Cleanup in order to complete the I/O operations.
   * The file system application should also properly work in this case.
   *
   * \param FileName File path requested by the Kernel on the FileSystem.
@@ -930,7 +964,7 @@ typedef struct _DOKAN_OPERATIONS {
       _In_ DWORD BufferLength,
       _Out_ LPDWORD ReadLength,
       _In_ LONGLONG Offset,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief WriteFile Dokan API callback
@@ -940,7 +974,7 @@ typedef struct _DOKAN_OPERATIONS {
   *
   * When apps make use of memory mapped files ( DOKAN_FILE_INFO.PagingIo ),
   * DOKAN_OPERATIONS.WriteFile or DOKAN_OPERATIONS.ReadFile
-  * functions may be invoked after DOKAN_OPERATIONS.Cleanup in order to complete the I/O operations.
+  * functions may be invoked concurrently with or after DOKAN_OPERATIONS.Cleanup in order to complete the I/O operations.
   * The file system application should also properly work in this case.
   * This type of request should follow Windows rules like not extending the current file size.
   * 
@@ -959,7 +993,7 @@ typedef struct _DOKAN_OPERATIONS {
       _In_ DWORD NumberOfBytesToWrite,
       _Out_ LPDWORD NumberOfBytesWritten,
       _In_ LONGLONG Offset,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief FlushFileBuffers Dokan API callback
@@ -972,7 +1006,7 @@ typedef struct _DOKAN_OPERATIONS {
   */
   NTSTATUS(DOKAN_CALLBACK *FlushFileBuffers)(
       _In_ LPCWSTR FileName,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief GetFileInformation Dokan API callback
@@ -987,7 +1021,7 @@ typedef struct _DOKAN_OPERATIONS {
   NTSTATUS(DOKAN_CALLBACK *GetFileInformation)(
       _In_ LPCWSTR FileName,
       _Out_ PDOKAN_FILE_INFORMATION Buffer,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief FindFiles Dokan API callback
@@ -997,7 +1031,7 @@ typedef struct _DOKAN_OPERATIONS {
   * returns \c STATUS_NOT_IMPLEMENTED, then FindFiles is called, if assigned.
   *
   * To stream large directories incrementally, implementations may keep a per-handle cursor
-  * in \ref DOKAN_FILE_INFO.Context, emit a chunk of entries via \a FillFindData, and return
+  * inside the per-open object referenced by \ref DOKAN_FILE_INFO.Context, emit a chunk of entries via \a FillFindData, and return
   * \c STATUS_MORE_ENTRIES. Every new enumeration (including the initial scan and restarts
   * after errors) carries \ref DOKAN_FIND_RESTART_SCAN (the cursor must be reset to the start);
   * continuation chunks omit it until \c STATUS_SUCCESS or an error is returned. Each
@@ -1029,7 +1063,7 @@ typedef struct _DOKAN_OPERATIONS {
       _In_ LPCWSTR FileName,
       _In_ PFillFindData FillFindData,
       _In_ ULONG FindFlags,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief FindFilesWithPattern Dokan API callback
@@ -1044,7 +1078,7 @@ typedef struct _DOKAN_OPERATIONS {
   * Like \ref FindFiles, every new enumeration (including the initial scan and restarts
   * after errors) carries \ref DOKAN_FIND_RESTART_SCAN, while continuation chunks after
   * \c STATUS_MORE_ENTRIES omit it. Streaming implementations should store their per-handle
-  * cursor in \ref DOKAN_FILE_INFO.Context, ensure forward progress on \c STATUS_MORE_ENTRIES
+  * cursor inside the per-open object referenced by \ref DOKAN_FILE_INFO.Context, ensure forward progress on \c STATUS_MORE_ENTRIES
   * (unlike \c FindFiles, \c FindFilesWithPattern may return \c STATUS_MORE_ENTRIES with zero
   * matching entries while advancing past a non-matching page),
   * and emit \c "." / \c ".." only in the initial chunk (continuation-chunk \c "." / \c ".."
@@ -1071,7 +1105,7 @@ typedef struct _DOKAN_OPERATIONS {
       _In_ LPCWSTR SearchPattern,
       _In_ PFillFindData FillFindData,
       _In_ ULONG FindFlags,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief SetFileBasicInformation Dokan API callback
@@ -1089,7 +1123,7 @@ typedef struct _DOKAN_OPERATIONS {
   NTSTATUS(DOKAN_CALLBACK *SetFileBasicInformation)(
       _In_ LPCWSTR FileName,
       _In_ const DOKAN_BASIC_INFORMATION *BasicInfo,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief SetFileDisposition Dokan API callback
@@ -1136,7 +1170,7 @@ typedef struct _DOKAN_OPERATIONS {
   NTSTATUS(DOKAN_CALLBACK *SetFileDisposition)(
       _In_ LPCWSTR FileName,
       _In_ ULONG DispositionFlags,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief MoveFile Dokan API callback
@@ -1227,7 +1261,7 @@ typedef struct _DOKAN_OPERATIONS {
       _In_ LPCWSTR FileName,
       _In_ LPCWSTR NewFileName,
       _In_ ULONG RenameFlags,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief SetEndOfFile Dokan API callback
@@ -1243,7 +1277,7 @@ typedef struct _DOKAN_OPERATIONS {
   NTSTATUS(DOKAN_CALLBACK *SetEndOfFile)(
       _In_ LPCWSTR FileName,
       _In_ LONGLONG ByteOffset,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief SetAllocationSize Dokan API callback
@@ -1259,7 +1293,7 @@ typedef struct _DOKAN_OPERATIONS {
   NTSTATUS(DOKAN_CALLBACK *SetAllocationSize)(
       _In_ LPCWSTR FileName,
       _In_ LONGLONG AllocSize,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief SetValidDataLength Dokan API callback
@@ -1277,7 +1311,7 @@ typedef struct _DOKAN_OPERATIONS {
   NTSTATUS(DOKAN_CALLBACK *SetValidDataLength)(
       _In_ LPCWSTR FileName,
       _In_ LONGLONG ValidDataLength,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief LockFile Dokan API callback
@@ -1296,7 +1330,7 @@ typedef struct _DOKAN_OPERATIONS {
       _In_ LPCWSTR FileName,
       _In_ LONGLONG ByteOffset,
       _In_ LONGLONG Length,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief UnlockFile Dokan API callback
@@ -1315,7 +1349,7 @@ typedef struct _DOKAN_OPERATIONS {
       _In_ LPCWSTR FileName,
       _In_ LONGLONG ByteOffset,
       _In_ LONGLONG Length,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief GetDiskFreeSpace Dokan API callback
@@ -1324,10 +1358,10 @@ typedef struct _DOKAN_OPERATIONS {
   * It consists of the total amount of space, the total amount of free space, and
   * the total amount of free space available to the user that is associated with the calling thread.
   *
-  * Neither GetDiskFreeSpace nor \ref GetVolumeInformation
-  * save the  DOKAN_FILE_INFO.Context.
-  * Before these methods are called, \ref ZwCreateFile may not be called.
-  * (ditto \ref CloseFile and \ref Cleanup)
+  * Like all callbacks after \ref ZwCreateFile, GetDiskFreeSpace cannot modify
+  * \ref DOKAN_FILE_INFO.Context. Before this method is called,
+  * \ref ZwCreateFile may not be called (likewise \ref Cleanup and
+  * \ref CloseFile), in which case \ref DOKAN_FILE_INFO.Context is 0.
   *
   * \param FreeBytesAvailable Amount of available space.
   * \param TotalNumberOfBytes Total size of storage space
@@ -1341,17 +1375,17 @@ typedef struct _DOKAN_OPERATIONS {
       _Out_ PULONGLONG FreeBytesAvailable,
       _Out_ PULONGLONG TotalNumberOfBytes,
       _Out_ PULONGLONG TotalNumberOfFreeBytes,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief GetVolumeInformation Dokan API callback
   *
   * Retrieves information about the file system and volume associated with the specified root directory.
   *
-  * Neither GetVolumeInformation nor GetDiskFreeSpace
-  * save the \ref DOKAN_FILE_INFO#Context.
-  * Before these methods are called, \ref ZwCreateFile may not be called.
-  * (ditto \ref CloseFile and \ref Cleanup)
+  * Like all callbacks after \ref ZwCreateFile, GetVolumeInformation cannot
+  * modify \ref DOKAN_FILE_INFO.Context. Before this method is called,
+  * \ref ZwCreateFile may not be called (likewise \ref Cleanup and
+  * \ref CloseFile), in which case \ref DOKAN_FILE_INFO.Context is 0.
   *
   * VolumeName length can be anything that fit in the provided buffer.
   * But some Windows component expect it to be no longer than 32 characters
@@ -1390,7 +1424,7 @@ typedef struct _DOKAN_OPERATIONS {
       _Out_ LPDWORD FileSystemFlags,
       _Out_ LPWSTR FileSystemNameBuffer,
       _In_ DWORD FileSystemNameSize,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief Mounted Dokan API callback
@@ -1407,7 +1441,7 @@ typedef struct _DOKAN_OPERATIONS {
   */
   NTSTATUS(DOKAN_CALLBACK *Mounted)(
       _In_ LPCWSTR MountPoint,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief Unmounted Dokan API callback
@@ -1419,7 +1453,7 @@ typedef struct _DOKAN_OPERATIONS {
   * \see Mounted
   */
   NTSTATUS(DOKAN_CALLBACK *Unmounted)(
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief GetFileSecurity Dokan API callback
@@ -1446,7 +1480,7 @@ typedef struct _DOKAN_OPERATIONS {
       _Out_opt_ PSECURITY_DESCRIPTOR SecurityDescriptor,
       _In_ ULONG BufferLength,
       _Out_ PULONG LengthNeeded,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief SetFileSecurity Dokan API callback
@@ -1468,7 +1502,7 @@ typedef struct _DOKAN_OPERATIONS {
       _In_ PSECURITY_INFORMATION SecurityInformation,
       _In_ PSECURITY_DESCRIPTOR SecurityDescriptor,
       _In_ ULONG BufferLength,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief FindStreams Dokan API callback
@@ -1487,7 +1521,7 @@ typedef struct _DOKAN_OPERATIONS {
       _In_ LPCWSTR FileName,
       _In_ PFillFindStreamData FillFindStreamData,
       _In_ PVOID FindStreamContext,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
 } DOKAN_OPERATIONS, *PDOKAN_OPERATIONS;
 
@@ -1700,7 +1734,8 @@ ULONG DOKANAPI DokanDriverVersion();
  * \param DokanFileInfo \ref DOKAN_FILE_INFO of the operation to extend.
  * \return If the operation was successful.
  */
-BOOL DOKANAPI DokanResetTimeout(ULONG Timeout, PDOKAN_FILE_INFO DokanFileInfo);
+BOOL DOKANAPI DokanResetTimeout(ULONG Timeout,
+                                const DOKAN_FILE_INFO *DokanFileInfo);
 
 /**
  * \brief Open a duplicated impersonation token for the \c ZwCreateFile caller.
@@ -1790,7 +1825,7 @@ BOOL DOKANAPI DokanResetTimeout(ULONG Timeout, PDOKAN_FILE_INFO DokanFileInfo);
  * \return A handle to the duplicated \c TokenImpersonation snapshot for the
  *         requesting caller, or \c INVALID_HANDLE_VALUE on failure.
  */
-HANDLE DOKANAPI DokanOpenRequestorToken(PDOKAN_FILE_INFO DokanFileInfo);
+HANDLE DOKANAPI DokanOpenRequestorToken(const DOKAN_FILE_INFO *DokanFileInfo);
 
 /**
  * \brief Get active Dokan mount points.

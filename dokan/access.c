@@ -69,16 +69,16 @@ HANDLE DokanOpenRequestorTokenForEvent(_In_ PDOKAN_IO_EVENT IoEvent) {
   return token;
 }
 
-HANDLE DOKANAPI DokanOpenRequestorToken(PDOKAN_FILE_INFO FileInfo) {
+HANDLE DOKANAPI DokanOpenRequestorToken(const DOKAN_FILE_INFO *DokanFileInfo) {
   PDOKAN_IO_EVENT ioEvent;
   HANDLE handle;
 
-  if (FileInfo == NULL || FileInfo->DokanContext == 0) {
+  if (DokanFileInfo == NULL || DokanFileInfo->DokanContext == 0) {
     SetLastError(ERROR_INVALID_PARAMETER);
     return INVALID_HANDLE_VALUE;
   }
 
-  ioEvent = (PDOKAN_IO_EVENT)(UINT_PTR)FileInfo->DokanContext;
+  ioEvent = (PDOKAN_IO_EVENT)(UINT_PTR)DokanFileInfo->DokanContext;
   if (ioEvent->EventContext == NULL || ioEvent->DokanInstance == NULL) {
     SetLastError(ERROR_INVALID_PARAMETER);
     return INVALID_HANDLE_VALUE;

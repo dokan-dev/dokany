@@ -1180,8 +1180,9 @@ typedef struct _DokanContextControlBlock {
   // <= DISPATCH_LEVEL).
   ULONG64 Context;
 
-  // Locking: Plain 64-bit load/store (not interlocked; read in dispatch and
-  // written from EventInfo->Context in completion handlers).
+  // Locking: Written once in DokanCompleteCreate before IRP_MJ_CREATE
+  // completes; read-only afterward until DokanFreeCCB (on failed create or
+  // IRP_MJ_CLOSE).
   ULONG64 UserContext;
 
   // Locking: Written once under DokanFCBLockRW(Fcb) in
@@ -1776,9 +1777,8 @@ typedef struct _DOKAN_PENDING_RENAME {
   PDokanVCB Vcb;
   PIO_WORKITEM WorkItem;
   PDOKAN_POSIX_RENAME_FENCE Fence;
-  // Owned reply state while a contended POSIX node-replacing rename completion
-  // is deferred onto CancelWorkItem.
-  ULONG64 DeferredUserContext;
+  // Pinned contended FCB while a POSIX node-replacing rename completion is
+  // deferred onto CancelWorkItem.
   PDokanFCB ContendedFcb;
 } DOKAN_PENDING_RENAME, *PDOKAN_PENDING_RENAME;
 

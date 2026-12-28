@@ -193,7 +193,7 @@ class ScopedSecurityHarness {
 
 NTSTATUS DOKAN_CALLBACK SpyGetFileSecurity(LPCWSTR, PSECURITY_INFORMATION,
                                            PSECURITY_DESCRIPTOR, ULONG, PULONG,
-                                           PDOKAN_FILE_INFO) {
+                                           const DOKAN_FILE_INFO *) {
   ++g_stub.spy_get_security_calls;
   return STATUS_SUCCESS;
 }

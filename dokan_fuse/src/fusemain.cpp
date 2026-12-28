@@ -148,8 +148,56 @@ int impl_fuse_context::do_open_file(LPCWSTR FileName, DWORD share_mode,
   return 0;
 }
 
-int impl_fuse_context::do_delete_directory(LPCWSTR file_name,
-                                           PDOKAN_FILE_INFO dokan_file_info) {
+namespace {
+
+impl_file_handle *get_file_handle(const DOKAN_FILE_INFO *dokan_file_info) {
+  if (dokan_file_info == nullptr || dokan_file_info->Context == 0) {
+    return nullptr;
+  }
+  return reinterpret_cast<impl_file_handle *>(
+      static_cast<UINT_PTR>(dokan_file_info->Context));
+}
+
+struct scoped_srw_exclusive {
+  SRWLOCK *lock;
+  explicit scoped_srw_exclusive(SRWLOCK *target) : lock(target) {
+    AcquireSRWLockExclusive(lock);
+  }
+  ~scoped_srw_exclusive() { ReleaseSRWLockExclusive(lock); }
+  scoped_srw_exclusive(const scoped_srw_exclusive &) = delete;
+  scoped_srw_exclusive &operator=(const scoped_srw_exclusive &) = delete;
+};
+
+struct scoped_critical_section {
+  CRITICAL_SECTION *lock;
+  explicit scoped_critical_section(CRITICAL_SECTION *target) noexcept
+      : lock(target) {
+    EnterCriticalSection(lock);
+  }
+  ~scoped_critical_section() { LeaveCriticalSection(lock); }
+  scoped_critical_section(const scoped_critical_section &) = delete;
+  scoped_critical_section &operator=(const scoped_critical_section &) = delete;
+};
+
+struct scoped_file_lock_detach {
+  impl_file_lock *lock;
+  impl_file_handle *handle;
+  scoped_file_lock_detach(impl_file_lock *target_lock,
+                          impl_file_handle *target_handle)
+      : lock(target_lock), handle(target_handle) {}
+  ~scoped_file_lock_detach() {
+    if (lock != nullptr) {
+      lock->remove_file(handle);
+    }
+  }
+  scoped_file_lock_detach(const scoped_file_lock_detach &) = delete;
+  scoped_file_lock_detach &operator=(const scoped_file_lock_detach &) = delete;
+};
+
+}  // namespace
+
+int impl_fuse_context::do_delete_directory(
+    LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info) {
   std::string fname = unixify(wchar_to_utf8_cstr(file_name));
 
   if (!ops_.rmdir || !ops_.getattr)
@@ -158,10 +206,10 @@ int impl_fuse_context::do_delete_directory(LPCWSTR file_name,
   // Make sure directory is NOT opened
   // TODO: potential race here - Unix filesystems typically allow
   // to delete open files and directories.
-  impl_file_handle *hndl =
-      reinterpret_cast<impl_file_handle *>(dokan_file_info->Context);
-  if (hndl)
-    return -EBUSY;
+  {
+    impl_file_handle::scoped_use hndl(get_file_handle(dokan_file_info));
+    if (hndl) return -EBUSY;
+  }
 
   // A special case: symlinks are deleted by unlink, not rmdir
   struct FUSE_STAT stbuf = {0};
@@ -174,7 +222,7 @@ int impl_fuse_context::do_delete_directory(LPCWSTR file_name,
 }
 
 int impl_fuse_context::do_delete_file(LPCWSTR file_name,
-                                      PDOKAN_FILE_INFO dokan_file_info) {
+                                      const DOKAN_FILE_INFO *dokan_file_info) {
   if (!ops_.unlink)
     return -EINVAL;
 
@@ -321,7 +369,7 @@ int impl_fuse_context::walk_directory(void *buf, const char *name,
 
   impl_fuse_context* ctx = wd->ctx;
   PFillFindData p_fill_find_data = wd->delegate;
-  PDOKAN_FILE_INFO DokanFileInfo = wd->DokanFileInfo;
+  const DOKAN_FILE_INFO *DokanFileInfo = wd->DokanFileInfo;
   std::string dirname = wd->dirname;
 
   WCHAR file_name_buf[MAX_PATH] = {0};
@@ -375,12 +423,20 @@ int impl_fuse_context::walk_directory_getdir(fuse_dirh_t hndl, const char *name,
   return 0; // Get more entries
 }
 
-int impl_fuse_context::find_files(LPCWSTR file_name,
-                                  PFillFindData fill_find_data,
-                                  PWalkDirectoryWithSetFuseContext walk_set_fuse_context,
-                                  PDOKAN_FILE_INFO dokan_file_info) {
+int impl_fuse_context::find_files(
+    LPCWSTR file_name, PFillFindData fill_find_data,
+    PWalkDirectoryWithSetFuseContext walk_set_fuse_context,
+    const DOKAN_FILE_INFO *dokan_file_info) {
   if ((!ops_.readdir && !ops_.getdir) || !ops_.getattr)
     return -EINVAL;
+
+  // Reject a handle already closed by delete-pending cleanup rather than
+  // falling back to a path-only call that could target a replacement entry.
+  impl_file_handle *raw_hndl = get_file_handle(dokan_file_info);
+  impl_file_handle::scoped_use hndl(raw_hndl);
+  if (raw_hndl != nullptr && !hndl) {
+    return -EBADF;
+  }
 
   std::string fname = unixify(wchar_to_utf8_cstr(file_name));
   CHECKED(check_and_resolve(&fname));
@@ -395,13 +451,11 @@ int impl_fuse_context::find_files(LPCWSTR file_name,
   wd.DokanFileInfo = dokan_file_info;
 
   if (ops_.readdir) {
-    impl_file_handle *hndl =
-        reinterpret_cast<impl_file_handle *>(dokan_file_info->Context);
-    if (hndl != nullptr) {
+    if (hndl) {
       fuse_file_info finfo(hndl->make_finfo());
       return ops_.readdir(fname.c_str(), &wd, &walk_directory, 0, &finfo);
-    } else
-      return ops_.readdir(fname.c_str(), &wd, &walk_directory, 0, nullptr);
+    }
+    return ops_.readdir(fname.c_str(), &wd, &walk_directory, 0, nullptr);
   } else {
     CHECKED(
         ops_.getdir(fname.c_str(), reinterpret_cast<fuse_dirh_t>(&wd), &walk_directory_getdir));
@@ -447,7 +501,7 @@ int impl_fuse_context::open_directory(LPCWSTR file_name,
 }
 
 int impl_fuse_context::cleanup(LPCWSTR file_name,
-                               PDOKAN_FILE_INFO dokan_file_info) {
+                               const DOKAN_FILE_INFO *dokan_file_info) {
   // TODO:
   // There's a subtle race condition possible here. 'Cleanup' is called when the
   // system closes the last handle from user space. However, there might still
@@ -462,7 +516,12 @@ int impl_fuse_context::cleanup(LPCWSTR file_name,
   if (dokan_file_info->Context
     || (dokan_file_info->IsDirectory && !ops_.opendir)) {
     if (dokan_file_info->DeletePending) {
-      close_file(file_name, dokan_file_info);
+      // Release the FUSE handle before unlinking, but keep the
+      // impl_file_handle object alive until close_file() deletes it.
+      impl_file_handle *hndl = get_file_handle(dokan_file_info);
+      if (hndl != nullptr) {
+        hndl->close(&ops_);
+      }
       if (dokan_file_info->IsDirectory) {
         do_delete_directory(file_name, dokan_file_info);
       } else {
@@ -505,12 +564,17 @@ int impl_fuse_context::getdir_filler_set_has_files(fuse_dirh_t hndl, const char 
     return ret;
 }
 
-
-int impl_fuse_context::delete_directory(LPCWSTR file_name,
-                                        PDOKAN_FILE_INFO dokan_file_info) {
+int impl_fuse_context::delete_directory(
+    LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info) {
   std::string fname = unixify(wchar_to_utf8_cstr(file_name));
   if (!ops_.getattr || !ops_.rmdir || (!ops_.readdir && !ops_.getdir))
     return -EINVAL;
+
+  impl_file_handle *raw_hndl = get_file_handle(dokan_file_info);
+  impl_file_handle::scoped_use hndl(raw_hndl);
+  if (raw_hndl != nullptr && !hndl) {
+    return -EBADF;
+  }
 
   struct FUSE_STAT stbuf = {0};
   int ret = ops_.getattr(fname.c_str(), &stbuf);
@@ -523,14 +587,14 @@ int impl_fuse_context::delete_directory(LPCWSTR file_name,
 
   bool has_files = false;
   if (ops_.readdir) {
-    impl_file_handle *hndl = reinterpret_cast<impl_file_handle *>(dokan_file_info->Context);
     fuse_file_info *p_finfo = nullptr;
     fuse_file_info finfo;
-    if (hndl != nullptr) {
+    if (hndl) {
       finfo = hndl->make_finfo();
       p_finfo = &finfo;
     }
-    ret = ops_.readdir(fname.c_str(), &has_files, &readdir_filler_set_has_files, 0, p_finfo);
+    ret = ops_.readdir(fname.c_str(), &has_files, &readdir_filler_set_has_files,
+                       0, p_finfo);
   } else {
     ret = ops_.getdir(fname.c_str(), reinterpret_cast<fuse_dirh_t>(&has_files), &getdir_filler_set_has_files);
     /* We only propagate the return value of getdir() when has_files is set.
@@ -614,24 +678,18 @@ win_error impl_fuse_context::create_file(LPCWSTR file_name, DWORD access_mode,
 }
 
 int impl_fuse_context::close_file(LPCWSTR file_name,
-                                  PDOKAN_FILE_INFO dokan_file_info) {
-  impl_file_handle *hndl =
-      reinterpret_cast<impl_file_handle *>(dokan_file_info->Context);
-
-  int flush_err = 0;
-  if (hndl) {
-    flush_err = hndl->close(&ops_);
-    delete hndl;
+                                  const DOKAN_FILE_INFO *dokan_file_info) {
+  std::unique_ptr<impl_file_handle> hndl(get_file_handle(dokan_file_info));
+  if (!hndl) {
+    return 0;
   }
-  dokan_file_info->Context = 0;
-
-  return flush_err;
+  return hndl->close(&ops_);
 }
 
 int impl_fuse_context::read_file(LPCWSTR /*file_name*/, LPVOID buffer,
                                  DWORD num_bytes_to_read, LPDWORD read_bytes,
                                  LONGLONG offset,
-                                 PDOKAN_FILE_INFO dokan_file_info) {
+                                 const DOKAN_FILE_INFO *dokan_file_info) {
   // Please note, that we ignore file_name here, because it might
   // have been retargeted by a symlink.
   if (!ops_.read)
@@ -639,8 +697,7 @@ int impl_fuse_context::read_file(LPCWSTR /*file_name*/, LPVOID buffer,
 
   *read_bytes = 0; // Conform to ReadFile semantics
 
-  impl_file_handle *hndl =
-      reinterpret_cast<impl_file_handle *>(dokan_file_info->Context);
+  impl_file_handle::scoped_use hndl(get_file_handle(dokan_file_info));
   if (!hndl)
     return -EINVAL;
   if (hndl->is_dir())
@@ -654,16 +711,15 @@ int impl_fuse_context::read_file(LPCWSTR /*file_name*/, LPVOID buffer,
   CHECKED(cast_from_longlong(offset, &off));
   fuse_file_info finfo(hndl->make_finfo());
 
-  std::string file_name = hndl->get_name();
+  const std::shared_ptr<const std::string> file_name = hndl->get_name();
   DWORD total_read = 0;
   while (total_read < num_bytes_to_read) {
     DWORD to_read = num_bytes_to_read - total_read;
     if (max_read_ && to_read > max_read_)
       to_read = max_read_;
 
-    int res = ops_.read(file_name.c_str(), static_cast<char *>(buffer), to_read,
-                        off,
-                        &finfo);
+    int res = ops_.read(file_name->c_str(), static_cast<char *>(buffer),
+                        to_read, off, &finfo);
     if (res < 0)
       return res; // Error
     if (res == 0)
@@ -681,7 +737,7 @@ int impl_fuse_context::read_file(LPCWSTR /*file_name*/, LPVOID buffer,
 int impl_fuse_context::write_file(LPCWSTR /*file_name*/, LPCVOID buffer,
                                   DWORD num_bytes_to_write,
                                   LPDWORD num_bytes_written, LONGLONG offset,
-                                  PDOKAN_FILE_INFO dokan_file_info) {
+                                  const DOKAN_FILE_INFO *dokan_file_info) {
   // Please note, that we ignore file_name here, because it might
   // have been retargeted by a symlink.
 
@@ -690,18 +746,17 @@ int impl_fuse_context::write_file(LPCWSTR /*file_name*/, LPCVOID buffer,
   if (!ops_.write)
     return -EINVAL;
 
-  impl_file_handle *hndl =
-      reinterpret_cast<impl_file_handle *>(dokan_file_info->Context);
+  impl_file_handle::scoped_use hndl(get_file_handle(dokan_file_info));
   if (!hndl)
     return -EINVAL;
   if (hndl->is_dir())
     return -EACCES;
 
   if (offset < 0) {
-	  struct FUSE_STAT stat;
-	  if (0 == ops_.getattr(hndl->get_name().c_str(), &stat)) {
-		  offset = stat.st_size;
-	  }
+    struct FUSE_STAT stat;
+    if (0 == ops_.getattr(hndl->get_name()->c_str(), &stat)) {
+      offset = stat.st_size;
+    }
   }
   // Clip the maximum write size
   if (num_bytes_to_write > conn_info_.max_write)
@@ -715,8 +770,9 @@ int impl_fuse_context::write_file(LPCWSTR /*file_name*/, LPCVOID buffer,
   CHECKED(cast_from_longlong(offset, &off));
 
   fuse_file_info finfo(hndl->make_finfo());
-  int res = ops_.write(hndl->get_name().c_str(), static_cast<const char *>(buffer),
-                       num_bytes_to_write, off, &finfo);
+  int res =
+      ops_.write(hndl->get_name()->c_str(), static_cast<const char *>(buffer),
+                 num_bytes_to_write, off, &finfo);
   if (res < 0)
     return res; // Error
 
@@ -725,12 +781,11 @@ int impl_fuse_context::write_file(LPCWSTR /*file_name*/, LPCVOID buffer,
   return 0;
 }
 
-int impl_fuse_context::flush_file_buffers(LPCWSTR /*file_name*/,
-                                          PDOKAN_FILE_INFO dokan_file_info) {
+int impl_fuse_context::flush_file_buffers(
+    LPCWSTR /*file_name*/, const DOKAN_FILE_INFO *dokan_file_info) {
   // Please note, that we ignore file_name here, because it might
   // have been retargeted by a symlink.
-  impl_file_handle *hndl =
-      reinterpret_cast<impl_file_handle *>(dokan_file_info->Context);
+  impl_file_handle::scoped_use hndl(get_file_handle(dokan_file_info));
   if (!hndl)
     return -EINVAL;
 
@@ -738,18 +793,18 @@ int impl_fuse_context::flush_file_buffers(LPCWSTR /*file_name*/,
     if (!ops_.fsyncdir)
       return -EINVAL;
     fuse_file_info finfo(hndl->make_finfo());
-    return ops_.fsyncdir(hndl->get_name().c_str(), 0, &finfo);
+    return ops_.fsyncdir(hndl->get_name()->c_str(), 0, &finfo);
   } else {
     if (!ops_.fsync)
       return -EINVAL;
     fuse_file_info finfo(hndl->make_finfo());
-    return ops_.fsync(hndl->get_name().c_str(), 0, &finfo);
+    return ops_.fsync(hndl->get_name()->c_str(), 0, &finfo);
   }
 }
 
 int impl_fuse_context::get_file_information(
     LPCWSTR file_name, PDOKAN_FILE_INFORMATION handle_file_information,
-    PDOKAN_FILE_INFO dokan_file_info) {
+    const DOKAN_FILE_INFO *dokan_file_info) {
   std::string fname = unixify(wchar_to_utf8_cstr(file_name));
 
   if (!ops_.getattr)
@@ -764,8 +819,6 @@ int impl_fuse_context::get_file_information(
   }
 
   handle_file_information->NumberOfLinks = static_cast<ULONG>(st.st_nlink);
-  if ((st.st_mode & S_IFDIR) == S_IFDIR)
-    dokan_file_info->IsDirectory = TRUE;
   convertStatlikeToDokan(&st, fname, handle_file_information);
 
   uint32_t attrs = 0xFFFFFFFFu;
@@ -778,7 +831,7 @@ int impl_fuse_context::get_file_information(
 }
 
 int impl_fuse_context::delete_file(LPCWSTR file_name,
-                                   PDOKAN_FILE_INFO dokan_file_info) {
+                                   const DOKAN_FILE_INFO *dokan_file_info) {
   std::string fname = unixify(wchar_to_utf8_cstr(file_name));
 
   if (!ops_.getattr)
@@ -790,7 +843,7 @@ int impl_fuse_context::delete_file(LPCWSTR file_name,
 
 int impl_fuse_context::move_file(LPCWSTR file_name, LPCWSTR new_file_name,
                                  BOOL replace_existing,
-                                 PDOKAN_FILE_INFO dokan_file_info) {
+                                 const DOKAN_FILE_INFO *dokan_file_info) {
   if (!ops_.rename || !ops_.getattr)
     return -EINVAL;
 
@@ -823,9 +876,8 @@ int impl_fuse_context::move_file(LPCWSTR file_name, LPCWSTR new_file_name,
 
 int impl_fuse_context::lock_file(LPCWSTR file_name, LONGLONG byte_offset,
                                  LONGLONG length,
-                                 PDOKAN_FILE_INFO dokan_file_info) {
-  impl_file_handle *hndl =
-      reinterpret_cast<impl_file_handle *>(dokan_file_info->Context);
+                                 const DOKAN_FILE_INFO *dokan_file_info) {
+  impl_file_handle::scoped_use hndl(get_file_handle(dokan_file_info));
   if (!hndl)
     return -EINVAL;
   if (hndl->is_dir())
@@ -843,7 +895,7 @@ int impl_fuse_context::lock_file(LPCWSTR file_name, LONGLONG byte_offset,
     lock.l_start = off;
     lock.l_len = length;
 
-    return ops_.lock(hndl->get_name().c_str(), &finfo, F_SETLK, &lock);
+    return ops_.lock(hndl->get_name()->c_str(), &finfo, F_SETLK, &lock);
   }
 
   return hndl->lock(byte_offset, length);
@@ -851,9 +903,8 @@ int impl_fuse_context::lock_file(LPCWSTR file_name, LONGLONG byte_offset,
 
 int impl_fuse_context::unlock_file(LPCWSTR file_name, LONGLONG byte_offset,
                                    LONGLONG length,
-                                   PDOKAN_FILE_INFO dokan_file_info) {
-  impl_file_handle *hndl =
-      reinterpret_cast<impl_file_handle *>(dokan_file_info->Context);
+                                   const DOKAN_FILE_INFO *dokan_file_info) {
+  impl_file_handle::scoped_use hndl(get_file_handle(dokan_file_info));
   if (!hndl)
     return -EINVAL;
   if (hndl->is_dir())
@@ -871,24 +922,32 @@ int impl_fuse_context::unlock_file(LPCWSTR file_name, LONGLONG byte_offset,
     lock.l_start = off;
     lock.l_len = length;
 
-    return ops_.lock(hndl->get_name().c_str(), &finfo, F_SETLK, &lock);
+    return ops_.lock(hndl->get_name()->c_str(), &finfo, F_SETLK, &lock);
   }
 
   return hndl->unlock(byte_offset, length);
 }
 
 int impl_fuse_context::set_end_of_file(LPCWSTR file_name, LONGLONG byte_offset,
-                                       PDOKAN_FILE_INFO dokan_file_info) {
+                                       const DOKAN_FILE_INFO *dokan_file_info) {
   FUSE_OFF_T off;
   CHECKED(cast_from_longlong(byte_offset, &off));
+
+  // Keep an open handle pinned across path-only truncate too, and reject a
+  // handle already closed by delete-pending cleanup so a racing request cannot
+  // resize a replacement file at the same path.
+  impl_file_handle *raw_hndl = get_file_handle(dokan_file_info);
+  impl_file_handle::scoped_use hndl(raw_hndl);
+  if (raw_hndl != nullptr && !hndl) {
+    return -EBADF;
+  }
+
   std::string fname = unixify(wchar_to_utf8_cstr(file_name));
   CHECKED(check_and_resolve(&fname));
 
-  impl_file_handle *hndl =
-      reinterpret_cast<impl_file_handle *>(dokan_file_info->Context);
-  if (hndl && ops_.ftruncate) {
+  if (ops_.ftruncate && hndl) {
     fuse_file_info finfo(hndl->make_finfo());
-    return ops_.ftruncate(hndl->get_name().c_str(), off, &finfo);
+    return ops_.ftruncate(hndl->get_name()->c_str(), off, &finfo);
   }
 
   if (!ops_.truncate)
@@ -896,9 +955,9 @@ int impl_fuse_context::set_end_of_file(LPCWSTR file_name, LONGLONG byte_offset,
   return ops_.truncate(fname.c_str(), off);
 }
 
-int impl_fuse_context::set_file_attributes(LPCWSTR file_name,
-                                           DWORD file_attributes,
-                                           PDOKAN_FILE_INFO dokan_file_info) {
+int impl_fuse_context::set_file_attributes(
+    LPCWSTR file_name, DWORD file_attributes,
+    const DOKAN_FILE_INFO *dokan_file_info) {
   // This method is unlikely to be implemented since we do not support
   // advanced properties
   // TODO: maybe use extended properties of underlying FS?
@@ -931,16 +990,20 @@ int impl_fuse_context::set_file_time(PCWSTR file_name,
                                      const FILETIME *creation_time,
                                      const FILETIME *last_access_time,
                                      const FILETIME *last_write_time,
-                                     PDOKAN_FILE_INFO dokan_file_info) {
+                                     const DOKAN_FILE_INFO *dokan_file_info) {
   if (!ops_.utimens && !ops_.utime && !ops_.win_set_times)
     return -EINVAL;
+
+  impl_file_handle *raw_hndl = get_file_handle(dokan_file_info);
+  impl_file_handle::scoped_use hndl(raw_hndl);
+  if (raw_hndl != nullptr && !hndl) {
+    return -EBADF;
+  }
 
   if (ops_.win_set_times) {
     std::string fname = unixify(wchar_to_utf8_cstr(file_name));
     CHECKED(check_and_resolve(&fname));
 
-    impl_file_handle *hndl =
-        reinterpret_cast<impl_file_handle *>(dokan_file_info->Context);
     if (!hndl)
       return ops_.win_set_times(fname.c_str(), nullptr, creation_time,
                                 last_access_time, last_write_time);
@@ -987,10 +1050,9 @@ int impl_fuse_context::set_file_time(PCWSTR file_name,
   }
 }
 
-int impl_fuse_context::get_disk_free_space(PULONGLONG free_bytes_available,
-                                           PULONGLONG number_of_bytes,
-                                           PULONGLONG number_of_free_bytes,
-                                           PDOKAN_FILE_INFO dokan_file_info) {
+int impl_fuse_context::get_disk_free_space(
+    PULONGLONG free_bytes_available, PULONGLONG number_of_bytes,
+    PULONGLONG number_of_free_bytes, const DOKAN_FILE_INFO *dokan_file_info) {
   if (!ops_.statfs) {
     *free_bytes_available = 0;
     *number_of_bytes = 0;
@@ -1011,12 +1073,10 @@ int impl_fuse_context::get_disk_free_space(PULONGLONG free_bytes_available,
   return 0;
 }
 
-int impl_fuse_context::get_volume_information(LPWSTR volume_name_buffer,
-                                              DWORD volume_name_size,
-                                              LPWSTR file_system_name_buffer,
-                                              DWORD file_system_name_size,
-                                              PDOKAN_FILE_INFO dokan_file_info,
-                                              LPDWORD volume_flags) {
+int impl_fuse_context::get_volume_information(
+    LPWSTR volume_name_buffer, DWORD volume_name_size,
+    LPWSTR file_system_name_buffer, DWORD file_system_name_size,
+    const DOKAN_FILE_INFO *dokan_file_info, LPDWORD volume_flags) {
   // case sensitive
   *volume_flags = 3;
 
@@ -1035,11 +1095,11 @@ int impl_fuse_context::get_volume_information(LPWSTR volume_name_buffer,
   return 0;
 }
 
-int impl_fuse_context::mounted(PDOKAN_FILE_INFO DokanFileInfo) {
-	return 0;
+int impl_fuse_context::mounted(const DOKAN_FILE_INFO *DokanFileInfo) {
+  return 0;
 }
 
-int impl_fuse_context::unmounted(PDOKAN_FILE_INFO DokanFileInfo) {
+int impl_fuse_context::unmounted(const DOKAN_FILE_INFO *DokanFileInfo) {
   if (ops_.destroy)
     ops_.destroy(user_data_); // Ignoring result
   return 0;
@@ -1103,6 +1163,11 @@ int impl_file_locks::get_file(const std::string &name, bool is_dir,
   return res;
 }
 
+std::shared_ptr<const std::string> impl_file_lock::get_name() const noexcept {
+  scoped_critical_section guard(&lock);
+  return name_;
+}
+
 void impl_file_lock::add_file_unlocked(impl_file_handle *file) {
   file->next_file = first;
   first = file;
@@ -1110,6 +1175,7 @@ void impl_file_lock::add_file_unlocked(impl_file_handle *file) {
 
 void impl_file_lock::remove_file(impl_file_handle *file) {
   impl_file_handle *first_locked;
+  std::shared_ptr<const std::string> name_locked;
 
   EnterCriticalSection(&lock);
   impl_file_handle **p = &first;
@@ -1122,6 +1188,9 @@ void impl_file_lock::remove_file(impl_file_handle *file) {
     p = &(*p)->next_file;
   }
   first_locked = first;
+  if (!first_locked) {
+    name_locked = name_;
+  }
   // avoid dead lock
   LeaveCriticalSection(&lock);
 
@@ -1129,7 +1198,7 @@ void impl_file_lock::remove_file(impl_file_handle *file) {
   if (first_locked)
     return;
 
-  locks->remove_file(name_);
+  locks->remove_file(*name_locked);
 }
 
 void impl_file_locks::remove_file(const std::string &name) {
@@ -1148,13 +1217,18 @@ void impl_file_locks::renamed_file(const std::string &name,
   if (name == new_name)
     return;
 
+  // Allocate before taking locks so the swap under lock->lock is noexcept and
+  // any replaced string is destroyed after both locks are released.
+  std::shared_ptr<const std::string> updated_name =
+      std::make_shared<std::string>(new_name);
+
   EnterCriticalSection(&lock);
   // TODO what happen if new_name exists ??
   file_locks_t::iterator i = file_locks.find(name);
   if (i != file_locks.end()) {
     impl_file_lock *lock = i->second;
     EnterCriticalSection(&lock->lock);
-    lock->name_ = new_name;
+    lock->name_.swap(updated_name);
     LeaveCriticalSection(&lock->lock);
     file_locks[new_name] = lock;
     file_locks.erase(i);
@@ -1222,29 +1296,85 @@ int impl_file_lock::unlock_file(impl_file_handle *file, long long start,
 ///////////////////////////////////////////////////////////////////////////////////////
 ////// File handle
 ///////////////////////////////////////////////////////////////////////////////////////
-impl_file_handle::impl_file_handle(bool is_dir, DWORD shared_mode)
-    : is_dir_(is_dir), open_flags_(0), fh_(-1), next_file(nullptr), file_lock(nullptr), shared_mode_(shared_mode) {}
+impl_file_handle::scoped_use::scoped_use(impl_file_handle *handle)
+    : handle_(nullptr) {
+  if (handle == nullptr) {
+    return;
+  }
+  AcquireSRWLockShared(&handle->state_lock_);
+  if (handle->closed_) {
+    ReleaseSRWLockShared(&handle->state_lock_);
+    return;
+  }
+  handle_ = handle;
+}
 
-impl_file_handle::~impl_file_handle() { file_lock->remove_file(this); }
+impl_file_handle::scoped_use::~scoped_use() {
+  if (handle_ != nullptr) {
+    ReleaseSRWLockShared(&handle_->state_lock_);
+  }
+}
+
+impl_file_handle::impl_file_handle(bool is_dir, DWORD shared_mode)
+    : is_dir_(is_dir),
+      closed_(false),
+      open_flags_(0),
+      fh_(-1),
+      next_file(nullptr),
+      file_lock(nullptr),
+      shared_mode_(shared_mode) {
+  InitializeSRWLock(&state_lock_);
+}
+
+impl_file_handle::~impl_file_handle() {
+  if (file_lock != nullptr) {
+    file_lock->remove_file(this);
+  }
+}
 
 int impl_file_handle::close(const struct fuse_operations *ops) {
-  int flush_err = 0;
-  if (is_dir_) {
+  impl_file_lock *detached_lock = nullptr;
+  fuse_file_info base_finfo{};
+  bool is_dir = false;
+  {
+    scoped_srw_exclusive guard(&state_lock_);
+    if (closed_) {
+      return 0;
+    }
+    closed_ = true;
+    is_dir = is_dir_;
+    base_finfo = make_finfo();
+    detached_lock = file_lock;
+    file_lock = nullptr;
+  }
+
+  // Release state_lock_ before invoking user FUSE callbacks so concurrent
+  // operations observe closed_ without stalling. Keep `this` linked in
+  // detached_lock until callbacks finish so remove_file cannot free it early,
+  // and detach even on early return or unwind.
+  scoped_file_lock_detach detach_guard(detached_lock, this);
+  std::shared_ptr<const std::string> name;
+  if (detached_lock != nullptr) {
+    name = detached_lock->get_name();
+  }
+  const char *name_cstr = name ? name->c_str() : "";
+  if (is_dir) {
     if (ops->releasedir) {
-      fuse_file_info finfo(make_finfo());
-      ops->releasedir(get_name().c_str(), &finfo);
+      fuse_file_info finfo(base_finfo);
+      ops->releasedir(name_cstr, &finfo);
     }
-  } else {
-    if (ops->flush) {
-      fuse_file_info finfo(make_finfo());
-      finfo.flush = 1;
-      flush_err = ops->flush(get_name().c_str(), &finfo);
-    }
-    if (ops->release) // Ignoring result.
-    {
-      fuse_file_info finfo(make_finfo());
-      ops->release(get_name().c_str(), &finfo);
-    }
+    return 0;
+  }
+
+  int flush_err = 0;
+  if (ops->flush) {
+    fuse_file_info finfo(base_finfo);
+    finfo.flush = 1;
+    flush_err = ops->flush(name_cstr, &finfo);
+  }
+  if (ops->release) {  // Ignoring result.
+    fuse_file_info finfo(base_finfo);
+    ops->release(name_cstr, &finfo);
   }
   return flush_err;
 }

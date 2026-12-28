@@ -201,7 +201,7 @@ typedef struct _DOKAN_FILL_FIND_CONTEXT {
 } DOKAN_FILL_FIND_CONTEXT, *PDOKAN_FILL_FIND_CONTEXT;
 
 int WINAPI DokanFillFileData(_In_ const DOKAN_FIND_DATA *FindData,
-                             _Inout_ PDOKAN_FILE_INFO FileInfo) {
+                             _In_ const DOKAN_FILE_INFO *FileInfo) {
   assert(FileInfo != NULL && FileInfo->ProcessingContext != NULL);
   if (FileInfo == NULL || FileInfo->ProcessingContext == NULL) {
     return 1;

@@ -101,7 +101,7 @@ void MirrorDbgPrint(_In_ LPCWSTR Format, ...) {
   }
 }
 
-void MirrorPrintUserName(_In_ PDOKAN_FILE_INFO DokanFileInfo) {
+void MirrorPrintUserName(_In_ const DOKAN_FILE_INFO *DokanFileInfo) {
   HANDLE handle;
   UCHAR buffer[1024];
   DWORD returnLength;

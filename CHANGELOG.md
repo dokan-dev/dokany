@@ -60,6 +60,40 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Changed
 
+- **Breaking (3.0 API/ABI)** - Kernel / Library / FUSE / Samples / Docs /
+  Testing - Make per-open `DOKAN_FILE_INFO.Context` and kernel
+  `DokanCCB::UserContext` write-once in `ZwCreateFile` / `IRP_MJ_CREATE`
+  without changing `DOKAN_FILE_INFO` or `sys/public.h` struct layouts (#1308,
+  #1072, #1398, #1382, #1384):
+  - Change `PFillFindData`, all 23 `DOKAN_OPERATIONS` callbacks other than
+    `ZwCreateFile`, `DokanResetTimeout`, and `DokanOpenRequestorToken` from
+    `PDOKAN_FILE_INFO` to `const DOKAN_FILE_INFO *` (`ZwCreateFile` keeps
+    `_Inout_ PDOKAN_FILE_INFO`).
+  - Stop writing `EVENT_INFORMATION.Context` back to `ccb->UserContext` in all
+    8 non-create kernel completion handlers (`sys/read.c`, `sys/write.c`,
+    `sys/directory.c`, `sys/fileinfo.c`, `sys/flush.c`, `sys/security.c`),
+    remove `DOKAN_PENDING_RENAME::DeferredUserContext`, and document in
+    `sys/public.h` that `EVENT_INFORMATION.Context` is consumed only on
+    `IRP_MJ_CREATE` replies.
+  - Stop writing `DokanFileInfo.Context` back to `DOKAN_OPEN_INFO::UserContext`
+    in `ReleaseDokanOpenInfo` (`dokan/dokan.c`), change `UserContext` from
+    `LONG64` to `ULONG64`, replace `CloseUserContext` with `CloseProcessId`,
+    and pass a fresh zero-initialized `DOKAN_FILE_INFO` to `CloseFile` on
+    `IRP_MJ_CLOSE` so deferred closes do not inherit flags, `ProcessId`, or
+    `DokanContext` from the last in-flight request.
+  - Update `dokan_mirror`, `dokan_memfs`, `dokan_fuse`, `dokan/dokan.h`, and
+    `documentations/mainpage.md`. In `dokan_fuse`, guard `impl_file_handle`
+    close/use and defer `delete` from `DeletePending` `cleanup` to `close_file`
+    to fix a use-after-free and double-free, and remove the dead
+    `IsDirectory = TRUE` write in `get_file_information`.
+  - **Migration:** Update non-`ZwCreateFile` callback signatures to
+    `const DOKAN_FILE_INFO *` and remove post-create writes to `Context` (such
+    as `Context = 0` in `Cleanup`/`CloseFile`). Store mutable per-open state
+    (backing `HANDLE`s, streaming `FindFiles` cursors) inside a synchronized
+    per-open object freed in `CloseFile`. FFI bindings (such as `dokan-dotnet`)
+    must keep a single pinned handle (for example, one `GCHandle` wrapping a
+    mutable holder) alive from `ZwCreateFile` until `CloseFile` rather than
+    freeing or replacing `Context` in `Cleanup`.
 - Kernel / Library / Samples / Testing - Support
   `FILE_RENAME_POSIX_SEMANTICS` (`0x02`) in `FileRenameInformationEx` without
   changing the `sys/public.h` or `dokan/dokan.h` ABI or the `0x000001FF` flag

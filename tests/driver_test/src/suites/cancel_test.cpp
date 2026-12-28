@@ -2989,7 +2989,7 @@ void InstallCreateOrphanHooks(const CreateOrphanSpec &spec,
       return false;
     }
     if (!hs->parked_once.exchange(true, std::memory_order_acq_rel)) {
-      ctx.file_info->Context = tracked_ctx;
+      ctx.mutable_file_info->Context = tracked_ctx;
       if (!use_cancel &&
           GetDokanApi().ResetTimeout(/*timeout=*/1, ctx.file_info) != FALSE) {
         hs->reset_ok.fetch_add(1, std::memory_order_acq_rel);

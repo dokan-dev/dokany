@@ -486,7 +486,7 @@ std::wstring ControllableFs::MountedPoint() const {
   return mounted_point_;
 }
 
-ControllableFs *ControllableFs::FromInfo(PDOKAN_FILE_INFO info) noexcept {
+ControllableFs *ControllableFs::FromInfo(const DOKAN_FILE_INFO *info) noexcept {
   if (info == nullptr || info->DokanOptions == nullptr ||
       info->DokanOptions->GlobalContext == 0) {
     return nullptr;
@@ -524,32 +524,49 @@ std::wstring ControllableFs::LeafName(std::wstring_view display_path) {
   return std::wstring(display_path.substr(slash + 1));
 }
 
-bool ControllableFs::RunHook(FsOp op, LPCWSTR raw_path, PDOKAN_FILE_INFO info,
-                             NTSTATUS *status_out, ACCESS_MASK desired_access,
-                             ULONG create_options, int64_t offset,
-                             uint32_t length, ULONG rename_flags,
-                             PDOKAN_IO_SECURITY_CONTEXT security_context,
-                             ULONG create_disposition) {
-  OpHook hook;
-  {
-    ScopedSrwShared guard(&hook_lock_);
-    if (!hooks_disarmed_) {
-      hook = hooks_[static_cast<size_t>(op)];
-    }
+void ControllableFs::SetUserData(std::shared_ptr<void> user_data) {
+  ScopedSrwExclusive guard(&hook_lock_);
+  user_data_.swap(user_data);
+}
+
+std::shared_ptr<void> ControllableFs::UserDataFromInfo(
+    const DOKAN_FILE_INFO *info) {
+  ControllableFs *self = FromInfo(info);
+  if (self == nullptr) {
+    return {};
   }
-  if (!hook) {
-    return false;
+  ScopedSrwShared guard(&self->hook_lock_);
+  return self->user_data_;
+}
+
+OpHook ControllableFs::LookupHook(FsOp op) const {
+  ScopedSrwShared guard(&hook_lock_);
+  if (hooks_disarmed_) {
+    return {};
   }
+  return hooks_[static_cast<size_t>(op)];
+}
+
+OpContext ControllableFs::MakeOpContext(FsOp op, LPCWSTR raw_path,
+                                        const DOKAN_FILE_INFO *info) {
   OpContext ctx;
   ctx.op = op;
   ctx.normalized_path =
       NormalizeKey(raw_path != nullptr ? std::wstring_view(raw_path) : L"");
   ctx.raw_file_name = raw_path;
-  ctx.security_context = security_context;
   ctx.file_info = info;
-  ctx.desired_access = desired_access;
-  ctx.create_options = create_options;
-  ctx.create_disposition = create_disposition;
+  return ctx;
+}
+
+bool ControllableFs::RunHook(FsOp op, LPCWSTR raw_path,
+                             const DOKAN_FILE_INFO *info, NTSTATUS *status_out,
+                             int64_t offset, uint32_t length,
+                             ULONG rename_flags) {
+  OpHook hook = LookupHook(op);
+  if (!hook) {
+    return false;
+  }
+  OpContext ctx = MakeOpContext(op, raw_path, info);
   ctx.offset = offset;
   ctx.length = length;
   ctx.rename_flags = rename_flags;
@@ -603,8 +620,8 @@ void ControllableFs::RelocateDescendantsLocked(std::wstring_view old_key,
   }
 }
 
-ControllableFs::Node *ControllableFs::ResolveNodeLocked(LPCWSTR raw_path,
-                                                        PDOKAN_FILE_INFO info) {
+ControllableFs::Node *ControllableFs::ResolveNodeLocked(
+    LPCWSTR raw_path, const DOKAN_FILE_INFO *info) {
   if (info != nullptr && info->Context != 0) {
     const auto it = nodes_.find(info->Context);
     return (it != nodes_.end()) ? &it->second : nullptr;
@@ -701,10 +718,22 @@ NTSTATUS ControllableFs::HandleCreate(
   UNREFERENCED_PARAMETER(share_access);
   ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kCreate)]);
 
+  auto run_create_hook = [&](FsOp op, NTSTATUS *status_out) {
+    OpHook hook = LookupHook(op);
+    if (!hook) {
+      return false;
+    }
+    OpContext ctx = MakeOpContext(op, file_name, info);
+    ctx.security_context = security_context;
+    ctx.mutable_file_info = info;
+    ctx.desired_access = desired_access;
+    ctx.create_options = create_options;
+    ctx.create_disposition = create_disposition;
+    return hook(ctx, status_out);
+  };
+
   NTSTATUS hook_status = STATUS_SUCCESS;
-  if (RunHook(FsOp::kCreate, file_name, info, &hook_status, desired_access,
-              create_options, /*offset=*/0, /*length=*/0, /*rename_flags=*/0,
-              security_context, create_disposition)) {
+  if (run_create_hook(FsOp::kCreate, &hook_status)) {
     return hook_status;
   }
 
@@ -735,15 +764,13 @@ NTSTATUS ControllableFs::HandleCreate(
        ReportsCollisionOnExistingOpen(create_disposition));
   if (create_succeeded) {
     NTSTATUS ignored_status = status;
-    static_cast<void>(RunHook(FsOp::kPostCreate, file_name, info,
-                              &ignored_status, desired_access, create_options,
-                              /*offset=*/0, /*length=*/0, /*rename_flags=*/0,
-                              security_context, create_disposition));
+    static_cast<void>(run_create_hook(FsOp::kPostCreate, &ignored_status));
   }
   return status;
 }
 
-void ControllableFs::HandleCleanup(LPCWSTR file_name, PDOKAN_FILE_INFO info) {
+void ControllableFs::HandleCleanup(LPCWSTR file_name,
+                                   const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kCleanup)]);
 
   NTSTATUS ignored = STATUS_SUCCESS;
@@ -777,7 +804,8 @@ void ControllableFs::HandleCleanup(LPCWSTR file_name, PDOKAN_FILE_INFO info) {
   }
 }
 
-void ControllableFs::HandleClose(LPCWSTR file_name, PDOKAN_FILE_INFO info) {
+void ControllableFs::HandleClose(LPCWSTR file_name,
+                                 const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kClose)]);
 
   NTSTATUS ignored = STATUS_SUCCESS;
@@ -787,20 +815,20 @@ void ControllableFs::HandleClose(LPCWSTR file_name, PDOKAN_FILE_INFO info) {
     return;
   }
   const uint64_t node_id = info->Context;
-  info->Context = 0;
   ScopedSrwExclusive guard(&data_lock_);
   ReleaseNodeRefLocked(node_id);
 }
 
 NTSTATUS ControllableFs::HandleRead(LPCWSTR file_name, LPVOID buffer,
                                     DWORD buffer_length, LPDWORD read_length,
-                                    LONGLONG offset, PDOKAN_FILE_INFO info) {
+                                    LONGLONG offset,
+                                    const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kRead)]);
   *read_length = 0;
 
   NTSTATUS hook_status = STATUS_SUCCESS;
-  if (RunHook(FsOp::kRead, file_name, info, &hook_status, /*desired_access=*/0,
-              /*create_options=*/0, offset, buffer_length)) {
+  if (RunHook(FsOp::kRead, file_name, info, &hook_status, offset,
+              buffer_length)) {
     return hook_status;
   }
   if (offset < 0) {
@@ -835,13 +863,13 @@ NTSTATUS ControllableFs::HandleRead(LPCWSTR file_name, LPVOID buffer,
 NTSTATUS ControllableFs::HandleWrite(LPCWSTR file_name, LPCVOID buffer,
                                      DWORD bytes_to_write,
                                      LPDWORD bytes_written, LONGLONG offset,
-                                     PDOKAN_FILE_INFO info) {
+                                     const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kWrite)]);
   *bytes_written = 0;
 
   NTSTATUS hook_status = STATUS_SUCCESS;
-  if (RunHook(FsOp::kWrite, file_name, info, &hook_status, /*desired_access=*/0,
-              /*create_options=*/0, offset, bytes_to_write)) {
+  if (RunHook(FsOp::kWrite, file_name, info, &hook_status, offset,
+              bytes_to_write)) {
     return hook_status;
   }
 
@@ -892,7 +920,8 @@ NTSTATUS ControllableFs::HandleWrite(LPCWSTR file_name, LPCVOID buffer,
   return STATUS_SUCCESS;
 }
 
-NTSTATUS ControllableFs::HandleFlush(LPCWSTR file_name, PDOKAN_FILE_INFO info) {
+NTSTATUS ControllableFs::HandleFlush(LPCWSTR file_name,
+                                     const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kFlush)]);
   NTSTATUS hook_status = STATUS_SUCCESS;
   if (RunHook(FsOp::kFlush, file_name, info, &hook_status)) {
@@ -903,7 +932,7 @@ NTSTATUS ControllableFs::HandleFlush(LPCWSTR file_name, PDOKAN_FILE_INFO info) {
 
 NTSTATUS ControllableFs::HandleGetFileInfo(LPCWSTR file_name,
                                            PDOKAN_FILE_INFORMATION buffer,
-                                           PDOKAN_FILE_INFO info) {
+                                           const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(
       &active_ops_[static_cast<size_t>(FsOp::kGetFileInfo)]);
   NTSTATUS hook_status = STATUS_SUCCESS;
@@ -933,7 +962,7 @@ NTSTATUS ControllableFs::HandleGetFileInfo(LPCWSTR file_name,
 NTSTATUS ControllableFs::HandleFindFiles(LPCWSTR file_name,
                                          PFillFindData fill_find_data,
                                          ULONG find_flags,
-                                         PDOKAN_FILE_INFO info) {
+                                         const DOKAN_FILE_INFO *info) {
   UNREFERENCED_PARAMETER(find_flags);
   ScopedActiveCounter active(
       &active_ops_[static_cast<size_t>(FsOp::kFindFiles)]);
@@ -988,7 +1017,7 @@ NTSTATUS ControllableFs::HandleFindFiles(LPCWSTR file_name,
 
 NTSTATUS ControllableFs::HandleSetBasicInfo(
     LPCWSTR file_name, const DOKAN_BASIC_INFORMATION *basic_info,
-    PDOKAN_FILE_INFO info) {
+    const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(
       &active_ops_[static_cast<size_t>(FsOp::kSetBasicInfo)]);
   NTSTATUS hook_status = STATUS_SUCCESS;
@@ -1013,7 +1042,7 @@ NTSTATUS ControllableFs::HandleSetBasicInfo(
 
 NTSTATUS ControllableFs::HandleSetDisposition(LPCWSTR file_name,
                                               ULONG disposition_flags,
-                                              PDOKAN_FILE_INFO info) {
+                                              const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(
       &active_ops_[static_cast<size_t>(FsOp::kSetDisposition)]);
   NTSTATUS hook_status = STATUS_SUCCESS;
@@ -1040,12 +1069,11 @@ NTSTATUS ControllableFs::HandleSetDisposition(LPCWSTR file_name,
 NTSTATUS ControllableFs::HandleMoveFile(LPCWSTR file_name,
                                         LPCWSTR new_file_name,
                                         ULONG rename_flags,
-                                        PDOKAN_FILE_INFO info) {
+                                        const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(
       &active_ops_[static_cast<size_t>(FsOp::kMoveFile)]);
   NTSTATUS hook_status = STATUS_SUCCESS;
-  if (RunHook(FsOp::kMoveFile, file_name, info, &hook_status,
-              /*desired_access=*/0, /*create_options=*/0, /*offset=*/0,
+  if (RunHook(FsOp::kMoveFile, file_name, info, &hook_status, /*offset=*/0,
               /*length=*/0, rename_flags)) {
     return hook_status;
   }
@@ -1114,12 +1142,12 @@ NTSTATUS ControllableFs::HandleMoveFile(LPCWSTR file_name,
 
 NTSTATUS ControllableFs::HandleSetEndOfFile(LPCWSTR file_name,
                                             LONGLONG byte_offset,
-                                            PDOKAN_FILE_INFO info) {
+                                            const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(
       &active_ops_[static_cast<size_t>(FsOp::kSetEndOfFile)]);
   NTSTATUS hook_status = STATUS_SUCCESS;
   if (RunHook(FsOp::kSetEndOfFile, file_name, info, &hook_status,
-              /*desired_access=*/0, /*create_options=*/0, byte_offset)) {
+              byte_offset)) {
     return hook_status;
   }
   if (byte_offset < 0) {
@@ -1147,12 +1175,12 @@ NTSTATUS ControllableFs::HandleSetEndOfFile(LPCWSTR file_name,
 
 NTSTATUS ControllableFs::HandleSetAllocationSize(LPCWSTR file_name,
                                                  LONGLONG alloc_size,
-                                                 PDOKAN_FILE_INFO info) {
+                                                 const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(
       &active_ops_[static_cast<size_t>(FsOp::kSetAllocationSize)]);
   NTSTATUS hook_status = STATUS_SUCCESS;
   if (RunHook(FsOp::kSetAllocationSize, file_name, info, &hook_status,
-              /*desired_access=*/0, /*create_options=*/0, alloc_size)) {
+              alloc_size)) {
     return hook_status;
   }
   if (alloc_size < 0) {
@@ -1181,7 +1209,7 @@ NTSTATUS ControllableFs::HandleSetAllocationSize(LPCWSTR file_name,
 NTSTATUS ControllableFs::HandleGetDiskFreeSpace(PULONGLONG free_bytes,
                                                 PULONGLONG total_bytes,
                                                 PULONGLONG total_free_bytes,
-                                                PDOKAN_FILE_INFO info) {
+                                                const DOKAN_FILE_INFO *info) {
   UNREFERENCED_PARAMETER(info);
   *total_bytes = kVolumeTotalBytes;
   *free_bytes = kVolumeTotalBytes / 2;
@@ -1192,7 +1220,7 @@ NTSTATUS ControllableFs::HandleGetDiskFreeSpace(PULONGLONG free_bytes,
 NTSTATUS ControllableFs::HandleGetVolumeInfo(
     LPWSTR volume_name, DWORD volume_name_size, LPDWORD volume_serial,
     LPDWORD max_component, LPDWORD fs_flags, LPWSTR fs_name, DWORD fs_name_size,
-    PDOKAN_FILE_INFO info) {
+    const DOKAN_FILE_INFO *info) {
   UNREFERENCED_PARAMETER(info);
   ScopedSrwShared guard(&data_lock_);
   CopyWideStringTrunc(volume_name, volume_name_size, volume_label_);
@@ -1204,7 +1232,7 @@ NTSTATUS ControllableFs::HandleGetVolumeInfo(
 }
 
 NTSTATUS ControllableFs::HandleMounted(LPCWSTR mount_point,
-                                       PDOKAN_FILE_INFO info) {
+                                       const DOKAN_FILE_INFO *info) {
   UNREFERENCED_PARAMETER(info);
   {
     ScopedSrwExclusive guard(&data_lock_);
@@ -1217,7 +1245,7 @@ NTSTATUS ControllableFs::HandleMounted(LPCWSTR mount_point,
   return STATUS_SUCCESS;
 }
 
-NTSTATUS ControllableFs::HandleUnmounted(PDOKAN_FILE_INFO info) {
+NTSTATUS ControllableFs::HandleUnmounted(const DOKAN_FILE_INFO *info) {
   UNREFERENCED_PARAMETER(info);
   unmounted_count_.fetch_add(1, std::memory_order_release);
   return STATUS_SUCCESS;
@@ -1236,14 +1264,14 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkCreate(
 }
 
 void DOKAN_CALLBACK ControllableFs::ThunkCleanup(LPCWSTR file_name,
-                                                 PDOKAN_FILE_INFO info) {
+                                                 const DOKAN_FILE_INFO *info) {
   if (ControllableFs *self = FromInfo(info); self != nullptr) {
     self->HandleCleanup(file_name, info);
   }
 }
 
 void DOKAN_CALLBACK ControllableFs::ThunkClose(LPCWSTR file_name,
-                                               PDOKAN_FILE_INFO info) {
+                                               const DOKAN_FILE_INFO *info) {
   if (ControllableFs *self = FromInfo(info); self != nullptr) {
     self->HandleClose(file_name, info);
   }
@@ -1251,7 +1279,7 @@ void DOKAN_CALLBACK ControllableFs::ThunkClose(LPCWSTR file_name,
 
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkRead(
     LPCWSTR file_name, LPVOID buffer, DWORD buffer_length, LPDWORD read_length,
-    LONGLONG offset, PDOKAN_FILE_INFO info) {
+    LONGLONG offset, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr) ? self->HandleRead(file_name, buffer, buffer_length,
                                               read_length, offset, info)
@@ -1260,7 +1288,7 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkRead(
 
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkWrite(
     LPCWSTR file_name, LPCVOID buffer, DWORD bytes_to_write,
-    LPDWORD bytes_written, LONGLONG offset, PDOKAN_FILE_INFO info) {
+    LPDWORD bytes_written, LONGLONG offset, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr)
              ? self->HandleWrite(file_name, buffer, bytes_to_write,
@@ -1268,15 +1296,16 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkWrite(
              : STATUS_DEVICE_REMOVED;
 }
 
-NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkFlush(LPCWSTR file_name,
-                                                   PDOKAN_FILE_INFO info) {
+NTSTATUS DOKAN_CALLBACK
+ControllableFs::ThunkFlush(LPCWSTR file_name, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr) ? self->HandleFlush(file_name, info)
                            : STATUS_DEVICE_REMOVED;
 }
 
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetFileInfo(
-    LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer, PDOKAN_FILE_INFO info) {
+    LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer,
+    const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr) ? self->HandleGetFileInfo(file_name, buffer, info)
                            : STATUS_DEVICE_REMOVED;
@@ -1285,7 +1314,7 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetFileInfo(
 NTSTATUS ControllableFs::HandleGetFileSecurity(
     LPCWSTR file_name, PSECURITY_INFORMATION security_info,
     PSECURITY_DESCRIPTOR security_descriptor, ULONG buffer_length,
-    PULONG length_needed, PDOKAN_FILE_INFO info) {
+    PULONG length_needed, const DOKAN_FILE_INFO *info) {
   UNREFERENCED_PARAMETER(security_info);
   UNREFERENCED_PARAMETER(security_descriptor);
   UNREFERENCED_PARAMETER(buffer_length);
@@ -1303,7 +1332,7 @@ NTSTATUS ControllableFs::HandleGetFileSecurity(
 
 NTSTATUS DOKAN_CALLBACK
 ControllableFs::ThunkFindFiles(LPCWSTR file_name, PFillFindData fill_find_data,
-                               ULONG find_flags, PDOKAN_FILE_INFO info) {
+                               ULONG find_flags, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr) ? self->HandleFindFiles(file_name, fill_find_data,
                                                    find_flags, info)
@@ -1313,7 +1342,7 @@ ControllableFs::ThunkFindFiles(LPCWSTR file_name, PFillFindData fill_find_data,
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetFileSecurity(
     LPCWSTR file_name, PSECURITY_INFORMATION security_info,
     PSECURITY_DESCRIPTOR security_descriptor, ULONG buffer_length,
-    PULONG length_needed, PDOKAN_FILE_INFO info) {
+    PULONG length_needed, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   if (self == nullptr) {
     return STATUS_DEVICE_REMOVED;
@@ -1325,7 +1354,7 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetFileSecurity(
 
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetBasicInfo(
     LPCWSTR file_name, const DOKAN_BASIC_INFORMATION *basic_info,
-    PDOKAN_FILE_INFO info) {
+    const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr)
              ? self->HandleSetBasicInfo(file_name, basic_info, info)
@@ -1333,17 +1362,16 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetBasicInfo(
 }
 
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetDisposition(
-    LPCWSTR file_name, ULONG disposition_flags, PDOKAN_FILE_INFO info) {
+    LPCWSTR file_name, ULONG disposition_flags, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr)
              ? self->HandleSetDisposition(file_name, disposition_flags, info)
              : STATUS_DEVICE_REMOVED;
 }
 
-NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkMoveFile(LPCWSTR file_name,
-                                                      LPCWSTR new_file_name,
-                                                      ULONG rename_flags,
-                                                      PDOKAN_FILE_INFO info) {
+NTSTATUS DOKAN_CALLBACK
+ControllableFs::ThunkMoveFile(LPCWSTR file_name, LPCWSTR new_file_name,
+                              ULONG rename_flags, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr) ? self->HandleMoveFile(file_name, new_file_name,
                                                   rename_flags, info)
@@ -1351,7 +1379,7 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkMoveFile(LPCWSTR file_name,
 }
 
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetEndOfFile(
-    LPCWSTR file_name, LONGLONG byte_offset, PDOKAN_FILE_INFO info) {
+    LPCWSTR file_name, LONGLONG byte_offset, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr)
              ? self->HandleSetEndOfFile(file_name, byte_offset, info)
@@ -1359,7 +1387,7 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetEndOfFile(
 }
 
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetAllocationSize(
-    LPCWSTR file_name, LONGLONG alloc_size, PDOKAN_FILE_INFO info) {
+    LPCWSTR file_name, LONGLONG alloc_size, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr)
              ? self->HandleSetAllocationSize(file_name, alloc_size, info)
@@ -1368,7 +1396,7 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetAllocationSize(
 
 NTSTATUS ControllableFs::HandleLockOp(FsOp op, LPCWSTR file_name,
                                       LONGLONG byte_offset, LONGLONG length,
-                                      PDOKAN_FILE_INFO info) {
+                                      const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(&active_ops_[static_cast<size_t>(op)]);
   const uint32_t clamped_len =
       (length <= 0)
@@ -1378,8 +1406,7 @@ NTSTATUS ControllableFs::HandleLockOp(FsOp op, LPCWSTR file_name,
                                     static_cast<LONGLONG>((std::numeric_limits<
                                                            uint32_t>::max)())));
   NTSTATUS hook_status = STATUS_SUCCESS;
-  if (RunHook(op, file_name, info, &hook_status, /*desired_access=*/0,
-              /*create_options=*/0, byte_offset, clamped_len)) {
+  if (RunHook(op, file_name, info, &hook_status, byte_offset, clamped_len)) {
     return hook_status;
   }
   return STATUS_NOT_IMPLEMENTED;
@@ -1387,30 +1414,28 @@ NTSTATUS ControllableFs::HandleLockOp(FsOp op, LPCWSTR file_name,
 
 NTSTATUS ControllableFs::HandleLockFile(LPCWSTR file_name, LONGLONG byte_offset,
                                         LONGLONG length,
-                                        PDOKAN_FILE_INFO info) {
+                                        const DOKAN_FILE_INFO *info) {
   return HandleLockOp(FsOp::kLockFile, file_name, byte_offset, length, info);
 }
 
 NTSTATUS ControllableFs::HandleUnlockFile(LPCWSTR file_name,
                                           LONGLONG byte_offset, LONGLONG length,
-                                          PDOKAN_FILE_INFO info) {
+                                          const DOKAN_FILE_INFO *info) {
   return HandleLockOp(FsOp::kUnlockFile, file_name, byte_offset, length, info);
 }
 
-NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkLockFile(LPCWSTR file_name,
-                                                      LONGLONG byte_offset,
-                                                      LONGLONG length,
-                                                      PDOKAN_FILE_INFO info) {
+NTSTATUS DOKAN_CALLBACK
+ControllableFs::ThunkLockFile(LPCWSTR file_name, LONGLONG byte_offset,
+                              LONGLONG length, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr)
              ? self->HandleLockFile(file_name, byte_offset, length, info)
              : STATUS_DEVICE_REMOVED;
 }
 
-NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkUnlockFile(LPCWSTR file_name,
-                                                        LONGLONG byte_offset,
-                                                        LONGLONG length,
-                                                        PDOKAN_FILE_INFO info) {
+NTSTATUS DOKAN_CALLBACK
+ControllableFs::ThunkUnlockFile(LPCWSTR file_name, LONGLONG byte_offset,
+                                LONGLONG length, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr)
              ? self->HandleUnlockFile(file_name, byte_offset, length, info)
@@ -1419,7 +1444,7 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkUnlockFile(LPCWSTR file_name,
 
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetDiskFreeSpace(
     PULONGLONG free_bytes, PULONGLONG total_bytes, PULONGLONG total_free_bytes,
-    PDOKAN_FILE_INFO info) {
+    const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr)
              ? self->HandleGetDiskFreeSpace(free_bytes, total_bytes,
@@ -1430,7 +1455,7 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetDiskFreeSpace(
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetVolumeInfo(
     LPWSTR volume_name, DWORD volume_name_size, LPDWORD volume_serial,
     LPDWORD max_component, LPDWORD fs_flags, LPWSTR fs_name, DWORD fs_name_size,
-    PDOKAN_FILE_INFO info) {
+    const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr)
              ? self->HandleGetVolumeInfo(volume_name, volume_name_size,
@@ -1439,14 +1464,15 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetVolumeInfo(
              : STATUS_DEVICE_REMOVED;
 }
 
-NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkMounted(LPCWSTR mount_point,
-                                                     PDOKAN_FILE_INFO info) {
+NTSTATUS DOKAN_CALLBACK
+ControllableFs::ThunkMounted(LPCWSTR mount_point, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr) ? self->HandleMounted(mount_point, info)
                            : STATUS_DEVICE_REMOVED;
 }
 
-NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkUnmounted(PDOKAN_FILE_INFO info) {
+NTSTATUS DOKAN_CALLBACK
+ControllableFs::ThunkUnmounted(const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr) ? self->HandleUnmounted(info)
                            : STATUS_DEVICE_REMOVED;

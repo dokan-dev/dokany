@@ -374,9 +374,12 @@ typedef struct _VOLUME_METRICS {
 // FIELD_OFFSET(EVENT_INFORMATION, Buffer)). In batched replies, non-final
 // frames advance to the next 8-byte boundary, entries must have non-decreasing
 // non-zero SerialNumber, and SerialNumber == 0 denotes a header-only control
-// message with no reply. BufferLength must fit in StructSize - Buffer offset
-// except for IRP_MJ_WRITE (bytes written) and IRP_MJ_QUERY_SECURITY with
-// STATUS_BUFFER_OVERFLOW (required descriptor size).
+// message with no reply. Context is consumed only on IRP_MJ_CREATE replies:
+// the driver stores it once on the open's CCB and echoes it in subsequent
+// EVENT_CONTEXT.Context frames until IRP_MJ_CLOSE. All other replies ignore
+// Context (callers may echo EVENT_CONTEXT.Context or set 0). BufferLength must
+// fit in StructSize - Buffer offset except for IRP_MJ_WRITE (bytes written) and
+// IRP_MJ_QUERY_SECURITY with STATUS_BUFFER_OVERFLOW (required descriptor size).
 typedef struct _EVENT_INFORMATION {
   ULONG StructSize;
   ULONG SerialNumber;

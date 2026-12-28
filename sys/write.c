@@ -425,8 +425,6 @@ _IRQL_requires_max_(APC_LEVEL) _Check_return_ BOOLEAN
   fcb = ccb->Fcb;
   ASSERT(fcb != NULL);
 
-  ccb->UserContext = EventInfo->Context;
-
   // ValidateMatchedReplyPayloadLocked exempts IRP_MJ_WRITE from inline-buffer
   // bounds checks because BufferLength carries bytes written, so this is the
   // authoritative bound against Parameters.Write.Length.

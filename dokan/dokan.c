@@ -346,8 +346,8 @@ VOID SetupIOEventForProcessing(PDOKAN_IO_EVENT IoEvent) {
   }
   EnterCriticalSection(&IoEvent->DokanOpenInfo->CriticalSection);
   IoEvent->DokanOpenInfo->OpenCount++;
-  IoEvent->DokanFileInfo.Context = IoEvent->DokanOpenInfo->UserContext;
   LeaveCriticalSection(&IoEvent->DokanOpenInfo->CriticalSection);
+  IoEvent->DokanFileInfo.Context = IoEvent->DokanOpenInfo->UserContext;
   IoEvent->DokanFileInfo.IsDirectory =
       (UCHAR)IoEvent->DokanOpenInfo->IsDirectory;
 
@@ -1159,41 +1159,54 @@ VOID ReleaseDokanOpenInfo(PDOKAN_IO_EVENT IoEvent) {
   if (!IoEvent->DokanOpenInfo) {
     return;
   }
-  EnterCriticalSection(&IoEvent->DokanOpenInfo->CriticalSection);
-  IoEvent->DokanOpenInfo->UserContext = IoEvent->DokanFileInfo.Context;
-  IoEvent->DokanOpenInfo->OpenCount--;
+  PDOKAN_OPEN_INFO openInfo = IoEvent->DokanOpenInfo;
+  EnterCriticalSection(&openInfo->CriticalSection);
+  openInfo->OpenCount--;
   if (IoEvent->EventContext->MajorFunction == IRP_MJ_CLOSE) {
-    IoEvent->DokanOpenInfo->ClosePending = TRUE;
-    IoEvent->DokanOpenInfo->CloseUserContext = IoEvent->DokanFileInfo.Context;
-    IoEvent->DokanOpenInfo->OpenCount--;
+    openInfo->ClosePending = TRUE;
+    openInfo->CloseProcessId = IoEvent->EventContext->ProcessId;
+    openInfo->OpenCount--;
   }
-  if (IoEvent->DokanOpenInfo->OpenCount > 0) {
-    // We are still waiting for the Close event or there is another event running. We delay the Close event.
-    LeaveCriticalSection(&IoEvent->DokanOpenInfo->CriticalSection);
+  if (openInfo->OpenCount > 0) {
+    // Still waiting for IRP_MJ_CLOSE or another in-flight callback.
+    LeaveCriticalSection(&openInfo->CriticalSection);
     return;
   }
 
-  // Process close event as OpenCount is now 0
-  BOOLEAN closePending = IoEvent->DokanOpenInfo->ClosePending;
-  IoEvent->DokanOpenInfo->ClosePending = FALSE;
-  IoEvent->DokanFileInfo.Context = IoEvent->DokanOpenInfo->CloseUserContext;
-  LeaveCriticalSection(&IoEvent->DokanOpenInfo->CriticalSection);
+  // OpenCount reached 0; snapshot close state before recycling openInfo.
+  BOOL closePending = openInfo->ClosePending != FALSE;
+  ULONG closeProcessId = openInfo->CloseProcessId;
+  ULONG64 userContext = openInfo->UserContext;
+  UCHAR isDirectory = (UCHAR)openInfo->IsDirectory;
+  openInfo->ClosePending = FALSE;
+  openInfo->CloseProcessId = 0;
+  LeaveCriticalSection(&openInfo->CriticalSection);
   PDOKAN_SHARED_FILENAME fileNameForClose = NULL;
   if (closePending) {
-    fileNameForClose = DokanOpenInfoAcquireFileName(IoEvent->DokanOpenInfo);
+    fileNameForClose = DokanOpenInfoAcquireFileName(openInfo);
   }
   DokanFilenameTableDetach(&IoEvent->DokanInstance->FileNameTable,
-                           &IoEvent->DokanOpenInfo->NameSlot);
-  PushFileOpenInfo(IoEvent->DokanOpenInfo);
+                           &openInfo->NameSlot);
+  PushFileOpenInfo(openInfo);
   IoEvent->DokanOpenInfo = NULL;
   if (IoEvent->EventResult) {
-    // Reset the Kernel UserContext if we can. Close events do not have one.
+    // Clear the recycled DOKAN_OPEN_INFO pointer from any late reply frame;
+    // the driver ignores Context on non-create replies.
     IoEvent->EventResult->Context = 0;
   }
   if (fileNameForClose) {
     if (IoEvent->DokanInstance->DokanOperations->CloseFile) {
+      // Pass a fresh descriptor so a deferred CloseFile never inherits
+      // per-request flags, ProcessId, or DokanContext from the last in-flight
+      // operation (such as a canceled ReadFile).
+      DOKAN_FILE_INFO closeFileInfo;
+      RtlZeroMemory(&closeFileInfo, sizeof(closeFileInfo));
+      closeFileInfo.Context = userContext;
+      closeFileInfo.DokanOptions = IoEvent->DokanInstance->DokanOptions;
+      closeFileInfo.ProcessId = closeProcessId;
+      closeFileInfo.IsDirectory = isDirectory;
       IoEvent->DokanInstance->DokanOperations->CloseFile(
-          fileNameForClose->Buffer, &IoEvent->DokanFileInfo);
+          fileNameForClose->Buffer, &closeFileInfo);
     }
     DokanFilenameStringRelease(fileNameForClose);
   }

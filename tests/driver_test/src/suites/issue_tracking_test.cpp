@@ -38,6 +38,8 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/status.h"
 #include "sys/public.h"
 
+#include <sddl.h>
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -49,6 +51,8 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace dokan_driver_test {
@@ -2097,6 +2101,1254 @@ TEST(IssueTrackingSuite, VolumeOpenPolicyAndRelativeVolumeOpenRejection) {
   EXPECT_EQ(unexpected_rel_hits->load(std::memory_order_acquire), 0);
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+template <typename Fn>
+struct LastCallbackParam;
+
+template <typename R, typename... Args>
+struct LastCallbackParam<R(DOKAN_CALLBACK *)(Args...)> {
+  using type = std::tuple_element_t<sizeof...(Args) - 1u, std::tuple<Args...>>;
+};
+
+template <typename Fn>
+constexpr bool kTakesConstFileInfo =
+    std::is_same_v<typename LastCallbackParam<Fn>::type,
+                   const DOKAN_FILE_INFO *>;
+
+// Compile-time check of the write-once DOKAN_FILE_INFO contract (#1308, #1398):
+// only ZwCreateFile accepts a mutable PDOKAN_FILE_INFO.
+static_assert(std::is_same_v<
+              LastCallbackParam<decltype(DOKAN_OPERATIONS::ZwCreateFile)>::type,
+              PDOKAN_FILE_INFO>);
+static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::Cleanup)>);
+static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::CloseFile)>);
+static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::ReadFile)>);
+static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::WriteFile)>);
+static_assert(
+    kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::FlushFileBuffers)>);
+static_assert(
+    kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::GetFileInformation)>);
+static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::FindFiles)>);
+static_assert(
+    kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::FindFilesWithPattern)>);
+static_assert(
+    kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::SetFileBasicInformation)>);
+static_assert(
+    kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::SetFileDisposition)>);
+static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::MoveFile)>);
+static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::SetEndOfFile)>);
+static_assert(
+    kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::SetAllocationSize)>);
+static_assert(
+    kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::SetValidDataLength)>);
+static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::LockFile)>);
+static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::UnlockFile)>);
+static_assert(
+    kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::GetDiskFreeSpace)>);
+static_assert(
+    kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::GetVolumeInformation)>);
+static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::Mounted)>);
+static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::Unmounted)>);
+static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::GetFileSecurity)>);
+static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::SetFileSecurity)>);
+static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::FindStreams)>);
+static_assert(kTakesConstFileInfo<PFillFindData>);
+static_assert(kTakesConstFileInfo<DokanApi::FnResetTimeout>);
+static_assert(kTakesConstFileInfo<DokanApi::FnOpenRequestorToken>);
+static_assert(
+    std::is_same_v<DokanApi::FnResetTimeout, decltype(&DokanResetTimeout)>);
+static_assert(std::is_same_v<DokanApi::FnOpenRequestorToken,
+                             decltype(&DokanOpenRequestorToken)>);
+
+// Simulates an FFI binding or caller casting away const to write Context in a
+// non-create callback. dokan3.dll passes &IoEvent->DokanFileInfo (a non-const
+// DOKAN_FILE_INFO object), so the write is well-defined and must be ignored by
+// ReleaseDokanOpenInfo.
+void SimulateLegacyContextWrite(const DOKAN_FILE_INFO *info,
+                                ULONG64 value) noexcept {
+  const_cast<DOKAN_FILE_INFO *>(info)->Context = value;
+}
+
+LONG FilterMappedInPageError(EXCEPTION_POINTERS *ep,
+                             NTSTATUS *status_out) noexcept {
+  if (ep == nullptr || ep->ExceptionRecord == nullptr ||
+      ep->ExceptionRecord->ExceptionCode !=
+          static_cast<DWORD>(STATUS_IN_PAGE_ERROR)) {
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
+  *status_out =
+      (ep->ExceptionRecord->NumberParameters >= 3u)
+          ? static_cast<NTSTATUS>(ep->ExceptionRecord->ExceptionInformation[2])
+          : STATUS_IN_PAGE_ERROR;
+  return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// POD-only SEH wrapper (no C++ destructors, avoiding MSVC C2712).
+bool TryReadMappedByte(const volatile uint8_t *addr, uint8_t *value_out,
+                       NTSTATUS *in_page_status_out) noexcept {
+  *in_page_status_out = STATUS_SUCCESS;
+  __try {
+    *value_out = *addr;
+    return true;
+  } __except (
+      FilterMappedInPageError(GetExceptionInformation(), in_page_status_out)) {
+    return false;
+  }
+}
+
+bool HasZeroPerRequestCloseFields(const DOKAN_FILE_INFO &info) noexcept {
+  return info.DokanContext == 0 && info.ProcessingContext == nullptr &&
+         info.DeletePending == 0 && info.PagingIo == 0 &&
+         info.SynchronousIo == 0 && info.Nocache == 0 &&
+         info.WriteToEndOfFile == 0 && info.CaseSensitive == 0;
+}
+
+constexpr ULONG64 kBogusReadCtx = 0xDEADBEEFCAFE0001ULL;
+constexpr ULONG64 kBogusVolInfoCtx = 0xDEADBEEFCAFE0002ULL;
+constexpr ULONG64 kBogusFreeSpaceCtx = 0xDEADBEEFCAFE0003ULL;
+constexpr size_t kMmapCtxChunkSize = 64u * 1024u;
+constexpr size_t kMmapCtxChunkCount = 64u;
+constexpr size_t kMmapCtxFileSize = kMmapCtxChunkSize * kMmapCtxChunkCount;
+
+uint64_t ChunkRangeMask(size_t begin_chunk, size_t end_chunk) noexcept {
+  uint64_t mask = 0;
+  const size_t clamped_end = (std::min)(end_chunk, kMmapCtxChunkCount);
+  for (size_t c = begin_chunk; c < clamped_end; ++c) {
+    mask |= (uint64_t{1} << c);
+  }
+  return mask;
+}
+
+bool CoversOffset(LONGLONG offset, DWORD length, uint64_t target) noexcept {
+  if (offset < 0 || length == 0) {
+    return false;
+  }
+  const uint64_t start = static_cast<uint64_t>(offset);
+  return start <= target && target - start < static_cast<uint64_t>(length);
+}
+
+struct ContextProbeState {
+  DOKAN_OPERATIONS orig_ops{};
+  DWORD self_pid = 0;
+  std::shared_ptr<CallbackGate> read_gate;
+  UniqueHandle cleanup_event;
+  std::atomic<ULONG64> created_ctx{0};
+  std::atomic<bool> arm_vol{false};
+  std::atomic<int> read_phase{0};
+  std::atomic<uint64_t> first_offset{0};
+  std::atomic<uint64_t> second_offset{0};
+  std::atomic<bool> parked_first{false};
+  std::atomic<bool> arm_cleanup{false};
+  std::atomic<int> vol_info_calls{0};
+  std::atomic<int> free_space_calls{0};
+  std::atomic<int> total_reads{0};
+  std::atomic<int> paging_reads{0};
+  std::atomic<uint64_t> paging_chunk_mask{0};
+  std::atomic<ULONG64> read1_ctx{0};
+  std::atomic<ULONG64> cleanup_ctx{0};
+  std::atomic<bool> cleanup_saw_read_parked{false};
+  std::atomic<int> cleanup_count{0};
+  std::atomic<int> read2_count{0};
+  std::atomic<ULONG64> read2_ctx{0};
+  std::atomic<int> read2_bad_ctx{0};
+  std::atomic<int> close_bad_count{0};
+  BoundedErrorLog read_trace{16u};
+};
+
+void RecordTargetRead(ContextProbeState *probe, int phase, LONGLONG offset,
+                      DWORD length, const DOKAN_FILE_INFO *info) {
+  probe->total_reads.fetch_add(1, std::memory_order_acq_rel);
+  if (info->PagingIo != 0) {
+    probe->paging_reads.fetch_add(1, std::memory_order_acq_rel);
+    if (offset >= 0 && length > 0 &&
+        static_cast<uint64_t>(offset) < kMmapCtxFileSize) {
+      const uint64_t start = static_cast<uint64_t>(offset);
+      const uint64_t end = (std::min)(start + static_cast<uint64_t>(length),
+                                      static_cast<uint64_t>(kMmapCtxFileSize));
+      const size_t begin_chunk = static_cast<size_t>(start / kMmapCtxChunkSize);
+      const size_t end_chunk = static_cast<size_t>(
+          (end + kMmapCtxChunkSize - 1u) / kMmapCtxChunkSize);
+      probe->paging_chunk_mask.fetch_or(ChunkRangeMask(begin_chunk, end_chunk),
+                                        std::memory_order_acq_rel);
+    }
+  }
+  probe->read_trace.Add("phase=" + std::to_string(phase) +
+                        " paging=" + std::to_string(info->PagingIo) +
+                        " off=" + std::to_string(offset) +
+                        " len=" + std::to_string(length) +
+                        " pid=" + std::to_string(info->ProcessId) +
+                        " ctx=" + std::to_string(info->Context));
+}
+
+std::string FormatReadTrace(const ContextProbeState &probe) {
+  std::string out =
+      "total_reads=" +
+      std::to_string(probe.total_reads.load(std::memory_order_acquire)) +
+      " paging_reads=" +
+      std::to_string(probe.paging_reads.load(std::memory_order_acquire)) +
+      " chunk_mask=" +
+      std::to_string(probe.paging_chunk_mask.load(std::memory_order_acquire)) +
+      " [";
+  for (const std::string &entry : probe.read_trace.Snapshot()) {
+    out += entry + "; ";
+  }
+  out += "]";
+  return out;
+}
+
+bool FindColdViewOffset(uint64_t used_mask, size_t granularity,
+                        size_t *offset_out) noexcept {
+  if (granularity == 0 || (granularity % kMmapCtxChunkSize) != 0) {
+    return false;
+  }
+  const size_t span = granularity / kMmapCtxChunkSize;
+  // Prefer a 256 KiB (4-chunk) unread margin on both sides to avoid head/tail
+  // data-scan paging reads (for example, WdFilter/MsMpEng) and Mm read-ahead.
+  for (size_t margin : {size_t{4}, size_t{0}}) {
+    const size_t start = ((margin + span - 1u) / span) * span;
+    for (size_t c = start; c + span + margin <= kMmapCtxChunkCount; c += span) {
+      if ((used_mask & ChunkRangeMask(c - margin, c + span + margin)) == 0) {
+        *offset_out = c * kMmapCtxChunkSize;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::shared_ptr<ContextProbeState> ProbeFromInfo(const DOKAN_FILE_INFO *info) {
+  return std::static_pointer_cast<ContextProbeState>(
+      ControllableFs::UserDataFromInfo(info));
+}
+
+bool IsMmapCtxTarget(LPCWSTR file_name) {
+  return file_name != nullptr &&
+         ControllableFs::NormalizeKey(file_name) == L"\\MMAP_CTX.BIN";
+}
+
+NTSTATUS DOKAN_CALLBACK ProbeReadFile(LPCWSTR file_name, LPVOID buffer,
+                                      DWORD buffer_length, LPDWORD read_length,
+                                      LONGLONG offset,
+                                      const DOKAN_FILE_INFO *info) {
+  const std::shared_ptr<ContextProbeState> probe = ProbeFromInfo(info);
+  if (probe == nullptr) {
+    return STATUS_DEVICE_REMOVED;
+  }
+  const bool is_target = IsMmapCtxTarget(file_name);
+  const int phase = probe->read_phase.load(std::memory_order_acquire);
+  if (is_target) {
+    RecordTargetRead(probe.get(), phase, offset, buffer_length, info);
+  }
+  const bool is_target_paging = is_target && info->PagingIo != 0;
+  const uint64_t first_off =
+      probe->first_offset.load(std::memory_order_acquire);
+  if (is_target_paging && phase == 1 &&
+      CoversOffset(offset, buffer_length, first_off) &&
+      !probe->parked_first.exchange(true, std::memory_order_acq_rel)) {
+    probe->read1_ctx.store(info->Context, std::memory_order_release);
+    probe->read_gate->Enter();
+    const NTSTATUS st = probe->orig_ops.ReadFile(
+        file_name, buffer, buffer_length, read_length, offset, info);
+    SimulateLegacyContextWrite(info, kBogusReadCtx);
+    return st;
+  }
+  const uint64_t second_off =
+      probe->second_offset.load(std::memory_order_acquire);
+  if (is_target_paging && phase == 2 &&
+      CoversOffset(offset, buffer_length, second_off)) {
+    const ULONG64 expected = probe->created_ctx.load(std::memory_order_acquire);
+    probe->read2_ctx.store(info->Context, std::memory_order_release);
+    if (info->Context != expected) {
+      probe->read2_bad_ctx.fetch_add(1, std::memory_order_acq_rel);
+    }
+    probe->read2_count.fetch_add(1, std::memory_order_acq_rel);
+  }
+  return probe->orig_ops.ReadFile(file_name, buffer, buffer_length, read_length,
+                                  offset, info);
+}
+
+void DOKAN_CALLBACK ProbeCleanup(LPCWSTR file_name,
+                                 const DOKAN_FILE_INFO *info) {
+  const std::shared_ptr<ContextProbeState> probe = ProbeFromInfo(info);
+  if (probe == nullptr) {
+    return;
+  }
+  const bool is_target = probe->arm_cleanup.load(std::memory_order_acquire) &&
+                         info->ProcessId == probe->self_pid &&
+                         IsMmapCtxTarget(file_name);
+  if (is_target) {
+    probe->cleanup_ctx.store(info->Context, std::memory_order_release);
+    probe->cleanup_saw_read_parked.store(probe->read_gate->ActiveCount() == 1,
+                                         std::memory_order_release);
+  }
+  probe->orig_ops.Cleanup(file_name, info);
+  if (is_target) {
+    SimulateLegacyContextWrite(info, 0);
+    probe->cleanup_count.fetch_add(1, std::memory_order_acq_rel);
+    ::SetEvent(probe->cleanup_event.get());
+  }
+}
+
+void DOKAN_CALLBACK ProbeCloseFile(LPCWSTR file_name,
+                                   const DOKAN_FILE_INFO *info) {
+  const std::shared_ptr<ContextProbeState> probe = ProbeFromInfo(info);
+  if (probe == nullptr) {
+    return;
+  }
+  if (IsMmapCtxTarget(file_name)) {
+    const ULONG64 expected = probe->created_ctx.load(std::memory_order_acquire);
+    if (expected != 0 &&
+        (info->Context != expected || !HasZeroPerRequestCloseFields(*info))) {
+      probe->close_bad_count.fetch_add(1, std::memory_order_acq_rel);
+    }
+  }
+  probe->orig_ops.CloseFile(file_name, info);
+}
+
+NTSTATUS DOKAN_CALLBACK ProbeGetVolumeInformation(
+    LPWSTR vol_name, DWORD vol_name_size, LPDWORD vol_serial,
+    LPDWORD max_component, LPDWORD fs_flags, LPWSTR fs_name, DWORD fs_name_size,
+    const DOKAN_FILE_INFO *info) {
+  const std::shared_ptr<ContextProbeState> probe = ProbeFromInfo(info);
+  if (probe == nullptr) {
+    return STATUS_DEVICE_REMOVED;
+  }
+  const NTSTATUS st = probe->orig_ops.GetVolumeInformation(
+      vol_name, vol_name_size, vol_serial, max_component, fs_flags, fs_name,
+      fs_name_size, info);
+  const ULONG64 expected = probe->created_ctx.load(std::memory_order_acquire);
+  if (probe->arm_vol.load(std::memory_order_acquire) && expected != 0 &&
+      info->Context == expected && info->ProcessId == probe->self_pid) {
+    SimulateLegacyContextWrite(info, kBogusVolInfoCtx);
+    probe->vol_info_calls.fetch_add(1, std::memory_order_acq_rel);
+  }
+  return st;
+}
+
+NTSTATUS DOKAN_CALLBACK ProbeGetDiskFreeSpace(PULONGLONG free_bytes,
+                                              PULONGLONG total_bytes,
+                                              PULONGLONG total_free_bytes,
+                                              const DOKAN_FILE_INFO *info) {
+  const std::shared_ptr<ContextProbeState> probe = ProbeFromInfo(info);
+  if (probe == nullptr) {
+    return STATUS_DEVICE_REMOVED;
+  }
+  const NTSTATUS st = probe->orig_ops.GetDiskFreeSpace(free_bytes, total_bytes,
+                                                       total_free_bytes, info);
+  const ULONG64 expected = probe->created_ctx.load(std::memory_order_acquire);
+  if (probe->arm_vol.load(std::memory_order_acquire) && expected != 0 &&
+      info->Context == expected && info->ProcessId == probe->self_pid) {
+    SimulateLegacyContextWrite(info, kBogusFreeSpaceCtx);
+    probe->free_space_calls.fetch_add(1, std::memory_order_acq_rel);
+  }
+  return st;
+}
+
+struct SharedMappedView {
+  UniqueHandle mapping;
+  fstest::core::UniqueViewOfFile view;
+  std::atomic<bool> done{false};
+  std::atomic<DWORD> map_err{ERROR_SUCCESS};
+  std::atomic<bool> ok{false};
+  std::atomic<uint8_t> byte{0};
+  std::atomic<NTSTATUS> in_page_status{STATUS_SUCCESS};
+};
+
+// Verifies Cleanup runs concurrently with a parked paging ReadFile and that
+// post-create writes to DOKAN_FILE_INFO::Context (from GetVolumeInformation,
+// GetDiskFreeSpace, Cleanup, and ReadFile) are ignored by dokan3.dll (#1308).
+TEST(IssueTrackingSuite,
+     ConcurrentCleanupAndPagingReadPreserveImmutableContext) {
+  ASSERT_NE(Ntdll().NtQueryVolumeInformationFile, nullptr);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD self_pid = ::GetCurrentProcessId();
+  constexpr size_t kFileSize = kMmapCtxFileSize;
+  SYSTEM_INFO sys_info{};
+  ::GetSystemInfo(&sys_info);
+  const size_t granularity =
+      (std::max)(static_cast<size_t>(sys_info.dwAllocationGranularity),
+                 kMmapCtxChunkSize);
+
+  std::vector<uint8_t> seed(kFileSize);
+  for (size_t i = 0; i < kFileSize; ++i) {
+    seed[i] = static_cast<uint8_t>((i * 31u + 7u) & 0xFFu);
+  }
+
+  auto fs = ControllableFs::Create(L"ImmutCtxVol");
+  auto read_gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+  fs->TrackGate(read_gate);
+
+  auto probe = std::make_shared<ContextProbeState>();
+  probe->self_pid = self_pid;
+  probe->read_gate = read_gate;
+  probe->cleanup_event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                            /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(probe->cleanup_event.valid())
+      << FormatWin32Error(::GetLastError());
+  fs->SetUserData(probe);
+
+  ScopedMount mount;
+  MountConfig cfg;
+  cfg.timeout_ms = (std::max)(timeout_ms, DWORD{30000});
+  cfg.customize_ops = [probe](DOKAN_OPERATIONS *ops) {
+    probe->orig_ops = *ops;
+    ops->ReadFile = &ProbeReadFile;
+    ops->Cleanup = &ProbeCleanup;
+    ops->CloseFile = &ProbeCloseFile;
+    ops->GetVolumeInformation = &ProbeGetVolumeInformation;
+    ops->GetDiskFreeSpace = &ProbeGetDiskFreeSpace;
+  };
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  // Install hooks and seed after WaitForDispatchReady, which resets kCreate.
+  auto captured_ctx = std::make_shared<std::atomic<ULONG64>>(0);
+  auto arm_create = std::make_shared<std::atomic<bool>>(false);
+  ScopedClearHooks clear_hooks(fs);
+  fs->SetHook(
+      FsOp::kCreate, [self_pid](const OpContext &ctx, NTSTATUS *status_out) {
+        if (ctx.normalized_path == L"\\MMAP_CTX.BIN" &&
+            ctx.file_info != nullptr && ctx.file_info->ProcessId != self_pid) {
+          *status_out = STATUS_SHARING_VIOLATION;
+          return true;
+        }
+        return false;
+      });
+  fs->SetHook(FsOp::kPostCreate, [self_pid, arm_create, captured_ctx](
+                                     const OpContext &ctx, NTSTATUS *) {
+    if (arm_create->load(std::memory_order_acquire) &&
+        ctx.normalized_path == L"\\MMAP_CTX.BIN" && ctx.file_info != nullptr &&
+        ctx.file_info->ProcessId == self_pid) {
+      captured_ctx->store(ctx.file_info->Context, std::memory_order_release);
+    }
+    return false;
+  });
+  fs->SeedFile(L"\\mmap_ctx.bin", seed);
+
+  const std::wstring target = mount.Path(L"mmap_ctx.bin");
+  arm_create->store(true, std::memory_order_release);
+  auto open_res = fstest::core::CreateWin32File(
+      target, GENERIC_READ, /*share_mode=*/0, OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS);
+  arm_create->store(false, std::memory_order_release);
+  ASSERT_TRUE(open_res.ok()) << FormatWin32Error(open_res.error);
+  auto file = std::make_shared<UniqueHandle>(std::move(*open_res.value));
+
+  const ULONG64 created_ctx = captured_ctx->load(std::memory_order_acquire);
+  ASSERT_NE(created_ctx, 0u);
+  probe->created_ctx.store(created_ctx, std::memory_order_release);
+
+  // Handle-backed volume queries must not persist Context writes.
+  probe->arm_vol.store(true, std::memory_order_release);
+  WCHAR vol_name[64]{};
+  WCHAR fs_name[64]{};
+  DWORD serial = 0;
+  DWORD max_comp = 0;
+  DWORD fs_flags = 0;
+  ASSERT_NE(::GetVolumeInformationByHandleW(
+                file->get(), vol_name, ARRAYSIZE(vol_name), &serial, &max_comp,
+                &fs_flags, fs_name, ARRAYSIZE(fs_name)),
+            FALSE)
+      << FormatWin32Error(::GetLastError());
+  nt::IoStatusBlock iosb{};
+  nt::FileFsSizeInfo fs_size{};
+  const NTSTATUS size_st = Ntdll().NtQueryVolumeInformationFile(
+      file->get(), &iosb, &fs_size, static_cast<ULONG>(sizeof(fs_size)),
+      nt::FsInfoClass::FileFsSizeInformation);
+  ASSERT_EQ(size_st, STATUS_SUCCESS) << FormatNtStatus(size_st);
+  probe->arm_vol.store(false, std::memory_order_release);
+  EXPECT_GE(probe->vol_info_calls.load(std::memory_order_acquire), 1);
+  EXPECT_GE(probe->free_space_calls.load(std::memory_order_acquire), 1);
+
+  auto mapped = std::make_shared<SharedMappedView>();
+  mapped->mapping.reset(
+      ::CreateFileMappingW(file->get(), nullptr, PAGE_READONLY, 0,
+                           static_cast<DWORD>(kFileSize), nullptr));
+  ASSERT_TRUE(mapped->mapping.valid()) << FormatWin32Error(::GetLastError());
+
+  // Pick an unread window (avoiding head/tail scans issued during open or
+  // CreateFileMappingW), and call MapViewOfFile inside the worker after arming
+  // phase 1 so any read-ahead blocks the worker instead of bypassing the gate.
+  size_t first_offset = 0;
+  ASSERT_TRUE(FindColdViewOffset(
+      probe->paging_chunk_mask.load(std::memory_order_acquire), granularity,
+      &first_offset))
+      << FormatReadTrace(*probe);
+  probe->first_offset.store(static_cast<uint64_t>(first_offset),
+                            std::memory_order_release);
+
+  {
+    ScopedWorker faulter(timeout_ms);
+    ScopedWorker closer(timeout_ms);
+    GateReleaseGuard release_guard(read_gate);
+
+    probe->read_phase.store(1, std::memory_order_release);
+    ASSERT_TRUE(faulter.Start([mapped, first_offset, granularity] {
+      ::SetLastError(ERROR_SUCCESS);
+      mapped->view.reset(::MapViewOfFile(mapped->mapping.get(), FILE_MAP_READ,
+                                         0, static_cast<DWORD>(first_offset),
+                                         granularity));
+      if (!mapped->view) {
+        const DWORD err = ::GetLastError();
+        mapped->map_err.store(err != ERROR_SUCCESS ? err : ERROR_GEN_FAILURE,
+                              std::memory_order_release);
+        mapped->done.store(true, std::memory_order_release);
+        return;
+      }
+      uint8_t val = 0;
+      NTSTATUS st = STATUS_SUCCESS;
+      const auto *base =
+          static_cast<const volatile uint8_t *>(mapped->view.get());
+      const bool ok = TryReadMappedByte(base, &val, &st);
+      mapped->byte.store(val, std::memory_order_release);
+      mapped->in_page_status.store(st, std::memory_order_release);
+      mapped->ok.store(ok, std::memory_order_release);
+      mapped->done.store(true, std::memory_order_release);
+    }));
+    ASSERT_TRUE(read_gate->WaitForEntries(1, timeout_ms))
+        << "faulter_done=" << mapped->done.load(std::memory_order_acquire)
+        << " map_err="
+        << FormatWin32Error(mapped->map_err.load(std::memory_order_acquire))
+        << " ok=" << mapped->ok.load(std::memory_order_acquire) << " status="
+        << FormatNtStatus(
+               mapped->in_page_status.load(std::memory_order_acquire))
+        << " first_offset=" << first_offset << " " << FormatReadTrace(*probe);
+
+    probe->arm_cleanup.store(true, std::memory_order_release);
+    ASSERT_TRUE(closer.Start([file] { file->reset(); }));
+    ASSERT_TRUE(closer.Join(timeout_ms))
+        << "CloseHandle blocked behind parked paging ReadFile";
+    ASSERT_EQ(::WaitForSingleObject(probe->cleanup_event.get(), timeout_ms),
+              WAIT_OBJECT_0);
+    EXPECT_EQ(read_gate->ActiveCount(), 1);
+    EXPECT_TRUE(probe->cleanup_saw_read_parked.load(std::memory_order_acquire));
+
+    read_gate->ReleaseAll();
+    EXPECT_TRUE(read_gate->WaitForDrain(timeout_ms));
+    EXPECT_EQ(read_gate->SafetyTimeoutCount(), 0);
+    ASSERT_TRUE(faulter.Join(timeout_ms));
+  }
+
+  ASSERT_EQ(mapped->map_err.load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_SUCCESS))
+      << FormatWin32Error(mapped->map_err.load(std::memory_order_acquire));
+  ASSERT_TRUE(mapped->ok.load(std::memory_order_acquire))
+      << FormatNtStatus(mapped->in_page_status.load(std::memory_order_acquire));
+  EXPECT_EQ(mapped->byte.load(std::memory_order_acquire), seed[first_offset]);
+  EXPECT_EQ(probe->read1_ctx.load(std::memory_order_acquire), created_ctx);
+  EXPECT_EQ(probe->cleanup_ctx.load(std::memory_order_acquire), created_ctx);
+  EXPECT_EQ(probe->cleanup_count.load(std::memory_order_acquire), 1);
+
+  // Map and fault a second unread window disjoint from phase 0 and phase 1.
+  const size_t first_chunk = first_offset / kMmapCtxChunkSize;
+  const size_t span_chunks = granularity / kMmapCtxChunkSize;
+  const uint64_t used_after_first =
+      probe->paging_chunk_mask.load(std::memory_order_acquire) |
+      ChunkRangeMask(first_chunk, first_chunk + span_chunks);
+  size_t second_offset = 0;
+  ASSERT_TRUE(FindColdViewOffset(used_after_first, granularity, &second_offset))
+      << FormatReadTrace(*probe);
+  probe->second_offset.store(static_cast<uint64_t>(second_offset),
+                             std::memory_order_release);
+  probe->read_phase.store(2, std::memory_order_release);
+  fstest::core::UniqueViewOfFile second_view(
+      ::MapViewOfFile(mapped->mapping.get(), FILE_MAP_READ, 0,
+                      static_cast<DWORD>(second_offset), granularity));
+  ASSERT_TRUE(second_view) << FormatWin32Error(::GetLastError());
+  uint8_t second_byte = 0;
+  NTSTATUS second_status = STATUS_SUCCESS;
+  const auto *second_base =
+      static_cast<const volatile uint8_t *>(second_view.get());
+  ASSERT_TRUE(TryReadMappedByte(second_base, &second_byte, &second_status))
+      << FormatNtStatus(second_status);
+  EXPECT_EQ(second_byte, seed[second_offset]);
+  EXPECT_GE(probe->read2_count.load(std::memory_order_acquire), 1)
+      << "second_offset=" << second_offset << " " << FormatReadTrace(*probe);
+  EXPECT_EQ(probe->read2_ctx.load(std::memory_order_acquire), created_ctx);
+  EXPECT_EQ(probe->read2_bad_ctx.load(std::memory_order_acquire), 0);
+
+  second_view.reset();
+  mapped->view.reset();
+  mapped->mapping.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  EXPECT_EQ(probe->close_bad_count.load(std::memory_order_acquire), 0);
+}
+
+struct DeferredCloseState {
+  std::atomic<bool> arm_create{false};
+  std::atomic<bool> arm_read{false};
+  std::atomic<bool> arm_close{false};
+  std::atomic<ULONG64> created_ctx{0};
+  std::atomic<bool> parked_read{false};
+  std::atomic<ULONG64> read_ctx{0};
+  std::atomic<UCHAR> read_nocache{0};
+  std::atomic<bool> read_exited{false};
+  std::atomic<int> cleanup_count{0};
+  std::atomic<int> close_count{0};
+  std::atomic<bool> close_saw_read_exited{false};
+  std::atomic<BOOL> close_reset_timeout_ok{TRUE};
+  std::atomic<DWORD> close_reset_timeout_err{ERROR_SUCCESS};
+  std::atomic<bool> close_open_token_invalid{false};
+  std::atomic<DWORD> close_open_token_err{ERROR_SUCCESS};
+  DOKAN_FILE_INFO close_info{};
+  UniqueHandle cleanup_event;
+  UniqueHandle close_event;
+};
+
+void InstallDeferredCloseHooks(const std::shared_ptr<ControllableFs> &fs,
+                               const std::shared_ptr<CallbackGate> &read_gate,
+                               const std::shared_ptr<DeferredCloseState> &st,
+                               DWORD self_pid) {
+  fs->SetHook(
+      FsOp::kCreate, [self_pid](const OpContext &ctx, NTSTATUS *status_out) {
+        if (ctx.normalized_path == L"\\DEFER_CLOSE.BIN" &&
+            ctx.file_info != nullptr && ctx.file_info->ProcessId != self_pid) {
+          *status_out = STATUS_SHARING_VIOLATION;
+          return true;
+        }
+        return false;
+      });
+  fs->SetHook(FsOp::kPostCreate, [st, self_pid](const OpContext &ctx,
+                                                NTSTATUS *) {
+    if (st->arm_create.load(std::memory_order_acquire) &&
+        ctx.normalized_path == L"\\DEFER_CLOSE.BIN" &&
+        ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        (ctx.create_options & FILE_NO_INTERMEDIATE_BUFFERING) != 0) {
+      st->created_ctx.store(ctx.file_info->Context, std::memory_order_release);
+    }
+    return false;
+  });
+  fs->SetHook(FsOp::kRead, [st, read_gate, self_pid](const OpContext &ctx,
+                                                     NTSTATUS *status_out) {
+    if (!st->arm_read.load(std::memory_order_acquire) ||
+        ctx.normalized_path != L"\\DEFER_CLOSE.BIN" ||
+        ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
+        ctx.file_info->PagingIo != 0 || ctx.file_info->SynchronousIo != 0 ||
+        ctx.length != 4096u ||
+        st->parked_read.exchange(true, std::memory_order_acq_rel)) {
+      return false;
+    }
+    st->read_ctx.store(ctx.file_info->Context, std::memory_order_release);
+    st->read_nocache.store(ctx.file_info->Nocache, std::memory_order_release);
+    read_gate->Enter();
+    SimulateLegacyContextWrite(ctx.file_info, kBogusReadCtx);
+    st->read_exited.store(true, std::memory_order_release);
+    *status_out = STATUS_CANCELLED;
+    return true;
+  });
+  fs->SetHook(FsOp::kCleanup, [st, self_pid](const OpContext &ctx, NTSTATUS *) {
+    if (st->arm_close.load(std::memory_order_acquire) &&
+        ctx.normalized_path == L"\\DEFER_CLOSE.BIN" &&
+        ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
+      SimulateLegacyContextWrite(ctx.file_info, 0);
+      st->cleanup_count.fetch_add(1, std::memory_order_acq_rel);
+      ::SetEvent(st->cleanup_event.get());
+    }
+    return false;
+  });
+  fs->SetHook(FsOp::kClose, [st](const OpContext &ctx, NTSTATUS *) {
+    if (!st->arm_close.load(std::memory_order_acquire) ||
+        ctx.normalized_path != L"\\DEFER_CLOSE.BIN" ||
+        ctx.file_info == nullptr) {
+      return false;
+    }
+    if (st->close_count.fetch_add(1, std::memory_order_acq_rel) == 0) {
+      st->close_saw_read_exited.store(
+          st->read_exited.load(std::memory_order_acquire),
+          std::memory_order_release);
+      st->close_info = *ctx.file_info;
+      ::SetLastError(ERROR_SUCCESS);
+      const BOOL reset_ok = GetDokanApi().ResetTimeout(1000, ctx.file_info);
+      st->close_reset_timeout_err.store(::GetLastError(),
+                                        std::memory_order_release);
+      st->close_reset_timeout_ok.store(reset_ok, std::memory_order_release);
+      ::SetLastError(ERROR_SUCCESS);
+      const HANDLE tok = GetDokanApi().OpenRequestorToken(ctx.file_info);
+      st->close_open_token_err.store(::GetLastError(),
+                                     std::memory_order_release);
+      st->close_open_token_invalid.store(tok == INVALID_HANDLE_VALUE,
+                                         std::memory_order_release);
+      if (tok != INVALID_HANDLE_VALUE && tok != nullptr) {
+        ::CloseHandle(tok);
+      }
+      ::SetEvent(st->close_event.get());
+    }
+    return false;
+  });
+}
+
+// Verifies CloseFile is deferred until a canceled in-flight ReadFile returns,
+// and receives a fresh DOKAN_FILE_INFO carrying the original Context without
+// inheriting ReadFile's Nocache flag or DokanContext.
+TEST(IssueTrackingSuite,
+     DeferredCloseFileUsesCleanDescriptorAndOriginalContext) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  const DWORD self_pid = ::GetCurrentProcessId();
+
+  auto fs = ControllableFs::Create(L"DeferCloseVol");
+  auto read_gate = CallbackGate::Create(ClampGateSafetyTimeoutMs(timeout_ms));
+  fs->TrackGate(read_gate);
+
+  auto st = std::make_shared<DeferredCloseState>();
+  st->cleanup_event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                         /*bInitialState=*/FALSE, nullptr));
+  st->close_event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                       /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(st->cleanup_event.valid() && st->close_event.valid())
+      << FormatWin32Error(::GetLastError());
+
+  ScopedMount mount;
+  MountConfig cfg;
+  cfg.timeout_ms = (std::max)(timeout_ms, DWORD{30000});
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  // Install hooks and seed after WaitForDispatchReady, which resets kCreate.
+  ScopedClearHooks clear_hooks(fs);
+  InstallDeferredCloseHooks(fs, read_gate, st, self_pid);
+  fs->SeedFile(L"\\defer_close.bin", std::vector<uint8_t>(4096, 0x3Cu));
+  fs->SeedFile(L"\\fence.bin", std::vector<uint8_t>{'f'});
+
+  st->arm_create.store(true, std::memory_order_release);
+  auto open_res = fstest::core::CreateWin32File(
+      mount.Path(L"defer_close.bin"), GENERIC_READ, /*share_mode=*/0,
+      OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING);
+  st->arm_create.store(false, std::memory_order_release);
+  ASSERT_TRUE(open_res.ok()) << FormatWin32Error(open_res.error);
+  auto file = std::make_shared<UniqueHandle>(std::move(*open_res.value));
+
+  const ULONG64 created_ctx = st->created_ctx.load(std::memory_order_acquire);
+  ASSERT_NE(created_ctx, 0u);
+
+  {
+    AsyncRequestGuard read_guard;
+    read_guard.handle = file->get();
+    read_guard.req = std::make_unique<AsyncRequest>(4096);
+    ASSERT_TRUE(read_guard.req->valid());
+    ScopedWorker closer(timeout_ms);
+    GateReleaseGuard release_guard(read_gate);
+
+    st->arm_read.store(true, std::memory_order_release);
+    ::SetLastError(ERROR_SUCCESS);
+    const BOOL started =
+        ::ReadFile(file->get(), read_guard.req->bytes(), read_guard.req->size(),
+                   nullptr, &read_guard.req->ov);
+    ASSERT_EQ(started, FALSE);
+    ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING))
+        << FormatWin32Error(::GetLastError());
+    read_guard.req->pending = true;
+
+    ASSERT_TRUE(read_gate->WaitForEntries(1, timeout_ms));
+    EXPECT_EQ(st->read_ctx.load(std::memory_order_acquire), created_ctx);
+    EXPECT_NE(st->read_nocache.load(std::memory_order_acquire), 0u);
+
+    ASSERT_NE(::CancelIoEx(file->get(), &read_guard.req->ov), FALSE)
+        << FormatWin32Error(::GetLastError());
+    DWORD read_err = ERROR_SUCCESS;
+    ASSERT_TRUE(WaitOverlappedError(file->get(), read_guard.req.get(),
+                                    timeout_ms, &read_err));
+    ASSERT_EQ(read_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED))
+        << FormatWin32Error(read_err);
+    read_guard.handle = INVALID_HANDLE_VALUE;
+
+    st->arm_close.store(true, std::memory_order_release);
+    ASSERT_TRUE(closer.Start([file] { file->reset(); }));
+    ASSERT_TRUE(closer.Join(timeout_ms));
+    ASSERT_EQ(::WaitForSingleObject(st->cleanup_event.get(), timeout_ms),
+              WAIT_OBJECT_0);
+
+    // Force a round trip through the kernel event queue after NtClose so the
+    // queued IRP_MJ_CLOSE has been pulled before the negative wait.
+    auto fence = fstest::core::CreateWin32File(
+        mount.Path(L"fence.bin"), FILE_READ_ATTRIBUTES, kShareAll,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_TRUE(fence.ok()) << FormatWin32Error(fence.error);
+    fence.value.reset();
+
+    EXPECT_EQ(::WaitForSingleObject(st->close_event.get(), neg_ms),
+              WAIT_TIMEOUT)
+        << "CloseFile ran while canceled ReadFile was still parked";
+    EXPECT_EQ(st->close_count.load(std::memory_order_acquire), 0);
+
+    read_gate->ReleaseAll();
+    EXPECT_TRUE(read_gate->WaitForDrain(timeout_ms));
+    EXPECT_EQ(read_gate->SafetyTimeoutCount(), 0);
+  }
+
+  ASSERT_EQ(::WaitForSingleObject(st->close_event.get(), timeout_ms),
+            WAIT_OBJECT_0);
+  EXPECT_EQ(st->cleanup_count.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(st->close_count.load(std::memory_order_acquire), 1);
+  EXPECT_TRUE(st->close_saw_read_exited.load(std::memory_order_acquire));
+  EXPECT_EQ(st->close_info.Context, created_ctx);
+  EXPECT_NE(st->close_info.DokanOptions, nullptr);
+  EXPECT_EQ(st->close_info.IsDirectory, 0u);
+  EXPECT_TRUE(HasZeroPerRequestCloseFields(st->close_info));
+  EXPECT_TRUE(st->close_info.ProcessId == self_pid ||
+              st->close_info.ProcessId == 4u)
+      << "Unexpected CloseFile ProcessId=" << st->close_info.ProcessId;
+  EXPECT_EQ(st->close_reset_timeout_ok.load(std::memory_order_acquire), FALSE);
+  EXPECT_EQ(st->close_reset_timeout_err.load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+  EXPECT_TRUE(st->close_open_token_invalid.load(std::memory_order_acquire));
+  EXPECT_EQ(st->close_open_token_err.load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+constexpr UCHAR kRawIrpMjRead = 0x03u;
+constexpr UCHAR kRawIrpMjWrite = 0x04u;
+constexpr UCHAR kRawIrpMjQueryInformation = 0x05u;
+constexpr UCHAR kRawIrpMjSetInformation = 0x06u;
+constexpr UCHAR kRawIrpMjFlushBuffers = 0x09u;
+constexpr UCHAR kRawIrpMjDirectoryControl = 0x0Cu;
+constexpr UCHAR kRawIrpMjQuerySecurity = 0x14u;
+constexpr UCHAR kRawIrpMjSetSecurity = 0x15u;
+constexpr UCHAR kRawIrpMnQueryDirectory = 0x01u;
+
+constexpr ULONG64 kRawCtxFile = 0x1122334455667788ULL;
+constexpr ULONG64 kRawCtxDir = 0x2233445566778899ULL;
+constexpr ULONG64 kRawCtxRoot = 0x33445566778899AAULL;
+constexpr ULONG64 kRawBogusFileBase = 0xBAD1000000000000ULL;
+constexpr ULONG64 kRawBogusDirBase = 0xBAD2000000000000ULL;
+constexpr ULONG64 kRawBogusMask = 0xFFFF000000000000ULL;
+
+constexpr uint32_t RawMjBit(UCHAR major) noexcept { return 1u << major; }
+
+struct RawWriteOnceCtxState {
+  UniqueHandle disk;
+  UniqueHandle file_closed_event;
+  UniqueHandle dir_closed_event;
+  std::vector<uint8_t> sample_sd;
+  std::atomic<bool> stop{false};
+  std::atomic<uint32_t> file_ops_mask{0};
+  std::atomic<uint32_t> dir_ops_mask{0};
+  std::atomic<int> ack_failures{0};
+  BoundedErrorLog mismatches{16u};
+  DWORD self_pid = 0;
+  DWORD timeout_ms = 0;
+};
+
+bool BuildSampleSelfRelativeSd(std::vector<uint8_t> *out) {
+  PSECURITY_DESCRIPTOR raw_sd = nullptr;
+  ULONG sd_len = 0;
+  if (::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"O:BAG:BAD:(A;;GA;;;BA)", SDDL_REVISION_1, &raw_sd, &sd_len) ==
+      FALSE) {
+    return false;
+  }
+  const auto *bytes = static_cast<const uint8_t *>(raw_sd);
+  if (sd_len > 0) {
+    out->assign(bytes, bytes + sd_len);
+  }
+  ::LocalFree(raw_sd);
+  return sd_len > 0;
+}
+
+ULONG BuildAlignedRawReply(ULONG serial, NTSTATUS status, ULONG64 context,
+                           const void *payload, ULONG payload_len,
+                           std::vector<uint64_t> *out_words) {
+  static_assert(alignof(EVENT_INFORMATION) <= alignof(uint64_t));
+  const size_t total = (std::max)(sizeof(EVENT_INFORMATION),
+                                  offsetof(EVENT_INFORMATION, Buffer) +
+                                      static_cast<size_t>(payload_len));
+  const size_t words = (total + sizeof(uint64_t) - 1u) / sizeof(uint64_t);
+  out_words->assign(words, 0u);
+  auto *reply = reinterpret_cast<PEVENT_INFORMATION>(out_words->data());
+  reply->StructSize = static_cast<ULONG>(total);
+  reply->SerialNumber = serial;
+  reply->Status = status;
+  reply->Context = context;
+  reply->BufferLength = payload_len;
+  if (payload != nullptr && payload_len > 0) {
+    auto *dst = reinterpret_cast<uint8_t *>(out_words->data()) +
+                offsetof(EVENT_INFORMATION, Buffer);
+    std::memcpy(dst, payload, payload_len);
+  }
+  return static_cast<ULONG>(total);
+}
+
+ULONG BuildRawWriteOnceCreateReply(const uint8_t *frame, size_t frame_bytes,
+                                   const EVENT_CONTEXT *ev, DWORD self_pid,
+                                   std::vector<uint64_t> *out_words) {
+  std::wstring key;
+  if (!ExtractRawCreateKey(frame, frame_bytes, ev, &key)) {
+    return BuildAlignedRawReply(ev->SerialNumber, STATUS_OBJECT_NAME_NOT_FOUND,
+                                0, nullptr, 0, out_words);
+  }
+  ULONG64 ctx = 0;
+  ULONG flags = 0;
+  if (key == L"\\") {
+    ctx = kRawCtxRoot;
+    flags = DOKAN_FILE_DIRECTORY;
+  } else if (ev->ProcessId == self_pid && key == L"\\CTX_FILE.BIN") {
+    ctx = kRawCtxFile;
+  } else if (ev->ProcessId == self_pid && key == L"\\CTX_DIR") {
+    ctx = kRawCtxDir;
+    flags = DOKAN_FILE_DIRECTORY;
+  } else {
+    return BuildAlignedRawReply(ev->SerialNumber, STATUS_OBJECT_NAME_NOT_FOUND,
+                                0, nullptr, 0, out_words);
+  }
+  const ULONG total = BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS,
+                                           ctx, nullptr, 0, out_words);
+  auto *reply = reinterpret_cast<PEVENT_INFORMATION>(out_words->data());
+  reply->Operation.Create.Flags = flags;
+  reply->Operation.Create.Information = static_cast<ULONG>(nt::kFileOpened);
+  return total;
+}
+
+ULONG BuildRawWriteOnceDirReply(const EVENT_CONTEXT *ev, ULONG64 bogus_ctx,
+                                std::vector<uint64_t> *out_words) {
+  constexpr wchar_t kLeaf[] = L"a.txt";
+  constexpr ULONG kNameBytes = 5u * sizeof(wchar_t);
+  constexpr size_t kEntryBytes =
+      offsetof(nt::FileNamesInfo, file_name) + kNameBytes;
+  if (ev->MinorFunction != kRawIrpMnQueryDirectory ||
+      ev->Operation.Directory.FileInformationClass !=
+          static_cast<ULONG>(nt::FileInfoClass::FileNamesInformation) ||
+      ev->Operation.Directory.BufferLength < kEntryBytes) {
+    return BuildAlignedRawReply(ev->SerialNumber, STATUS_NOT_IMPLEMENTED,
+                                bogus_ctx, nullptr, 0, out_words);
+  }
+  uint8_t entry[kEntryBytes]{};
+  std::memcpy(entry + offsetof(nt::FileNamesInfo, file_name_length),
+              &kNameBytes, sizeof(kNameBytes));
+  std::memcpy(entry + offsetof(nt::FileNamesInfo, file_name), kLeaf,
+              kNameBytes);
+  const ULONG total =
+      BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, bogus_ctx, entry,
+                           static_cast<ULONG>(kEntryBytes), out_words);
+  reinterpret_cast<PEVENT_INFORMATION>(out_words->data())
+      ->Operation.Directory.Index = 1u;
+  return total;
+}
+
+ULONG BuildRawWriteOnceOpReply(const EVENT_CONTEXT *ev, ULONG64 bogus_ctx,
+                               const std::vector<uint8_t> &sample_sd,
+                               std::vector<uint64_t> *out_words) {
+  switch (ev->MajorFunction) {
+    case kRawIrpMjWrite: {
+      const ULONG len = ev->Operation.Write.BufferLength;
+      const ULONG total = BuildAlignedRawReply(
+          ev->SerialNumber, STATUS_SUCCESS, bogus_ctx, nullptr, 0, out_words);
+      auto *reply = reinterpret_cast<PEVENT_INFORMATION>(out_words->data());
+      reply->BufferLength = len;
+      reply->Operation.Write.CurrentByteOffset.QuadPart =
+          ev->Operation.Write.ByteOffset.QuadPart + static_cast<LONGLONG>(len);
+      return total;
+    }
+    case kRawIrpMjRead: {
+      const ULONG len = (std::min)(ev->Operation.Read.BufferLength, ULONG{64});
+      uint8_t data[64];
+      std::memset(data, 0x5A, sizeof(data));
+      const ULONG total = BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS,
+                                               bogus_ctx, data, len, out_words);
+      reinterpret_cast<PEVENT_INFORMATION>(out_words->data())
+          ->Operation.Read.CurrentByteOffset.QuadPart =
+          ev->Operation.Read.ByteOffset.QuadPart + static_cast<LONGLONG>(len);
+      return total;
+    }
+    case kRawIrpMjQueryInformation: {
+      if (ev->Operation.File.FileInformationClass !=
+              static_cast<ULONG>(nt::FileInfoClass::FileBasicInformation) ||
+          ev->Operation.File.BufferLength < sizeof(nt::FileBasicInfo)) {
+        break;
+      }
+      nt::FileBasicInfo basic{};
+      basic.file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+      return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, bogus_ctx,
+                                  &basic, static_cast<ULONG>(sizeof(basic)),
+                                  out_words);
+    }
+    case kRawIrpMjSetInformation:
+      if (ev->Operation.SetFile.FileInformationClass !=
+          static_cast<ULONG>(nt::FileInfoClass::FileBasicInformation)) {
+        break;
+      }
+      return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, bogus_ctx,
+                                  nullptr, 0, out_words);
+    case kRawIrpMjFlushBuffers:
+    case kRawIrpMjSetSecurity:
+    case kRawIrpMjCleanup:
+      return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, bogus_ctx,
+                                  nullptr, 0, out_words);
+    case kRawIrpMjQuerySecurity: {
+      const auto sd_len = static_cast<ULONG>(sample_sd.size());
+      if (ev->Operation.Security.BufferLength < sd_len) {
+        const ULONG total =
+            BuildAlignedRawReply(ev->SerialNumber, STATUS_BUFFER_OVERFLOW,
+                                 bogus_ctx, nullptr, 0, out_words);
+        reinterpret_cast<PEVENT_INFORMATION>(out_words->data())->BufferLength =
+            sd_len;
+        return total;
+      }
+      return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, bogus_ctx,
+                                  sample_sd.data(), sd_len, out_words);
+    }
+    case kRawIrpMjDirectoryControl:
+      return BuildRawWriteOnceDirReply(ev, bogus_ctx, out_words);
+    default:
+      break;
+  }
+  return BuildAlignedRawReply(ev->SerialNumber, STATUS_NOT_IMPLEMENTED,
+                              bogus_ctx, nullptr, 0, out_words);
+}
+
+ULONG64 RecordAndSelectBogusContext(const EVENT_CONTEXT *ev,
+                                    RawWriteOnceCtxState *st) {
+  const bool is_file = ev->Context == kRawCtxFile ||
+                       (ev->Context & kRawBogusMask) == kRawBogusFileBase;
+  const bool is_dir = ev->Context == kRawCtxDir ||
+                      (ev->Context & kRawBogusMask) == kRawBogusDirBase;
+  if (!is_file && !is_dir) {
+    return ev->Context;
+  }
+  const ULONG64 expected = is_file ? kRawCtxFile : kRawCtxDir;
+  if (ev->Context != expected) {
+    st->mismatches.Add("mj=" + std::to_string(ev->MajorFunction) +
+                       " got=" + std::to_string(ev->Context) +
+                       " expected=" + std::to_string(expected));
+  }
+  if (ev->MajorFunction < 32u) {
+    std::atomic<uint32_t> &mask =
+        is_file ? st->file_ops_mask : st->dir_ops_mask;
+    mask.fetch_or(RawMjBit(ev->MajorFunction), std::memory_order_acq_rel);
+  }
+  if (ev->MajorFunction == kRawIrpMjClose) {
+    ::SetEvent(is_file ? st->file_closed_event.get()
+                       : st->dir_closed_event.get());
+  }
+  const ULONG64 base = is_file ? kRawBogusFileBase : kRawBogusDirBase;
+  return base | static_cast<ULONG64>(ev->MajorFunction);
+}
+
+void RunRawWriteOnceCtxPump(const std::shared_ptr<RawWriteOnceCtxState> &st) {
+  std::vector<uint64_t> out_buf(EVENT_CONTEXT_MAX_SIZE / sizeof(uint64_t), 0u);
+  std::vector<uint64_t> reply_words;
+  const auto *raw = reinterpret_cast<const uint8_t *>(out_buf.data());
+  EVENT_INFORMATION pull_in{};
+  pull_in.StructSize = static_cast<ULONG>(sizeof(pull_in));
+  pull_in.PullEventTimeoutMs = 200u;
+
+  while (!st->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome pull = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &pull_in,
+        static_cast<ULONG>(sizeof(pull_in)), out_buf.data(),
+        static_cast<ULONG>(EVENT_CONTEXT_MAX_SIZE), st->timeout_ms);
+    if (!pull.ok()) {
+      break;
+    }
+    if (!pull.succeeded_strict() || pull.information < sizeof(EVENT_CONTEXT) ||
+        pull.information > EVENT_CONTEXT_MAX_SIZE) {
+      continue;
+    }
+    const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(raw);
+    if (ev->MajorFunction == DOKAN_IRP_LOG_MESSAGE) {
+      continue;
+    }
+    ULONG reply_len = 0;
+    if (ev->MajorFunction == kRawIrpMjCreate) {
+      reply_len = BuildRawWriteOnceCreateReply(
+          raw, static_cast<size_t>(pull.information), ev, st->self_pid,
+          &reply_words);
+    } else {
+      const ULONG64 reply_ctx = RecordAndSelectBogusContext(ev, st.get());
+      if (ev->MajorFunction == kRawIrpMjClose) {
+        continue;
+      }
+      reply_len =
+          BuildRawWriteOnceOpReply(ev, reply_ctx, st->sample_sd, &reply_words);
+    }
+    const FsctlOutcome ack = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, reply_words.data(),
+        reply_len, nullptr, 0, st->timeout_ms);
+    if (!ack.succeeded_strict() && !st->stop.load(std::memory_order_acquire)) {
+      st->ack_failures.fetch_add(1, std::memory_order_acq_rel);
+    }
+  }
+}
+
+void ExerciseRawWriteOnceFileAndDir(const std::wstring &nt_prefix,
+                                    std::vector<uint8_t> *sample_sd,
+                                    UniqueHandle *file_h, UniqueHandle *dir_h) {
+  constexpr ACCESS_MASK kFileAccess =
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES |
+      FILE_WRITE_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE;
+  auto file_res = fstest::core::NtCreateFilePath(
+      nt_prefix + L"ctx_file.bin", kFileAccess, FILE_ATTRIBUTE_NORMAL,
+      kShareAll, nt::kFileOpen,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+  ASSERT_EQ(file_res.status, STATUS_SUCCESS) << FormatNtStatus(file_res.status);
+  ASSERT_TRUE(file_res.value.has_value());
+  *file_h = std::move(*file_res.value);
+
+  nt::IoStatusBlock iosb{};
+  LARGE_INTEGER zero_off{};
+  uint8_t write_buf[16]{};
+  std::memset(write_buf, 0xA5, sizeof(write_buf));
+  NTSTATUS st =
+      Ntdll().NtWriteFile(file_h->get(), nullptr, nullptr, nullptr, &iosb,
+                          write_buf, sizeof(write_buf), &zero_off, nullptr);
+  ASSERT_EQ(st, STATUS_SUCCESS) << FormatNtStatus(st);
+
+  uint8_t read_buf[16]{};
+  st = Ntdll().NtReadFile(file_h->get(), nullptr, nullptr, nullptr, &iosb,
+                          read_buf, sizeof(read_buf), &zero_off, nullptr);
+  ASSERT_EQ(st, STATUS_SUCCESS) << FormatNtStatus(st);
+
+  auto basic_res = fstest::core::QueryBasicInfo(file_h->get());
+  ASSERT_EQ(basic_res.status, STATUS_SUCCESS)
+      << FormatNtStatus(basic_res.status);
+
+  nt::FileBasicInfo set_basic{};
+  set_basic.file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+  auto set_res = fstest::core::SetBasicInfo(file_h->get(), set_basic);
+  ASSERT_EQ(set_res.status, STATUS_SUCCESS) << FormatNtStatus(set_res.status);
+
+  st = Ntdll().NtFlushBuffersFile(file_h->get(), &iosb);
+  ASSERT_EQ(st, STATUS_SUCCESS) << FormatNtStatus(st);
+
+  std::vector<uint8_t> sd_out(sample_sd->size() + 64u, 0u);
+  ULONG sd_needed = 0;
+  st = Ntdll().NtQuerySecurityObject(
+      file_h->get(), DACL_SECURITY_INFORMATION, sd_out.data(),
+      static_cast<ULONG>(sd_out.size()), &sd_needed);
+  ASSERT_EQ(st, STATUS_SUCCESS) << FormatNtStatus(st);
+
+  st = Ntdll().NtSetSecurityObject(file_h->get(), DACL_SECURITY_INFORMATION,
+                                   sample_sd->data());
+  ASSERT_EQ(st, STATUS_SUCCESS) << FormatNtStatus(st);
+
+  ASSERT_EQ(Ntdll().NtClose(file_h->release()), STATUS_SUCCESS);
+
+  auto dir_res = fstest::core::NtCreateFilePath(
+      nt_prefix + L"ctx_dir", FILE_LIST_DIRECTORY | SYNCHRONIZE,
+      FILE_ATTRIBUTE_DIRECTORY, kShareAll, nt::kFileOpen,
+      nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert);
+  ASSERT_EQ(dir_res.status, STATUS_SUCCESS) << FormatNtStatus(dir_res.status);
+  ASSERT_TRUE(dir_res.value.has_value());
+  *dir_h = std::move(*dir_res.value);
+
+  std::vector<uint64_t> dir_buf(64u, 0u);
+  st = Ntdll().NtQueryDirectoryFile(
+      dir_h->get(), nullptr, nullptr, nullptr, &iosb, dir_buf.data(),
+      static_cast<ULONG>(dir_buf.size() * sizeof(uint64_t)),
+      nt::FileInfoClass::FileNamesInformation, /*return_single_entry=*/FALSE,
+      nullptr, /*restart_scan=*/TRUE);
+  ASSERT_EQ(st, STATUS_SUCCESS) << FormatNtStatus(st);
+
+  ASSERT_EQ(Ntdll().NtClose(dir_h->release()), STATUS_SUCCESS);
+}
+
+// Verifies dokan3.sys stores EVENT_INFORMATION::Context once in
+// DokanCompleteCreate and ignores reply Context across the Write, Read,
+// QueryInformation, SetInformation, FlushBuffers, QuerySecurity, SetSecurity,
+// QueryDirectory, and Cleanup completion handlers through IRP_MJ_CLOSE (#1308).
+TEST(IssueTrackingSuite, KernelIgnoresNonCreateReplyContext) {
+  ASSERT_NE(Ntdll().NtReadFile, nullptr);
+  ASSERT_NE(Ntdll().NtWriteFile, nullptr);
+  ASSERT_NE(Ntdll().NtFlushBuffersFile, nullptr);
+  ASSERT_NE(Ntdll().NtQuerySecurityObject, nullptr);
+  ASSERT_NE(Ntdll().NtSetSecurityObject, nullptr);
+  ASSERT_NE(Ntdll().NtQueryDirectoryFile, nullptr);
+  ASSERT_NE(Ntdll().NtClose, nullptr);
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto st = std::make_shared<RawWriteOnceCtxState>();
+  ASSERT_TRUE(BuildSampleSelfRelativeSd(&st->sample_sd))
+      << FormatWin32Error(::GetLastError());
+  st->file_closed_event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                             /*bInitialState=*/FALSE, nullptr));
+  st->dir_closed_event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                            /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(st->file_closed_event.valid() && st->dir_closed_event.valid())
+      << FormatWin32Error(::GetLastError());
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+
+  EVENT_INFORMATION arm_probe{};
+  arm_probe.StructSize = static_cast<ULONG>(sizeof(arm_probe));
+  arm_probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
+  const FsctlOutcome armed = SendFsctlBounded(
+      session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL, &arm_probe,
+      static_cast<ULONG>(sizeof(arm_probe)), nullptr, 0, timeout_ms);
+  ASSERT_TRUE(armed.succeeded_strict()) << FormatNtStatus(armed.status);
+
+  auto pump_open = OpenNtObject(
+      KernelDeviceToNtPath(session.info().device_name),
+      FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      /*create_options=*/0);
+  ASSERT_TRUE(pump_open.ok()) << FormatNtStatus(pump_open.status);
+  st->disk = std::move(*pump_open.value);
+  st->self_pid = ::GetCurrentProcessId();
+  st->timeout_ms = timeout_ms;
+
+  const std::wstring nt_prefix =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\";
+  std::vector<uint8_t> sd_copy = st->sample_sd;
+
+  // Declare handles outside stop_guard so an early ASSERT releases the raw
+  // session before closing handles that would otherwise wait on a stopped pump.
+  UniqueHandle file_h;
+  UniqueHandle dir_h;
+  {
+    ScopedWorker pump(timeout_ms);
+    RawSessionStopGuard stop_guard(
+        &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop),
+        timeout_ms);
+    ASSERT_TRUE(pump.Start([st] { RunRawWriteOnceCtxPump(st); }));
+
+    ASSERT_NO_FATAL_FAILURE(
+        ExerciseRawWriteOnceFileAndDir(nt_prefix, &sd_copy, &file_h, &dir_h));
+
+    ASSERT_EQ(::WaitForSingleObject(st->file_closed_event.get(), timeout_ms),
+              WAIT_OBJECT_0);
+    ASSERT_EQ(::WaitForSingleObject(st->dir_closed_event.get(), timeout_ms),
+              WAIT_OBJECT_0);
+
+    st->stop.store(true, std::memory_order_release);
+    stop_guard.ReleaseNow();
+    ASSERT_TRUE(pump.Join(timeout_ms));
+  }
+
+  constexpr uint32_t kExpectedFileMask =
+      RawMjBit(kRawIrpMjWrite) | RawMjBit(kRawIrpMjRead) |
+      RawMjBit(kRawIrpMjQueryInformation) | RawMjBit(kRawIrpMjSetInformation) |
+      RawMjBit(kRawIrpMjFlushBuffers) | RawMjBit(kRawIrpMjQuerySecurity) |
+      RawMjBit(kRawIrpMjSetSecurity) | RawMjBit(kRawIrpMjCleanup) |
+      RawMjBit(kRawIrpMjClose);
+  constexpr uint32_t kExpectedDirMask = RawMjBit(kRawIrpMjDirectoryControl) |
+                                        RawMjBit(kRawIrpMjCleanup) |
+                                        RawMjBit(kRawIrpMjClose);
+  const uint32_t got_file_mask =
+      st->file_ops_mask.load(std::memory_order_acquire);
+  const uint32_t got_dir_mask =
+      st->dir_ops_mask.load(std::memory_order_acquire);
+  EXPECT_EQ(got_file_mask & kExpectedFileMask, kExpectedFileMask);
+  EXPECT_EQ(got_dir_mask & kExpectedDirMask, kExpectedDirMask);
+  EXPECT_EQ(st->ack_failures.load(std::memory_order_acquire), 0);
+  const std::vector<std::string> mismatches = st->mismatches.Snapshot();
+  for (const std::string &msg : mismatches) {
+    ADD_FAILURE() << "Unexpected EVENT_CONTEXT.Context: " << msg;
+  }
+
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
 }
 
 }  // namespace
