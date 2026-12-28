@@ -465,6 +465,40 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Library / Docs / Testing - Replace raw `DOKAN_OPEN_INFO` pointers in
+  `EVENT_INFORMATION.Context` / `EVENT_CONTEXT.Context` with a per-mount
+  sharded `OpenId` handle table in `dokan/dokan_open_table.{h,c}` (64 shards x
+  64 buckets, opaque non-zero 64-bit IDs, no kernel or public ABI change)
+  (#1308, #1382):
+  - Publish each `DOKAN_OPEN_INFO` in `DispatchCreate` (`dokan/create.c`) via
+    an allocation-free, infallible intrusive insert only after `ZwCreateFile`
+    succeeds and all immutable per-open fields are populated.
+  - Atomically acquire a reference under a shared shard `SRWLOCK` on dispatch
+    and unlink the entry under an exclusive shard `SRWLOCK` when `IRP_MJ_CLOSE`
+    is accepted (`DokanSetupIoEventForProcessing` and `DokanRejectInvalidOpenId`
+    in `dokan/dokan_event_result.c`, called from `dokan/dokan.c`), eliminating
+    the cancel/timeout-vs-close use-after-free and pooled-address ABA race
+    before request admission. Non-close requests for a closed or invalid
+    `OpenId` are rejected with `STATUS_INVALID_HANDLE` (or
+    `STATUS_INVALID_PARAMETER` for `IRP_MJ_CREATE` with a non-zero `Context`),
+    clearing reply `Context` before completion without invoking filesystem
+    callbacks, while `Context == 0` volume-handle queries continue to work and
+    duplicate or invalid `IRP_MJ_CLOSE` events are ignored.
+  - Synchronize `QueueIoEvent` (`CreateThreadpoolWork` and
+    `SubmitThreadpoolWork`) against `CloseThreadpoolCleanupGroupMembers` with a
+    per-instance `SRWLOCK` and `Stopping` flag in `DOKAN_INSTANCE_THREADINFO`,
+    retiring unqueued batch frames with balanced `DOKAN_IO_BATCH` references
+    during shutdown (and unwinding startup queueing failures).
+  - Drain and recycle any remaining `DOKAN_OPEN_INFO` entries in
+    `DeleteDokanInstance` after joining worker threads and before destroying
+    `FileNameTable`, without invoking `CloseFile` after unmount (synthetic
+    `Cleanup`/`CloseFile` for canceled or timed-out `IRP_MJ_CREATE` remains
+    tracked by #1461).
+  - Update the `CloseFile` documentation in `dokan/dokan.h` and add unit,
+    concurrency, and live-driver regression tests in `DokanOpenTableSuite`
+    (`tests/driver_test/src/suites/dokan_open_table_test.cpp`) and
+    `DokanEventResultSuite`
+    (`tests/driver_test/src/suites/dokan_event_result_test.cpp`).
 - Kernel / Library / Testing - Fix file-information, directory-cursor,
   create-path, and alternate-stream filename edge cases with no public ABI
   change (#1411, #1629, #1640, #1648):

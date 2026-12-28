@@ -94,13 +94,23 @@ NewDokanInstance(BOOL CaseSensitive, BOOL UseAltStream) {
                                               0x80000400);
 
   InitializeListHead(&dokanInstance->ListEntry);
+  InitializeSRWLock(&dokanInstance->ThreadInfo.QueueLock);
   DokanFilenameTableInit(&dokanInstance->FileNameTable, CaseSensitive,
                          UseAltStream, DokanGetUpcaseUnicodeCharFn());
+  if (!DokanOpenTableInit(&dokanInstance->OpenTable)) {
+    DokanDbgPrint(
+        "Dokan Error: Cannot create Dokan instance because the "
+        "open handle table could not be allocated.\n");
+    DeleteCriticalSection(&dokanInstance->CriticalSection);
+    free(dokanInstance);
+    return NULL;
+  }
 
   dokanInstance->DeviceClosedWaitHandle = CreateEvent(NULL, TRUE, FALSE, NULL);
   if (!dokanInstance->DeviceClosedWaitHandle) {
     DokanDbgPrint("Dokan Error: Cannot create Dokan instance because the "
                   "device closed wait handle could not be created.\n");
+    DokanOpenTableDestroy(&dokanInstance->OpenTable, NULL);
     DeleteCriticalSection(&dokanInstance->CriticalSection);
     free(dokanInstance);
     return NULL;
@@ -113,6 +123,7 @@ NewDokanInstance(BOOL CaseSensitive, BOOL UseAltStream) {
       DokanDbgPrint("Dokan Error: Cannot create Dokan instance because the "
                     "thread pool hasn't been created.\n");
       LeaveCriticalSection(&g_InstanceCriticalSection);
+      DokanOpenTableDestroy(&dokanInstance->OpenTable, NULL);
       DeleteCriticalSection(&dokanInstance->CriticalSection);
       CloseHandle(dokanInstance->DeviceClosedWaitHandle);
       free(dokanInstance);
@@ -125,6 +136,7 @@ NewDokanInstance(BOOL CaseSensitive, BOOL UseAltStream) {
       DokanDbgPrint(
           "Dokan Error: Failed to create thread pool cleanup group.\n");
       LeaveCriticalSection(&g_InstanceCriticalSection);
+      DokanOpenTableDestroy(&dokanInstance->OpenTable, NULL);
       DeleteCriticalSection(&dokanInstance->CriticalSection);
       CloseHandle(dokanInstance->DeviceClosedWaitHandle);
       free(dokanInstance);
@@ -143,9 +155,38 @@ NewDokanInstance(BOOL CaseSensitive, BOOL UseAltStream) {
   return dokanInstance;
 }
 
+// Reclaim DOKAN_OPEN_INFO entries left without an IRP_MJ_CLOSE (for example on
+// forced unmount, kernel close-event allocation failure, or a canceled or
+// timed-out IRP_MJ_CREATE tracked by #1461). Do not invoke CloseFile here:
+// Unmounted may already have run and DokanCloseHandle holds
+// g_InstanceCriticalSection.
+static VOID DrainOrphanOpenInfos(PDOKAN_INSTANCE DokanInstance) {
+  LIST_ENTRY orphans;
+  DokanOpenTableDestroy(&DokanInstance->OpenTable, &orphans);
+  while (!IsListEmpty(&orphans)) {
+    PLIST_ENTRY link = RemoveHeadList(&orphans);
+    InitializeListHead(link);
+    PDOKAN_OPEN_ENTRY entry =
+        CONTAINING_RECORD(link, DOKAN_OPEN_ENTRY, BucketEntry);
+    PDOKAN_OPEN_INFO openInfo =
+        CONTAINING_RECORD(entry, DOKAN_OPEN_INFO, TableEntry);
+    BOOL lastRef = DokanOpenEntryRelease(entry);
+    assert(lastRef);
+    (void)lastRef;
+    DokanFilenameTableDetach(&DokanInstance->FileNameTable,
+                             &openInfo->NameSlot);
+    PushFileOpenInfo(openInfo);
+  }
+}
+
 VOID DeleteDokanInstance(PDOKAN_INSTANCE DokanInstance) {
   SetEvent(DokanInstance->DeviceClosedWaitHandle);
   if (DokanInstance->ThreadInfo.CleanupGroup) {
+    // Stop new work creation and submission before joining CleanupGroup so
+    // every accepted member is already submitted and waited on below.
+    AcquireSRWLockExclusive(&DokanInstance->ThreadInfo.QueueLock);
+    DokanInstance->ThreadInfo.Stopping = TRUE;
+    ReleaseSRWLockExclusive(&DokanInstance->ThreadInfo.QueueLock);
     CloseThreadpoolCleanupGroupMembers(DokanInstance->ThreadInfo.CleanupGroup,
                                        FALSE, DokanInstance);
     CloseThreadpoolCleanupGroup(DokanInstance->ThreadInfo.CleanupGroup);
@@ -153,6 +194,7 @@ VOID DeleteDokanInstance(PDOKAN_INSTANCE DokanInstance) {
     DestroyThreadpoolEnvironment(
         &DokanInstance->ThreadInfo.CallbackEnvironment);
   }
+  DrainOrphanOpenInfos(DokanInstance);
   DokanFilenameTableDestroy(&DokanInstance->FileNameTable);
   if (DokanInstance->NotifyHandle &&
       DokanInstance->NotifyHandle != INVALID_HANDLE_VALUE) {
@@ -330,41 +372,6 @@ static DWORD ResolvePullThreadsAndIpcBatching(const DOKAN_OPTIONS *DokanOptions,
   return mainPullThreadCount;
 }
 
-VOID SetupIOEventForProcessing(PDOKAN_IO_EVENT IoEvent) {
-  // The event should not have a pending result from a previous request.
-  assert(IoEvent->EventResult == NULL);
-  assert(!IoEvent->HasFallbackStatus);
-
-  IoEvent->DokanOpenInfo =
-      (PDOKAN_OPEN_INFO)(UINT_PTR)IoEvent->EventContext->Context;
-  IoEvent->DokanFileInfo.DokanContext = (ULONG64)IoEvent;
-  IoEvent->DokanFileInfo.ProcessId = IoEvent->EventContext->ProcessId;
-  IoEvent->DokanFileInfo.DokanOptions = IoEvent->DokanInstance->DokanOptions;
-
-  if (!IoEvent->DokanOpenInfo) {
-    return;
-  }
-  EnterCriticalSection(&IoEvent->DokanOpenInfo->CriticalSection);
-  IoEvent->DokanOpenInfo->OpenCount++;
-  LeaveCriticalSection(&IoEvent->DokanOpenInfo->CriticalSection);
-  IoEvent->DokanFileInfo.Context = IoEvent->DokanOpenInfo->UserContext;
-  IoEvent->DokanFileInfo.IsDirectory =
-      (UCHAR)IoEvent->DokanOpenInfo->IsDirectory;
-
-  if (IoEvent->EventContext->FileFlags & DOKAN_PAGING_IO) {
-    IoEvent->DokanFileInfo.PagingIo = 1;
-  }
-  if (IoEvent->EventContext->FileFlags & DOKAN_WRITE_TO_END_OF_FILE) {
-    IoEvent->DokanFileInfo.WriteToEndOfFile = 1;
-  }
-  if (IoEvent->EventContext->FileFlags & DOKAN_SYNCHRONOUS_IO) {
-    IoEvent->DokanFileInfo.SynchronousIo = 1;
-  }
-  if (IoEvent->EventContext->FileFlags & DOKAN_NOCACHE) {
-    IoEvent->DokanFileInfo.Nocache = 1;
-  }
-}
-
 VOID HandleUnknownEvent(PDOKAN_IO_EVENT IoEvent) {
   DokanDbgPrintW(L"Dokan Warning: Unsupported IRP 0x%x, event Info = 0x%p.\n",
                  IoEvent->EventContext->MajorFunction, IoEvent->EventContext);
@@ -377,7 +384,10 @@ VOID HandleUnknownEvent(PDOKAN_IO_EVENT IoEvent) {
 }
 
 VOID DispatchEvent(PDOKAN_IO_EVENT IoEvent) {
-  SetupIOEventForProcessing(IoEvent);
+  if (!DokanSetupIoEventForProcessing(IoEvent)) {
+    DokanRejectInvalidOpenId(IoEvent);
+    return;
+  }
   switch (IoEvent->EventContext->MajorFunction) {
   case IRP_MJ_CREATE:
     DispatchCreate(IoEvent);
@@ -473,19 +483,54 @@ VOID FreeIoEventResult(PEVENT_INFORMATION EventResult, ULONG EventResultSize,
   }
 }
 
-VOID QueueIoEvent(PDOKAN_IO_EVENT IoEvent, PTP_WORK_CALLBACK Callback) {
-  PTP_WORK work = CreateThreadpoolWork(
-      Callback, IoEvent,
-      &IoEvent->DokanInstance->ThreadInfo.CallbackEnvironment);
-  if (!work) {
-    DWORD lastError = GetLastError();
+// Returns TRUE when ownership of IoEvent transfers to the submitted work item.
+// Returns FALSE (leaving IoEvent owned by the caller) if shutdown has begun or
+// CreateThreadpoolWork fails.
+static BOOL QueueIoEvent(PDOKAN_IO_EVENT IoEvent, PTP_WORK_CALLBACK Callback) {
+  PDOKAN_INSTANCE dokanInstance = IoEvent->DokanInstance;
+  DOKAN_INSTANCE_THREADINFO *threadInfo = &dokanInstance->ThreadInfo;
+  PTP_WORK work = NULL;
+  DWORD lastError = ERROR_SUCCESS;
+  BOOL stopping = FALSE;
+
+  AcquireSRWLockShared(&threadInfo->QueueLock);
+  if (threadInfo->Stopping) {
+    stopping = TRUE;
+  } else {
+    work = CreateThreadpoolWork(Callback, IoEvent,
+                                &threadInfo->CallbackEnvironment);
+    if (work != NULL) {
+      SubmitThreadpoolWork(work);
+    } else {
+      lastError = GetLastError();
+    }
+  }
+  ReleaseSRWLockShared(&threadInfo->QueueLock);
+
+  if (stopping) {
+    return FALSE;
+  }
+  if (work == NULL) {
     DbgPrintW(L"Dokan Error: CreateThreadpoolWork() has returned error "
               L"code %u.\n",
               lastError);
-    OnDeviceIoCtlFailed(IoEvent->DokanInstance, lastError);
-    return;
+    SendReleaseIRP(dokanInstance->DeviceName);
+    OnDeviceIoCtlFailed(dokanInstance, lastError);
+    return FALSE;
   }
-  SubmitThreadpoolWork(work);
+  return TRUE;
+}
+
+// Releases an unqueued IoEvent, its batch reference, and one batch reference
+// for each remaining unpopped frame in IoBatch.
+static VOID RetireRemainingBatch(PDOKAN_IO_BATCH IoBatch,
+                                 PDOKAN_IO_EVENT IoEvent,
+                                 LONG RemainingFrames) {
+  PushIoEventBuffer(IoEvent);
+  PushIoBatchBuffer(IoBatch);
+  for (LONG i = 0; i < RemainingFrames; ++i) {
+    PushIoBatchBuffer(IoBatch);
+  }
 }
 
 DWORD SendOverlappedDeviceIoControl(
@@ -677,8 +722,10 @@ VOID CALLBACK DispatchBatchIoCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Para
       context = (PEVENT_CONTEXT)((PCHAR)(context) + context->Length);
       // 4 - All batched events are dispatched to the thread pool except the last event that is executed on the current thread.
       // Note: Single thread mode has batching disabled and therefore only has one event which is executed on the main thread.
-      if (eventContextBatchCount) {
-        QueueIoEvent(ioEvent, DispatchBatchIoCallback);
+      if (eventContextBatchCount &&
+          !QueueIoEvent(ioEvent, DispatchBatchIoCallback)) {
+        RetireRemainingBatch(ioBatch, ioEvent, eventContextBatchCount);
+        return;
       }
     }
   }
@@ -1008,7 +1055,11 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
       return DOKAN_MOUNT_ERROR;
     }
     ioEvent->DokanInstance = dokanInstance;
-    QueueIoEvent(ioEvent, ioCallback);
+    if (!QueueIoEvent(ioEvent, ioCallback)) {
+      PushIoEventBuffer(ioEvent);
+      DeleteDokanInstance(dokanInstance);
+      return DOKAN_MOUNT_ERROR;
+    }
   }
 
   if (!DokanMount(dokanInstance, DokanOptions)) {
@@ -1160,27 +1211,17 @@ VOID ReleaseDokanOpenInfo(PDOKAN_IO_EVENT IoEvent) {
     return;
   }
   PDOKAN_OPEN_INFO openInfo = IoEvent->DokanOpenInfo;
-  EnterCriticalSection(&openInfo->CriticalSection);
-  openInfo->OpenCount--;
-  if (IoEvent->EventContext->MajorFunction == IRP_MJ_CLOSE) {
-    openInfo->ClosePending = TRUE;
-    openInfo->CloseProcessId = IoEvent->EventContext->ProcessId;
-    openInfo->OpenCount--;
-  }
-  if (openInfo->OpenCount > 0) {
+  if (!DokanOpenEntryRelease(&openInfo->TableEntry)) {
     // Still waiting for IRP_MJ_CLOSE or another in-flight callback.
-    LeaveCriticalSection(&openInfo->CriticalSection);
     return;
   }
 
-  // OpenCount reached 0; snapshot close state before recycling openInfo.
-  BOOL closePending = openInfo->ClosePending != FALSE;
-  ULONG closeProcessId = openInfo->CloseProcessId;
+  // RefCount reached 0; InterlockedDecrement provides a full barrier, making
+  // TakeForClose's close state and all prior callbacks visible before recycle.
+  BOOL closePending = openInfo->TableEntry.ClosePending;
+  ULONG closeProcessId = openInfo->TableEntry.CloseProcessId;
   ULONG64 userContext = openInfo->UserContext;
   UCHAR isDirectory = (UCHAR)openInfo->IsDirectory;
-  openInfo->ClosePending = FALSE;
-  openInfo->CloseProcessId = 0;
-  LeaveCriticalSection(&openInfo->CriticalSection);
   PDOKAN_SHARED_FILENAME fileNameForClose = NULL;
   if (closePending) {
     fileNameForClose = DokanOpenInfoAcquireFileName(openInfo);
@@ -1190,8 +1231,8 @@ VOID ReleaseDokanOpenInfo(PDOKAN_IO_EVENT IoEvent) {
   PushFileOpenInfo(openInfo);
   IoEvent->DokanOpenInfo = NULL;
   if (IoEvent->EventResult) {
-    // Clear the recycled DOKAN_OPEN_INFO pointer from any late reply frame;
-    // the driver ignores Context on non-create replies.
+    // Clear the closed OpenId from any late reply frame; the driver ignores
+    // Context on non-create replies.
     IoEvent->EventResult->Context = 0;
   }
   if (fileNameForClose) {
