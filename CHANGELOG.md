@@ -94,6 +94,50 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
     must keep a single pinned handle (for example, one `GCHandle` wrapping a
     mutable holder) alive from `ZwCreateFile` until `CloseFile` rather than
     freeing or replacing `Context` in `Cleanup`.
+- Kernel - Propagate MUP UNC registration failures and make deregistration
+  allocation-free (`sys/network.{h,c}`, `sys/event.c`, `sys/init.c`):
+  pre-allocate `Dcb->MupDeregisterWorkItem` before calling
+  `FsRtlRegisterUncProvider` (deregistering inline when already in
+  `PsInitialSystemProcess` at `PASSIVE_LEVEL` with special kernel APCs enabled,
+  otherwise queuing the tracked work item and waiting), record allocation,
+  `RunAsSystem` (when the registration routine did not run), and
+  `FsRtlRegisterUncProvider` failures in `Dcb->MupRegisterStatus`, return
+  `DOKAN_START_FAILED` without adding
+  `DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED` (reported as `DOKAN_START_ERROR`
+  by `DokanMain` and `DokanCreateFileSystem` when no mount-point failure flag is
+  set), and unwind the mount via `DokanEventRelease` with zeroed `DeviceNumber`
+  and `MountId` (#1686, #1387, #1413).
+- Kernel / Library - Require a privileged caller (`DokanIsCallerPrivileged`:
+  `KernelMode`, or an unsandboxed caller that is an elevated administrator or
+  has `SeLoadDriverPrivilege` enabled, with at least `SecurityImpersonation`
+  when impersonating) for `DOKAN_OPTION_NETWORK`
+  (`DOKAN_NETWORK_FILE_SYSTEM`) mounts with a non-empty `UNCName`, even when
+  `DOKAN_OPTION_CURRENT_SESSION` is set, because `FsRtlRegisterUncProvider`
+  registers a machine-global MUP provider visible across all sessions; otherwise
+  `DokanEventStart` returns `STATUS_ACCESS_DENIED` (reported as
+  `DOKAN_START_ERROR` by `DokanMain` and `DokanCreateFileSystem`).
+  Non-privileged `DOKAN_OPTION_CURRENT_SESSION` network mounts with an empty
+  `UNCName` (`L""`) remain allowed; documented in `dokan/dokan.h` and sample
+  `/n` and `/c` usage text with no wire-layout or constant change
+  (#1677, #1401).
+- Kernel / Library - Reject combining `DOKAN_OPTION_NETWORK` with
+  `DOKAN_OPTION_MOUNT_MANAGER`: `DokanMain` and `DokanCreateFileSystem` now
+  return `DOKAN_MOUNT_POINT_ERROR` before the non-drive-letter branch clears
+  `DOKAN_OPTION_NETWORK` (leaving `DokanOptions` unmodified), and
+  `DokanEventStart` rejects `DOKAN_NETWORK_FILE_SYSTEM` with
+  `DOKAN_EVENT_MOUNT_MANAGER` with `STATUS_INVALID_PARAMETER` while simplifying
+  `Dcb->UseMountManager` initialization in `DokanCreateDiskDevice` to
+  `UseMountManager && !isNetworkFileSystem`, with no wire-layout or constant
+  change (#1675, #1401).
+- Kernel / Library - Require a privileged caller (`DokanIsCallerPrivileged`:
+  `KernelMode`, or an unsandboxed caller that is an elevated administrator or
+  has `SeLoadDriverPrivilege` enabled, with at least `SecurityImpersonation`
+  when impersonating) for `DOKAN_OPTION_DISPATCH_DRIVER_LOGS`
+  (`DOKAN_EVENT_DISPATCH_DRIVER_LOGS`), matching `DOKAN_EVENT_DEBUG_LOCK` and
+  `DOKAN_EVENT_DEBUG_OPLOCKS`; non-privileged callers receive
+  `STATUS_ACCESS_DENIED` (reported as `DOKAN_START_ERROR` by `DokanMain` and
+  `DokanCreateFileSystem`). Documented in `dokan/dokan.h`, `sys/public.h`, and
+  sample `/e` usage text with no wire-layout or constant change (#1675, #1401).
 - Kernel / Library / Samples / Testing - Support
   `FILE_RENAME_POSIX_SEMANTICS` (`0x02`) in `FileRenameInformationEx` without
   changing the `sys/public.h` or `dokan/dokan.h` ABI or the `0x000001FF` flag
@@ -499,6 +543,157 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
     (`tests/driver_test/src/suites/dokan_open_table_test.cpp`) and
     `DokanEventResultSuite`
     (`tests/driver_test/src/suites/dokan_event_result_test.cpp`).
+- Kernel - Replace `%I64x` pointer format specifiers with `%p` in
+  `DokanLockWarn` and `DokanLockNotifyResolved` (`sys/dokan.c`), guard `%wZ`
+  `DbgPrintEx` calls in `DokanLockWarn` on `PASSIVE_LEVEL`, synchronize
+  `DokanResourceDebugInfo` updates and owner/site snapshots under a non-paged
+  file-static `KSPIN_LOCK` (`g_DokanLockDebugSpinLock`, with `DECLSPEC_NOINLINE`
+  helpers), and remove the racy post-`InterlockedOr`/`InterlockedAnd` `ASSERT`s
+  in `DokanSetFlag` and `DokanClearFlag` (`sys/dokan.h`) (#1691).
+- Kernel - Cap queued `DOKAN_IRP_LOG_MESSAGE` events per DCB at
+  `DOKAN_LOG_MAX_ENTRY_CACHED` (1024) via `DokanDCB::QueuedLogEventCount`
+  without capping non-log IRP events, synchronize the active logging-volume
+  count under `g_DokanLogEntryList.Resource` to remove the sticky
+  `g_DokanDriverLogCacheEnabled` flag and drain cached global (`Vcb == NULL`)
+  log entries on the `1 -> 0` transition, guard `RequestContext == NULL` in
+  `PopDokanLogEntry`, add `IO_ERROR_LOG_PACKET` `C_ASSERT` bounds, and keep
+  `DokanGetIoctlStr` non-paged (#1690).
+- Kernel - Defer non-paging `IRP_MJ_WRITE` completions needing an EOF or
+  pending-overwrite update off the reply thread when `Fcb->MainResource` is
+  contended (`DokanFCBTryLockRO`, `DokanTryCompleteWrite`, and
+  `DokanFinishDeferredWrite` in `sys/dokan.h` and `sys/write.c`), coalescing
+  deferred completions per FCB in FIFO order (`sys/event.c`) on
+  `DelayedWorkQueue` under `Dcb->CancelWorkRundown` (with synchronous fallback
+  on teardown, rundown, or allocation failure) so EOF,
+  `FILE_NOTIFY_CHANGE_SIZE`, modified-flag, `CurrentByteOffset`, and IRP
+  completion stay together without stalling section flushes or
+  `NtCreateSection` (#1689, #759, #1119).
+- Kernel - Validate `IOCTL_REDIR_QUERY_PATH` and `IOCTL_REDIR_QUERY_PATH_EX`
+  input buffers before logging or matching the path name (`sys/network.c`),
+  checking minimum header size (`FIELD_OFFSET(QUERY_PATH_REQUEST, FilePathName)`
+  for legacy requests, returning `STATUS_BUFFER_TOO_SMALL`), `NULL` input
+  buffers, `PathNameLength` via `DokanCoreValidateQueryPathRequest`
+  (`sys/core/wire_validate.{h,c}`, capped at 65534 even bytes), and
+  `QUERY_PATH_REQUEST_EX.PathName` bounds; guard `DokanHandleQueryPathIoctl`
+  and `DokanStripUncPrefix` with `DokanIsNetworkFileSystem`, and strip UNC
+  prefixes in `DokanBuildCreateFileName` (`sys/create.c`) only when
+  `RelatedFileName == NULL` (#1688).
+- Kernel - Add status-returning `DokanFlushAndPurgeFcbRange` (`sys/fileinfo.c`,
+  `sys/dokan.h`) to propagate `CcFlushCache` writeback errors (and return
+  `STATUS_NO_SUCH_DEVICE` when skipping writeback during pending unmount) while
+  skipping `CcPurgeCacheSection` on live-volume flush failures so dirty pages
+  stay resident; fail `DokanDispatchRead` and `DokanDispatchWrite` early on
+  flush error, and update `DokanDispatchFlush` (`sys/flush.c`) to flush
+  non-directory data sections (purging on `IRP_MN_FLUSH_AND_PURGE`) before
+  `DokanFCBLockRO` and fail invalid or unmounting file-handle CCBs
+  (`STATUS_NO_SUCH_DEVICE` when unmount is pending, else
+  `STATUS_INVALID_DEVICE_REQUEST`) while keeping `STATUS_SUCCESS` for
+  non-volume and `FsContext2 == NULL` opens (#1687).
+- Kernel - Validate `IRP_MJ_READ` and `IRP_MJ_WRITE` completion replies via
+  `DokanCoreValidateIoReply` (`sys/core/irp_math.{h,c}`): force
+  `IoStatus.Information = 0` on `!NT_SUCCESS` replies without touching caller
+  buffers, cached `FileSize`, modified flags, or `CurrentByteOffset`; reject
+  `NT_SUCCESS` replies with `BufferLength` exceeding the requested length (or
+  invalid append combinations) with `STATUS_INVALID_PARAMETER`; compute
+  non-append end offsets in-kernel without overflow; reject negative reported
+  `FILE_WRITE_TO_END_OF_FILE` end offsets when `written > 0` (keeping
+  `0 <= reported < written` succeeding without updating cached `FileSize` or
+  `CurrentByteOffset` pending `GAP-45`); zero only the unread tail on short
+  successful `IRP_PAGING_IO` reads; and stop `IRP_PAGING_IO` data writes from
+  advancing cached `FileSize` or `SizeEpoch` (#1681, #1555).
+- Kernel - Drain allowlisted `IRP_MJ_QUERY_INFORMATION` replies that acquire no
+  FCB or VCB `ERESOURCE` (`DokanIsLockFreeQueryInfoIrp`, excluding
+  `FileAllInformation`) after `PagingList` and before `ForceCancelList` and
+  `CompleteList` in `sys/event.c` so batched size queries (such as
+  `NtCreateSection` -> `FsRtlGetFileSize`) do not stall behind earlier
+  `MainResource`-acquiring replies, suppress cached size publication via
+  `DokanSuppressOvertakingSizeQueries` when a promoted
+  `FileStandardInformation` or `FileNetworkOpenInformation` reply overtakes an
+  earlier `SizeEpoch`-bumping entry on the same FCB, and emit reply-batch
+  validation errors via `LogReplyBatchError` after releasing
+  `PendingIrp.ListLock` at `PASSIVE_LEVEL` (#1680, #759, #1119).
+- Kernel - Resolve and validate `IRP_MJ_READ` and `IRP_MJ_WRITE` byte ranges
+  at dispatch via `DokanCoreResolveIoRange` (`sys/core/irp_math.{h,c}`),
+  handling `FILE_WRITE_TO_END_OF_FILE` (`-1` on writes, returning
+  `STATUS_SUCCESS` with `Information = 0` for paging writes) and synchronous
+  non-paging `FILE_USE_FILE_POINTER_POSITION` (`-2`), rejecting invalid
+  negative offsets, non-synchronous or paging `-2`, and ranges exceeding
+  `INT64_MAX` with `STATUS_INVALID_PARAMETER` (including zero-length offset
+  validation), and passing the resolved offset (or `NULL`/`0` for write-to-EOF)
+  to section flush/purge without mutating
+  `IrpSp->Parameters.{Read,Write}.ByteOffset` (#1678).
+- Kernel - Zero-initialize `IO_STATUS_BLOCK` in
+  `DokanSendIoContlToMountManager` and read `iosb.Status` only after
+  `STATUS_PENDING` (preserving `IoCallDriver`'s status on synchronous
+  completion and asserting `PASSIVE_LEVEL` with special kernel APCs enabled),
+  zero-initialize `MOUNTMGR_QUERY_AUTO_MOUNT` in `DokanQueryAutoMount`, and
+  guard `USHORT` offset-plus-length sums in `DokanSendVolumeMountPoint` and
+  `DokanSendVolumeCreatePoint` with `STATUS_INTEGER_OVERFLOW`
+  (`sys/util/mountmgr.{h,c}`) (#1676).
+- Kernel / Library - Validate `DokanCompleteQueryVolumeInformation` replies per
+  class via `DokanCoreValidateQueryVolumeReply` (`sys/core/volume_label.{h,c}`,
+  `sys/volume.c`), initializing `IoStatus.Information = 0`, preserving
+  `EventInfo->Status` on non-output statuses, then rejecting missing/empty
+  caller buffers or replies exceeding the caller buffer length with
+  `STATUS_INSUFFICIENT_RESOURCES` and other invalid replies with
+  `STATUS_INVALID_PARAMETER`, allowing zero-length `STATUS_BUFFER_OVERFLOW`
+  only when the caller buffer is smaller than `sizeof(FILE_FS_*_INFORMATION)`,
+  and routing cached `Dcb->VolumeLabel` overrides through
+  `DokanCorePlanFsVarStringOutput` while zeroing the trailing output slice. In
+  `dokan/volume.c`, return `STATUS_BUFFER_OVERFLOW` with the full
+  `VolumeLabelLength` and byte-granular prefix copy in
+  `DokanFsVolumeInformation`, bound name scans with `wcsnlen`, address
+  variable-length reply payloads via `FIELD_OFFSET`, and zero
+  `EventInfo->BufferLength` when returning `STATUS_BUFFER_OVERFLOW` for buffers
+  smaller than `sizeof(FILE_FS_*_INFORMATION)`, removing the
+  `InfoQueriesTest.FileFsVolumeInfoSmallBufferOverflow` xfail from the
+  `dokan_memfs` and `dokan_mirror` baselines (#1673, #1495).
+- Kernel - Serialize `Fcb->FileName` updates in `DokanRenameFcb` against all
+  five runtime `FsRtlNotify*` call sites using a per-volume
+  `Vcb->DirNotifyNameLock` `ERESOURCE` (exclusive around the `Fcb->FileName`
+  assignment, shared around `FsRtlNotify*` calls, ordered
+  `Vcb->Resource` -> `Fcb->MainResource` -> `Vcb->DirNotifyNameLock` ->
+  `Vcb->NotifySync`), retiring `driver_test` `GAP-33` (#1672, #1544).
+- Kernel - Add `DokanHasSingleMdlSpan` and `DokanMapSingleMdl`
+  (`sys/util/irp_buffer_helper.{h,c}`) to reject zero `RequiredLength`,
+  chained, and undersized MDLs with `STATUS_INVALID_PARAMETER` (and `NULL` MDLs
+  or mapping failures with `STATUS_INSUFFICIENT_RESOURCES`) across
+  `IRP_MJ_READ` and `IRP_MJ_WRITE`, restrict `FileObject == NULL` recognizer
+  reads to `KernelMode` MDL-backed disk-device requests and zero-fill their
+  buffer, remove the `Irp->UserBuffer` fallback in `DokanCompleteRead`, and in
+  `DokanDispatchWrite` reject `NULL` MDL-less buffers, probe non-`KernelMode`
+  and copy MDL-less buffers under local SEH, and defer large-write
+  `EVENT_CONTEXT` staging until copy and header allocation succeed with
+  `__finally` cleanup (#1671).
+- Kernel - Pass `FILE_DEVICE_SECURE_OPEN` when creating the three global
+  control devices (`\Device\Dokan_3`, `\Device\DokanFs3`, and
+  `\Device\DokanCdFs3`) in `DokanCreateGlobalDiskDevice` (`sys/init.c`) so the
+  I/O Manager applies the device security descriptor to trailing-name and
+  relative opens as well as bare opens (keeping per-mount disk and network
+  volume devices gated on an explicit `VolumeSecurityDescriptor`), and in
+  `DokanDispatchCreate` (`DokanHandleNonVolumeCreate`, `sys/create.c`) reject
+  non-empty `FileName` (`STATUS_OBJECT_NAME_INVALID`) and non-`NULL`
+  `RelatedFileObject` (`STATUS_INVALID_PARAMETER`) when `Vcb == NULL`, setting
+  `IoStatus.Information = FILE_OPENED` on bare opens (#1669, #1401).
+- Kernel - Size and zero-initialize pre-start `FileFsVolumeInformation` and
+  `FileFsAttributeInformation` responses in `sys/volume.c` from `FIELD_OFFSET`
+  via `DokanCorePlanFsVarStringOutput` (`sys/core/volume_label.{h,c}`),
+  rejecting buffers smaller than `sizeof(FILE_FS_*_INFORMATION)` with
+  `STATUS_BUFFER_TOO_SMALL` and `NULL` `SystemBuffer` (including
+  `FileFsDeviceInformation`) with `STATUS_INVALID_PARAMETER`, matching NTFS
+  byte-granular `STATUS_BUFFER_OVERFLOW` semantics (full `VolumeLabelLength`
+  vs. copied `FileSystemNameLength`), setting `FILE_READ_ONLY_VOLUME` on
+  read-only devices, and reporting `MaximumComponentNameLength = 255`
+  (#1668, #1401, #1488, #1495).
+- Kernel - Pin `Dcb->RemoveLock` across pending-IRP registration,
+  `DokanEventNotification`, and trailing logging in `DokanRegisterPendingIrp`
+  (`sys/event.c`, returning `STATUS_NO_SUCH_DEVICE` on acquisition failure),
+  limit `DOKAN_LOG_END_MJ` (`sys/util/log.h`) to `DDbgPrint` on `DoNotComplete`
+  and `STATUS_PENDING` exits so dispatch unwind does not touch `Vcb` or the
+  global log cache, and in `DokanDispatchRequest` (`sys/dispatch.c`) log the
+  exit line while `OpenFileCount` is held and call `DokanReleaseVcbOpenRef`
+  before `DokanCompleteIrpRequest` when releasing the VCB open reference
+  (#1667, #1387).
 - Kernel / Library / Testing - Fix file-information, directory-cursor,
   create-path, and alternate-stream filename edge cases with no public ABI
   change (#1411, #1629, #1640, #1648):
