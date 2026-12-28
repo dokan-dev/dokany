@@ -65,6 +65,8 @@ enum class StubStep {
   kPushEvent,
   kIoctl,
   kFreeResult,
+  kSendRelease,
+  kIoCtlFailed,
 };
 
 struct DispatchStubState {
@@ -73,7 +75,9 @@ struct DispatchStubState {
   bool fail_aligned_alloc = false;
   bool release_open_info_clears_ptr = false;
   bool poison_released_buffers = false;
+  bool track_batch_refcount = false;
   bool overwrite_output_prefix = false;
+  BOOL send_release_return = TRUE;
   DWORD ioctl_return_error = ERROR_SUCCESS;
   DWORD ioctl_bytes_returned = 0;
   int default_pool_calls = 0;
@@ -99,7 +103,12 @@ struct DispatchStubState {
   bool has_captured_reply = false;
   EVENT_INFORMATION captured_reply{};
   std::vector<PDOKAN_IO_BATCH> pushed_batches;
+  std::vector<PDOKAN_IO_BATCH> recycled_batches;
+  int batch_refcount_underflows = 0;
+  int batch_use_after_recycle = 0;
   std::vector<PDOKAN_IO_EVENT> pushed_events;
+  std::vector<std::wstring> released_devices;
+  std::vector<std::pair<PDOKAN_INSTANCE, DWORD>> failed_instances;
   std::vector<StubStep> steps;
   NTSTATUS completed_status = STATUS_UNSUCCESSFUL;
   ULONG completed_buffer_length = 0;
@@ -277,9 +286,41 @@ VOID FreeIoEventResult(PEVENT_INFORMATION EventResult, ULONG EventResultSize,
 VOID PushIoBatchBuffer(PDOKAN_IO_BATCH IoBatch) {
   g_stub.steps.push_back(StubStep::kPushBatch);
   g_stub.pushed_batches.push_back(IoBatch);
-  if (g_stub.poison_released_buffers && IoBatch != nullptr) {
+  if (IoBatch == nullptr) {
+    return;
+  }
+  if (g_stub.track_batch_refcount) {
+    if (std::find(g_stub.recycled_batches.begin(),
+                  g_stub.recycled_batches.end(),
+                  IoBatch) != g_stub.recycled_batches.end()) {
+      ++g_stub.batch_use_after_recycle;
+      return;
+    }
+    const LONG remaining =
+        InterlockedDecrement(&IoBatch->EventContextBatchCount);
+    if (remaining > 0) {
+      return;
+    }
+    if (remaining < 0) {
+      ++g_stub.batch_refcount_underflows;
+    }
+    g_stub.recycled_batches.push_back(IoBatch);
+  }
+  if (g_stub.poison_released_buffers) {
     std::memset(IoBatch, 0xDD, sizeof(DOKAN_IO_BATCH));
   }
+}
+
+BOOL SendReleaseIRP(LPCWSTR DeviceName) {
+  g_stub.steps.push_back(StubStep::kSendRelease);
+  const wchar_t *name = DeviceName != nullptr ? DeviceName : L"<null>";
+  g_stub.released_devices.emplace_back(name);
+  return g_stub.send_release_return;
+}
+
+VOID OnDeviceIoCtlFailed(PDOKAN_INSTANCE DokanInstance, DWORD Result) {
+  g_stub.steps.push_back(StubStep::kIoCtlFailed);
+  g_stub.failed_instances.emplace_back(DokanInstance, Result);
 }
 
 VOID PushIoEventBuffer(PDOKAN_IO_EVENT IoEvent) {
@@ -1468,6 +1509,298 @@ TEST(DokanEventResultSuite, SendAndPullNormalReplySizingAndOrdering) {
     EXPECT_EQ(g_stub.last_freed_result, expected_ptr);
     EXPECT_EQ(g_stub.last_freed_size, expected_size);
     EXPECT_TRUE(g_stub.last_freed_pool_allocated);
+  }
+}
+
+TEST(DokanEventResultSuite, RetireRemainingBatchBalancesReferences) {
+  // Unqueued IoEvent plus remaining unpopped frames while one earlier frame is
+  // still owned by a queued worker (N = 4, 1 in flight, 1 popped, 2 unpopped).
+  {
+    ScopedStubState stub_guard;
+    g_stub.track_batch_refcount = true;
+    g_stub.poison_released_buffers = true;
+    DOKAN_INSTANCE instance{};
+    DOKAN_IO_BATCH batch{};
+    batch.DokanInstance = &instance;
+    batch.EventContextBatchCount = 4;
+    DOKAN_IO_EVENT io_event{};
+    io_event.DokanInstance = &instance;
+    io_event.IoBatch = &batch;
+
+    DokanRetireRemainingBatch(&batch, &io_event, 2);
+    const std::vector<StubStep> kExpectedSteps = {
+        StubStep::kPushEvent, StubStep::kPushBatch, StubStep::kPushBatch,
+        StubStep::kPushBatch};
+    EXPECT_EQ(g_stub.steps, kExpectedSteps);
+    ASSERT_EQ(g_stub.pushed_events.size(), 1u);
+    EXPECT_EQ(g_stub.pushed_events[0], &io_event);
+    EXPECT_EQ(batch.EventContextBatchCount, 1);
+    EXPECT_EQ(batch.DokanInstance, &instance);
+    EXPECT_TRUE(g_stub.recycled_batches.empty());
+    EXPECT_EQ(g_stub.batch_refcount_underflows, 0);
+    EXPECT_EQ(g_stub.batch_use_after_recycle, 0);
+
+    // Earlier queued worker completes and releases the final reference.
+    PushIoBatchBuffer(&batch);
+    ASSERT_EQ(g_stub.recycled_batches.size(), 1u);
+    EXPECT_EQ(g_stub.recycled_batches[0], &batch);
+    EXPECT_EQ(g_stub.batch_refcount_underflows, 0);
+    EXPECT_EQ(g_stub.batch_use_after_recycle, 0);
+  }
+
+  // Single popped IoEvent with zero remaining unpopped frames drops 1 ref.
+  {
+    ScopedStubState stub_guard;
+    g_stub.track_batch_refcount = true;
+    g_stub.poison_released_buffers = true;
+    DOKAN_IO_BATCH batch{};
+    batch.EventContextBatchCount = 1;
+    DOKAN_IO_EVENT io_event{};
+    io_event.IoBatch = &batch;
+
+    DokanRetireRemainingBatch(&batch, &io_event, 0);
+    const std::vector<StubStep> kExpectedSteps = {StubStep::kPushEvent,
+                                                  StubStep::kPushBatch};
+    EXPECT_EQ(g_stub.steps, kExpectedSteps);
+    ASSERT_EQ(g_stub.pushed_events.size(), 1u);
+    EXPECT_EQ(g_stub.pushed_events[0], &io_event);
+    ASSERT_EQ(g_stub.recycled_batches.size(), 1u);
+    EXPECT_EQ(g_stub.recycled_batches[0], &batch);
+    EXPECT_EQ(g_stub.batch_refcount_underflows, 0);
+    EXPECT_EQ(g_stub.batch_use_after_recycle, 0);
+  }
+
+  // NULL IoEvent drops only RemainingFrames references (no extra +1, no event
+  // push), and zero remaining frames with NULL IoEvent is a no-op.
+  {
+    ScopedStubState stub_guard;
+    g_stub.track_batch_refcount = true;
+    g_stub.poison_released_buffers = true;
+    DOKAN_IO_BATCH batch{};
+    batch.EventContextBatchCount = 2;
+
+    DokanRetireRemainingBatch(&batch, nullptr, 0);
+    EXPECT_TRUE(g_stub.steps.empty());
+    EXPECT_EQ(batch.EventContextBatchCount, 2);
+
+    DokanRetireRemainingBatch(&batch, nullptr, 2);
+    const std::vector<StubStep> kExpectedSteps = {StubStep::kPushBatch,
+                                                  StubStep::kPushBatch};
+    EXPECT_EQ(g_stub.steps, kExpectedSteps);
+    EXPECT_TRUE(g_stub.pushed_events.empty());
+    ASSERT_EQ(g_stub.recycled_batches.size(), 1u);
+    EXPECT_EQ(g_stub.recycled_batches[0], &batch);
+    EXPECT_EQ(g_stub.batch_refcount_underflows, 0);
+    EXPECT_EQ(g_stub.batch_use_after_recycle, 0);
+  }
+}
+
+TEST(DokanEventResultSuite, HandleMissingIoEventRetiresBatchBeforeRelease) {
+  constexpr wchar_t kDeviceName[] = L"\\Volume{00000000-0000-0000-0000-0001}";
+  static_assert(sizeof(kDeviceName) <= sizeof(DOKAN_INSTANCE::DeviceName));
+  struct Case {
+    const char *name;
+    LONG live_refs;
+    LONG remaining_frames;
+    LONG in_flight_workers;
+    BOOL send_release_return;
+  };
+  const Case kCases[] = {
+      {"single_frame_none_queued", 1, 1, 0, TRUE},
+      {"multi_frame_none_queued", 3, 3, 0, TRUE},
+      {"two_queued_still_in_flight", 4, 2, 2, TRUE},
+      {"two_queued_one_finished", 3, 2, 1, TRUE},
+      {"two_queued_all_finished", 2, 2, 0, TRUE},
+      {"release_irp_fails", 2, 2, 0, FALSE},
+  };
+
+  for (const Case &tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ScopedStubState stub_guard;
+    g_stub.track_batch_refcount = true;
+    g_stub.poison_released_buffers = true;
+    g_stub.send_release_return = tc.send_release_return;
+
+    DOKAN_INSTANCE instance{};
+    std::memcpy(instance.DeviceName, kDeviceName, sizeof(kDeviceName));
+    DOKAN_IO_BATCH batch{};
+    batch.DokanInstance = &instance;
+    batch.EventContextBatchCount = tc.live_refs;
+
+    DokanHandleMissingIoEvent(&instance, &batch, tc.remaining_frames);
+
+    std::vector<StubStep> expected_steps(
+        static_cast<size_t>(tc.remaining_frames), StubStep::kPushBatch);
+    expected_steps.push_back(StubStep::kSendRelease);
+    expected_steps.push_back(StubStep::kIoCtlFailed);
+    EXPECT_EQ(g_stub.steps, expected_steps);
+    EXPECT_TRUE(g_stub.pushed_events.empty());
+    ASSERT_EQ(g_stub.released_devices.size(), 1u);
+    EXPECT_EQ(g_stub.released_devices[0], kDeviceName);
+    ASSERT_EQ(g_stub.failed_instances.size(), 1u);
+    EXPECT_EQ(g_stub.failed_instances[0].first, &instance);
+    EXPECT_EQ(g_stub.failed_instances[0].second,
+              static_cast<DWORD>(ERROR_OUTOFMEMORY));
+    EXPECT_EQ(g_stub.batch_refcount_underflows, 0);
+    EXPECT_EQ(g_stub.batch_use_after_recycle, 0);
+
+    if (tc.in_flight_workers == 0) {
+      ASSERT_EQ(g_stub.recycled_batches.size(), 1u);
+      EXPECT_EQ(g_stub.recycled_batches[0], &batch);
+      continue;
+    }
+
+    EXPECT_TRUE(g_stub.recycled_batches.empty());
+    EXPECT_EQ(batch.EventContextBatchCount, tc.in_flight_workers);
+    EXPECT_EQ(batch.DokanInstance, &instance);
+    for (LONG i = 0; i < tc.in_flight_workers; ++i) {
+      PushIoBatchBuffer(&batch);
+    }
+    ASSERT_EQ(g_stub.recycled_batches.size(), 1u);
+    EXPECT_EQ(g_stub.recycled_batches[0], &batch);
+    EXPECT_EQ(g_stub.batch_refcount_underflows, 0);
+    EXPECT_EQ(g_stub.batch_use_after_recycle, 0);
+  }
+}
+
+TEST(DokanEventResultSuite, HandleMissingIoBatchOrdersReplyReleaseAndFailure) {
+  constexpr wchar_t kDeviceName[] = L"\\Volume{00000000-0000-0000-0000-0002}";
+  static_assert(sizeof(kDeviceName) <= sizeof(DOKAN_INSTANCE::DeviceName));
+  const HANDLE kFakeDevice =
+      reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0xFACEu));
+
+  // Batch main pull thread with no IoEvent (startup, no-reply, or empty pull).
+  for (const bool release_ok : {true, false}) {
+    SCOPED_TRACE(release_ok);
+    ScopedStubState stub_guard;
+    g_stub.send_release_return = release_ok;
+    DOKAN_INSTANCE instance{};
+    instance.Device = kFakeDevice;
+    std::memcpy(instance.DeviceName, kDeviceName, sizeof(kDeviceName));
+
+    DokanHandleMissingIoBatch(&instance, nullptr);
+
+    const std::vector<StubStep> kExpectedSteps = {StubStep::kSendRelease,
+                                                  StubStep::kIoCtlFailed};
+    EXPECT_EQ(g_stub.steps, kExpectedSteps);
+    ASSERT_EQ(g_stub.released_devices.size(), 1u);
+    EXPECT_EQ(g_stub.released_devices[0], kDeviceName);
+    ASSERT_EQ(g_stub.failed_instances.size(), 1u);
+    EXPECT_EQ(g_stub.failed_instances[0].first, &instance);
+    EXPECT_EQ(g_stub.failed_instances[0].second,
+              static_cast<DWORD>(ERROR_OUTOFMEMORY));
+  }
+
+  // Dedicated-callback startup IoEvent (EventContext == NULL, IoBatch == NULL):
+  // releases only IoEvent, skips the reply IOCTL, then releases and fails.
+  {
+    ScopedStubState stub_guard;
+    g_stub.poison_released_buffers = true;
+    DOKAN_INSTANCE instance{};
+    instance.Device = kFakeDevice;
+    std::memcpy(instance.DeviceName, kDeviceName, sizeof(kDeviceName));
+    DOKAN_IO_EVENT startup_event{};
+    startup_event.DokanInstance = &instance;
+
+    DokanHandleMissingIoBatch(&instance, &startup_event);
+
+    const std::vector<StubStep> kExpectedSteps = {
+        StubStep::kPushEvent, StubStep::kSendRelease, StubStep::kIoCtlFailed};
+    EXPECT_EQ(g_stub.steps, kExpectedSteps);
+    ASSERT_EQ(g_stub.pushed_events.size(), 1u);
+    EXPECT_EQ(g_stub.pushed_events[0], &startup_event);
+    EXPECT_TRUE(g_stub.pushed_batches.empty());
+    EXPECT_EQ(g_stub.ioctl_calls, 0);
+    ASSERT_EQ(g_stub.released_devices.size(), 1u);
+    EXPECT_EQ(g_stub.released_devices[0], kDeviceName);
+    ASSERT_EQ(g_stub.failed_instances.size(), 1u);
+    EXPECT_EQ(g_stub.failed_instances[0].first, &instance);
+    EXPECT_EQ(g_stub.failed_instances[0].second,
+              static_cast<DWORD>(ERROR_OUTOFMEMORY));
+  }
+
+  // Pending allocated EventResult is sent reply-only and freed before
+  // SendReleaseIRP and OnDeviceIoCtlFailed, even when the reply IOCTL fails.
+  for (const DWORD ioctl_error :
+       {static_cast<DWORD>(ERROR_SUCCESS),
+        static_cast<DWORD>(ERROR_NOT_ENOUGH_MEMORY)}) {
+    SCOPED_TRACE(ioctl_error);
+    ScopedStubState stub_guard;
+    g_stub.poison_released_buffers = true;
+    g_stub.ioctl_return_error = ioctl_error;
+    DOKAN_INSTANCE instance{};
+    instance.Device = kFakeDevice;
+    instance.FileSystemStopped = TRUE;
+    std::memcpy(instance.DeviceName, kDeviceName, sizeof(kDeviceName));
+    DOKAN_IO_BATCH prev_batch{};
+    prev_batch.EventContext[0].MajorFunction = IRP_MJ_READ;
+    prev_batch.EventContext[0].SerialNumber = 88u;
+    DOKAN_IO_EVENT io_event{};
+    io_event.DokanInstance = &instance;
+    io_event.EventContext = &prev_batch.EventContext[0];
+    io_event.IoBatch = &prev_batch;
+    ASSERT_TRUE(
+        DokanPrepareDispatchResult(&io_event, 64u, /*UseExtraMemoryPool=*/FALSE,
+                                   /*ClearNonPoolBuffer=*/TRUE, nullptr));
+    PEVENT_INFORMATION expected_result = io_event.EventResult;
+    expected_result->Status = STATUS_SUCCESS;
+    expected_result->BufferLength = 8u;
+
+    DokanHandleMissingIoBatch(&instance, &io_event);
+
+    const std::vector<StubStep> kExpectedSteps = {
+        StubStep::kPushBatch,  StubStep::kPushEvent,   StubStep::kIoctl,
+        StubStep::kFreeResult, StubStep::kSendRelease, StubStep::kIoCtlFailed};
+    EXPECT_EQ(g_stub.steps, kExpectedSteps);
+    EXPECT_EQ(g_stub.last_ioctl_output, nullptr);
+    EXPECT_EQ(g_stub.last_ioctl_output_length, 0u);
+    EXPECT_EQ(g_stub.last_freed_result, expected_result);
+    ASSERT_TRUE(g_stub.has_captured_reply);
+    EXPECT_EQ(g_stub.captured_reply.SerialNumber, 88u);
+    ASSERT_EQ(g_stub.released_devices.size(), 1u);
+    EXPECT_EQ(g_stub.released_devices[0], kDeviceName);
+    ASSERT_EQ(g_stub.failed_instances.size(), 1u);
+    EXPECT_EQ(g_stub.failed_instances[0].first, &instance);
+    EXPECT_EQ(g_stub.failed_instances[0].second,
+              static_cast<DWORD>(ERROR_OUTOFMEMORY));
+  }
+
+  // Pending stack fallback reply is sent before SendReleaseIRP without calling
+  // FreeIoEventResult.
+  {
+    ScopedStubState stub_guard;
+    g_stub.fail_default_pool = true;
+    g_stub.poison_released_buffers = true;
+    DOKAN_INSTANCE instance{};
+    instance.Device = kFakeDevice;
+    std::memcpy(instance.DeviceName, kDeviceName, sizeof(kDeviceName));
+    DOKAN_IO_BATCH prev_batch{};
+    prev_batch.EventContext[0].MajorFunction = IRP_MJ_READ;
+    prev_batch.EventContext[0].SerialNumber = 89u;
+    DOKAN_IO_EVENT io_event{};
+    io_event.DokanInstance = &instance;
+    io_event.EventContext = &prev_batch.EventContext[0];
+    io_event.IoBatch = &prev_batch;
+    DokanCompleteDispatchError(&io_event, STATUS_INSUFFICIENT_RESOURCES);
+
+    DokanHandleMissingIoBatch(&instance, &io_event);
+
+    const std::vector<StubStep> kExpectedSteps = {
+        StubStep::kPushBatch, StubStep::kPushEvent, StubStep::kIoctl,
+        StubStep::kSendRelease, StubStep::kIoCtlFailed};
+    EXPECT_EQ(g_stub.steps, kExpectedSteps);
+    EXPECT_EQ(g_stub.last_ioctl_output, nullptr);
+    EXPECT_EQ(g_stub.last_ioctl_output_length, 0u);
+    EXPECT_EQ(g_stub.free_event_result_calls, 0);
+    ASSERT_TRUE(g_stub.has_captured_reply);
+    EXPECT_EQ(g_stub.captured_reply.SerialNumber, 89u);
+    EXPECT_EQ(g_stub.captured_reply.Status, STATUS_INSUFFICIENT_RESOURCES);
+    ASSERT_EQ(g_stub.released_devices.size(), 1u);
+    EXPECT_EQ(g_stub.released_devices[0], kDeviceName);
+    ASSERT_EQ(g_stub.failed_instances.size(), 1u);
+    EXPECT_EQ(g_stub.failed_instances[0].first, &instance);
+    EXPECT_EQ(g_stub.failed_instances[0].second,
+              static_cast<DWORD>(ERROR_OUTOFMEMORY));
   }
 }
 
