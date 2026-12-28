@@ -1566,6 +1566,166 @@ if (`$n -eq 1) {
     Stop-DokanMountProcess -Process $okProc -Destination 'M:' -DokanDriveLetter 'M' -RepoRoot $ifsTmpDir
     $okProc.Dispose()
 
+    # run_ifstest.ps1 stderr prefix, stdout filtering, and scorecard-before-exit contract.
+    $runIfsText = [System.IO.File]::ReadAllText((Resolve-Path 'scripts/run_ifstest.ps1').Path)
+    if (-not $runIfsText.Contains('Write-Host "[stderr] $($_.Exception.Message)"')) {
+        throw 'run_ifstest.ps1 must prefix streamed stderr lines with [stderr] '
+    }
+    if (-not $runIfsText.Contains('Complete-IfsTestRun @completeArgs')) {
+        throw 'run_ifstest.ps1 must delegate evaluation and scorecard emission to Complete-IfsTestRun'
+    }
+    $mkErr = {
+        param([string]$Msg)
+        New-Object System.Management.Automation.ErrorRecord (
+            (New-Object System.Exception $Msg),
+            'NativeCommandError',
+            [System.Management.Automation.ErrorCategory]::NotSpecified,
+            $null
+        )
+    }
+    $c95WithStderr = @(
+        'Test         :LockRangeTest',
+        'Group        :FileLocking',
+        'Status       :C0000095 (IFSTEST_SETUP_PROCESS_CREATEPROC_FAILURE)',
+        'SystemText   :process did not respond.',
+        'Description  :{Msg# filelock!lockrnge!13} There was a failure in process B.',
+        '',
+        (& $mkErr '   '),
+        (& $mkErr 'Usage: ifstest.exe [options]'),
+        (& $mkErr '  /x internal worker')
+    )
+    $stderrJson = Join-Path -Path $ifsTmpDir -ChildPath 'stderr_c95.json'
+    $c95Args = @{
+        AllOutput            = $c95WithStderr
+        NativeExitCode       = 0
+        UseBaseline          = $true
+        ResolvedBaseline     = $childX64
+        RootPath             = 'M:\'
+        OsVersion            = '10.0.20348'
+        OsBuild              = [uint32]20348
+        Arch                 = 'x64'
+        DurationMs           = 1234
+        IsFilteredRun        = $true
+        AllowMissingGroupEnd = $true
+        JsonOut              = $stderrJson
+    }
+    $c95Res = Complete-IfsTestRun @c95Args
+    if ($c95Res.ExitCode -ne 1 -or
+        -not [System.IO.File]::Exists($stderrJson) -or
+        ($c95Res.Table -join "`n") -notmatch 'FileLocking\.LockRangeTest' -or
+        ($c95Res.Errors -join ' || ') -notmatch 'IFSTest printed error \(3 stderr line\(s\)\): Usage: ifstest\.exe \[options\] \| /x internal worker') {
+        throw "Complete-IfsTestRun C0000095+stderr mismatch: exit=$($c95Res.ExitCode) errs=$($c95Res.Errors -join ' || ')"
+    }
+    $c95Card = ConvertFrom-IfsTestJson -Json ([System.IO.File]::ReadAllText($stderrJson))
+    if ($c95Card['exit_code'] -ne 1 -or $c95Card['summary']['fail'] -ne 1) {
+        throw "Complete-IfsTestRun C0000095+stderr JSON mismatch: exit=$($c95Card['exit_code']) fail=$($c95Card['summary']['fail'])"
+    }
+
+    # Passing stdout + stderr must still record exit_code=1 (never PASS) in scorecard and JSON.
+    $passWithStderr = @(
+        'Test         :LockFailImmediateTest',
+        'Group        :FileLocking',
+        'Status       :00000000 (IFSTEST_SUCCESS)',
+        '',
+        (& $mkErr 'unexpected stderr line')
+    )
+    $passErrJson = Join-Path -Path $ifsTmpDir -ChildPath 'pass_stderr.json'
+    $passErrArgs = @{
+        AllOutput            = $passWithStderr
+        NativeExitCode       = 0
+        UseBaseline          = $true
+        ResolvedBaseline     = $childX64
+        RootPath             = 'M:\'
+        OsVersion            = '10.0.20348'
+        OsBuild              = [uint32]20348
+        Arch                 = 'x64'
+        IsFilteredRun        = $true
+        AllowMissingGroupEnd = $true
+        JsonOut              = $passErrJson
+    }
+    $passErrRes = Complete-IfsTestRun @passErrArgs
+    $passErrCard = ConvertFrom-IfsTestJson -Json ([System.IO.File]::ReadAllText($passErrJson))
+    if ($passErrRes.ExitCode -ne 1 -or $passErrCard['exit_code'] -ne 1 -or
+        $passErrCard.Contains('native_exit_code') -or
+        $passErrCard['summary']['pass'] -ne 1 -or $passErrCard['summary']['xpass'] -ne 0 -or
+        $passErrCard['summary']['fail'] -ne 0 -or
+        ($passErrRes.Table -join "`n") -notmatch 'Result: FAIL \(exit 1\)') {
+        throw "Complete-IfsTestRun pass+stderr must report FAIL (exit 1): exit=$($passErrRes.ExitCode) json=$($passErrCard['exit_code'])"
+    }
+
+    # -FailurePolicy warn must not downgrade stderr, and stderr takes precedence over native exit code.
+    $warnErrArgs = $passErrArgs.Clone()
+    $warnErrArgs['FailurePolicy'] = 'warn'
+    $warnErrArgs['NativeExitCode'] = 7
+    $warnErrArgs['JsonOut'] = ''
+    $warnErrRes = Complete-IfsTestRun @warnErrArgs
+    if ($warnErrRes.ExitCode -ne 1 -or $warnErrRes.Evaluation.NativeExitCode -ne 7 -or
+        ($warnErrRes.Errors -join ' || ') -notmatch 'Non-zero exit-code: 7') {
+        throw "Complete-IfsTestRun warn+stderr+native mismatch: exit=$($warnErrRes.ExitCode) errs=$($warnErrRes.Errors -join ' || ')"
+    }
+
+    # Format-IfsTestStderrSummary: all-whitespace stderr and line/char truncation.
+    $blankSummary = Format-IfsTestStderrSummary -StderrRecords @((& $mkErr '  '), (& $mkErr "`t"))
+    if ($blankSummary -ne 'IFSTest printed error (2 stderr line(s))') {
+        throw "Format-IfsTestStderrSummary blank mismatch: $blankSummary"
+    }
+    $longLine = 'x' * 220
+    $manyErrs = @((& $mkErr $longLine), (& $mkErr 'l2'), (& $mkErr 'l3'), (& $mkErr 'l4'), (& $mkErr 'l5'), (& $mkErr 'l6-dropped'))
+    $truncSummary = Format-IfsTestStderrSummary -StderrRecords $manyErrs
+    if ($truncSummary -notmatch '^IFSTest printed error \(6 stderr line\(s\)\): x{200}\.\.\. \| l2 \| l3 \| l4 \| l5$') {
+        throw "Format-IfsTestStderrSummary truncation mismatch: $truncSummary"
+    }
+
+    # Non-zero native exit codes (including 3, which collides with XPASS/UNOBSERVED)
+    # propagate into exit code and JSON and render as FAIL.
+    $nzJson = Join-Path -Path $ifsTmpDir -ChildPath 'nonzero_exit.json'
+    $nzArgs = @{
+        AllOutput            = @($passWithStderr[0..3])
+        NativeExitCode       = 5
+        UseBaseline          = $true
+        ResolvedBaseline     = $childX64
+        RootPath             = 'M:\'
+        OsVersion            = '10.0.20348'
+        OsBuild              = [uint32]20348
+        Arch                 = 'x64'
+        IsFilteredRun        = $true
+        AllowMissingGroupEnd = $true
+        JsonOut              = $nzJson
+    }
+    $nzRes = Complete-IfsTestRun @nzArgs
+    $nzCard = ConvertFrom-IfsTestJson -Json ([System.IO.File]::ReadAllText($nzJson))
+    if ($nzRes.ExitCode -ne 5 -or $nzCard['exit_code'] -ne 5 -or $nzCard['native_exit_code'] -ne 5 -or
+        ($nzRes.Table -join "`n") -notmatch 'Result: FAIL \(exit 5\)' -or
+        ($nzRes.Errors -join ' ') -notmatch 'Non-zero exit-code: 5') {
+        throw "Complete-IfsTestRun non-zero native exit mismatch: exit=$($nzRes.ExitCode) json=$($nzCard['exit_code'])"
+    }
+    $nz3Json = Join-Path -Path $ifsTmpDir -ChildPath 'nonzero_exit_3.json'
+    $nz3Args = @{
+        AllOutput        = $okLines
+        NativeExitCode   = 3
+        UseBaseline      = $true
+        ResolvedBaseline = $childX64
+        RootPath         = 'M:\'
+        OsVersion        = '10.0.20348'
+        OsBuild          = [uint32]20348
+        Arch             = 'x64'
+        JsonOut          = $nz3Json
+    }
+    $nz3Res = Complete-IfsTestRun @nz3Args
+    $nz3Card = ConvertFrom-IfsTestJson -Json ([System.IO.File]::ReadAllText($nz3Json))
+    if ($nz3Res.ExitCode -ne 3 -or $nz3Card['exit_code'] -ne 3 -or $nz3Card['native_exit_code'] -ne 3 -or
+        ($nz3Res.Table -join "`n") -notmatch 'Result: FAIL \(exit 3\)') {
+        throw "Complete-IfsTestRun native exit 3 must render as FAIL (exit 3): exit=$($nz3Res.ExitCode)"
+    }
+
+    # Ad-hoc run with empty stdout + stderr exits 1 (preserving bad-arg contract) and reports both errors.
+    $adHocErr = Complete-IfsTestRun -AllOutput @((& $mkErr 'bad option /z')) -NativeExitCode 0 -UseBaseline $false
+    if ($adHocErr.ExitCode -ne 1 -or $adHocErr.Evaluation.ExitCode -ne 1 -or $null -ne $adHocErr.Table -or
+        ($adHocErr.Errors -join ' || ') -notmatch 'zero parsed test results' -or
+        ($adHocErr.Errors -join ' || ') -notmatch 'IFSTest printed error \(1 stderr line\(s\)\): bad option /z') {
+        throw "Complete-IfsTestRun ad-hoc stderr mismatch: exit=$($adHocErr.ExitCode) errs=$($adHocErr.Errors -join ' || ')"
+    }
+
     Write-Output 'scripts/ci/test_ifstest_baseline.ps1 unit & AST contract tests passed.'
 } finally {
     Pop-Location

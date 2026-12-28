@@ -60,9 +60,12 @@ def _format_result(
     failure_policy: str = '',
     xpass_policy: str = '',
     filtered_run: bool = False,
+    native_exit_code: int = 0,
 ) -> str:
   if not isinstance(exit_code, int) or isinstance(exit_code, bool):
     return 'UNKNOWN'
+  if native_exit_code != 0 and exit_code != 0:
+    return f'FAIL (exit {exit_code})'
   unobserved_gated = (not filtered_run) and _as_int(summary.get('unobserved_xfails')) > 0
   if exit_code == 0:
     has_warned_issue = (
@@ -169,15 +172,19 @@ def _collect_card_diagnostics(
   raw_unobserved = data.get('unobserved_xfails')
   unobserved = [str(u) for u in raw_unobserved] if isinstance(raw_unobserved, list) else []
   exit_code = _as_int(data.get('exit_code'), 0)
+  native_exit_code = _as_int(data.get('native_exit_code'), 0)
 
-  if not fails and not xpasses and not incomplete and not missing and not malformed and not unobserved and exit_code == 0:
+  if not fails and not xpasses and not incomplete and not missing and not malformed and not unobserved and exit_code == 0 and native_exit_code == 0:
     return []
 
   lines: list[str] = [f'#### {_escape_md_inline(suite_label)}: `{_escape_md_inline(target)}` ({_escape_md_inline(arch)})']
+  if native_exit_code != 0:
+    lines.append(f'- Native process exited with code `{native_exit_code}`.')
   if exit_code == 2 and _as_int(data.get('summary', {}).get('total')) == 0:
     lines.append('- Exited with code `2` (zero parsed test results).')
   elif (
       exit_code != 0
+      and native_exit_code == 0
       and not fails
       and not xpasses
       and not incomplete
@@ -410,6 +417,7 @@ def render_summary_markdown(results_dir: Path, title: str) -> str:
             failure_policy=failure_policy,
             xpass_policy=xpass_policy,
             filtered_run=bool(data.get('filtered_run')),
+            native_exit_code=_as_int(data.get('native_exit_code'), 0),
         )
       any_ifs_xpass_allowed = any_ifs_xpass_allowed or (xpass_allowed > 0)
       lines.append(

@@ -1398,15 +1398,16 @@ jobs:
             echo "::error::changes job did not succeed ($RES_CHANGES)"
             exit 1
           fi
+          gate_failed=0
           for flag_pair in "validate:${VALIDATE_CHANGED}" "code:${CODE_CHANGED}" "bench:${BENCH_CHANGED}"; do
             flag_name="${flag_pair%%:*}"
             flag_val="${flag_pair#*:}"
             if [[ "$flag_val" != "true" && "$flag_val" != "false" ]]; then
               echo "::error::Unexpected changes output '${flag_name}=${flag_val}'"
-              exit 1
+              gate_failed=1
             fi
           done
-          if [[ "$VALIDATE_CHANGED" != "true" && "$CODE_CHANGED" != "true" && "$BENCH_CHANGED" != "true" ]]; then
+          if [[ "$VALIDATE_CHANGED" == "false" && "$CODE_CHANGED" == "false" && "$BENCH_CHANGED" == "false" ]]; then
             echo "Non-code/docs-only change: validation, build, and VM test jobs skipped."
             exit 0
           fi
@@ -1444,12 +1445,14 @@ jobs:
           for os in "${all_oses[@]}"; do
             all_jobs+=("vm-image-${os}:${vm_image_res[$os]}" "vm-test-${os}:${vm_test_res[$os]}")
           done
+          declare -A reported_failed=()
           for pair in "${all_jobs[@]}"; do
             name="${pair%%:*}"
             res="${pair#*:}"
             if [[ "$res" == "failure" || "$res" == "cancelled" ]]; then
               echo "::error::Job '${name}' ended with status '${res}'"
-              exit 1
+              reported_failed["$name"]=1
+              gate_failed=1
             fi
           done
 
@@ -1511,9 +1514,12 @@ jobs:
           for pair in "${required_jobs[@]}"; do
             name="${pair%%:*}"
             res="${pair#*:}"
-            if [[ "$res" != "success" ]]; then
+            if [[ "$res" != "success" && -z "${reported_failed[$name]+x}" ]]; then
               echo "::error::Required CI job '${name}' did not succeed (${res})"
-              exit 1
+              gate_failed=1
             fi
           done
+          if [[ "$gate_failed" -ne 0 ]]; then
+            exit 1
+          fi
           echo "All required Build and Test jobs succeeded."

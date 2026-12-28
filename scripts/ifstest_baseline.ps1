@@ -2120,6 +2120,21 @@ function Add-IfsTestScorecardHeader {
     $Lines.Add($Sep)
 }
 
+function Get-IfsTestExitLabel {
+    param([Parameter(Mandatory = $true)][hashtable]$Evaluation)
+
+    if ($Evaluation.ContainsKey('NativeExitCode') -and $null -ne $Evaluation.NativeExitCode -and [int]$Evaluation.NativeExitCode -ne 0) {
+        return 'FAIL'
+    }
+    switch ($Evaluation.ExitCode) {
+        0 { return 'PASS' }
+        1 { return 'FAIL' }
+        2 { return 'ERROR' }
+        3 { if ($Evaluation.Summary.xpass -gt 0) { return 'XPASS' } else { return 'UNOBSERVED' } }
+        default { return 'FAIL' }
+    }
+}
+
 function Add-IfsTestScorecardFooter {
     param(
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][AllowEmptyString()][System.Collections.Generic.List[string]]$Lines,
@@ -2127,13 +2142,7 @@ function Add-IfsTestScorecardFooter {
     )
 
     $inv = [System.Globalization.CultureInfo]::InvariantCulture
-    $exitLabel = switch ($Evaluation.ExitCode) {
-        0 { 'PASS' }
-        1 { 'FAIL' }
-        2 { 'ERROR' }
-        3 { if ($Evaluation.Summary.xpass -gt 0) { 'XPASS' } else { 'UNOBSERVED' } }
-        default { 'UNKNOWN' }
-    }
+    $exitLabel = Get-IfsTestExitLabel -Evaluation $Evaluation
     $elapsedSec = [string]::Format($inv, '{0:F2}s', ([double]$Evaluation.DurationMs / 1000.0))
     $groupFailedCount = @(if ($Evaluation.ContainsKey('GroupLevelFailedGroups') -and $null -ne $Evaluation.GroupLevelFailedGroups) { $Evaluation.GroupLevelFailedGroups }).Count
     $footerParts = [System.Collections.Generic.List[string]]::new()
@@ -2287,6 +2296,9 @@ function Build-IfsTestScorecardObject {
     $root['failure_policy'] = $Evaluation.FailurePolicy
     $root['filtered_run'] = [bool]$Evaluation.IsFilteredRun
     $root['exit_code'] = [int]$Evaluation.ExitCode
+    if ($Evaluation.ContainsKey('NativeExitCode') -and $null -ne $Evaluation.NativeExitCode -and [int]$Evaluation.NativeExitCode -ne 0) {
+        $root['native_exit_code'] = [int]$Evaluation.NativeExitCode
+    }
     $root['duration_ms'] = [int64]$Evaluation.DurationMs
 
     $osObj = Get-IfsTestOrdinalDictionary
@@ -2454,4 +2466,145 @@ function Write-IfsTestSkippedScorecardJson {
     }
     $obj = ConvertTo-IfsTestSkippedScorecardObject @buildArgs
     Write-IfsTestJsonFile -Path $Path -Payload $obj
+}
+
+function Format-IfsTestStderrSummary {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [AllowEmptyCollection()][object[]]$StderrRecords = @(),
+        [int]$MaxPreviewLines = 5,
+        [int]$MaxLineChars = 200
+    )
+
+    $nonEmpty = @($StderrRecords | ForEach-Object {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            [string]$_.Exception.Message
+        } else {
+            [string]$_
+        }
+    } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $preview = @($nonEmpty | Select-Object -First $MaxPreviewLines | ForEach-Object {
+        $trimmed = $_.Trim()
+        if ($trimmed.Length -gt $MaxLineChars) {
+            $trimmed.Substring(0, $MaxLineChars) + '...'
+        } else {
+            $trimmed
+        }
+    })
+    $msg = "IFSTest printed error ($($StderrRecords.Count) stderr line(s))"
+    if ($preview.Count -gt 0) {
+        $msg += ": $($preview -join ' | ')"
+    }
+    return $msg
+}
+
+function Resolve-IfsTestRunnerOutcome {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [int]$EvalExitCode,
+        [AllowEmptyString()][string]$EvalErrorSummary = '',
+        [AllowEmptyCollection()][object[]]$StderrRecords = @(),
+        [int]$NativeExitCode = 0
+    )
+
+    $errors = [System.Collections.Generic.List[string]]::new()
+    if ($EvalExitCode -ne 0 -and -not [string]::IsNullOrWhiteSpace($EvalErrorSummary)) {
+        $errors.Add($EvalErrorSummary)
+    }
+    if ($StderrRecords.Count -gt 0) {
+        $errors.Add((Format-IfsTestStderrSummary -StderrRecords $StderrRecords))
+    }
+    if ($NativeExitCode -ne 0) {
+        $errors.Add("Non-zero exit-code: $NativeExitCode")
+    }
+    $finalExit = $EvalExitCode
+    if ($StderrRecords.Count -gt 0) {
+        $finalExit = 1
+    } elseif ($NativeExitCode -ne 0) {
+        $finalExit = $NativeExitCode
+    }
+    return @{ ExitCode = $finalExit; Errors = $errors.ToArray() }
+}
+
+function Complete-IfsTestRun {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [AllowNull()][AllowEmptyCollection()][object[]]$AllOutput = @(),
+        [int]$NativeExitCode = 0,
+        [bool]$UseBaseline = $false,
+        [AllowNull()][hashtable]$ResolvedBaseline = $null,
+        [ValidateSet('fail', 'warn')][string]$XpassPolicy = 'fail',
+        [ValidateSet('enforce', 'warn')][string]$FailurePolicy = 'enforce',
+        [AllowEmptyString()][string]$RootPath = '',
+        [AllowEmptyString()][string]$OsVersion = '',
+        [uint32]$OsBuild = 0,
+        [AllowEmptyString()][string]$Arch = '',
+        [int64]$DurationMs = 0,
+        [bool]$IsFilteredRun = $false,
+        [bool]$AllowMissingGroupEnd = $false,
+        [AllowNull()][AllowEmptyCollection()][string[]]$ExcludedGroups = @(),
+        [AllowNull()][AllowEmptyCollection()][string[]]$ExcludedTests = @(),
+        [AllowEmptyString()][string]$JsonOut = ''
+    )
+
+    $stderr = @($AllOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
+    $stdoutLines = @($AllOutput | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
+    $parsed = ConvertFrom-IfsTestOutput -OutputLines $stdoutLines
+
+    if (-not $UseBaseline) {
+        # Ad-hoc runs without -Baseline still fail closed on recorded test failures,
+        # guarded C0000095 setup regressions, zero parsed tests, truncated groups,
+        # and malformed records; pass -FailurePolicy warn to downgrade non-unmaskable
+        # test failures to warnings.
+        $evaluation = Invoke-IfsTestAdHocEvaluation -ParsedOutput $parsed -FailurePolicy $FailurePolicy -AllowMissingGroupEnd:$AllowMissingGroupEnd
+    } else {
+        $evalArgs = @{
+            ParsedOutput         = $parsed
+            ResolvedBaseline     = $ResolvedBaseline
+            XpassPolicy          = $XpassPolicy
+            FailurePolicy        = $FailurePolicy
+            RootPath             = $RootPath
+            OsVersion            = $OsVersion
+            OsBuild              = $OsBuild
+            Arch                 = $Arch
+            DurationMs           = $DurationMs
+            IsFilteredRun        = $IsFilteredRun
+            AllowMissingGroupEnd = $AllowMissingGroupEnd
+            ExcludedGroups       = $ExcludedGroups
+            ExcludedTests        = $ExcludedTests
+        }
+        $evaluation = Invoke-IfsTestEvaluation @evalArgs
+    }
+
+    $outcomeArgs = @{
+        EvalExitCode     = $evaluation.ExitCode
+        EvalErrorSummary = $evaluation.ErrorSummary
+        StderrRecords    = $stderr
+        NativeExitCode   = $NativeExitCode
+    }
+    $outcome = Resolve-IfsTestRunnerOutcome @outcomeArgs
+    # Propagate stderr or native exit failures into the evaluation before
+    # formatting and writing JSON so callers and summaries never report PASS.
+    $evaluation.ExitCode = $outcome.ExitCode
+    if ($NativeExitCode -ne 0) {
+        $evaluation.NativeExitCode = $NativeExitCode
+    }
+
+    $table = $null
+    if ($UseBaseline) {
+        $table = Format-IfsTestScorecardTable -Evaluation $evaluation
+        if (-not [string]::IsNullOrWhiteSpace($JsonOut)) {
+            Write-IfsTestScorecardJson -Path $JsonOut -Evaluation $evaluation
+        }
+    }
+    return @{
+        ExitCode   = $outcome.ExitCode
+        Table      = $table
+        Warnings   = @($evaluation.Warnings)
+        Errors     = @($outcome.Errors)
+        Evaluation = $evaluation
+    }
 }

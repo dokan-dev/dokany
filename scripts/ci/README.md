@@ -6,8 +6,9 @@ It runs on pull requests, on pushes to `master`, on a 5-day `schedule:` keep-ali
 (which restores cached VM images to prevent 7-day inactivity eviction without running tests), and on
 demand (`workflow_dispatch`, with optional `os` and `crash_selftest` inputs). An in-workflow `changes`
 job classifies modified paths into `validate`, `code`, and `bench` outputs:
-docs-only changes skip all jobs, CI-test/lint/companion-workflow and
-`KNOWN_ISSUES.md` edits run only `Validate CI scripts`, and `tests/bench/`
+docs-only changes skip all jobs, CI-test/lint/companion-workflow,
+`CHANGELOG.md`, and `KNOWN_ISSUES.md` edits run only `Validate CI scripts`, and
+`tests/bench/`
 build-source edits (plus `scripts/build_bench.ps1`) run `Validate CI scripts`
 and `Build and test dokan_bench` without triggering full Dokan builds or VM
 tests, while the final

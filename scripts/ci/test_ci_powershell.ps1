@@ -677,6 +677,20 @@ foreach ($rel in @('CHANGELOG.md', 'Dokan.props', 'dokan/dokan.h', 'sys/public.h
 $ignoredRc = Join-Path $savFixture 'packages/fake/ignored.rc'
 [System.IO.File]::WriteAllText($ignoredRc, "FILEVERSION 9,9,9,9999`r`n`"FileVersion`", `"9.9.9.9999`"`r`n", $utf8NoBom)
 $fixtureChangelog = Join-Path $savFixture 'CHANGELOG.md'
+# Validate the unmodified repo CHANGELOG.md via set_assembly_version.ps1 -WhatIf
+# (checks the first 10 lines with the same 4-part version regex as
+# build_and_package.ps1 and enforces Dokan version bounds) since CHANGELOG.md is
+# classified as validate-only in classify_changes.py.
+$beforeRawXml = [System.IO.File]::ReadAllText((Join-Path $savFixture 'dokan_wix/version.xml'), $utf8NoBom)
+Push-Location -LiteralPath $savFixture
+try {
+    & $savScriptPath -ChangelogPath '.\CHANGELOG.md' -VersionXmlPath '.\dokan_wix\version.xml' -RepoRoot '.' -WhatIf | Out-Null
+} finally {
+    Pop-Location
+}
+if ([System.IO.File]::ReadAllText((Join-Path $savFixture 'dokan_wix/version.xml'), $utf8NoBom) -cne $beforeRawXml) {
+    throw 'set_assembly_version.ps1 -WhatIf on unmodified CHANGELOG.md unexpectedly modified version.xml'
+}
 $clText = [System.IO.File]::ReadAllText($fixtureChangelog, $utf8NoBom)
 $clText = ([regex]'\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5}\.[0-9]{1,5}\b').Replace($clText, '3.1.2.0042', 1)
 [System.IO.File]::WriteAllText($fixtureChangelog, $clText, $utf8NoBom)
