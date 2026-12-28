@@ -6278,24 +6278,149 @@ TEST(PagingAndFcbLockSuite, RenameOverGcQueuedTargetEvictsImmediately) {
   slot_guard.Disarm();
 }
 
-bool ScanSystemEventLogForLockWarn(DWORD after_record, bool *saw_no_name,
-                                   bool *saw_leaked_name, DWORD *error_out) {
+constexpr wchar_t kDokanEventLogSource[] = L"dokan" DOKAN_MAJOR_API_VERSION;
+// DOKANFS_INFO_MSG from sys/dokanfs_msg.mc (Severity=Informational 0x1,
+// Facility=Dokanfs 0x6, MessageId=0x0001; compiled by mc without -c).
+constexpr DWORD kDokanfsInfoEventId = 0x40060001u;
+constexpr std::wstring_view kEventReleaseDoneMsg = L"Finished event release.";
+
+struct LockWarnScanSummary {
+  bool saw_no_name = false;
+  bool saw_leaked_name = false;
+  bool saw_resolved = false;
+  bool saw_missing_site = false;
+  bool saw_release_done = false;
+};
+
+// Reads dokan3 DOKANFS_INFO_MSG payload strings (%2) after after_record in
+// ascending RecordNumber order.
+bool ReadDokanInfoEventStringsAfter(DWORD after_record,
+                                    std::vector<std::wstring> *out,
+                                    DWORD *error_out) {
+  out->clear();
+  std::vector<std::pair<DWORD, std::wstring>> records;
+  const bool ok = ScanSystemEventLogStringsAfter(
+      after_record,
+      [&](const EVENTLOGRECORD &rec, std::wstring_view text) {
+        if (rec.EventType != EVENTLOG_INFORMATION_TYPE ||
+            rec.EventID != kDokanfsInfoEventId) {
+          return;
+        }
+        // IoWriteErrorLogEntry emits %1 (device name, empty for DriverObject)
+        // followed by %2 (the formatted message chunk); keep the final string.
+        if (!records.empty() && records.back().first == rec.RecordNumber) {
+          records.back().second.assign(text);
+        } else {
+          records.emplace_back(rec.RecordNumber, std::wstring(text));
+        }
+      },
+      error_out, kDokanEventLogSource);
+  if (!ok) {
+    return false;
+  }
+  std::sort(records.begin(), records.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+  out->reserve(records.size());
+  for (auto &entry : records) {
+    out->push_back(std::move(entry.second));
+  }
+  return true;
+}
+
+bool WaitForDokanMountStartFence(DWORD pre_start_record, ULONG mount_id,
+                                 DWORD timeout_ms, DWORD *baseline_out,
+                                 DWORD *error_out) {
+  *baseline_out = 0u;
+  *error_out = ERROR_SUCCESS;
+  const std::wstring marker = L"Event start using mount ID: " +
+                              std::to_wstring(static_cast<int>(mount_id)) +
+                              L";";
+  const ULONGLONG deadline =
+      ::GetTickCount64() + (std::min)(timeout_ms, DWORD{10000});
+  for (;;) {
+    std::vector<std::wstring> chunks;
+    const bool ok =
+        ReadDokanInfoEventStringsAfter(pre_start_record, &chunks, error_out);
+    const bool saw_marker =
+        ok && std::any_of(chunks.begin(), chunks.end(),
+                          [&](const std::wstring &text) {
+                            return text.find(marker) != std::wstring::npos;
+                          });
+    if (saw_marker) {
+      return QueryLatestSystemEventRecord(baseline_out, error_out);
+    }
+    if (::GetTickCount64() >= deadline) {
+      if (ok) {
+        *error_out = ERROR_TIMEOUT;
+      }
+      return false;
+    }
+    WaitBoundedMs(50u);
+  }
+}
+
+bool IsEventReleaseBoundaryLog(std::wstring_view str) noexcept {
+  return str == L"Entered event release." ||
+         str.starts_with(L"Starting unmount for device ") ||
+         str == kEventReleaseDoneMsg;
+}
+
+bool ScanSystemEventLogForLockWarn(DWORD after_record,
+                                   LockWarnScanSummary *summary,
+                                   DWORD *error_out) {
   constexpr std::wstring_view kNoNamePrefix =
       L"Stuck trying to lock \"<no name>\"";
   constexpr std::wstring_view kWarnPrefix = L"Stuck trying to lock \"";
   constexpr std::wstring_view kTestNameMarker = L"lock_warn_";
-  return ScanSystemEventLogStringsAfter(
-      after_record,
-      [&](const EVENTLOGRECORD &, std::wstring_view str) {
-        if (str.find(kNoNamePrefix) != std::wstring_view::npos) {
-          *saw_no_name = true;
-        }
-        if (str.find(kWarnPrefix) != std::wstring_view::npos &&
-            str.find(kTestNameMarker) != std::wstring_view::npos) {
-          *saw_leaked_name = true;
-        }
-      },
-      error_out);
+  constexpr std::wstring_view kResolvedPrefix = L"Blocking on ERESOURCE ";
+  constexpr std::wstring_view kResolvedMid = L" has resolved on thread ";
+  constexpr std::wstring_view kPreStartCreatePrefix =
+      L"Handle created before IOCTL_EVENT_WAIT";
+  *summary = LockWarnScanSummary{};
+  std::vector<std::wstring> chunks;
+  if (!ReadDokanInfoEventStringsAfter(after_record, &chunks, error_out)) {
+    return false;
+  }
+  bool in_warn_window = false;
+  std::wstring joined;
+  for (const std::wstring &str : chunks) {
+    if (str.find(kNoNamePrefix) != std::wstring::npos) {
+      summary->saw_no_name = true;
+    }
+    if (str.find(kWarnPrefix) != std::wstring::npos &&
+        str.find(kTestNameMarker) != std::wstring::npos) {
+      summary->saw_leaked_name = true;
+    }
+    const bool is_resolved = str.starts_with(kResolvedPrefix) &&
+                             str.find(kResolvedMid) != std::wstring::npos;
+    if (is_resolved) {
+      summary->saw_resolved = true;
+    }
+    if (str == kEventReleaseDoneMsg && summary->saw_no_name &&
+        summary->saw_resolved) {
+      summary->saw_release_done = true;
+    }
+    if (str.starts_with(kWarnPrefix)) {
+      in_warn_window = true;
+    } else if (IsEventReleaseBoundaryLog(str)) {
+      in_warn_window = false;
+    }
+    // Scope joined text to lock-warning chunks (excluding pre-start open logs
+    // whose empty NULL-buffer %wZ may format as "(null)" and standalone
+    // resolved lines that would split a waiter's continuation packets).
+    if (in_warn_window && !str.starts_with(kResolvedPrefix) &&
+        !str.starts_with(kPreStartCreatePrefix)) {
+      joined += str;
+    }
+  }
+  // Joining adjacent chunks catches "(null)" / "<unknown>" split across a
+  // DokanPrintToSysLog packet boundary when packets do not interleave; with
+  // multiple concurrent waiters this check is best-effort, while
+  // DebugLockWarnAndResolvedLogCoherentOwnerAndPointers strictly reassembles
+  // and parses a single waiter's message.
+  summary->saw_missing_site = joined.find(L"(null)") != std::wstring::npos ||
+                              joined.find(L"<unknown>") != std::wstring::npos;
+  return true;
 }
 
 FsctlOutcome SendHeldStdInfoReply(HANDLE disk, const HeldRawEvent &held,
@@ -6762,11 +6887,20 @@ void RunDebugLockRenameBurst(const DebugLockHandles &handles,
 // racing concurrent renames that replace and free Fcb->FileName.Buffer invokes
 // DokanLockWarn safely with "<no name>" instead of reading mutable FileName.
 TEST(PagingAndFcbLockSuite, DebugLockContentionRacesConcurrentRename) {
-  const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  // Keep >= 5 s of headroom above the 10 s mount-start Event Log fence so the
+  // idle raw pump's SendFsctlBounded wait cannot time out while fencing.
+  const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{15000});
+  const DWORD fence_timeout_ms =
+      (std::min)(wait_ms - DWORD{5000}, DWORD{10000});
   MountSlot slot;
   std::string error;
   ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
   SlotAbandonGuard slot_guard(&slot);
+
+  DWORD pre_start_record = 0u;
+  DWORD ev_err = ERROR_SUCCESS;
+  ASSERT_TRUE(QueryLatestSystemEventRecord(&pre_start_record, &ev_err))
+      << fstest::core::FormatWin32Error(ev_err);
 
   RawDriverSession session;
   ASSERT_TRUE(session.Start(slot.mount_point(), DOKAN_EVENT_DEBUG_LOCK,
@@ -6801,9 +6935,10 @@ TEST(PagingAndFcbLockSuite, DebugLockContentionRacesConcurrentRename) {
   ASSERT_NO_FATAL_FAILURE(
       WaitForRawFcbDispatch(st, nt_prefix, L"lock_probe.bin", wait_ms));
 
-  DWORD baseline_record = 0;
-  DWORD ev_err = ERROR_SUCCESS;
-  ASSERT_TRUE(QueryLatestSystemEventRecord(&baseline_record, &ev_err))
+  DWORD baseline_record = 0u;
+  ASSERT_TRUE(
+      WaitForDokanMountStartFence(pre_start_record, session.info().mount_id,
+                                  fence_timeout_ms, &baseline_record, &ev_err))
       << fstest::core::FormatWin32Error(ev_err);
 
   const std::wstring short_leaf = L"lock_warn_a.bin";
@@ -6871,26 +7006,34 @@ TEST(PagingAndFcbLockSuite, DebugLockContentionRacesConcurrentRename) {
   ASSERT_TRUE(release_guard.released);
   slot_guard.Disarm();
 
-  bool saw_no_name = false;
-  bool saw_leaked_name = false;
+  LockWarnScanSummary summary;
   bool last_scan_ok = false;
   DWORD scan_err = ERROR_SUCCESS;
   const ULONGLONG log_deadline =
-      ::GetTickCount64() + (std::min)(wait_ms, DWORD{5000});
+      ::GetTickCount64() + (std::min)(wait_ms, DWORD{10000});
   for (;;) {
-    last_scan_ok = ScanSystemEventLogForLockWarn(baseline_record, &saw_no_name,
-                                                 &saw_leaked_name, &scan_err);
-    if ((last_scan_ok && saw_no_name) || ::GetTickCount64() >= log_deadline) {
+    last_scan_ok =
+        ScanSystemEventLogForLockWarn(baseline_record, &summary, &scan_err);
+    const bool drained =
+        summary.saw_no_name && summary.saw_resolved && summary.saw_release_done;
+    if ((last_scan_ok && drained) || ::GetTickCount64() >= log_deadline) {
       break;
     }
     WaitBoundedMs(50);
   }
   ASSERT_TRUE(last_scan_ok) << fstest::core::FormatWin32Error(scan_err);
-  EXPECT_TRUE(saw_no_name)
+  EXPECT_TRUE(summary.saw_no_name)
       << "Expected DokanLockWarn System event with \"<no name>\" after >1.2 s "
          "FCB lock contention";
-  EXPECT_FALSE(saw_leaked_name)
+  EXPECT_TRUE(summary.saw_resolved)
+      << "Expected DokanLockNotifyResolved System event after lock contention "
+         "cleared";
+  EXPECT_TRUE(summary.saw_release_done)
+      << "Expected Finished event release. fence after lock-debug events";
+  EXPECT_FALSE(summary.saw_leaked_name)
       << "DokanLockWarn logged mutable FCB FileName instead of \"<no name>\"";
+  EXPECT_FALSE(summary.saw_missing_site)
+      << "DokanLockWarn logged a missing or NULL owner call site";
 }
 
 struct RawFcbMountHarness {
@@ -12779,6 +12922,753 @@ TEST(PagingAndFcbLockSuite,
     ASSERT_NO_FATAL_FAILURE(RunCoalescedDeferredWriteBurstCase(
         kUnmountBurstCount, /*unmount_while_queued=*/true, wait_ms, neg_ms));
   }
+}
+
+bool ConsumeWidePrefix(std::wstring_view *cur,
+                       std::wstring_view prefix) noexcept {
+  if (!cur->starts_with(prefix)) {
+    return false;
+  }
+  cur->remove_prefix(prefix.size());
+  return true;
+}
+
+bool ConsumeWideUntil(std::wstring_view *cur, std::wstring_view delim,
+                      std::wstring_view *out) noexcept {
+  const size_t pos = cur->find(delim);
+  if (pos == std::wstring_view::npos) {
+    return false;
+  }
+  *out = cur->substr(0, pos);
+  cur->remove_prefix(pos + delim.size());
+  return true;
+}
+
+// On 64-bit Windows kernels (x64/ARM64, the only dokan3.sys architectures),
+// RtlStringCchVPrintfW formats %p as 16 zero-padded uppercase hex digits with
+// no 0x prefix (unlike %I64x, which emits lowercase hex for kernel addresses).
+bool IsKernelPointerHex(std::wstring_view token) noexcept {
+  if (token.size() != 16u) {
+    return false;
+  }
+  bool nonzero = false;
+  for (const wchar_t ch : token) {
+    const bool is_digit = (ch >= L'0' && ch <= L'9');
+    const bool is_upper_hex = (ch >= L'A' && ch <= L'F');
+    if (!is_digit && !is_upper_hex) {
+      return false;
+    }
+    if (ch != L'0') {
+      nonzero = true;
+    }
+  }
+  return nonzero;
+}
+
+bool IsCallSiteToken(std::wstring_view token) noexcept {
+  const size_t colon = token.find(L':');
+  if (colon == std::wstring_view::npos || colon == 0u ||
+      colon + 1u >= token.size()) {
+    return false;
+  }
+  for (const wchar_t ch : token.substr(0, colon)) {
+    const bool is_ident = (ch >= L'A' && ch <= L'Z') ||
+                          (ch >= L'a' && ch <= L'z') ||
+                          (ch >= L'0' && ch <= L'9') || ch == L'_';
+    if (!is_ident) {
+      return false;
+    }
+  }
+  bool nonzero_line = false;
+  for (const wchar_t ch : token.substr(colon + 1u)) {
+    if (ch < L'0' || ch > L'9') {
+      return false;
+    }
+    if (ch != L'0') {
+      nonzero_line = true;
+    }
+  }
+  return nonzero_line;
+}
+
+struct ParsedLockWarn {
+  std::wstring object_ptr;
+  std::wstring resource_ptr;
+  std::wstring waiter_thread;
+  std::wstring waiter_site;
+  bool has_exclusive_owner = false;
+  std::wstring owner_thread;
+  std::wstring owner_site;
+};
+
+struct ParsedLockResolved {
+  std::wstring resource_ptr;
+  std::wstring waiter_thread;
+};
+
+bool ParseLockWarnMessage(std::wstring_view msg, ParsedLockWarn *out) {
+  std::wstring_view cur = msg;
+  std::wstring_view obj;
+  std::wstring_view res;
+  std::wstring_view waiter;
+  std::wstring_view waiter_site;
+  if (!ConsumeWidePrefix(&cur, L"Stuck trying to lock \"<no name>\" (") ||
+      !ConsumeWideUntil(&cur, L" with ERESOURCE ", &obj) ||
+      !ConsumeWideUntil(&cur, L") in thread ", &res) ||
+      !ConsumeWideUntil(&cur, L" at ", &waiter) ||
+      !ConsumeWideUntil(&cur, L". ", &waiter_site)) {
+    return false;
+  }
+  if (!IsKernelPointerHex(obj) || !IsKernelPointerHex(res) ||
+      !IsKernelPointerHex(waiter) || !IsCallSiteToken(waiter_site)) {
+    return false;
+  }
+  out->object_ptr.assign(obj);
+  out->resource_ptr.assign(res);
+  out->waiter_thread.assign(waiter);
+  out->waiter_site.assign(waiter_site);
+  out->owner_thread.clear();
+  out->owner_site.clear();
+  if (cur == L"This resource has an unknown shared lock.") {
+    out->has_exclusive_owner = false;
+    return true;
+  }
+  std::wstring_view owner;
+  if (!ConsumeWidePrefix(&cur, L"Current exclusive owner is thread ") ||
+      !ConsumeWideUntil(&cur, L" with outermost lock at ", &owner) ||
+      cur.empty() || cur.back() != L'.') {
+    return false;
+  }
+  const std::wstring_view owner_site = cur.substr(0, cur.size() - 1u);
+  if (!IsKernelPointerHex(owner) || !IsCallSiteToken(owner_site)) {
+    return false;
+  }
+  out->has_exclusive_owner = true;
+  out->owner_thread.assign(owner);
+  out->owner_site.assign(owner_site);
+  return true;
+}
+
+bool ParseLockResolvedMessage(std::wstring_view msg, ParsedLockResolved *out) {
+  std::wstring_view cur = msg;
+  std::wstring_view res;
+  if (!ConsumeWidePrefix(&cur, L"Blocking on ERESOURCE ") ||
+      !ConsumeWideUntil(&cur, L" has resolved on thread ", &res)) {
+    return false;
+  }
+  if (!IsKernelPointerHex(res) || !IsKernelPointerHex(cur)) {
+    return false;
+  }
+  out->resource_ptr.assign(res);
+  out->waiter_thread.assign(cur);
+  return true;
+}
+
+bool IsCompleteLockWarnText(std::wstring_view text) noexcept {
+  if (text.empty() || text.back() != L'.') {
+    return false;
+  }
+  return text.find(L" with outermost lock at ") != std::wstring_view::npos ||
+         text.find(L" This resource has an unknown shared lock.") !=
+             std::wstring_view::npos;
+}
+
+bool StartsStandaloneDokanInfoLog(std::wstring_view chunk) noexcept {
+  static constexpr std::wstring_view kPrefixes[] = {
+      L"Stuck trying to lock \"", L"Blocking on ERESOURCE ",
+      L"Entered event release.",  L"Starting unmount for device ",
+      L"Finished event release.", L"Event start using mount ID: ",
+      L"Finished event start ",   L"Mounting successfully done.",
+  };
+  for (const std::wstring_view prefix : kPrefixes) {
+    if (chunk.starts_with(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct CollectedLockLog {
+  std::vector<std::wstring> warnings;
+  std::vector<std::wstring> resolved;
+  std::wstring pending_warning;
+  bool saw_release_done = false;
+};
+
+// Reads dokan3 DOKANFS_INFO_MSG records after after_record in ascending
+// RecordNumber order and reassembles multi-packet DokanLockWarn strings split
+// by DokanPrintToSysLog's ERROR_LOG_MAXIMUM_SIZE chunking.
+bool CollectDokanLockLogAfter(DWORD after_record, CollectedLockLog *out,
+                              DWORD *error_out) {
+  *out = CollectedLockLog{};
+  std::vector<std::wstring> chunks;
+  if (!ReadDokanInfoEventStringsAfter(after_record, &chunks, error_out)) {
+    return false;
+  }
+
+  constexpr size_t kMaxReassembledChars = 2048u;
+  std::wstring pending;
+  for (const std::wstring &chunk : chunks) {
+    if (!pending.empty() && StartsStandaloneDokanInfoLog(chunk)) {
+      out->warnings.push_back(std::move(pending));
+      pending.clear();
+    }
+    if (chunk == kEventReleaseDoneMsg) {
+      out->saw_release_done = true;
+      continue;
+    }
+    if (chunk.starts_with(L"Blocking on ERESOURCE ")) {
+      out->resolved.push_back(chunk);
+      continue;
+    }
+    if (chunk.starts_with(L"Stuck trying to lock \"")) {
+      pending = chunk;
+    } else if (!pending.empty()) {
+      pending += chunk;
+    } else {
+      continue;
+    }
+    if (IsCompleteLockWarnText(pending) ||
+        pending.size() > kMaxReassembledChars) {
+      out->warnings.push_back(std::move(pending));
+      pending.clear();
+    }
+  }
+  out->pending_warning = std::move(pending);
+  return true;
+}
+
+void VerifyCollectedLockLog(const CollectedLockLog &log) {
+  EXPECT_TRUE(log.saw_release_done);
+  EXPECT_TRUE(log.pending_warning.empty())
+      << "Unfinalized trailing DokanLockWarn fragment: "
+      << fstest::core::WideToUtf8(log.pending_warning);
+  ASSERT_FALSE(log.warnings.empty())
+      << "Expected at least one DokanLockWarn System event";
+  ASSERT_FALSE(log.resolved.empty())
+      << "Expected at least one DokanLockNotifyResolved System event";
+
+  std::vector<ParsedLockResolved> parsed_resolved;
+  for (const std::wstring &raw : log.resolved) {
+    ParsedLockResolved item;
+    if (!ParseLockResolvedMessage(raw, &item)) {
+      ADD_FAILURE() << "Malformed DokanLockNotifyResolved message: "
+                    << fstest::core::WideToUtf8(raw);
+      continue;
+    }
+    parsed_resolved.push_back(std::move(item));
+  }
+
+  size_t exclusive_count = 0u;
+  ParsedLockWarn first_exclusive;
+  for (const std::wstring &raw : log.warnings) {
+    ParsedLockWarn warn;
+    if (!ParseLockWarnMessage(raw, &warn)) {
+      ADD_FAILURE() << "Malformed DokanLockWarn message: "
+                    << fstest::core::WideToUtf8(raw);
+      continue;
+    }
+    if (!warn.has_exclusive_owner) {
+      continue;
+    }
+    EXPECT_NE(warn.owner_thread, warn.waiter_thread);
+    EXPECT_TRUE(warn.owner_site.starts_with(L"DokanAcquireFcbForSectionSync:"))
+        << "Unexpected owner site: "
+        << fstest::core::WideToUtf8(warn.owner_site);
+    const bool matched =
+        std::any_of(parsed_resolved.begin(), parsed_resolved.end(),
+                    [&](const ParsedLockResolved &res) {
+                      return res.resource_ptr == warn.resource_ptr &&
+                             res.waiter_thread == warn.waiter_thread;
+                    });
+    EXPECT_TRUE(matched) << "No matching DokanLockNotifyResolved for ERESOURCE="
+                         << fstest::core::WideToUtf8(warn.resource_ptr)
+                         << " thread="
+                         << fstest::core::WideToUtf8(warn.waiter_thread);
+    if (exclusive_count == 0u) {
+      first_exclusive = warn;
+    } else {
+      EXPECT_EQ(warn.object_ptr, first_exclusive.object_ptr);
+      EXPECT_EQ(warn.resource_ptr, first_exclusive.resource_ptr);
+      EXPECT_EQ(warn.owner_thread, first_exclusive.owner_thread);
+      EXPECT_EQ(warn.owner_site, first_exclusive.owner_site);
+    }
+    ++exclusive_count;
+  }
+  EXPECT_GE(exclusive_count, 1u)
+      << "Expected an exclusive-owner DokanLockWarn entry";
+}
+
+// Verifies single-waiter DOKAN_EVENT_DEBUG_LOCK contention emits %p-formatted
+// pointers, a coherent (ExclusiveOwnerThread, ExclusiveLockSite) snapshot in
+// DokanLockWarn, and a matching (ERESOURCE, thread) DokanLockNotifyResolved.
+TEST(PagingAndFcbLockSuite,
+     DebugLockWarnAndResolvedLogCoherentOwnerAndPointers) {
+  // Keep >= 5 s of headroom above the 10 s mount-start Event Log fence so the
+  // idle raw pump's SendFsctlBounded wait cannot time out while fencing.
+  const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{15000});
+  const DWORD fence_timeout_ms =
+      (std::min)(wait_ms - DWORD{5000}, DWORD{10000});
+  DWORD pre_start_record = 0u;
+  DWORD ev_err = ERROR_SUCCESS;
+  ASSERT_TRUE(QueryLatestSystemEventRecord(&pre_start_record, &ev_err))
+      << fstest::core::FormatWin32Error(ev_err);
+
+  RawFcbMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(env.Start(DOKAN_EVENT_DEBUG_LOCK,
+                                    /*gc_interval_ms=*/0, L"lock_fmt_probe.bin",
+                                    wait_ms));
+
+  DWORD baseline_record = 0u;
+  ASSERT_TRUE(
+      WaitForDokanMountStartFence(pre_start_record, env.session.info().mount_id,
+                                  fence_timeout_ms, &baseline_record, &ev_err))
+      << fstest::core::FormatWin32Error(ev_err);
+
+  const std::wstring leaf = L"lock_fmt_target.bin";
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    env.st->tracked_src_key = ControllableFs::NormalizeKey(L"\\" + leaf);
+  }
+  constexpr ULONG kFileOpts =
+      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+  auto h_map = OpenNtObject(env.nt_prefix + leaf,
+                            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                            kShareAll, kFileOpts);
+  auto h_q1 =
+      OpenNtObject(env.nt_prefix + leaf, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   kShareAll, kFileOpts);
+  auto reply_disk =
+      OpenNtObject(env.disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE,
+                   /*create_options=*/0);
+  ASSERT_TRUE(h_map.ok()) << fstest::core::FormatNtStatus(h_map.status);
+  ASSERT_TRUE(h_q1.ok()) << fstest::core::FormatNtStatus(h_q1.status);
+  ASSERT_TRUE(reply_disk.ok())
+      << fstest::core::FormatNtStatus(reply_disk.status);
+
+  DebugLockHandles handles;
+  handles.map_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*h_map.value));
+  handles.query1_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*h_q1.value));
+  handles.reply_disk = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*reply_disk.value));
+
+  auto map_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  auto map_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(map_done->valid());
+
+  std::shared_ptr<QueryWaitResult> q1;
+  {
+    ScopedWorker map_worker(wait_ms);
+    ScopedWorker query1_worker(wait_ms);
+    HeldRepliesGuard guard(env.st, handles.reply_disk->get(), wait_ms);
+
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      ::ResetEvent(env.st->std_info_held.get());
+      env.st->map_std_info_eof = kBlockSize;
+      env.st->hold_std_info = true;
+    }
+    ASSERT_TRUE(map_worker.Start([h = handles.map_h, map_err, map_done] {
+      ::SetLastError(ERROR_SUCCESS);
+      fstest::core::UniqueHandle sec(::CreateFileMappingW(
+          h->get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+      if (!sec.valid()) {
+        map_err->store(::GetLastError(), std::memory_order_release);
+      }
+      ::SetEvent(map_done->get());
+    }));
+    ASSERT_TRUE(WaitForLockedStdInfoHold(env.st, handles, map_done->get(),
+                                         wait_ms, &guard, &query1_worker, &q1))
+        << "CreateFileMappingW did not hold Fcb->MainResource across "
+           "FileStandardInformation; map_err="
+        << fstest::core::FormatWin32Error(
+               map_err->load(std::memory_order_acquire));
+
+    // Keep a single waiter blocked past the 1 s DokanLockWarn threshold so its
+    // multi-packet System Event Log chunks cannot interleave with a peer
+    // waiter.
+    WaitBoundedMs(1100u);
+    const ULONGLONG warn_deadline = ::GetTickCount64() + 2500u;
+    while (::GetTickCount64() < warn_deadline) {
+      CollectedLockLog probe;
+      DWORD probe_err = ERROR_SUCCESS;
+      if (CollectDokanLockLogAfter(baseline_record, &probe, &probe_err) &&
+          !probe.warnings.empty()) {
+        break;
+      }
+      WaitBoundedMs(50u);
+    }
+    EXPECT_EQ(::WaitForSingleObject(q1->done.get(), 0u), WAIT_TIMEOUT);
+
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      env.st->map_std_info_eof = 0;
+    }
+    const FsctlOutcome rel =
+        SendHeldStdInfoReply(handles.reply_disk->get(), guard.std_info_ev,
+                             /*end_of_file=*/0, wait_ms);
+    if (rel.succeeded_strict()) {
+      guard.std_info_pending = false;
+    }
+    ASSERT_TRUE(rel.succeeded_strict())
+        << fstest::core::FormatNtStatus(rel.status);
+
+    ASSERT_TRUE(map_worker.Join(wait_ms));
+    ASSERT_TRUE(query1_worker.Join(wait_ms));
+  }
+
+  EXPECT_EQ(map_err->load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_FILE_INVALID));
+  EXPECT_EQ(q1->status.load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             q1->status.load(std::memory_order_acquire));
+  {
+    std::lock_guard<std::mutex> lock(q1->mu);
+    EXPECT_EQ(q1->name, L"\\" + leaf);
+  }
+
+  handles.query1_h.reset();
+  handles.map_h.reset();
+  handles.reply_disk.reset();
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+
+  CollectedLockLog log;
+  bool last_ok = false;
+  DWORD scan_err = ERROR_SUCCESS;
+  const ULONGLONG log_deadline =
+      ::GetTickCount64() + (std::min)(wait_ms, DWORD{10000});
+  for (;;) {
+    last_ok = CollectDokanLockLogAfter(baseline_record, &log, &scan_err);
+    const bool ready = !log.warnings.empty() && !log.resolved.empty() &&
+                       log.pending_warning.empty() && log.saw_release_done;
+    if ((last_ok && ready) || ::GetTickCount64() >= log_deadline) {
+      break;
+    }
+    WaitBoundedMs(50u);
+  }
+  ASSERT_TRUE(last_ok) << fstest::core::FormatWin32Error(scan_err);
+  VerifyCollectedLockLog(log);
+}
+
+struct FlagRaceState {
+  fstest::core::UniqueHandle start_ev;
+  std::atomic<bool> stop{false};
+  std::atomic<bool> abort{false};
+  std::atomic<NTSTATUS> write_err{STATUS_SUCCESS};
+  std::atomic<DWORD> disp_err{ERROR_SUCCESS};
+  std::atomic<int> write_count{0};
+  std::atomic<int> toggle_count{0};
+  std::atomic<int> closed_count{0};
+};
+
+struct FlagRaceGuard {
+  std::shared_ptr<FlagRaceState> st;
+  ~FlagRaceGuard() {
+    if (st == nullptr) {
+      return;
+    }
+    st->abort.store(true, std::memory_order_release);
+    st->stop.store(true, std::memory_order_release);
+    if (st->start_ev.valid()) {
+      ::SetEvent(st->start_ev.get());
+    }
+  }
+};
+
+void RecordFirstNtError(std::atomic<NTSTATUS> *slot, NTSTATUS status) noexcept {
+  NTSTATUS expected = STATUS_SUCCESS;
+  slot->compare_exchange_strong(expected, status, std::memory_order_acq_rel);
+}
+
+void RunFlagRaceWriter(const std::shared_ptr<fstest::core::UniqueHandle> &h,
+                       const std::shared_ptr<FlagRaceState> &st, uint8_t fill,
+                       int min_writes, DWORD timeout_ms) {
+  if (::WaitForSingleObject(st->start_ev.get(), timeout_ms) != WAIT_OBJECT_0) {
+    RecordFirstNtError(&st->write_err, STATUS_IO_TIMEOUT);
+    st->abort.store(true, std::memory_order_release);
+    return;
+  }
+  std::array<uint8_t, 64> payload{};
+  payload.fill(fill);
+  int local_writes = 0;
+  while (!st->abort.load(std::memory_order_acquire) &&
+         (!st->stop.load(std::memory_order_acquire) ||
+          local_writes < min_writes)) {
+    ULONG_PTR info = 0u;
+    const NTSTATUS status = NtSyncTransferAt(
+        h->get(), /*byte_offset=*/0, payload.data(),
+        static_cast<ULONG>(payload.size()), /*is_write=*/true, &info);
+    if (status != STATUS_SUCCESS || info != payload.size()) {
+      NTSTATUS err = status;
+      if (err == STATUS_SUCCESS) {
+        err = STATUS_UNSUCCESSFUL;
+      }
+      RecordFirstNtError(&st->write_err, err);
+      st->abort.store(true, std::memory_order_release);
+      return;
+    }
+    ++local_writes;
+    st->write_count.fetch_add(1, std::memory_order_acq_rel);
+  }
+}
+
+bool SetDispositionFlag(HANDLE h, bool delete_file) noexcept {
+  FILE_DISPOSITION_INFO disp{};
+  if (delete_file) {
+    disp.DeleteFile = TRUE;
+  }
+  return ::SetFileInformationByHandle(h, FileDispositionInfo, &disp,
+                                      sizeof(disp)) != FALSE;
+}
+
+void RunFlagRaceDispositionToggler(
+    const std::shared_ptr<fstest::core::UniqueHandle> &h,
+    const std::shared_ptr<FlagRaceState> &st, int toggle_iters,
+    DWORD timeout_ms) {
+  if (::WaitForSingleObject(st->start_ev.get(), timeout_ms) != WAIT_OBJECT_0) {
+    st->disp_err.store(WAIT_TIMEOUT, std::memory_order_release);
+    st->abort.store(true, std::memory_order_release);
+    return;
+  }
+  for (int i = 0;
+       i < toggle_iters && !st->abort.load(std::memory_order_acquire); ++i) {
+    if (!SetDispositionFlag(h->get(), (i % 2) == 0)) {
+      st->disp_err.store(::GetLastError(), std::memory_order_release);
+      st->abort.store(true, std::memory_order_release);
+      return;
+    }
+    st->toggle_count.fetch_add(1, std::memory_order_acq_rel);
+  }
+}
+
+void RunFlagRaceCloser(
+    const std::shared_ptr<std::vector<fstest::core::UniqueHandle>> &handles,
+    const std::shared_ptr<FlagRaceState> &st, DWORD timeout_ms) {
+  if (::WaitForSingleObject(st->start_ev.get(), timeout_ms) != WAIT_OBJECT_0) {
+    st->abort.store(true, std::memory_order_release);
+    return;
+  }
+  for (auto &h : *handles) {
+    if (st->abort.load(std::memory_order_acquire)) {
+      return;
+    }
+    h.reset();
+    st->closed_count.fetch_add(1, std::memory_order_acq_rel);
+    ::SwitchToThread();
+  }
+}
+
+void RunConcurrentFcbFlagRaceRound(const std::shared_ptr<ControllableFs> &fs,
+                                   const ScopedMount &mount,
+                                   const std::wstring &dir_rel, int round,
+                                   DWORD timeout_ms) {
+  constexpr int kDocHandles = 6;
+  constexpr int kToggleIters = 40;
+  constexpr int kMinWritesPerWorker = 16;
+  constexpr size_t kWriteLen = 64u;
+  constexpr uint8_t kSeedFill = 0x11u;
+  const uint8_t write_fill =
+      static_cast<uint8_t>(0x40u + static_cast<unsigned>(round));
+  const bool expect_deleted = (round % 2) == 1;
+  const std::wstring leaf = L"flag_race_" + std::to_wstring(round) + L".bin";
+  const std::wstring rel = dir_rel + L"\\" + leaf;
+  const std::wstring fs_path = L"\\" + rel;
+  const std::wstring full = mount.Path(rel);
+
+  fs->SeedFile(fs_path, std::vector<uint8_t>(kBlockSize, kSeedFill));
+
+  // Pre-open all handles before toggling DELETE_PENDING so closing the
+  // FILE_FLAG_DELETE_ON_CLOSE handles never drops UncleanCount to 0 mid-race.
+  auto open_file = [&full](DWORD access, DWORD flags) {
+    return std::make_shared<fstest::core::UniqueHandle>(
+        ::CreateFileW(full.c_str(), access, kShareAll, nullptr, OPEN_EXISTING,
+                      flags, nullptr));
+  };
+  auto h_write1 = open_file(GENERIC_WRITE, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(h_write1->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  auto h_write2 = open_file(GENERIC_WRITE, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(h_write2->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+  auto h_disp = open_file(DELETE | FILE_READ_ATTRIBUTES, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(h_disp->valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  auto doc_handles =
+      std::make_shared<std::vector<fstest::core::UniqueHandle>>();
+  doc_handles->reserve(static_cast<size_t>(kDocHandles));
+  for (int i = 0; i < kDocHandles; ++i) {
+    fstest::core::UniqueHandle h(::CreateFileW(
+        full.c_str(), DELETE | FILE_READ_ATTRIBUTES, kShareAll, nullptr,
+        OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, nullptr));
+    ASSERT_TRUE(h.valid()) << "i=" << i << " "
+                           << fstest::core::FormatWin32Error(::GetLastError());
+    doc_handles->push_back(std::move(h));
+  }
+
+  // Prime cached FileSize so the very first 64-byte write at offset 0 is
+  // non-extending and runs DokanApplyWriteCompletionFlags without MainResource.
+  const auto initial_info = fstest::core::QueryStandardInfo(h_disp->get());
+  ASSERT_TRUE(initial_info.ok())
+      << fstest::core::FormatNtStatus(initial_info.status);
+  ASSERT_EQ(initial_info.value->end_of_file.QuadPart,
+            static_cast<LONGLONG>(kBlockSize));
+
+  auto st = std::make_shared<FlagRaceState>();
+  st->start_ev.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(st->start_ev.valid());
+
+  {
+    ScopedWorker writer1(timeout_ms);
+    ScopedWorker writer2(timeout_ms);
+    ScopedWorker toggler(timeout_ms);
+    ScopedWorker closer(timeout_ms);
+    FlagRaceGuard guard{st};
+
+    ASSERT_TRUE(writer1.Start([h_write1, st, write_fill, timeout_ms] {
+      RunFlagRaceWriter(h_write1, st, write_fill, kMinWritesPerWorker,
+                        timeout_ms);
+    }));
+    ASSERT_TRUE(writer2.Start([h_write2, st, write_fill, timeout_ms] {
+      RunFlagRaceWriter(h_write2, st, write_fill, kMinWritesPerWorker,
+                        timeout_ms);
+    }));
+    ASSERT_TRUE(toggler.Start([h_disp, st, timeout_ms] {
+      RunFlagRaceDispositionToggler(h_disp, st, kToggleIters, timeout_ms);
+    }));
+    ASSERT_TRUE(closer.Start([doc_handles, st, timeout_ms] {
+      RunFlagRaceCloser(doc_handles, st, timeout_ms);
+    }));
+
+    ASSERT_NE(::SetEvent(st->start_ev.get()), FALSE);
+    ASSERT_TRUE(toggler.Join(timeout_ms));
+    ASSERT_TRUE(closer.Join(timeout_ms));
+
+    // Force a real DOKAN_FCB_STATE_DELETE_PENDING transition to expect_deleted
+    // while both writers remain active (bypassing the same-state no-op in
+    // DokanCoreValidateDisposition) so a clobbered DELETE_PENDING bit is
+    // observable both before and after the writers drain.
+    ASSERT_TRUE(SetDispositionFlag(h_disp->get(), !expect_deleted))
+        << fstest::core::FormatWin32Error(::GetLastError());
+    ASSERT_TRUE(SetDispositionFlag(h_disp->get(), expect_deleted))
+        << fstest::core::FormatWin32Error(::GetLastError());
+    const auto mid_info = fstest::core::QueryStandardInfo(h_disp->get());
+    ASSERT_TRUE(mid_info.ok()) << fstest::core::FormatNtStatus(mid_info.status);
+    EXPECT_EQ(mid_info.value->delete_pending != FALSE, expect_deleted);
+
+    st->stop.store(true, std::memory_order_release);
+    ASSERT_TRUE(writer1.Join(timeout_ms));
+    ASSERT_TRUE(writer2.Join(timeout_ms));
+  }
+
+  EXPECT_EQ(st->write_err.load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             st->write_err.load(std::memory_order_acquire));
+  EXPECT_EQ(st->disp_err.load(std::memory_order_acquire),
+            static_cast<DWORD>(ERROR_SUCCESS))
+      << fstest::core::FormatWin32Error(
+             st->disp_err.load(std::memory_order_acquire));
+  EXPECT_EQ(st->toggle_count.load(std::memory_order_acquire), kToggleIters);
+  EXPECT_EQ(st->closed_count.load(std::memory_order_acquire), kDocHandles);
+  EXPECT_GE(st->write_count.load(std::memory_order_acquire),
+            2 * kMinWritesPerWorker);
+
+  const auto final_info = fstest::core::QueryStandardInfo(h_disp->get());
+  ASSERT_TRUE(final_info.ok())
+      << fstest::core::FormatNtStatus(final_info.status);
+  EXPECT_EQ(final_info.value->delete_pending != FALSE, expect_deleted);
+
+  if (!expect_deleted) {
+    // Force a real DokanClearFlag(DOKAN_FCB_STATE_DELETE_PENDING) after all
+    // writers have joined so no later write can restore LAST_WRITE before the
+    // cleanup watch below.
+    ASSERT_TRUE(SetDispositionFlag(h_disp->get(), true))
+        << fstest::core::FormatWin32Error(::GetLastError());
+    ASSERT_TRUE(SetDispositionFlag(h_disp->get(), false))
+        << fstest::core::FormatWin32Error(::GetLastError());
+  }
+
+  // Verify the sticky DOKAN_FILE_CHANGE_LAST_WRITE bit remains set after the
+  // race and (on even rounds) the forced post-join DokanClearFlag. Because
+  // writers keep running until st->stop after toggler/closer join, this checks
+  // final preservation rather than proving no transient mid-race clear was
+  // re-set by a subsequent write.
+  fstest::core::UniqueHandle lw_dir;
+  AsyncRequestGuard lw_watch;
+  ASSERT_NO_FATAL_FAILURE(ArmSingleDirWatch(
+      mount.Path(dir_rel), FILE_NOTIFY_CHANGE_LAST_WRITE, &lw_dir, &lw_watch));
+  h_write1->reset();
+  ASSERT_NO_FATAL_FAILURE(ExpectModifiedWatchEvent(
+      lw_dir.get(), &lw_watch, timeout_ms, leaf,
+      "LAST_WRITE remains set after FCB flag race and disposition update"));
+  lw_dir.reset();
+
+  // Confirm a subsequent write's DokanSetFlag(DOKAN_FILE_CHANGE_LAST_WRITE)
+  // preserves DOKAN_FCB_STATE_DELETE_PENDING without masking the check above.
+  if (expect_deleted) {
+    std::array<uint8_t, kWriteLen> tail{};
+    tail.fill(write_fill);
+    ULONG_PTR info = 0u;
+    ASSERT_EQ(NtSyncTransferAt(h_write2->get(), /*byte_offset=*/0, tail.data(),
+                               static_cast<ULONG>(tail.size()),
+                               /*is_write=*/true, &info),
+              STATUS_SUCCESS);
+    EXPECT_EQ(info, kWriteLen);
+    const auto post_write_info = fstest::core::QueryStandardInfo(h_disp->get());
+    ASSERT_TRUE(post_write_info.ok())
+        << fstest::core::FormatNtStatus(post_write_info.status);
+    EXPECT_NE(post_write_info.value->delete_pending, FALSE);
+  }
+
+  h_write2->reset();
+  h_disp->reset();
+
+  std::vector<uint8_t> stored;
+  if (expect_deleted) {
+    EXPECT_FALSE(fs->ReadNodeBytes(fs_path, &stored));
+    return;
+  }
+  ASSERT_TRUE(fs->ReadNodeBytes(fs_path, &stored));
+  ASSERT_EQ(stored.size(), static_cast<size_t>(kBlockSize));
+  EXPECT_TRUE(AllBytesEqual(
+      std::vector<uint8_t>(
+          stored.begin(),
+          stored.begin() + static_cast<std::ptrdiff_t>(kWriteLen)),
+      write_fill));
+  EXPECT_EQ(stored[kWriteLen], kSeedFill);
+}
+
+// Stress-tests concurrent DokanSetFlag/DokanClearFlag updates on the same FCB
+// across unlocked non-extending write completions
+// (DOKAN_FILE_CHANGE_LAST_WRITE), FileDispositionInfo toggles, and
+// FILE_FLAG_DELETE_ON_CLOSE handle cleanups (DOKAN_FCB_STATE_DELETE_PENDING)
+// for operation success and absence of DBG ASSERTs, checks a forced
+// DELETE_PENDING transition issued while writers remain active, and verifies
+// final disjoint-bit preservation across a forced clear (even rounds) and a
+// subsequent write (odd rounds).
+TEST(PagingAndFcbLockSuite, ConcurrentWriteDispositionAndCloseFcbFlags) {
+  constexpr int kRounds = 8;
+  const DWORD timeout_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  auto fs = ControllableFs::Create();
+  const std::wstring dir_rel = L"flag_race_dir";
+  fs->SeedDirectory(L"\\" + dir_rel);
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  for (int round = 0; round < kRounds; ++round) {
+    SCOPED_TRACE("round=" + std::to_string(round));
+    ASSERT_NO_FATAL_FAILURE(
+        RunConcurrentFcbFlagRaceRound(fs, mount, dir_rel, round, timeout_ms));
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 }  // namespace
