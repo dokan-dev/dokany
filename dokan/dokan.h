@@ -920,12 +920,15 @@ typedef struct _DOKAN_OPERATIONS {
   *
   * Release the per-open state referenced by \ref DOKAN_FILE_INFO.Context.
   *
-  * CloseFile runs after \c IRP_MJ_CLOSE arrives and all already-started
-  * user-mode callbacks on the same handle have returned. On \c IRP_MJ_CLOSE, it
-  * receives a fresh descriptor carrying the open's \ref DOKAN_FILE_INFO.Context,
-  * \c IsDirectory, \c DokanOptions, and the close event's \c ProcessId, with
-  * per-request flags cleared. Do not call \ref DokanResetTimeout or
-  * \ref DokanOpenRequestorToken from CloseFile.
+  * CloseFile runs after \c IRP_MJ_CLOSE is accepted and all requests already
+  * admitted for that open have finished. Once \c IRP_MJ_CLOSE is accepted, no
+  * new requests are admitted for that open (late canceled or timed-out requests
+  * are rejected with \c STATUS_INVALID_HANDLE), though a request admitted just
+  * before \c IRP_MJ_CLOSE may still invoke its callback before CloseFile runs.
+  * On \c IRP_MJ_CLOSE, CloseFile receives a fresh descriptor carrying the
+  * open's \ref DOKAN_FILE_INFO.Context, \c IsDirectory, \c DokanOptions, and
+  * the close event's \c ProcessId, with per-request flags cleared. Do not call
+  * \ref DokanResetTimeout or \ref DokanOpenRequestorToken from CloseFile.
   *
   * CloseFile may run without a prior \ref Cleanup if \c IRP_MJ_CLEANUP was
   * skipped (for example on allocation failure or unmount), canceled, or timed

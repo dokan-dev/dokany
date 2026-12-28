@@ -71,6 +71,7 @@ set(DRIVER_TEST_SUITE_SOURCES
     src/suites/notifications_test.cpp
     src/suites/paging_and_fcb_lock_test.cpp
     src/suites/dokan_filename_test.cpp
+    src/suites/dokan_open_table_test.cpp
     src/suites/dokan_event_result_test.cpp
     src/suites/unc_routing_test.cpp
     src/suites/issue_tracking_test.cpp
@@ -111,6 +112,7 @@ endif()
 add_executable(dokan_driver_test
     src/main.cpp
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/dokan_filename.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/dokan_open_table.c"
     $<TARGET_OBJECTS:dokan_event_result_obj>
     ${DRIVER_TEST_HARNESS_SOURCES}
     ${DRIVER_TEST_SUITE_SOURCES})

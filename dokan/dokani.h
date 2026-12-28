@@ -35,6 +35,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "list.h"
 #include "dokan_dir_list.h"
 #include "dokan_filename.h"
+#include "dokan_open_table.h"
 #include "dokan_vector.h"
 
 #ifdef __cplusplus
@@ -45,6 +46,13 @@ typedef struct _DOKAN_INSTANCE_THREADINFO {
   PTP_POOL ThreadPool;
   PTP_CLEANUP_GROUP CleanupGroup;
   TP_CALLBACK_ENVIRON CallbackEnvironment;
+  /**
+   * Synchronizes CreateThreadpoolWork/SubmitThreadpoolWork (shared) against
+   * setting Stopping before CloseThreadpoolCleanupGroupMembers (exclusive).
+   */
+  SRWLOCK QueueLock;
+  /** TRUE once DeleteDokanInstance begins closing CleanupGroup members. */
+  BOOL Stopping;
 } DOKAN_INSTANCE_THREADINFO;
 
 /**
@@ -105,6 +113,8 @@ typedef struct _DOKAN_INSTANCE {
   volatile LONG CachedVolumeSerialNumber;
   /** Shared per-mount table tracking current cached paths for open handles. */
   DOKAN_FILENAME_TABLE FileNameTable;
+  /** Per-mount sharded table mapping opaque OpenIds to live DOKAN_OPEN_INFO. */
+  DOKAN_OPEN_TABLE OpenTable;
 } DOKAN_INSTANCE, *PDOKAN_INSTANCE;
 
 /**
@@ -139,15 +149,10 @@ typedef struct _DOKAN_OPEN_INFO {
   ULONG EventId;
   /** DOKAN_OPTIONS linked to the mount */
   BOOL IsDirectory;
-  /** Open count on the file */
-  ULONG OpenCount;
   /** Shared filename slot tracking this handle's current cached path. */
   PDOKAN_FILENAME_SLOT NameSlot;
-  /** Whether IRP_MJ_CLOSE arrived and should invoke CloseFile once OpenCount
-   * hits 0. */
-  BOOLEAN ClosePending;
-  /** ProcessId from the IRP_MJ_CLOSE event, forwarded to CloseFile. */
-  ULONG CloseProcessId;
+  /** Intrusive OpenTable entry owning OpenId, RefCount, and close state. */
+  DOKAN_OPEN_ENTRY TableEntry;
   /** Event context */
   PEVENT_CONTEXT EventContext;
 } DOKAN_OPEN_INFO, *PDOKAN_OPEN_INFO;
@@ -243,8 +248,9 @@ typedef struct _DOKAN_IO_EVENT {
    */
   NTSTATUS FallbackStatus;
   /**
-   * Context sent when HasFallbackStatus is TRUE (0 for IRP_MJ_CREATE or when
-   * ReleaseDokanOpenInfo released the last reference to DokanOpenInfo).
+   * Context sent when HasFallbackStatus is TRUE (0 for IRP_MJ_CREATE, rejected
+   * invalid or closed OpenIds, or when ReleaseDokanOpenInfo released the last
+   * reference to DokanOpenInfo).
    */
   ULONG64 FallbackContext;
 } DOKAN_IO_EVENT, *PDOKAN_IO_EVENT;
@@ -321,6 +327,21 @@ BOOL DokanHasPendingEventReply(_In_opt_ const DOKAN_IO_EVENT *IoEvent);
 
 BOOL DokanTryGetEventInformationLength(ULONG BufferSize,
                                        PULONG EventInfoLength);
+
+// Resolves IoEvent->EventContext->Context against OpenTable and populates
+// IoEvent->DokanOpenInfo and IoEvent->DokanFileInfo. Skips lookup for
+// DOKAN_IRP_LOG_MESSAGE, requires Context == 0 for IRP_MJ_CREATE, allows
+// Context == 0 otherwise only for IRP_MJ_QUERY_VOLUME_INFORMATION, removes and
+// transfers the table reference for IRP_MJ_CLOSE, and acquires a reference for
+// all other IRPs. Returns FALSE when the OpenId is invalid or already closed.
+BOOL DokanSetupIoEventForProcessing(PDOKAN_IO_EVENT IoEvent);
+
+// Handles an event for which DokanSetupIoEventForProcessing returned FALSE.
+// Logs and ignores IRP_MJ_CLOSE without replying; otherwise replies with
+// STATUS_INVALID_PARAMETER for IRP_MJ_CREATE or STATUS_INVALID_HANDLE for all
+// other IRPs, clearing reply Context before completion (or in FallbackContext
+// on default-pool allocation failure).
+VOID DokanRejectInvalidOpenId(PDOKAN_IO_EVENT IoEvent);
 
 // Replies with Status using a default result buffer and calls EventCompletion.
 // When default-pool allocation fails, calls ReleaseDokanOpenInfo and records

@@ -278,13 +278,9 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
     status = STATUS_INSUFFICIENT_RESOURCES;
     goto fail;
   }
-  IoEvent->DokanOpenInfo->OpenCount = 1;
   IoEvent->DokanOpenInfo->EventContext = IoEvent->EventContext;
   IoEvent->DokanOpenInfo->DokanInstance = IoEvent->DokanInstance;
   IoEvent->DokanOpenInfo->EventId = currentEventId;
-
-  // Pass it to the driver so we can retrieve it on the next call of the same context.
-  IoEvent->EventResult->Context = (ULONG64)IoEvent->DokanOpenInfo;
 
   // The high 8 bits of this parameter correspond to the Disposition parameter
   disposition = (IoEvent->EventContext->Operation.Create.CreateOptions >> 24) &
@@ -433,6 +429,13 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
     IoEvent->DokanOpenInfo->HasManageVolumePrivilege =
         DokanCaptureManageVolumePrivilege(IoEvent);
   }
+
+  // Publish only after all immutable per-open fields are initialized; failed
+  // creates never enter OpenTable, and insertion cannot fail on an initialized
+  // mount instance.
+  IoEvent->EventResult->Context = DokanOpenTableInsert(
+      &IoEvent->DokanInstance->OpenTable, &IoEvent->DokanOpenInfo->TableEntry);
+  assert(IoEvent->EventResult->Context != 0);
 
   IoEvent->EventResult->Status = STATUS_SUCCESS;
   if (openTargetDirectory) {

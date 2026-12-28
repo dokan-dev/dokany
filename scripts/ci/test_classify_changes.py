@@ -259,6 +259,8 @@ def main() -> int:
         'dokan/dokan_event_result.c',
         'dokan/dokan_filename.h',
         'dokan/dokan_filename.c',
+        'dokan/dokan_open_table.h',
+        'dokan/dokan_open_table.c',
         'dokan/dokan_pool.h',
         'dokan/dokan_vector.h',
         'dokan/fileinfo.h',

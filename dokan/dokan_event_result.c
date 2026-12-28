@@ -124,7 +124,7 @@ static NTSTATUS CreateDispatchCommonInternal(PDOKAN_IO_EVENT IoEvent,
 }
 
 static VOID RecordFallbackError(_Inout_ PDOKAN_IO_EVENT IoEvent,
-                                NTSTATUS Status) {
+                                NTSTATUS Status, BOOL ForceClearContext) {
   assert(IoEvent != NULL);
   assert(IoEvent->EventContext != NULL);
   assert(IoEvent->EventResult == NULL);
@@ -133,8 +133,8 @@ static VOID RecordFallbackError(_Inout_ PDOKAN_IO_EVENT IoEvent,
   ReleaseDokanOpenInfo(IoEvent);
 
   const ULONG major = IoEvent->EventContext->MajorFunction;
-  BOOL clearContext =
-      major == IRP_MJ_CREATE || (hadOpenInfo && IoEvent->DokanOpenInfo == NULL);
+  BOOL clearContext = ForceClearContext || major == IRP_MJ_CREATE ||
+                      (hadOpenInfo && IoEvent->DokanOpenInfo == NULL);
 
   IoEvent->HasFallbackStatus = TRUE;
   // Preserve the dispatch error status (including for IRP_MJ_CLEANUP) so
@@ -145,12 +145,9 @@ static VOID RecordFallbackError(_Inout_ PDOKAN_IO_EVENT IoEvent,
   IoEvent->FallbackContext = clearContext ? 0 : IoEvent->EventContext->Context;
 }
 
-BOOL DokanHasPendingEventReply(_In_opt_ const DOKAN_IO_EVENT *IoEvent) {
-  return IoEvent != NULL &&
-         (IoEvent->EventResult != NULL || IoEvent->HasFallbackStatus);
-}
-
-VOID DokanCompleteDispatchError(PDOKAN_IO_EVENT IoEvent, NTSTATUS Status) {
+static VOID CompleteDispatchErrorInternal(PDOKAN_IO_EVENT IoEvent,
+                                          NTSTATUS Status,
+                                          BOOL ForceClearContext) {
   BOOL ignoredDefaultPoolFailed = FALSE;
   if (CreateDispatchCommonInternal(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
                                    /*ClearNonPoolBuffer=*/TRUE,
@@ -158,10 +155,104 @@ VOID DokanCompleteDispatchError(PDOKAN_IO_EVENT IoEvent, NTSTATUS Status) {
       STATUS_SUCCESS) {
     IoEvent->EventResult->BufferLength = 0;
     IoEvent->EventResult->Status = Status;
+    if (ForceClearContext) {
+      IoEvent->EventResult->Context = 0;
+    }
     EventCompletion(IoEvent);
   } else {
-    RecordFallbackError(IoEvent, Status);
+    RecordFallbackError(IoEvent, Status, ForceClearContext);
   }
+}
+
+BOOL DokanHasPendingEventReply(_In_opt_ const DOKAN_IO_EVENT *IoEvent) {
+  return IoEvent != NULL &&
+         (IoEvent->EventResult != NULL || IoEvent->HasFallbackStatus);
+}
+
+BOOL DokanSetupIoEventForProcessing(PDOKAN_IO_EVENT IoEvent) {
+  // The event should not have a pending result from a previous request.
+  assert(IoEvent->EventResult == NULL);
+  assert(!IoEvent->HasFallbackStatus);
+
+  const ULONG major = IoEvent->EventContext->MajorFunction;
+  const ULONG64 openId = IoEvent->EventContext->Context;
+
+  IoEvent->DokanOpenInfo = NULL;
+  IoEvent->DokanFileInfo.DokanContext = (ULONG64)(UINT_PTR)IoEvent;
+  IoEvent->DokanFileInfo.ProcessId = IoEvent->EventContext->ProcessId;
+  IoEvent->DokanFileInfo.DokanOptions = IoEvent->DokanInstance->DokanOptions;
+
+  if (major == DOKAN_IRP_LOG_MESSAGE) {
+    return TRUE;
+  }
+  if (major == IRP_MJ_CREATE) {
+    return openId == 0;
+  }
+  if (openId == 0) {
+    // Only volume-handle IRP_MJ_QUERY_VOLUME_INFORMATION arrives without a CCB
+    // (Context == 0).
+    return major == IRP_MJ_QUERY_VOLUME_INFORMATION;
+  }
+
+  PDOKAN_OPEN_ENTRY entry = NULL;
+  if (major == IRP_MJ_CLOSE) {
+    entry =
+        DokanOpenTableTakeForClose(&IoEvent->DokanInstance->OpenTable, openId,
+                                   IoEvent->EventContext->ProcessId);
+  } else {
+    entry = DokanOpenTableAcquire(&IoEvent->DokanInstance->OpenTable, openId);
+  }
+  if (entry == NULL) {
+    return FALSE;
+  }
+
+  IoEvent->DokanOpenInfo =
+      CONTAINING_RECORD(entry, DOKAN_OPEN_INFO, TableEntry);
+  IoEvent->DokanFileInfo.Context = IoEvent->DokanOpenInfo->UserContext;
+  IoEvent->DokanFileInfo.IsDirectory =
+      (UCHAR)IoEvent->DokanOpenInfo->IsDirectory;
+
+  if (IoEvent->EventContext->FileFlags & DOKAN_PAGING_IO) {
+    IoEvent->DokanFileInfo.PagingIo = 1;
+  }
+  if (IoEvent->EventContext->FileFlags & DOKAN_WRITE_TO_END_OF_FILE) {
+    IoEvent->DokanFileInfo.WriteToEndOfFile = 1;
+  }
+  if (IoEvent->EventContext->FileFlags & DOKAN_SYNCHRONOUS_IO) {
+    IoEvent->DokanFileInfo.SynchronousIo = 1;
+  }
+  if (IoEvent->EventContext->FileFlags & DOKAN_NOCACHE) {
+    IoEvent->DokanFileInfo.Nocache = 1;
+  }
+  return TRUE;
+}
+
+VOID DokanRejectInvalidOpenId(PDOKAN_IO_EVENT IoEvent) {
+  const ULONG major = IoEvent->EventContext->MajorFunction;
+  if (major == IRP_MJ_CLOSE) {
+    DbgPrint(
+        "Dokan Warning: Ignoring IRP_MJ_CLOSE with invalid or closed OpenId "
+        "0x%llx (serial %lu).\n",
+        (unsigned long long)IoEvent->EventContext->Context,
+        IoEvent->EventContext->SerialNumber);
+    return;
+  }
+  DbgPrint(
+      "Dokan Warning: Rejecting IRP 0x%lx with invalid or closed OpenId "
+      "0x%llx (serial %lu).\n",
+      major, (unsigned long long)IoEvent->EventContext->Context,
+      IoEvent->EventContext->SerialNumber);
+  NTSTATUS status = STATUS_INVALID_HANDLE;
+  if (major == IRP_MJ_CREATE) {
+    status = STATUS_INVALID_PARAMETER;
+  }
+  // Reply even for canceled or timed-out IRPs: DokanCompleteIrp ignores
+  // unmatched serial numbers and discards any matching orphaned POSIX rename.
+  CompleteDispatchErrorInternal(IoEvent, status, /*ForceClearContext=*/TRUE);
+}
+
+VOID DokanCompleteDispatchError(PDOKAN_IO_EVENT IoEvent, NTSTATUS Status) {
+  CompleteDispatchErrorInternal(IoEvent, Status, /*ForceClearContext=*/FALSE);
 }
 
 BOOL DokanPrepareDispatchResult(PDOKAN_IO_EVENT IoEvent, ULONG SizeOfEventInfo,
@@ -177,7 +268,7 @@ BOOL DokanPrepareDispatchResult(PDOKAN_IO_EVENT IoEvent, ULONG SizeOfEventInfo,
   }
   DokanFilenameStringRelease(FileName);
   if (defaultPoolFailed) {
-    RecordFallbackError(IoEvent, status);
+    RecordFallbackError(IoEvent, status, /*ForceClearContext=*/FALSE);
   } else {
     DokanCompleteDispatchError(IoEvent, status);
   }

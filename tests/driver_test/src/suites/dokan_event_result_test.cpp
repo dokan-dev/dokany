@@ -103,6 +103,7 @@ struct DispatchStubState {
   std::vector<StubStep> steps;
   NTSTATUS completed_status = STATUS_UNSUCCESSFUL;
   ULONG completed_buffer_length = 0;
+  ULONG64 completed_context = 0;
   PDOKAN_FILENAME_TABLE table = nullptr;
   PDOKAN_FILENAME_SLOT slot = nullptr;
 };
@@ -250,6 +251,7 @@ VOID EventCompletion(PDOKAN_IO_EVENT EventInfo) {
   if (EventInfo != nullptr && EventInfo->EventResult != nullptr) {
     g_stub.completed_status = EventInfo->EventResult->Status;
     g_stub.completed_buffer_length = EventInfo->EventResult->BufferLength;
+    g_stub.completed_context = EventInfo->EventResult->Context;
   }
 }
 
@@ -659,7 +661,7 @@ TEST(DokanEventResultSuite,
   }
 
   // Dropping the last DOKAN_OPEN_INFO reference clears FallbackContext so a
-  // freed open-info pointer is never echoed back to the kernel.
+  // closed OpenId is never echoed back to the kernel.
   {
     ScopedStubState stub_guard;
     EVENT_CONTEXT context{};
@@ -766,6 +768,209 @@ TEST(DokanEventResultSuite,
     EXPECT_EQ(io_event.FallbackStatus, STATUS_INSUFFICIENT_RESOURCES);
     EXPECT_EQ(io_event.FallbackContext, 0x6666u);
   }
+}
+
+struct ScopedInstanceOpenTable {
+  PDOKAN_OPEN_TABLE table = nullptr;
+  explicit ScopedInstanceOpenTable(PDOKAN_OPEN_TABLE target) noexcept
+      : table(target) {}
+  ~ScopedInstanceOpenTable() { DokanOpenTableDestroy(table, nullptr); }
+  ScopedInstanceOpenTable(const ScopedInstanceOpenTable &) = delete;
+  ScopedInstanceOpenTable &operator=(const ScopedInstanceOpenTable &) = delete;
+};
+
+void ExpectRejectedOpenId(PDOKAN_INSTANCE instance, UCHAR major,
+                          ULONG64 open_id, NTSTATUS expected_status) {
+  for (const bool fail_pool : {false, true}) {
+    SCOPED_TRACE(fail_pool ? "oom_fallback" : "default_pool");
+    ScopedStubState stub_guard;
+    g_stub.fail_default_pool = fail_pool;
+    g_stub.completed_context = 0xFFFFFFFFFFFFFFFFULL;
+
+    EVENT_CONTEXT context{};
+    context.MajorFunction = major;
+    context.SerialNumber = 77u;
+    context.ProcessId = 123u;
+    context.Context = open_id;
+    DOKAN_IO_EVENT io_event{};
+    io_event.DokanInstance = instance;
+    io_event.EventContext = &context;
+
+    ASSERT_EQ(DokanSetupIoEventForProcessing(&io_event), FALSE);
+    EXPECT_EQ(io_event.DokanOpenInfo, nullptr);
+
+    DokanRejectInvalidOpenId(&io_event);
+    EXPECT_TRUE(DokanHasPendingEventReply(&io_event));
+    EXPECT_EQ(g_stub.default_pool_calls, 1);
+    if (!fail_pool) {
+      ASSERT_NE(io_event.EventResult, nullptr);
+      EXPECT_EQ(g_stub.event_completion_calls, 1);
+      EXPECT_EQ(g_stub.completed_status, expected_status);
+      EXPECT_EQ(g_stub.completed_buffer_length, 0u);
+      EXPECT_EQ(g_stub.completed_context, 0u);
+      EXPECT_EQ(io_event.EventResult->Context, 0u);
+      EXPECT_EQ(io_event.HasFallbackStatus, FALSE);
+      FreeResult(&io_event);
+    } else {
+      EXPECT_EQ(io_event.EventResult, nullptr);
+      EXPECT_EQ(g_stub.event_completion_calls, 0);
+      EXPECT_EQ(g_stub.release_open_info_calls, 1);
+      EXPECT_EQ(io_event.HasFallbackStatus, TRUE);
+      EXPECT_EQ(io_event.FallbackStatus, expected_status);
+      EXPECT_EQ(io_event.FallbackContext, 0u);
+    }
+  }
+}
+
+void ExpectIgnoredClose(PDOKAN_INSTANCE instance, ULONG64 open_id) {
+  ScopedStubState stub_guard;
+  EVENT_CONTEXT context{};
+  context.MajorFunction = IRP_MJ_CLOSE;
+  context.SerialNumber = 0u;
+  context.ProcessId = 456u;
+  context.Context = open_id;
+  DOKAN_IO_EVENT io_event{};
+  io_event.DokanInstance = instance;
+  io_event.EventContext = &context;
+
+  ASSERT_EQ(DokanSetupIoEventForProcessing(&io_event), FALSE);
+  EXPECT_EQ(io_event.DokanOpenInfo, nullptr);
+
+  DokanRejectInvalidOpenId(&io_event);
+  EXPECT_FALSE(DokanHasPendingEventReply(&io_event));
+  EXPECT_EQ(g_stub.default_pool_calls, 0);
+  EXPECT_EQ(g_stub.event_completion_calls, 0);
+  EXPECT_EQ(g_stub.release_open_info_calls, 0);
+}
+
+TEST(DokanEventResultSuite, SetupIoEventForProcessingAndRejectInvalidOpenId) {
+  // Declare open_info before the table guard so unwind never traverses freed
+  // intrusive list storage.
+  DOKAN_OPEN_INFO open_info{};
+  DokanOpenEntryInit(&open_info.TableEntry);
+  open_info.UserContext = 0x1122334455667788ULL;
+  open_info.IsDirectory = TRUE;
+
+  DOKAN_OPTIONS options{};
+  DOKAN_INSTANCE instance{};
+  instance.DokanOptions = &options;
+  ASSERT_NE(DokanOpenTableInit(&instance.OpenTable), FALSE);
+  ScopedInstanceOpenTable table_guard(&instance.OpenTable);
+
+  const ULONG64 live_id =
+      DokanOpenTableInsert(&instance.OpenTable, &open_info.TableEntry);
+  ASSERT_NE(live_id, 0u);
+
+  // DOKAN_IRP_LOG_MESSAGE skips table lookup even for a live or bogus Context.
+  for (const ULONG64 ctx : {ULONG64{0}, ULONG64{0x9999}, live_id}) {
+    EVENT_CONTEXT context{};
+    context.MajorFunction = DOKAN_IRP_LOG_MESSAGE;
+    context.ProcessId = 10u;
+    context.Context = ctx;
+    DOKAN_IO_EVENT io_event{};
+    io_event.DokanInstance = &instance;
+    io_event.EventContext = &context;
+    EXPECT_NE(DokanSetupIoEventForProcessing(&io_event), FALSE);
+    EXPECT_EQ(io_event.DokanOpenInfo, nullptr);
+    EXPECT_EQ(io_event.DokanFileInfo.DokanOptions, &options);
+    EXPECT_EQ(io_event.DokanFileInfo.ProcessId, 10u);
+    EXPECT_EQ(io_event.DokanFileInfo.DokanContext,
+              static_cast<ULONG64>(reinterpret_cast<UINT_PTR>(&io_event)));
+    EXPECT_EQ(open_info.TableEntry.RefCount, 1);
+  }
+
+  // IRP_MJ_CREATE accepts only Context == 0.
+  {
+    EVENT_CONTEXT context{};
+    context.MajorFunction = IRP_MJ_CREATE;
+    context.ProcessId = 20u;
+    context.Context = 0u;
+    DOKAN_IO_EVENT io_event{};
+    io_event.DokanInstance = &instance;
+    io_event.EventContext = &context;
+    EXPECT_NE(DokanSetupIoEventForProcessing(&io_event), FALSE);
+    EXPECT_EQ(io_event.DokanOpenInfo, nullptr);
+    EXPECT_EQ(io_event.DokanFileInfo.ProcessId, 20u);
+  }
+  ExpectRejectedOpenId(&instance, IRP_MJ_CREATE, live_id,
+                       STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(open_info.TableEntry.RefCount, 1);
+
+  // IRP_MJ_QUERY_VOLUME_INFORMATION accepts Context == 0, but rejects unknown
+  // non-zero OpenIds instead of falling through as a CCB-less volume query.
+  {
+    EVENT_CONTEXT context{};
+    context.MajorFunction = IRP_MJ_QUERY_VOLUME_INFORMATION;
+    context.Context = 0u;
+    DOKAN_IO_EVENT io_event{};
+    io_event.DokanInstance = &instance;
+    io_event.EventContext = &context;
+    EXPECT_NE(DokanSetupIoEventForProcessing(&io_event), FALSE);
+    EXPECT_EQ(io_event.DokanOpenInfo, nullptr);
+  }
+  const ULONG64 unknown_id = (999ULL << DOKAN_OPEN_TABLE_SHARD_BITS) | 1ULL;
+  ExpectRejectedOpenId(&instance, IRP_MJ_QUERY_VOLUME_INFORMATION, unknown_id,
+                       STATUS_INVALID_HANDLE);
+
+  // All other non-close IRPs reject Context == 0 with STATUS_INVALID_HANDLE.
+  for (const UCHAR major : {UCHAR{IRP_MJ_READ}, UCHAR{IRP_MJ_CLEANUP},
+                            UCHAR{IRP_MJ_SET_INFORMATION},
+                            UCHAR{IRP_MJ_QUERY_INFORMATION}, UCHAR{0xFEu}}) {
+    SCOPED_TRACE(static_cast<int>(major));
+    ExpectRejectedOpenId(&instance, major, 0u, STATUS_INVALID_HANDLE);
+  }
+  ExpectIgnoredClose(&instance, 0u);
+
+  // Live OpenId acquires a reference and copies immutable fields and flags.
+  {
+    EVENT_CONTEXT context{};
+    context.MajorFunction = IRP_MJ_READ;
+    context.ProcessId = 30u;
+    context.Context = live_id;
+    context.FileFlags = DOKAN_PAGING_IO | DOKAN_WRITE_TO_END_OF_FILE |
+                        DOKAN_SYNCHRONOUS_IO | DOKAN_NOCACHE;
+    DOKAN_IO_EVENT io_event{};
+    io_event.DokanInstance = &instance;
+    io_event.EventContext = &context;
+    ASSERT_NE(DokanSetupIoEventForProcessing(&io_event), FALSE);
+    EXPECT_EQ(io_event.DokanOpenInfo, &open_info);
+    EXPECT_EQ(io_event.DokanFileInfo.Context, 0x1122334455667788ULL);
+    EXPECT_EQ(io_event.DokanFileInfo.IsDirectory, 1u);
+    EXPECT_EQ(io_event.DokanFileInfo.PagingIo, 1u);
+    EXPECT_EQ(io_event.DokanFileInfo.WriteToEndOfFile, 1u);
+    EXPECT_EQ(io_event.DokanFileInfo.SynchronousIo, 1u);
+    EXPECT_EQ(io_event.DokanFileInfo.Nocache, 1u);
+    EXPECT_EQ(open_info.TableEntry.RefCount, 2);
+  }
+
+  // IRP_MJ_CLOSE unlinks the entry and transfers the table's reference while
+  // the earlier read still holds its reference.
+  {
+    EVENT_CONTEXT context{};
+    context.MajorFunction = IRP_MJ_CLOSE;
+    context.ProcessId = 888u;
+    context.Context = live_id;
+    DOKAN_IO_EVENT io_event{};
+    io_event.DokanInstance = &instance;
+    io_event.EventContext = &context;
+    ASSERT_NE(DokanSetupIoEventForProcessing(&io_event), FALSE);
+    EXPECT_EQ(io_event.DokanOpenInfo, &open_info);
+    EXPECT_EQ(open_info.TableEntry.RefCount, 2);
+  }
+
+  // Late requests and duplicate closes are rejected/ignored even before the
+  // in-flight read releases the final reference.
+  ExpectRejectedOpenId(&instance, IRP_MJ_READ, live_id, STATUS_INVALID_HANDLE);
+  ExpectRejectedOpenId(&instance, IRP_MJ_CLEANUP, live_id,
+                       STATUS_INVALID_HANDLE);
+  ExpectRejectedOpenId(&instance, IRP_MJ_QUERY_VOLUME_INFORMATION, live_id,
+                       STATUS_INVALID_HANDLE);
+  ExpectIgnoredClose(&instance, live_id);
+
+  EXPECT_EQ(DokanOpenEntryRelease(&open_info.TableEntry), FALSE);
+  ASSERT_NE(DokanOpenEntryRelease(&open_info.TableEntry), FALSE);
+  EXPECT_NE(open_info.TableEntry.ClosePending, FALSE);
+  EXPECT_EQ(open_info.TableEntry.CloseProcessId, 888u);
 }
 
 TEST(DokanEventResultSuite,

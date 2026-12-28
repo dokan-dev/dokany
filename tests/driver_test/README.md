@@ -55,6 +55,8 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
   is capped at `25`, large-write cancel race at `50`), `NotificationSuite`'s
   watcher-close race (capped at `100`) and same-handle close race (capped at
   `200`),
+  `DokanOpenTableSuite.BatchedCancelReadAndCloseReopenNeverDispatchesAfterClose`
+  (clamped to `[16, 100]`),
   `TeardownAndMountSuite.MountUnmountRacesArmedPullExpiryTimer` (capped at
   `12`),
   `IoctlSecurityAndBoundsSuite.MountDevLinkCreatedRacesCreateAndQueries`
