@@ -23,9 +23,9 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <stdio.h>
 #include "dokani.h"
 
-ULONG DOKANAPI DokanVersion() { return DOKAN_VERSION; }
+ULONG DOKANAPI DokanVersion(void) { return DOKAN_VERSION; }
 
-ULONG DOKANAPI DokanDriverVersion() {
+ULONG DOKANAPI DokanDriverVersion(void) {
   ULONG version = 0;
   ULONG ret = 0;
 

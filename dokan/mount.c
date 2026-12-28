@@ -380,7 +380,7 @@ BOOL DOKANAPI DokanUnmount(WCHAR DriveLetter) {
 #define DOKAN_NP_ORDER_KEY                                                     \
   L"System\\CurrentControlSet\\Control\\NetworkProvider\\Order"
 
-BOOL DOKANAPI DokanNetworkProviderInstall() {
+BOOL DOKANAPI DokanNetworkProviderInstall(void) {
   HKEY key;
   DWORD position;
   DWORD type;
@@ -436,7 +436,7 @@ BOOL DOKANAPI DokanNetworkProviderInstall() {
   return TRUE;
 }
 
-BOOL DOKANAPI DokanNetworkProviderUninstall() {
+BOOL DOKANAPI DokanNetworkProviderUninstall(void) {
   HKEY key;
   DWORD type;
   WCHAR commanp[64];

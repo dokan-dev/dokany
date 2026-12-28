@@ -1485,7 +1485,7 @@ BOOL DOKANAPI DokanSetDebugMode(ULONG Mode) {
                       sizeof(ULONG), NULL, 0, &returnedLength);
 }
 
-BOOL DOKANAPI DokanMountPointsCleanUp() {
+BOOL DOKANAPI DokanMountPointsCleanUp(void) {
   ULONG returnedLength;
   return SendToDevice(DOKAN_GLOBAL_DEVICE_NAME, FSCTL_MOUNTPOINT_CLEANUP, NULL,
                       0, NULL, 0, &returnedLength);
@@ -1835,7 +1835,7 @@ VOID DOKANAPI DokanMapKernelToUserCreateFileFlags(
   }
 }
 
-VOID DOKANAPI DokanInit() {
+VOID DOKANAPI DokanInit(void) {
   // Ensure 64-byte Buffer alignment matches AllocAlignedEventResult.
   assert(FIELD_OFFSET(EVENT_INFORMATION, Buffer) == 128);
 
@@ -1860,7 +1860,7 @@ VOID DOKANAPI DokanInit() {
   LeaveCriticalSection(&g_InstanceCriticalSection);
 }
 
-VOID DOKANAPI DokanShutdown() {
+VOID DOKANAPI DokanShutdown(void) {
   LONG initRefCount = InterlockedDecrement(&g_DokanInitialized);
   if (initRefCount < 0) {
     RaiseException(DOKAN_EXCEPTION_SHUTDOWN_FAILED, EXCEPTION_NONCONTINUABLE, 0,
