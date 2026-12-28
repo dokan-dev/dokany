@@ -569,7 +569,8 @@ typedef struct _MOUNT_ENTRY {
   (DeviceObject->Characteristics & FILE_READ_ONLY_DEVICE)
 
 // Information that can be attached to an object whose use is governed by an
-// ERESOURCE, to help diagnose locking problems.
+// ERESOURCE, to help diagnose locking problems. Fields are guarded by the
+// file-static leaf spinlock g_DokanLockDebugSpinLock in sys/dokan.c.
 typedef struct _DokanResourceDebugInfo {
   // A description of the call site in the code where the resource was
   // exclusively acquired. If it is not exclusively acquired currently, this is
@@ -1021,8 +1022,10 @@ BOOLEAN DokanResourceTryLockRWWithDebugInfo(
     __in PERESOURCE Resource, __in PDokanResourceDebugInfo DebugInfo,
     __in const char *Site);
 
-VOID DokanResourceUnlockWithDebugInfo(__in PERESOURCE Resource,
-                                      __in PDokanResourceDebugInfo DebugInfo);
+// Marked DECLSPEC_NOINLINE in non-paged sys/dokan.c so callers in PAGE sections
+// can never inline its KeAcquireSpinLock into pageable code.
+DECLSPEC_NOINLINE VOID DokanResourceUnlockWithDebugInfo(
+    __in PERESOURCE Resource, __in PDokanResourceDebugInfo DebugInfo);
 
 #define DokanStringizeInternal(x) #x
 #define DokanStringize(x) DokanStringizeInternal(x)
@@ -2384,16 +2387,15 @@ static UNICODE_STRING sddl = RTL_CONSTANT_STRING(
 #define SetLongFlag(_F, _SF) DokanSetFlag(&(_F), (ULONG)(_SF))
 #define ClearLongFlag(_F, _SF) DokanClearFlag(&(_F), (ULONG)(_SF))
 
+// Atomic bit updates; callers may modify bits concurrently without a shared
+// lock (for example, Fcb->Flags across write completion, disposition, and
+// cleanup).
 __inline VOID DokanSetFlag(PULONG Flags, ULONG FlagBit) {
-  ULONG _ret = InterlockedOr((PLONG)Flags, FlagBit);
-  UNREFERENCED_PARAMETER(_ret);
-  ASSERT(*Flags == (_ret | FlagBit));
+  (VOID) InterlockedOr((PLONG)Flags, (LONG)FlagBit);
 }
 
 __inline VOID DokanClearFlag(PULONG Flags, ULONG FlagBit) {
-  ULONG _ret = InterlockedAnd((PLONG)Flags, ~FlagBit);
-  UNREFERENCED_PARAMETER(_ret);
-  ASSERT(*Flags == (_ret & (~FlagBit)));
+  (VOID) InterlockedAnd((PLONG)Flags, (LONG)~FlagBit);
 }
 
 #define IsFlagOn(a, b) ((BOOLEAN)(FlagOn(a, b) == b))

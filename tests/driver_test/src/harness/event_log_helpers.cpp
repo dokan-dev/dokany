@@ -21,6 +21,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "harness/event_log_helpers.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -74,6 +75,37 @@ bool ReadEventLogChunk(HANDLE log, std::vector<uint8_t> *buf,
   return false;
 }
 
+bool RecordMatchesSource(const uint8_t *rec_bytes, const EVENTLOGRECORD &rec,
+                         std::wstring_view source_filter) {
+  if (source_filter.empty()) {
+    return true;
+  }
+  // Event Log source names are registry subkey names (at most 255 WCHARs).
+  constexpr size_t kMaxSourceChars = 255u;
+  size_t limit = rec.Length;
+  if (rec.StringOffset >= sizeof(EVENTLOGRECORD) &&
+      rec.StringOffset <= rec.Length) {
+    limit = rec.StringOffset;
+  }
+  const size_t avail_chars = (limit - sizeof(EVENTLOGRECORD)) / sizeof(wchar_t);
+  if (source_filter.size() > kMaxSourceChars ||
+      source_filter.size() >= avail_chars) {
+    return false;
+  }
+  std::array<wchar_t, kMaxSourceChars + 1u> buf{};
+  const size_t copy_chars = source_filter.size() + 1u;
+  std::memcpy(buf.data(), rec_bytes + sizeof(EVENTLOGRECORD),
+              copy_chars * sizeof(wchar_t));
+  if (buf[source_filter.size()] != L'\0' ||
+      std::wstring_view(buf.data(), source_filter.size()).find(L'\0') !=
+          std::wstring_view::npos) {
+    return false;
+  }
+  const int len = static_cast<int>(source_filter.size());
+  return ::CompareStringOrdinal(buf.data(), len, source_filter.data(), len,
+                                /*bIgnoreCase=*/TRUE) == CSTR_EQUAL;
+}
+
 void VisitEventLogRecordStrings(const uint8_t *rec_bytes,
                                 const EVENTLOGRECORD &rec,
                                 const SystemEventLogStringCallback &on_string) {
@@ -125,7 +157,7 @@ bool QueryLatestSystemEventRecord(DWORD *record_out, DWORD *error_out) {
 
 bool ScanSystemEventLogStringsAfter(
     DWORD after_record, const SystemEventLogStringCallback &on_string,
-    DWORD *error_out) {
+    DWORD *error_out, std::wstring_view source_filter) {
   *error_out = ERROR_SUCCESS;
   ScopedEventLog log(::OpenEventLogW(nullptr, L"System"));
   if (log.handle == nullptr) {
@@ -155,7 +187,9 @@ bool ScanSystemEventLogStringsAfter(
       if (rec.RecordNumber <= after_record) {
         return true;
       }
-      VisitEventLogRecordStrings(buf.data() + offset, rec, on_string);
+      if (RecordMatchesSource(buf.data() + offset, rec, source_filter)) {
+        VisitEventLogRecordStrings(buf.data() + offset, rec, on_string);
+      }
       offset += rec.Length;
     }
   }

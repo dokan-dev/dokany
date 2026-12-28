@@ -37,10 +37,11 @@ bool QueryLatestSystemEventRecord(DWORD *record_out, DWORD *error_out);
 
 // Scans Windows System event log records backwards until reaching a record with
 // RecordNumber <= after_record (or EOF), invoking on_string for each insertion
-// string in every newer record. Writes the Win32 error code to *error_out on
-// failure.
+// string in every newer record. When source_filter is non-empty, only records
+// whose SourceName matches source_filter (case-insensitive ordinal) are
+// visited. Writes the Win32 error code to *error_out on failure.
 bool ScanSystemEventLogStringsAfter(
     DWORD after_record, const SystemEventLogStringCallback &on_string,
-    DWORD *error_out);
+    DWORD *error_out, std::wstring_view source_filter = {});
 
 }  // namespace dokan_driver_test
