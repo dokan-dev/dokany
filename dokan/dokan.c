@@ -521,18 +521,6 @@ static BOOL QueueIoEvent(PDOKAN_IO_EVENT IoEvent, PTP_WORK_CALLBACK Callback) {
   return TRUE;
 }
 
-// Releases an unqueued IoEvent, its batch reference, and one batch reference
-// for each remaining unpopped frame in IoBatch.
-static VOID RetireRemainingBatch(PDOKAN_IO_BATCH IoBatch,
-                                 PDOKAN_IO_EVENT IoEvent,
-                                 LONG RemainingFrames) {
-  PushIoEventBuffer(IoEvent);
-  PushIoBatchBuffer(IoBatch);
-  for (LONG i = 0; i < RemainingFrames; ++i) {
-    PushIoBatchBuffer(IoBatch);
-  }
-}
-
 DWORD SendOverlappedDeviceIoControl(
     _In_ HANDLE Device, _In_ DWORD IoControlCode,
     _In_reads_bytes_opt_(InputLength) PVOID InputBuffer, _In_ DWORD InputLength,
@@ -584,18 +572,6 @@ DWORD SendOverlappedDeviceIoControl(
     *BytesReturned = transferred;
   }
   return lastError;
-}
-
-static VOID HandleMissingIoBatch(PDOKAN_INSTANCE DokanInstance,
-                                 _Inout_opt_ PDOKAN_IO_EVENT IoEvent) {
-  DokanDbgPrintW(L"Dokan Error: IoBatch allocation failed.\n");
-  if (IoEvent != NULL) {
-    // Send any pending reply without pulling new events; this also releases
-    // IoEvent, its IoBatch (when non-NULL), and any allocated EventResult.
-    (void)SendAndPullEventInformation(IoEvent, /*IoBatch=*/NULL,
-                                      /*ReleaseBatchBuffers=*/TRUE);
-  }
-  OnDeviceIoCtlFailed(DokanInstance, ERROR_OUTOFMEMORY);
 }
 
 static BOOL ValidateEventContextBatch(_In_ const DOKAN_IO_BATCH *IoBatch,
@@ -673,7 +649,7 @@ VOID CALLBACK DispatchBatchIoCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Para
 
     ioBatch = PopIoBatchBuffer();
     if (!ioBatch) {
-      HandleMissingIoBatch(dokanInstance, ioEvent);
+      DokanHandleMissingIoBatch(dokanInstance, ioEvent);
       return;
     }
     ioBatch->MainPullThread = mainPullThread;
@@ -710,8 +686,8 @@ VOID CALLBACK DispatchBatchIoCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Para
     while (eventContextBatchCount) {
       ioEvent = PopIoEventBuffer();
       if (!ioEvent) {
-        DbgPrintW(L"Dokan Error: IoEvent allocation failed.\n");
-        OnDeviceIoCtlFailed(ioBatch->DokanInstance, ERROR_OUTOFMEMORY);
+        DokanHandleMissingIoEvent(dokanInstance, ioBatch,
+                                  eventContextBatchCount);
         return;
       }
       ioEvent->DokanInstance = ioBatch->DokanInstance;
@@ -724,7 +700,7 @@ VOID CALLBACK DispatchBatchIoCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Para
       // Note: Single thread mode has batching disabled and therefore only has one event which is executed on the main thread.
       if (eventContextBatchCount &&
           !QueueIoEvent(ioEvent, DispatchBatchIoCallback)) {
-        RetireRemainingBatch(ioBatch, ioEvent, eventContextBatchCount);
+        DokanRetireRemainingBatch(ioBatch, ioEvent, eventContextBatchCount);
         return;
       }
     }
@@ -741,7 +717,7 @@ VOID CALLBACK DispatchDedicatedIoCallback(PTP_CALLBACK_INSTANCE Instance,
   PDOKAN_IO_BATCH ioBatch = PopIoBatchBuffer();
   if (!ioBatch) {
     PDOKAN_INSTANCE dokanInstance = ioEvent->DokanInstance;
-    HandleMissingIoBatch(dokanInstance, ioEvent);
+    DokanHandleMissingIoBatch(dokanInstance, ioEvent);
     return;
   }
   ioBatch->MainPullThread = TRUE;
@@ -1051,6 +1027,12 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
     PDOKAN_IO_EVENT ioEvent = PopIoEventBuffer();
     if (!ioEvent) {
       DokanDbgPrintW(L"Dokan Error: IoEvent allocation failed.");
+      // Claim UnmountedCalled before releasing so woken pull threads skip
+      // DokanNotifyUnmounted (including unowned DeleteVolumeMountPoint on
+      // legacy directory mounts); DokanMount and Mounted have not run yet.
+      // SendReleaseIRP also releases the DokanStart mount (no keepalive yet).
+      (void)InterlockedAdd(&dokanInstance->UnmountedCalled, 1);
+      SendReleaseIRP(dokanInstance->DeviceName);
       DeleteDokanInstance(dokanInstance);
       return DOKAN_MOUNT_ERROR;
     }

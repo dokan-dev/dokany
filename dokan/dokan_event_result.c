@@ -432,3 +432,48 @@ DWORD SendAndPullEventInformation(_Inout_opt_ PDOKAN_IO_EVENT IoEvent,
   }
   return lastError;
 }
+
+VOID DokanRetireRemainingBatch(_Inout_ PDOKAN_IO_BATCH IoBatch,
+                               _Inout_opt_ PDOKAN_IO_EVENT IoEvent,
+                               _In_ LONG RemainingFrames) {
+  assert(IoBatch != NULL);
+  assert(RemainingFrames >= 0);
+  if (IoEvent != NULL) {
+    assert(IoEvent->IoBatch == IoBatch);
+    PushIoEventBuffer(IoEvent);
+    PushIoBatchBuffer(IoBatch);
+  }
+  for (LONG i = 0; i < RemainingFrames; ++i) {
+    PushIoBatchBuffer(IoBatch);
+  }
+}
+
+VOID DokanHandleMissingIoBatch(_Inout_ PDOKAN_INSTANCE DokanInstance,
+                               _Inout_opt_ PDOKAN_IO_EVENT IoEvent) {
+  assert(DokanInstance != NULL);
+  DokanDbgPrintW(L"Dokan Error: IoBatch allocation failed.\n");
+  if (IoEvent != NULL) {
+    assert(IoEvent->DokanInstance == DokanInstance);
+    // Deliver any pending reply before FSCTL_EVENT_RELEASE marks the device
+    // delete-pending and rejects replies with STATUS_NO_SUCH_DEVICE.
+    (void)SendAndPullEventInformation(IoEvent, /*IoBatch=*/NULL,
+                                      /*ReleaseBatchBuffers=*/TRUE);
+  }
+  // Initiate kernel release before OnDeviceIoCtlFailed so parked pull workers
+  // wake before DeleteDokanInstance joins the threadpool cleanup group.
+  SendReleaseIRP(DokanInstance->DeviceName);
+  OnDeviceIoCtlFailed(DokanInstance, ERROR_OUTOFMEMORY);
+}
+
+VOID DokanHandleMissingIoEvent(_Inout_ PDOKAN_INSTANCE DokanInstance,
+                               _Inout_ PDOKAN_IO_BATCH IoBatch,
+                               _In_ LONG RemainingFrames) {
+  assert(DokanInstance != NULL);
+  assert(IoBatch != NULL);
+  assert(IoBatch->DokanInstance == DokanInstance);
+  assert(RemainingFrames > 0);
+  DokanDbgPrintW(L"Dokan Error: IoEvent allocation failed.\n");
+  DokanRetireRemainingBatch(IoBatch, /*IoEvent=*/NULL, RemainingFrames);
+  SendReleaseIRP(DokanInstance->DeviceName);
+  OnDeviceIoCtlFailed(DokanInstance, ERROR_OUTOFMEMORY);
+}

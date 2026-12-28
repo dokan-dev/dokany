@@ -103,8 +103,9 @@ typedef struct _DOKAN_INSTANCE {
   /** Whether IPC event batching is enabled for this mount instance */
   BOOL AllowIpcBatching;
   /**
-   * Whether the Unmounted notification was called.
-   * Only the first incrementer thread will call it.
+   * Whether the Unmounted notification was called (or suppressed on a
+   * pre-mount abort). Only the caller transitioning 0 to 1 in
+   * OnDeviceIoCtlFailed invokes DokanNotifyUnmounted.
    */
   LONG UnmountedCalled;
   /** Non-zero once CachedVolumeSerialNumber holds a valid volume serial. */
@@ -321,6 +322,33 @@ DWORD SendAndPullEventInformation(_Inout_opt_ PDOKAN_IO_EVENT IoEvent,
                                   _Inout_opt_ PDOKAN_IO_BATCH IoBatch,
                                   _In_ BOOL ReleaseBatchBuffers);
 
+// Releases an unqueued IoEvent (and its IoBatch reference) when non-NULL, plus
+// one IoBatch reference for each of the RemainingFrames (>= 0) unpopped frames.
+// When IoEvent is non-NULL, IoEvent->IoBatch must equal IoBatch. Callers must
+// not access IoEvent or IoBatch afterward because either may be recycled or
+// freed.
+VOID DokanRetireRemainingBatch(_Inout_ PDOKAN_IO_BATCH IoBatch,
+                               _Inout_opt_ PDOKAN_IO_EVENT IoEvent,
+                               _In_ LONG RemainingFrames);
+
+// Handles PopIoBatchBuffer() failure: sends any pending reply on IoEvent
+// without pulling (releasing IoEvent, its IoBatch when non-NULL, and any
+// allocated EventResult), initiates kernel release via SendReleaseIRP, and
+// calls OnDeviceIoCtlFailed with ERROR_OUTOFMEMORY. When IoEvent is non-NULL,
+// IoEvent->DokanInstance must equal DokanInstance, and callers must not access
+// IoEvent afterward.
+VOID DokanHandleMissingIoBatch(_Inout_ PDOKAN_INSTANCE DokanInstance,
+                               _Inout_opt_ PDOKAN_IO_EVENT IoEvent);
+
+// Handles PopIoEventBuffer() failure while dispatching IoBatch: retires the
+// RemainingFrames (> 0) unpopped batch references, initiates kernel release via
+// SendReleaseIRP, and calls OnDeviceIoCtlFailed with ERROR_OUTOFMEMORY.
+// IoBatch->DokanInstance must equal DokanInstance, and callers must not access
+// IoBatch afterward.
+VOID DokanHandleMissingIoEvent(_Inout_ PDOKAN_INSTANCE DokanInstance,
+                               _Inout_ PDOKAN_IO_BATCH IoBatch,
+                               _In_ LONG RemainingFrames);
+
 // Returns TRUE when IoEvent has an allocated EventResult or a recorded fallback
 // error status waiting to be sent to the kernel.
 BOOL DokanHasPendingEventReply(_In_opt_ const DOKAN_IO_EVENT *IoEvent);
@@ -406,6 +434,8 @@ PDOKAN_SHARED_FILENAME DokanAcquireEventFileNameOrFail(PDOKAN_IO_EVENT IoEvent);
 BOOL DokanIsVolumeRootPath(_In_opt_ LPCWSTR FileName);
 
 VOID ReleaseDokanOpenInfo(PDOKAN_IO_EVENT IoEvent);
+
+VOID OnDeviceIoCtlFailed(PDOKAN_INSTANCE DokanInstance, DWORD Result);
 
 VOID DokanNotifyUnmounted(PDOKAN_INSTANCE DokanInstance);
 

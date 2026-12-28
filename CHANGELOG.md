@@ -465,6 +465,30 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Library / Testing - Release the kernel mount and retire remaining
+  `DOKAN_IO_BATCH` references on three user-mode out-of-memory teardown paths in
+  `dokan/dokan.c` and `dokan/dokan_event_result.c` (no kernel or public ABI
+  change; follow-up to #1694; #1382):
+  - Move `RetireRemainingBatch` and `HandleMissingIoBatch` into
+    `dokan/dokan_event_result.c` as `DokanRetireRemainingBatch` (accepting a
+    `NULL` `IoEvent` to drop only unpopped frame references) and
+    `DokanHandleMissingIoBatch`, and add `DokanHandleMissingIoEvent`.
+  - Call `SendReleaseIRP` before `OnDeviceIoCtlFailed` in
+    `DokanHandleMissingIoBatch` (after delivering any pending reply-only
+    `EVENT_INFORMATION` and releasing `IoEvent` buffers) and in
+    `DokanHandleMissingIoEvent` (after retiring the remaining unpopped
+    `DOKAN_IO_BATCH` references without reading `IoBatch` afterward, using
+    `DokanInstance`), so parked sibling pull workers wake instead of blocking
+    `DeleteDokanInstance` and unpopped batches do not leak.
+  - When `PopIoEventBuffer()` fails in `DokanCreateFileSystem`, atomically claim
+    `UnmountedCalled` before calling `SendReleaseIRP` and `DeleteDokanInstance`
+    so the kernel mount started by `DokanStart` (before keepalive activation) is
+    released and any already-queued pull threads wake without invoking
+    `DokanNotifyUnmounted` (including `DeleteVolumeMountPoint` on legacy
+    directory mounts) before `DokanMount` or `Mounted` ran.
+  - Add unit tests covering batch reference retirement and OOM teardown ordering
+    in `DokanEventResultSuite`
+    (`tests/driver_test/src/suites/dokan_event_result_test.cpp`).
 - Library / Docs / Testing - Replace raw `DOKAN_OPEN_INFO` pointers in
   `EVENT_INFORMATION.Context` / `EVENT_CONTEXT.Context` with a per-mount
   sharded `OpenId` handle table in `dokan/dokan_open_table.{h,c}` (64 shards x
