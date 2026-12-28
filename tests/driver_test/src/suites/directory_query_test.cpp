@@ -105,9 +105,9 @@ std::vector<uint8_t> BuildDirReply(ULONG serial, NTSTATUS status,
                                    ULONG64 context, ULONG dir_index,
                                    const uint8_t *payload, ULONG payload_len,
                                    ULONG reported_buffer_len) {
-  const size_t total =
-      (std::max)(sizeof(EVENT_INFORMATION),
-                 offsetof(EVENT_INFORMATION, Buffer) + payload_len);
+  const size_t total = (std::max)(sizeof(EVENT_INFORMATION),
+                                  offsetof(EVENT_INFORMATION, Buffer) +
+                                      static_cast<size_t>(payload_len));
   std::vector<uint8_t> buf(total, 0u);
   auto *reply = reinterpret_cast<PEVENT_INFORMATION>(buf.data());
   reply->StructSize = static_cast<ULONG>(total);

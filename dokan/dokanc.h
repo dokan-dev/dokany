@@ -195,14 +195,14 @@ BOOL DOKANAPI DokanDriverUnload(VOID);
  *
  * Note: This is only used by dokanctl.
  */
-BOOL DOKANAPI DokanNetworkProviderInstall();
+BOOL DOKANAPI DokanNetworkProviderInstall(void);
 
 /**
  * \brief Uninstall dokan network provider.
  *
  * Note: This is only used by dokanctl.
  */
-BOOL DOKANAPI DokanNetworkProviderUninstall();
+BOOL DOKANAPI DokanNetworkProviderUninstall(void);
 
 /**
  * \brief Change the current debug log level in the driver.
@@ -219,7 +219,7 @@ BOOL DOKANAPI DokanSetDebugMode(ULONG Mode);
  * keeps the used mount point active. The function forces the driver
  * to remove them from the system for being again available for a new mount.
  */
-BOOL DOKANAPI DokanMountPointsCleanUp();
+BOOL DOKANAPI DokanMountPointsCleanUp(void);
 
 #ifdef __cplusplus
 }

@@ -1576,7 +1576,7 @@ typedef struct _DOKAN_OPERATIONS {
  * This needs to be called only once before trying to use \ref DokanMain or \ref DokanCreateFileSystem for the first time.
  * Otherwise both will fail and raise an exception.
  */
-VOID DOKANAPI DokanInit();
+VOID DOKANAPI DokanInit(void);
 
 /**
  * \brief Release all allocated resources by \ref DokanInit when they are no longer needed.
@@ -1584,7 +1584,7 @@ VOID DOKANAPI DokanInit();
  * This should be called when the application no longer expects to create a new FileSystem with
  * \ref DokanMain or \ref DokanCreateFileSystem and after all devices are unmount.
  */
-VOID DOKANAPI DokanShutdown();
+VOID DOKANAPI DokanShutdown(void);
 
 /**
  * \brief Mount a new Dokan Volume.
@@ -1721,14 +1721,14 @@ BOOL DOKANAPI DokanIsNameInExpression(_In_opt_ LPCWSTR Expression,
  * The returned ULONG is the version number without the dots.
  * \return The version of Dokan
  */
-ULONG DOKANAPI DokanVersion();
+ULONG DOKANAPI DokanVersion(void);
 
 /**
  * \brief Get the version of the Dokan driver.
  * The returned ULONG is the version number without the dots.
  * \return The version of Dokan driver or 0 on failure.
  */
-ULONG DOKANAPI DokanDriverVersion();
+ULONG DOKANAPI DokanDriverVersion(void);
 
 /**
  * \brief Extends the timeout of the current IO operation in driver.
