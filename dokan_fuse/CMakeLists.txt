@@ -64,6 +64,10 @@ set(compat_headers
     include/old/fuse.h
 )
 add_library(dokanfuse3 SHARED ${sources})
+# Expose SRWLOCK on Cygwin/MinGW headers that default _WIN32_WINNT below 0x0600,
+# matching Dokan 3.0's Windows 10+ target.
+target_compile_definitions(dokanfuse3 PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:_WIN32_WINNT=0x0A00>)
 
 INSTALL(FILES ${install_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/fuse/)
 INSTALL(FILES ${compat_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

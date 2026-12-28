@@ -135,13 +135,10 @@ VOID DokanCompleteQuerySecurity(__in PREQUEST_CONTEXT RequestContext,
                                 __in PEVENT_INFORMATION EventInfo) {
   ULONG bufferLength;
   SECURITY_INFORMATION securityInfo;
-  PFILE_OBJECT fileObject;
-  PDokanCCB ccb;
 
-  fileObject = RequestContext->IrpSp->FileObject;
-  ASSERT(fileObject != NULL);
-
-  DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
+  ASSERT(RequestContext->IrpSp->FileObject != NULL);
+  DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p",
+                     RequestContext->IrpSp->FileObject);
 
   bufferLength = RequestContext->IrpSp->Parameters.QuerySecurity.Length;
   securityInfo =
@@ -165,13 +162,6 @@ VOID DokanCompleteQuerySecurity(__in PREQUEST_CONTEXT RequestContext,
   }
 
   DokanFreeAllocatedMdl(RequestContext);
-
-  ccb = fileObject->FsContext2;
-  if (ccb != NULL) {
-    ccb->UserContext = EventInfo->Context;
-  } else {
-    DOKAN_LOG_FINE_IRP(RequestContext, "Ccb == NULL");
-  }
 }
 
 static NTSTATUS DokanAllocateSetSecurityEventContext(
@@ -334,7 +324,6 @@ VOID DokanCompleteSetSecurity(__in PREQUEST_CONTEXT RequestContext,
 
   ccb = fileObject->FsContext2;
   if (ccb != NULL) {
-    ccb->UserContext = EventInfo->Context;
     fcb = ccb->Fcb;
     ASSERT(fcb != NULL);
   } else {

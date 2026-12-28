@@ -23,7 +23,8 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <process.h>
 #include "dokani.h"
 
-BOOL DOKANAPI DokanResetTimeout(ULONG Timeout, PDOKAN_FILE_INFO FileInfo) {
+BOOL DOKANAPI DokanResetTimeout(ULONG Timeout,
+                                const DOKAN_FILE_INFO *DokanFileInfo) {
   BOOL status;
   ULONG returnedLength;
   PDOKAN_IO_EVENT ioEvent;
@@ -31,12 +32,12 @@ BOOL DOKANAPI DokanResetTimeout(ULONG Timeout, PDOKAN_FILE_INFO FileInfo) {
   ULONG eventInfoSize = sizeof(EVENT_INFORMATION);
   WCHAR rawDeviceName[MAX_PATH];
 
-  if (FileInfo == NULL || FileInfo->DokanContext == 0) {
+  if (DokanFileInfo == NULL || DokanFileInfo->DokanContext == 0) {
     SetLastError(ERROR_INVALID_PARAMETER);
     return FALSE;
   }
 
-  ioEvent = (PDOKAN_IO_EVENT)(UINT_PTR)FileInfo->DokanContext;
+  ioEvent = (PDOKAN_IO_EVENT)(UINT_PTR)DokanFileInfo->DokanContext;
   if (ioEvent->EventContext == NULL || ioEvent->DokanInstance == NULL) {
     SetLastError(ERROR_INVALID_PARAMETER);
     return FALSE;

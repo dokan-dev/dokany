@@ -273,18 +273,18 @@ VOID DokanCompleteRead(__in PREQUEST_CONTEXT RequestContext,
                        __in PEVENT_INFORMATION EventInfo) {
   ULONG bufferLen = 0;
   PVOID buffer = NULL;
-  PDokanCCB ccb;
   PFILE_OBJECT fileObject;
 
   fileObject = RequestContext->IrpSp->FileObject;
-  ASSERT(fileObject != NULL);
+  if (fileObject == NULL) {
+    ASSERT(FALSE);
+    RequestContext->Irp->IoStatus.Information = 0;
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    DokanFreeAllocatedMdl(RequestContext);
+    return;
+  }
 
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
-
-  ccb = fileObject->FsContext2;
-  ASSERT(ccb != NULL);
-
-  ccb->UserContext = EventInfo->Context;
 
   // available buffer size
   bufferLen = RequestContext->IrpSp->Parameters.Read.Length;

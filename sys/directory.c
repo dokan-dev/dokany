@@ -614,7 +614,6 @@ VOID DokanCompleteDirectoryControl(__in PREQUEST_CONTEXT RequestContext,
     } else {
       DokanRewindCursorOnFailedRestart(RequestContext->IrpSp->Flags, ccb);
     }
-    ccb->UserContext = EventInfo->Context;
   }
 
   RequestContext->Irp->IoStatus.Information =

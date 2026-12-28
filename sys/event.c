@@ -1139,10 +1139,8 @@ static VOID DokanCompletePosixRenameWorkItem(_In_ PVOID IoObject,
   PDOKAN_PENDING_RENAME pending = (PDOKAN_PENDING_RENAME)ReadPointerAcquire(
       (PVOID const volatile *)&reqCtx->Irp->Tail.Overlay
           .DriverContext[DRIVER_CONTEXT_EVENT]);
-  ULONG64 userContext = 0;
   PDokanFCB contendedFcb = NULL;
   if (pending != NULL) {
-    userContext = pending->DeferredUserContext;
     contendedFcb = pending->ContendedFcb;
     pending->ContendedFcb = NULL;
   }
@@ -1166,7 +1164,6 @@ static VOID DokanCompletePosixRenameWorkItem(_In_ PVOID IoObject,
     }
     EVENT_INFORMATION synth = {0};
     synth.Status = STATUS_SUCCESS;
-    synth.Context = userContext;
     const BOOLEAN forceNonDir =
         (BOOLEAN)(attempt >= DOKAN_DEFERRED_RENAME_LOCK_ATTEMPTS);
     ++attempt;
@@ -1221,7 +1218,6 @@ static BOOLEAN DokanDispatchSetInfoCompletion(
     DokanCompleteSetInformation(reqCtx, EventInfo);
     return TRUE;
   }
-  pending->DeferredUserContext = EventInfo->Context;
   pending->ContendedFcb = contendedFcb;
   IrpEntry->EventInfo = NULL;
   PIO_WORKITEM workItem = IrpEntry->CancelWorkItem;

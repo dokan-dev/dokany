@@ -54,7 +54,7 @@ extern WCHAR g_VolumeName[MIRROR_VOLUME_NAME_CAPACITY];
 void MirrorDbgPrint(_In_ LPCWSTR Format, ...);
 
 // Logs the requesting user's account and domain when g_DebugMode is enabled.
-void MirrorPrintUserName(_In_ PDOKAN_FILE_INFO DokanFileInfo);
+void MirrorPrintUserName(_In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
 #define MirrorCheckFlag(val, flag)        \
   do {                                    \

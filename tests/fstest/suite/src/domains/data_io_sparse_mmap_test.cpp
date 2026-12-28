@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <ios>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -71,11 +72,12 @@ struct MappedFileView {
 core::Win32Result<void> OpenMappedView(std::wstring_view path,
                                        DWORD desired_access, DWORD fl_protect,
                                        DWORD map_access, size_t map_size,
-                                       MappedFileView *out) {
+                                       MappedFileView *out,
+                                       DWORD share_mode = core::kShareAll) {
   core::Win32Result<void> res{};
   out->Reset();
 
-  auto h = core::CreateWin32File(path, desired_access, core::kShareAll,
+  auto h = core::CreateWin32File(path, desired_access, share_mode,
                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
   if (!h) {
     res.error = h.error;
@@ -107,6 +109,173 @@ core::Win32Result<void> OpenMappedView(std::wstring_view path,
   out->view = std::move(view);
   res.error = ERROR_SUCCESS;
   return res;
+}
+
+struct MappedPageReadResult {
+  bool ok = false;
+  bool in_page_error = false;
+  NTSTATUS in_page_status = STATUS_SUCCESS;
+  size_t mismatch_offset = 0;
+};
+
+LONG FilterInPageError(EXCEPTION_POINTERS *ep,
+                       MappedPageReadResult *out) noexcept {
+  if (ep == nullptr || ep->ExceptionRecord == nullptr ||
+      ep->ExceptionRecord->ExceptionCode !=
+          static_cast<DWORD>(STATUS_IN_PAGE_ERROR)) {
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
+  out->in_page_error = true;
+  out->in_page_status =
+      (ep->ExceptionRecord->NumberParameters >= 3u)
+          ? static_cast<NTSTATUS>(ep->ExceptionRecord->ExceptionInformation[2])
+          : STATUS_IN_PAGE_ERROR;
+  return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// POD-only SEH wrapper (no C++ destructors, avoiding MSVC C2712) so a failed
+// paging read reports its NTSTATUS instead of terminating the test runner.
+void TryReadMappedPages(const volatile uint8_t *base, size_t start_offset,
+                        size_t end_offset, size_t stride,
+                        const uint8_t *expected,
+                        MappedPageReadResult *out) noexcept {
+  out->ok = false;
+  out->in_page_error = false;
+  out->in_page_status = STATUS_SUCCESS;
+  out->mismatch_offset = 0;
+  __try {
+    for (size_t off = start_offset; off < end_offset; off += stride) {
+      if (base[off] != expected[off]) {
+        out->mismatch_offset = off;
+        return;
+      }
+    }
+    out->ok = true;
+  } __except (FilterInPageError(GetExceptionInformation(), out)) {
+    out->ok = false;
+  }
+}
+
+struct MmapCloseRaceCtx {
+  MappedFileView mv1;
+  MappedFileView mv2;
+  const volatile uint8_t *target_view = nullptr;
+  std::shared_ptr<const std::string> expected;
+  size_t start_offset = 0;
+  size_t end_offset = 0;
+  size_t stride = 4096u;
+  DWORD wait_ms = 30000u;
+  core::UniqueHandle ready_event;
+  core::UniqueHandle start_event;
+  bool start_wait_ok = false;
+  MappedPageReadResult result{};
+};
+
+struct SetEventOnExit {
+  HANDLE event = nullptr;
+  ~SetEventOnExit() {
+    if (event != nullptr) {
+      ::SetEvent(event);
+    }
+  }
+};
+
+DWORD WINAPI FaultMappedPagesThreadProc(LPVOID param) noexcept {
+  auto *ctx = static_cast<MmapCloseRaceCtx *>(param);
+  ::SetEvent(ctx->ready_event.get());
+  if (::WaitForSingleObject(ctx->start_event.get(), ctx->wait_ms) !=
+      WAIT_OBJECT_0) {
+    return 0;
+  }
+  ctx->start_wait_ok = true;
+  const auto *expected_bytes =
+      reinterpret_cast<const uint8_t *>(ctx->expected->data());
+  TryReadMappedPages(ctx->target_view, ctx->start_offset, ctx->end_offset,
+                     ctx->stride, expected_bytes, &ctx->result);
+  return 0;
+}
+
+void AssertMappedPageReadOk(const MappedPageReadResult &res,
+                            const char *phase) {
+  ASSERT_FALSE(res.in_page_error)
+      << phase << ": STATUS_IN_PAGE_ERROR ("
+      << core::FormatNtStatus(res.in_page_status) << ")";
+  ASSERT_TRUE(res.ok) << phase << ": byte mismatch at offset "
+                      << res.mismatch_offset;
+}
+
+void RunMmapCloseRaceIteration(
+    const std::wstring &path,
+    const std::shared_ptr<const std::string> &expected,
+    bool shared_second_handle, bool yield_before_close) {
+  constexpr DWORD kShareRw = FILE_SHARE_READ | FILE_SHARE_WRITE;
+  constexpr DWORD kWaitMs = 30000u;
+  constexpr size_t kPageStride = 4096u;
+  const size_t file_size = expected->size();
+  const size_t mid = file_size / 2u;
+
+  ASSERT_WIN32_OK(core::WriteFileContents(path, *expected));
+
+  auto ctx = std::make_shared<MmapCloseRaceCtx>();
+  ctx->expected = expected;
+  ctx->start_offset = 0;
+  ctx->end_offset = mid;
+  ctx->stride = kPageStride;
+  ctx->wait_ms = kWaitMs;
+  ctx->ready_event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                        /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(ctx->ready_event.valid())
+      << core::FormatWin32Error(::GetLastError());
+  ctx->start_event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                        /*bInitialState=*/FALSE, nullptr));
+  ASSERT_TRUE(ctx->start_event.valid())
+      << core::FormatWin32Error(::GetLastError());
+
+  ASSERT_WIN32_OK(OpenMappedView(path, GENERIC_READ, PAGE_READONLY,
+                                 FILE_MAP_READ, file_size, &ctx->mv1,
+                                 kShareRw));
+  if (shared_second_handle) {
+    // Open a second mapping that shares the data section anchored on mv1.file,
+    // then drop view1/mapping1 while keeping mv1.file open to race its close.
+    ASSERT_WIN32_OK(OpenMappedView(path, GENERIC_READ, PAGE_READONLY,
+                                   FILE_MAP_READ, file_size, &ctx->mv2,
+                                   kShareRw));
+    ctx->mv1.UnmapAndCloseMapping();
+    ctx->target_view =
+        static_cast<const volatile uint8_t *>(ctx->mv2.view.get());
+  } else {
+    ctx->target_view =
+        static_cast<const volatile uint8_t *>(ctx->mv1.view.get());
+  }
+
+  {
+    ScopedThread worker;
+    SetEventOnExit unblock{ctx->start_event.get()};
+    ASSERT_TRUE(worker.Start(&FaultMappedPagesThreadProc, ctx))
+        << core::FormatWin32Error(worker.LastError());
+    ASSERT_EQ(::WaitForSingleObject(ctx->ready_event.get(), kWaitMs),
+              static_cast<DWORD>(WAIT_OBJECT_0));
+    ASSERT_WIN32_TRUE(::SetEvent(ctx->start_event.get()));
+    if (yield_before_close) {
+      ::SwitchToThread();
+    }
+    ctx->mv1.file.reset();
+    ASSERT_TRUE(worker.Join(kWaitMs))
+        << core::FormatWin32Error(worker.LastError());
+  }
+
+  ASSERT_TRUE(ctx->start_wait_ok);
+  ASSERT_NO_FATAL_FAILURE(AssertMappedPageReadOk(ctx->result, "concurrent"));
+
+  if (shared_second_handle) {
+    ctx->mv2.file.reset();
+  }
+  MappedPageReadResult tail_result{};
+  const auto *expected_bytes =
+      reinterpret_cast<const uint8_t *>(expected->data());
+  TryReadMappedPages(ctx->target_view, mid, file_size, kPageStride,
+                     expected_bytes, &tail_result);
+  ASSERT_NO_FATAL_FAILURE(AssertMappedPageReadOk(tail_result, "post-close"));
 }
 
 core::Win32Result<core::UniqueHandle> CreateSparseFile(
@@ -1005,6 +1174,40 @@ TEST_F(DataIoTest, MemoryMappedDirtyPagesPersistAfterHandleCleanupBeforeWrite) {
   EXPECT_EQ(actual_sv.substr(64, mark0.size()), mark0);
   EXPECT_EQ(actual_sv.substr(sector + 128, mark1.size()), mark1);
   EXPECT_EQ(std::memcmp(actual.data(), expected.data(), map_size), 0);
+}
+
+// Spec: Win32 CreateFileMappingW / MapViewOfFile / CloseHandle -- faulting
+// mapped pages concurrently with and after closing the originating file handle
+// (both on a single mapping and on a second handle sharing the first handle's
+// data section) must return exact file bytes without STATUS_IN_PAGE_ERROR.
+TEST_F(DataIoTest, MemoryMappedReadFaultRacingWithCloseHandleSucceeds) {
+  constexpr size_t kFileSize = 256u * 1024u;
+  constexpr int kIterationsPerMode = 8;
+
+  auto payload = std::make_shared<std::string>(kFileSize, '\0');
+  for (size_t i = 0; i < kFileSize; ++i) {
+    (*payload)[i] =
+        static_cast<char>(((i / 4096u) * 37u + (i & 0xFFu) + 13u) & 0xFFu);
+  }
+  const std::shared_ptr<const std::string> expected = std::move(payload);
+
+  for (int iter = 0; iter < kIterationsPerMode; ++iter) {
+    const bool yield_first = (iter % 2) != 0;
+    {
+      SCOPED_TRACE("single_" + std::to_string(iter));
+      const std::wstring path = TestPath(L"mmap_close_race_single_" +
+                                         std::to_wstring(iter) + L".dat");
+      ASSERT_NO_FATAL_FAILURE(RunMmapCloseRaceIteration(
+          path, expected, /*shared_second_handle=*/false, yield_first));
+    }
+    {
+      SCOPED_TRACE("shared_" + std::to_string(iter));
+      const std::wstring path = TestPath(L"mmap_close_race_shared_" +
+                                         std::to_wstring(iter) + L".dat");
+      ASSERT_NO_FATAL_FAILURE(RunMmapCloseRaceIteration(
+          path, expected, /*shared_second_handle=*/true, yield_first));
+    }
+  }
 }
 
 // Spec: [MS-FSA] 2.1.5.4 / Win32 MapViewOfFile -- paging writes must never

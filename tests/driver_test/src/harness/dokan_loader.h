@@ -39,8 +39,8 @@ struct DokanApi {
   using FnRemoveMountPoint = BOOL(DOKANAPI *)(LPCWSTR);
   using FnGetMountPointList = PDOKAN_MOUNT_POINT_INFO(DOKANAPI *)(BOOL, PULONG);
   using FnReleaseMountPointList = VOID(DOKANAPI *)(PDOKAN_MOUNT_POINT_INFO);
-  using FnResetTimeout = BOOL(DOKANAPI *)(ULONG, PDOKAN_FILE_INFO);
-  using FnOpenRequestorToken = HANDLE(DOKANAPI *)(PDOKAN_FILE_INFO);
+  using FnResetTimeout = BOOL(DOKANAPI *)(ULONG, const DOKAN_FILE_INFO *);
+  using FnOpenRequestorToken = HANDLE(DOKANAPI *)(const DOKAN_FILE_INFO *);
   using FnNotifyCreate = BOOL(DOKANAPI *)(DOKAN_HANDLE, LPCWSTR, BOOL);
   using FnNotifyDelete = BOOL(DOKANAPI *)(DOKAN_HANDLE, LPCWSTR, BOOL);
   using FnNotifyUpdate = BOOL(DOKANAPI *)(DOKAN_HANDLE, LPCWSTR);

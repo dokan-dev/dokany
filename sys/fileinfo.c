@@ -337,7 +337,6 @@ VOID DokanCompleteQueryInformation(__in PREQUEST_CONTEXT RequestContext,
     return;
   }
 
-  ccb->UserContext = EventInfo->Context;
   PDokanFCB fcb = ccb->Fcb;
 
   PVOID buffer = RequestContext->Irp->AssociatedIrp.SystemBuffer;
@@ -2672,8 +2671,6 @@ static BOOLEAN DokanCompleteSetInformationInternal(
     DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p infoClass=%s",
                        RequestContext->IrpSp->FileObject,
                        DokanGetFileInformationClassStr(infoClass));
-
-    ccb->UserContext = EventInfo->Context;
 
     if (!NT_SUCCESS(RequestContext->Irp->IoStatus.Status)) {
       __leave;

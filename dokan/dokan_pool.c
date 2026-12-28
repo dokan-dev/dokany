@@ -612,7 +612,7 @@ PDOKAN_OPEN_INFO PopFileOpenInfo() {
     fileInfo->OpenCount = 0;
     fileInfo->NameSlot = NULL;
     fileInfo->ClosePending = FALSE;
-    fileInfo->CloseUserContext = 0;
+    fileInfo->CloseProcessId = 0;
     fileInfo->EventContext = NULL;
   }
   return fileInfo;
@@ -634,6 +634,7 @@ VOID CleanupFileOpenInfo(PDOKAN_OPEN_INFO FileInfo) {
       FileInfo->DirList = NULL;
     }
     FileInfo->ClosePending = FALSE;
+    FileInfo->CloseProcessId = 0;
     FileInfo->MoreItems = FALSE;
     FileInfo->BaseIndex = 0;
   }

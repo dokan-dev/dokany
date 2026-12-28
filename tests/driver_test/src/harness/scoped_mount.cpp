@@ -97,6 +97,9 @@ bool ScopedMount::Mount(std::shared_ptr<ControllableFs> fs,
   pinned->mount_point = target;
   pinned->unc_name = config.unc_name;
   pinned->operations = fs->BuildOperations();
+  if (config.customize_ops) {
+    config.customize_ops(&pinned->operations);
+  }
   pinned->options.Version = DOKAN_VERSION;
   pinned->options.SingleThread = static_cast<BOOLEAN>(config.single_thread);
   pinned->options.Options = config.extra_options;

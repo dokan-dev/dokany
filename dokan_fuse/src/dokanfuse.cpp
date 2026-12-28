@@ -41,22 +41,23 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD dwReason,
   return TRUE;
 }
 
-static int WalkDirectoryWithSetFuseContext(PDOKAN_FILE_INFO DokanFileInfo, void *buf, const char *name,
-    const struct FUSE_STAT *stbuf,
-    FUSE_OFF_T off)
-{
-    impl_fuse_context *impl = the_impl;
-    if (impl->debug())
-        FPRINTF(stderr, "WalkDirectoryWithSetFuseContext on thread " PRIuDWORD "\n", GetCurrentThreadId());
+static int WalkDirectoryWithSetFuseContext(const DOKAN_FILE_INFO *DokanFileInfo,
+                                           void *buf, const char *name,
+                                           const struct FUSE_STAT *stbuf,
+                                           FUSE_OFF_T off) {
+  impl_fuse_context *impl = the_impl;
+  if (impl->debug())
+    FPRINTF(stderr, "WalkDirectoryWithSetFuseContext on thread " PRIuDWORD "\n",
+            GetCurrentThreadId());
 
-    impl_chain_guard guard(impl, DokanFileInfo->ProcessId);
-    return impl->walk_directory(buf, name, stbuf, off);
+  impl_chain_guard guard(impl, DokanFileInfo->ProcessId);
+  return impl->walk_directory(buf, name, stbuf, off);
 }
 
 static NTSTATUS DOKAN_CALLBACK
 FuseFindFiles(LPCWSTR FileName,
-              PFillFindData FillFindData, // function pointer
-              ULONG /*FindFlags*/, PDOKAN_FILE_INFO DokanFileInfo) {
+              PFillFindData FillFindData,  // function pointer
+              ULONG /*FindFlags*/, const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "FindFiles: %ls\n", FileName);
@@ -67,7 +68,7 @@ FuseFindFiles(LPCWSTR FileName,
 }
 
 static void DOKAN_CALLBACK FuseCleanup(LPCWSTR FileName,
-                                       PDOKAN_FILE_INFO DokanFileInfo) {
+                                       const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
 	  FPRINTF(stderr, "Cleanup: %ls\n\n", FileName);
@@ -211,7 +212,7 @@ FuseCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
 }
 
 static void DOKAN_CALLBACK FuseCloseFile(LPCWSTR FileName,
-                                         PDOKAN_FILE_INFO DokanFileInfo) {
+                                         const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "Close: %ls\n\n", FileName);
@@ -220,10 +221,9 @@ static void DOKAN_CALLBACK FuseCloseFile(LPCWSTR FileName,
   impl->close_file(FileName, DokanFileInfo);
 }
 
-static NTSTATUS DOKAN_CALLBACK FuseReadFile(LPCWSTR FileName, LPVOID Buffer,
-                                            DWORD BufferLength,
-                                            LPDWORD ReadLength, LONGLONG Offset,
-                                            PDOKAN_FILE_INFO DokanFileInfo) {
+static NTSTATUS DOKAN_CALLBACK FuseReadFile(
+    LPCWSTR FileName, LPVOID Buffer, DWORD BufferLength, LPDWORD ReadLength,
+    LONGLONG Offset, const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "ReadFile: %ls from %lld len %u\n", FileName,
@@ -234,11 +234,10 @@ static NTSTATUS DOKAN_CALLBACK FuseReadFile(LPCWSTR FileName, LPVOID Buffer,
       FileName, Buffer, BufferLength, ReadLength, Offset, DokanFileInfo));
 }
 
-static NTSTATUS DOKAN_CALLBACK FuseWriteFile(LPCWSTR FileName, LPCVOID Buffer,
-                                             DWORD NumberOfBytesToWrite,
-                                             LPDWORD NumberOfBytesWritten,
-                                             LONGLONG Offset,
-                                             PDOKAN_FILE_INFO DokanFileInfo) {
+static NTSTATUS DOKAN_CALLBACK
+FuseWriteFile(LPCWSTR FileName, LPCVOID Buffer, DWORD NumberOfBytesToWrite,
+              LPDWORD NumberOfBytesWritten, LONGLONG Offset,
+              const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "WriteFile: %ls, offset %lld, length " PRIuDWORD "\n", FileName,
@@ -251,7 +250,7 @@ static NTSTATUS DOKAN_CALLBACK FuseWriteFile(LPCWSTR FileName, LPCVOID Buffer,
 }
 
 static NTSTATUS DOKAN_CALLBACK
-FuseFlushFileBuffers(LPCWSTR FileName, PDOKAN_FILE_INFO DokanFileInfo) {
+FuseFlushFileBuffers(LPCWSTR FileName, const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "FlushFileBuffers: %ls\n", FileName);
@@ -263,7 +262,7 @@ FuseFlushFileBuffers(LPCWSTR FileName, PDOKAN_FILE_INFO DokanFileInfo) {
 
 static NTSTATUS DOKAN_CALLBACK FuseGetFileInformation(
     LPCWSTR FileName, PDOKAN_FILE_INFORMATION HandleFileInformation,
-    PDOKAN_FILE_INFO DokanFileInfo) {
+    const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "GetFileInfo: : %ls\n", FileName);
@@ -273,8 +272,9 @@ static NTSTATUS DOKAN_CALLBACK FuseGetFileInformation(
       FileName, HandleFileInformation, DokanFileInfo));
 }
 
-static NTSTATUS DOKAN_CALLBACK FuseSetFileDisposition(
-    LPCWSTR FileName, ULONG DispositionFlags, PDOKAN_FILE_INFO DokanFileInfo) {
+static NTSTATUS DOKAN_CALLBACK
+FuseSetFileDisposition(LPCWSTR FileName, ULONG DispositionFlags,
+                       const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "SetFileDisposition: %ls\n", FileName);
@@ -291,9 +291,10 @@ static NTSTATUS DOKAN_CALLBACK FuseSetFileDisposition(
   return errno_to_ntstatus_error(impl->delete_file(FileName, DokanFileInfo));
 }
 
-static NTSTATUS DOKAN_CALLBACK FuseMoveFile(
-    LPCWSTR FileName, // existing file name
-    LPCWSTR NewFileName, ULONG RenameFlags, PDOKAN_FILE_INFO DokanFileInfo) {
+static NTSTATUS DOKAN_CALLBACK
+FuseMoveFile(LPCWSTR FileName,  // existing file name
+             LPCWSTR NewFileName, ULONG RenameFlags,
+             const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "MoveFile: %ls -> %ls\n\n", FileName, NewFileName);
@@ -309,10 +310,9 @@ static NTSTATUS DOKAN_CALLBACK FuseMoveFile(
       impl->move_file(FileName, NewFileName, replaceIfExisting, DokanFileInfo));
 }
 
-static NTSTATUS DOKAN_CALLBACK FuseLockFile(LPCWSTR FileName,
-                                            LONGLONG ByteOffset,
-                                            LONGLONG Length,
-                                            PDOKAN_FILE_INFO DokanFileInfo) {
+static NTSTATUS DOKAN_CALLBACK
+FuseLockFile(LPCWSTR FileName, LONGLONG ByteOffset, LONGLONG Length,
+             const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "LockFile: %ls\n", FileName);
@@ -322,10 +322,9 @@ static NTSTATUS DOKAN_CALLBACK FuseLockFile(LPCWSTR FileName,
       impl->lock_file(FileName, ByteOffset, Length, DokanFileInfo));
 }
 
-static NTSTATUS DOKAN_CALLBACK FuseUnlockFile(LPCWSTR FileName,
-                                              LONGLONG ByteOffset,
-                                              LONGLONG Length,
-                                              PDOKAN_FILE_INFO DokanFileInfo) {
+static NTSTATUS DOKAN_CALLBACK
+FuseUnlockFile(LPCWSTR FileName, LONGLONG ByteOffset, LONGLONG Length,
+               const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "UnlockFile: %ls\n", FileName);
@@ -335,8 +334,9 @@ static NTSTATUS DOKAN_CALLBACK FuseUnlockFile(LPCWSTR FileName,
       impl->unlock_file(FileName, ByteOffset, Length, DokanFileInfo));
 }
 
-static NTSTATUS DOKAN_CALLBACK FuseSetEndOfFile(
-    LPCWSTR FileName, LONGLONG ByteOffset, PDOKAN_FILE_INFO DokanFileInfo) {
+static NTSTATUS DOKAN_CALLBACK
+FuseSetEndOfFile(LPCWSTR FileName, LONGLONG ByteOffset,
+                 const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "SetEndOfFile: %ls, %lld\n", FileName, ByteOffset);
@@ -346,8 +346,9 @@ static NTSTATUS DOKAN_CALLBACK FuseSetEndOfFile(
       impl->set_end_of_file(FileName, ByteOffset, DokanFileInfo));
 }
 
-static NTSTATUS DOKAN_CALLBACK FuseSetAllocationSize(
-  LPCWSTR FileName, LONGLONG ByteOffset, PDOKAN_FILE_INFO DokanFileInfo) {
+static NTSTATUS DOKAN_CALLBACK
+FuseSetAllocationSize(LPCWSTR FileName, LONGLONG ByteOffset,
+                      const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "SetAllocationSize: %ls, %lld\n", FileName, ByteOffset);
@@ -377,7 +378,7 @@ static NTSTATUS DOKAN_CALLBACK FuseSetAllocationSize(
 
 static NTSTATUS DOKAN_CALLBACK FuseSetFileBasicInformation(
     LPCWSTR FileName, const DOKAN_BASIC_INFORMATION *BasicInfo,
-    PDOKAN_FILE_INFO DokanFileInfo) {
+    const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "SetFileBasicInformation: %ls\n", FileName);
@@ -416,7 +417,7 @@ static NTSTATUS DOKAN_CALLBACK FuseSetFileBasicInformation(
 
 static NTSTATUS DOKAN_CALLBACK FuseGetDiskFreeSpace(
     PULONGLONG FreeBytesAvailable, PULONGLONG TotalNumberOfBytes,
-    PULONGLONG TotalNumberOfFreeBytes, PDOKAN_FILE_INFO DokanFileInfo) {
+    PULONGLONG TotalNumberOfFreeBytes, const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "GetDiskFreeSpace\n");
@@ -427,11 +428,11 @@ static NTSTATUS DOKAN_CALLBACK FuseGetDiskFreeSpace(
                                 TotalNumberOfFreeBytes, DokanFileInfo));
 }
 
-static NTSTATUS DOKAN_CALLBACK
-GetVolumeInformation(LPWSTR VolumeNameBuffer, DWORD VolumeNameSize,
-                     LPDWORD VolumeSerialNumber, LPDWORD MaximumComponentLength,
-                     LPDWORD FileSystemFlags, LPWSTR FileSystemNameBuffer,
-                     DWORD FileSystemNameSize, PDOKAN_FILE_INFO DokanFileInfo) {
+static NTSTATUS DOKAN_CALLBACK GetVolumeInformation(
+    LPWSTR VolumeNameBuffer, DWORD VolumeNameSize, LPDWORD VolumeSerialNumber,
+    LPDWORD MaximumComponentLength, LPDWORD FileSystemFlags,
+    LPWSTR FileSystemNameBuffer, DWORD FileSystemNameSize,
+    const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "GetVolumeInformation\n");
@@ -444,8 +445,8 @@ GetVolumeInformation(LPWSTR VolumeNameBuffer, DWORD VolumeNameSize,
       FileSystemNameSize, DokanFileInfo, FileSystemFlags));
 }
 
-static NTSTATUS DOKAN_CALLBACK FuseMounted(LPCWSTR /*MountPoint*/,
-                                           PDOKAN_FILE_INFO DokanFileInfo) {
+static NTSTATUS DOKAN_CALLBACK
+FuseMounted(LPCWSTR /*MountPoint*/, const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "Mounted\n");
@@ -454,7 +455,8 @@ static NTSTATUS DOKAN_CALLBACK FuseMounted(LPCWSTR /*MountPoint*/,
   return errno_to_ntstatus_error(impl->mounted(DokanFileInfo));
 }
 
-static NTSTATUS DOKAN_CALLBACK FuseUnmounted(PDOKAN_FILE_INFO DokanFileInfo) {
+static NTSTATUS DOKAN_CALLBACK
+FuseUnmounted(const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "Unmount\n");
