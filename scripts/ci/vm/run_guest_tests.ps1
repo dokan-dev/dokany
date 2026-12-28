@@ -52,7 +52,15 @@ function Write-AtomicAsciiFile {
     )
     $tmp = "$Path.tmp"
     [System.IO.File]::WriteAllText($tmp, $Value, [System.Text.Encoding]::ASCII)
-    Move-Item -LiteralPath $tmp -Destination $Path -Force
+    # Use .NET File APIs instead of Move-Item to avoid auto-loading
+    # Microsoft.PowerShell.Management during Session 1 startup. .NET Framework
+    # 4.x lacks the File.Move overwrite overload, so replace existing targets.
+    if ([System.IO.File]::Exists($Path)) {
+        # [NullString]::Value passes a true null instead of PowerShell's empty-string coercion.
+        [System.IO.File]::Replace($tmp, $Path, [NullString]::Value)
+    } else {
+        [System.IO.File]::Move($tmp, $Path)
+    }
 }
 
 function Read-GuestLogChunk {
@@ -127,6 +135,197 @@ function Open-GuestSession1Process {
     }
 }
 
+function Read-GuestSession1PidFile {
+    param([Parameter(Mandatory = $true)][string]$PidPath)
+    if (-not (Test-Path -LiteralPath $PidPath -PathType Leaf)) {
+        return $null
+    }
+    $rawPid = Get-Content -LiteralPath $PidPath -Raw -ErrorAction SilentlyContinue
+    if ($null -ne $rawPid -and $rawPid.Trim() -match '^\d+$') {
+        return [int]$rawPid.Trim()
+    }
+    return $null
+}
+
+function Invoke-GuestSession1TaskPoll {
+    param(
+        [Parameter(Mandatory = $true)][string]$TaskName,
+        [Parameter(Mandatory = $true)][hashtable]$State,
+        [Parameter(Mandatory = $true)][int]$RunningStartTimeoutSeconds,
+        [Parameter(Mandatory = $true)][scriptblock]$GetTaskState
+    )
+    try {
+        $polled = & $GetTaskState $TaskName
+        if ([string]::IsNullOrWhiteSpace($polled)) { return }
+        $State.LastState = $polled
+        if ($polled -ne 'Running' -or $State.SawRunning) { return }
+        $State.SawRunning = $true
+        if ($RunningStartTimeoutSeconds -gt $State.EffectiveTimeout) {
+            $State.EffectiveTimeout = $RunningStartTimeoutSeconds
+            $State.Deadline = $State.StartTime.AddSeconds($RunningStartTimeoutSeconds)
+        }
+    } catch {
+        $State.PollErrors++
+        $State.LastError = $_.Exception.Message
+        if ($State.PollErrors -eq 1 -or ($State.PollErrors % 5) -eq 0) {
+            [Console]::Out.Flush()
+            Write-Warning "Transient scheduled task query error #$($State.PollErrors) for '$TaskName': $($State.LastError)"
+        }
+    }
+}
+
+function Format-GuestSession1StartTimeout {
+    param(
+        [Parameter(Mandatory = $true)][string]$TaskName,
+        [Parameter(Mandatory = $true)][hashtable]$State,
+        [Parameter(Mandatory = $true)][scriptblock]$GetTaskInfo
+    )
+    $taskInfo = try { & $GetTaskInfo $TaskName } catch { $null }
+    $lastResult = if ($null -ne $taskInfo -and $null -ne $taskInfo.PSObject.Properties['LastTaskResult']) {
+        $taskInfo.LastTaskResult
+    } else {
+        '<unavailable>'
+    }
+    $errSuffix = if (-not [string]::IsNullOrEmpty($State.LastError)) { ", LastCimError=$($State.LastError)" } else { '' }
+    return "Scheduled task '$TaskName' never started Session 1 within $($State.EffectiveTimeout)s (State=$($State.LastState), LastTaskResult=$lastResult$errSuffix)."
+}
+
+function Wait-GuestSession1Startup {
+    param(
+        [Parameter(Mandatory = $true)][string]$TaskName,
+        [Parameter(Mandatory = $true)][string]$LogPath,
+        [Parameter(Mandatory = $true)][string]$PidPath,
+        [Parameter(Mandatory = $true)][string]$ExitPath,
+        [Parameter(Mandatory = $true)][ref]$ByteOffset,
+        [Parameter(Mandatory = $true)][int]$StartTimeoutSeconds,
+        [Parameter(Mandatory = $true)][int]$RunningStartTimeoutSeconds,
+        [Parameter(Mandatory = $true)][int]$PollIntervalMs,
+        [Parameter(Mandatory = $true)][int]$TaskPollIntervalMs,
+        [Parameter(Mandatory = $true)][scriptblock]$GetTaskState,
+        [Parameter(Mandatory = $true)][scriptblock]$GetTaskInfo,
+        [Parameter(Mandatory = $true)][scriptblock]$LogWriter
+    )
+    # Poll Get-ScheduledTask slowly inside try/catch so transient WMI/CIM errors
+    # (e.g., 0x80070002) warn and retry instead of aborting.
+    $startTime = Get-Date
+    $state = @{
+        SawRunning       = $false
+        LastState        = '<unknown>'
+        LastError        = ''
+        PollErrors       = 0
+        StartTime        = $startTime
+        EffectiveTimeout = $StartTimeoutSeconds
+        Deadline         = $startTime.AddSeconds($StartTimeoutSeconds)
+    }
+    $nextTaskPoll = $startTime
+
+    while ($true) {
+        Read-GuestLogChunk -Path $LogPath -ByteOffset $ByteOffset -Writer $LogWriter
+
+        $childPid = Read-GuestSession1PidFile -PidPath $PidPath
+        if ($null -ne $childPid) {
+            return @{ ChildPid = $childPid; ChildExited = $false; ExitReason = ''; TaskPollErrors = $state.PollErrors }
+        }
+        if (Test-Path -LiteralPath $ExitPath -PathType Leaf) {
+            return @{ ChildPid = $null; ChildExited = $true; ExitReason = 'ExitFile'; TaskPollErrors = $state.PollErrors }
+        }
+
+        $now = Get-Date
+        if ($now -ge $nextTaskPoll) {
+            $nextTaskPoll = $now.AddMilliseconds($TaskPollIntervalMs)
+            Invoke-GuestSession1TaskPoll -TaskName $TaskName -State $state -RunningStartTimeoutSeconds $RunningStartTimeoutSeconds -GetTaskState $GetTaskState
+        }
+        if ($state.SawRunning -and $state.LastState -notin @('Running', 'Queued')) {
+            return @{ ChildPid = $null; ChildExited = $true; ExitReason = 'TaskExitedBeforePid'; TaskPollErrors = $state.PollErrors }
+        }
+        if ($now -gt $state.Deadline) {
+            throw (Format-GuestSession1StartTimeout -TaskName $TaskName -State $state -GetTaskInfo $GetTaskInfo)
+        }
+        Start-Sleep -Milliseconds $PollIntervalMs
+    }
+}
+
+function Wait-GuestSession1Process {
+    param(
+        [Parameter(Mandatory = $true)]$Process,
+        [Parameter(Mandatory = $true)][int]$ChildPid,
+        [Parameter(Mandatory = $true)][string]$LogPath,
+        [Parameter(Mandatory = $true)][string]$ExitPath,
+        [Parameter(Mandatory = $true)][ref]$ByteOffset,
+        [Parameter(Mandatory = $true)][int]$ExitGraceSeconds,
+        [Parameter(Mandatory = $true)][int]$PollIntervalMs,
+        [Parameter(Mandatory = $true)][scriptblock]$LogWriter
+    )
+    $exitFileSeenAt = $null
+    while ($true) {
+        Read-GuestLogChunk -Path $LogPath -ByteOffset $ByteOffset -Writer $LogWriter
+        $hasExit = Test-Path -LiteralPath $ExitPath -PathType Leaf
+        if ($hasExit -and $null -eq $exitFileSeenAt) {
+            $exitFileSeenAt = Get-Date
+        }
+        if ([bool]$Process.HasExited) {
+            return @{ ChildExited = $true; ExitReason = 'ProcessExited' }
+        }
+        if ($hasExit -and ((Get-Date) - $exitFileSeenAt).TotalSeconds -ge $ExitGraceSeconds) {
+            [Console]::Out.Flush()
+            Write-Warning "Session 1 wrote $ExitPath but PID $ChildPid did not exit within ${ExitGraceSeconds}s; proceeding."
+            return @{ ChildExited = $false; ExitReason = 'ExitFileGraceTimeout' }
+        }
+        Start-Sleep -Milliseconds $PollIntervalMs
+    }
+}
+
+function Format-GuestSession1ExitCode {
+    param(
+        [AllowNull()]$ChildProc,
+        [AllowNull()]$FallbackExitCode
+    )
+    $procExitCode = if ($null -ne $ChildProc) {
+        try { $ChildProc.ExitCode } catch { $null }
+    } else {
+        $FallbackExitCode
+    }
+    if ($null -eq $procExitCode) {
+        return '<unknown>'
+    }
+    $u32 = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$procExitCode), 0)
+    return ("$procExitCode (0x{0:X8})" -f $u32)
+}
+
+function Resolve-GuestSession1Exit {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExitPath,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$ExitReason,
+        [AllowNull()]$ChildPid,
+        [AllowNull()]$ChildProc,
+        [AllowNull()]$ChildProcExitCode
+    )
+    $hasExit = Test-Path -LiteralPath $ExitPath -PathType Leaf
+    if ($hasExit) {
+        $reason = if ($ExitReason -eq 'ExitFileGraceTimeout') { $ExitReason } else { 'ExitFile' }
+        $rawExit = Get-Content -LiteralPath $ExitPath -Raw -ErrorAction SilentlyContinue
+        $code = if ($null -ne $rawExit -and $rawExit.Trim() -match '^-?\d+$') { [int]$rawExit.Trim() } else { 1 }
+        return @{ SawExitFile = $true; ExitReason = $reason; ExitCode = $code }
+    }
+    if ($ExitReason -eq 'ProcessExited') {
+        $codeDesc = Format-GuestSession1ExitCode -ChildProc $ChildProc -FallbackExitCode $ChildProcExitCode
+        [Console]::Out.Flush()
+        Write-Warning "Session 1 process (PID $ChildPid) exited with code $codeDesc without writing $ExitPath."
+        return @{ SawExitFile = $false; ExitReason = 'ProcessExitedWithoutExitFile'; ExitCode = 1 }
+    }
+    return @{ SawExitFile = $false; ExitReason = $ExitReason; ExitCode = 1 }
+}
+
+function Close-GuestSession1Process {
+    param([AllowNull()]$Process)
+    if ($null -eq $Process) { return }
+    try {
+        $Process.Dispose()
+    } catch {
+        Write-Verbose "Ignoring Session 1 process handle dispose error: $($_.Exception.Message)"
+    }
+}
+
 function Wait-GuestSession1Task {
     [CmdletBinding()]
     [OutputType([hashtable])]
@@ -136,6 +335,7 @@ function Wait-GuestSession1Task {
         [Parameter(Mandatory = $true)][string]$PidPath,
         [Parameter(Mandatory = $true)][string]$ExitPath,
         [int]$StartTimeoutSeconds = 60,
+        [int]$RunningStartTimeoutSeconds = 0,
         [int]$ExitGraceSeconds = 15,
         [int]$PollIntervalMs = 400,
         [int]$TaskPollIntervalMs = 2000,
@@ -148,171 +348,214 @@ function Wait-GuestSession1Task {
     )
 
     $offset = [int64]0
-    $taskPollErrors = 0
-    $childPid = $null
     $childProc = $null
     $childProcExitCode = $null
-    $childExited = $false
-    $hasExit = $false
-    $exitReason = ''
+    $resolved = $null
 
     try {
-        # Phase 1: Startup window — wait until Session 1 writes its PID (or exit) file.
-        # Poll Get-ScheduledTask slowly inside try/catch so transient WMI/CIM errors (e.g., 0x80070002)
-        # warn and retry instead of aborting. Always enforce StartTimeoutSeconds until a handoff file appears.
-        $sawTaskRunning = $false
-        $lastTaskState = '<unknown>'
-        $lastTaskError = ''
-        $startDeadline = (Get-Date).AddSeconds($StartTimeoutSeconds)
-        $nextTaskPoll = Get-Date
-
-        while ($true) {
-            Read-GuestLogChunk -Path $LogPath -ByteOffset ([ref]$offset) -Writer $LogWriter
-
-            if (Test-Path -LiteralPath $PidPath -PathType Leaf) {
-                $rawPid = Get-Content -LiteralPath $PidPath -Raw -ErrorAction SilentlyContinue
-                if ($null -ne $rawPid -and $rawPid.Trim() -match '^\d+$') {
-                    $childPid = [int]$rawPid.Trim()
-                    break
-                }
-            }
-            if (Test-Path -LiteralPath $ExitPath -PathType Leaf) {
-                $childExited = $true
-                $exitReason = 'ExitFile'
-                break
-            }
-
-            $now = Get-Date
-            if ($now -ge $nextTaskPoll) {
-                $nextTaskPoll = $now.AddMilliseconds($TaskPollIntervalMs)
-                try {
-                    $state = & $GetTaskState $TaskName
-                    if (-not [string]::IsNullOrWhiteSpace($state)) {
-                        $lastTaskState = $state
-                        if ($state -eq 'Running') { $sawTaskRunning = $true }
-                    }
-                } catch {
-                    $taskPollErrors++
-                    $lastTaskError = $_.Exception.Message
-                    if ($taskPollErrors -eq 1 -or ($taskPollErrors % 5) -eq 0) {
-                        [Console]::Out.Flush()
-                        Write-Warning "Transient scheduled task query error #$taskPollErrors for '$TaskName': $lastTaskError"
-                    }
-                }
-            }
-
-            if ($sawTaskRunning -and $lastTaskState -ne 'Running' -and $lastTaskState -ne 'Queued') {
-                $childExited = $true
-                $exitReason = 'TaskExitedBeforePid'
-                break
-            }
-            if ($now -gt $startDeadline) {
-                $taskInfo = try { & $GetTaskInfo $TaskName } catch { $null }
-                $lastResult = if ($null -ne $taskInfo -and $null -ne $taskInfo.PSObject.Properties['LastTaskResult']) {
-                    $taskInfo.LastTaskResult
-                } else {
-                    '<unavailable>'
-                }
-                $errSuffix = if (-not [string]::IsNullOrEmpty($lastTaskError)) { ", LastCimError=$lastTaskError" } else { '' }
-                throw "Scheduled task '$TaskName' never started Session 1 within ${StartTimeoutSeconds}s (State=$lastTaskState, LastTaskResult=$lastResult$errSuffix)."
-            }
-
-            Start-Sleep -Milliseconds $PollIntervalMs
+        $startupArgs = @{
+            TaskName                   = $TaskName
+            LogPath                    = $LogPath
+            PidPath                    = $PidPath
+            ExitPath                   = $ExitPath
+            ByteOffset                 = [ref]$offset
+            StartTimeoutSeconds        = $StartTimeoutSeconds
+            RunningStartTimeoutSeconds = $RunningStartTimeoutSeconds
+            PollIntervalMs             = $PollIntervalMs
+            TaskPollIntervalMs         = $TaskPollIntervalMs
+            GetTaskState               = $GetTaskState
+            GetTaskInfo                = $GetTaskInfo
+            LogWriter                  = $LogWriter
         }
+        $startup = Wait-GuestSession1Startup @startupArgs
+        $childPid = $startup.ChildPid
+        $childExited = $startup.ChildExited
+        $exitReason = $startup.ExitReason
+        $taskPollErrors = $startup.TaskPollErrors
 
-        # Phase 2: Direct OS process monitoring — zero WMI/CIM calls for the rest of the shard.
+        # Direct OS process monitoring avoids WMI/CIM calls for the rest of the shard.
         if ($null -ne $childPid) {
-            $attach = Open-GuestSession1Process `
-                -ProcessId $childPid `
-                -ExpectedProcessName $ExpectedProcessName `
-                -GetProcessById $GetProcessById
+            $attachArgs = @{
+                ProcessId           = $childPid
+                ExpectedProcessName = $ExpectedProcessName
+                GetProcessById      = $GetProcessById
+            }
+            $attach = Open-GuestSession1Process @attachArgs
             $childProc = $attach.Process
             if (-not [string]::IsNullOrEmpty($attach.Warning)) {
                 [Console]::Out.Flush()
                 Write-Warning $attach.Warning
             }
-
             if ($null -eq $childProc) {
                 $childExited = $true
                 $exitReason = $attach.Reason
                 $childProcExitCode = $attach.ExitCode
             } else {
-                $exitFileSeenAt = $null
-                while ($true) {
-                    Read-GuestLogChunk -Path $LogPath -ByteOffset ([ref]$offset) -Writer $LogWriter
-                    $hasExit = Test-Path -LiteralPath $ExitPath -PathType Leaf
-                    if ($hasExit -and $null -eq $exitFileSeenAt) {
-                        $exitFileSeenAt = Get-Date
-                    }
-                    if ([bool]$childProc.HasExited) {
-                        $childExited = $true
-                        $exitReason = 'ProcessExited'
-                        break
-                    }
-                    if ($hasExit -and ((Get-Date) - $exitFileSeenAt).TotalSeconds -ge $ExitGraceSeconds) {
-                        [Console]::Out.Flush()
-                        Write-Warning "Session 1 wrote $ExitPath but PID $childPid did not exit within ${ExitGraceSeconds}s; proceeding."
-                        $exitReason = 'ExitFileGraceTimeout'
-                        break
-                    }
-                    Start-Sleep -Milliseconds $PollIntervalMs
+                $procArgs = @{
+                    Process          = $childProc
+                    ChildPid         = $childPid
+                    LogPath          = $LogPath
+                    ExitPath         = $ExitPath
+                    ByteOffset       = [ref]$offset
+                    ExitGraceSeconds = $ExitGraceSeconds
+                    PollIntervalMs   = $PollIntervalMs
+                    LogWriter        = $LogWriter
                 }
+                $procRes = Wait-GuestSession1Process @procArgs
+                $childExited = $procRes.ChildExited
+                $exitReason = $procRes.ExitReason
             }
         }
 
-        # Final log drain and exit-file reconciliation.
         Read-GuestLogChunk -Path $LogPath -ByteOffset ([ref]$offset) -Writer $LogWriter
         if ($FinalDrainMs -gt 0) {
             Start-Sleep -Milliseconds $FinalDrainMs
             Read-GuestLogChunk -Path $LogPath -ByteOffset ([ref]$offset) -Writer $LogWriter
         }
 
-        $hasExit = Test-Path -LiteralPath $ExitPath -PathType Leaf
-        if ($hasExit) {
-            if ($exitReason -ne 'ExitFileGraceTimeout') {
-                $exitReason = 'ExitFile'
-            }
-        } elseif ($exitReason -eq 'ProcessExited') {
-            $exitReason = 'ProcessExitedWithoutExitFile'
-            $procExitCode = if ($null -ne $childProc) {
-                try { $childProc.ExitCode } catch { $null }
-            } else {
-                $childProcExitCode
-            }
-            $codeDesc = if ($null -ne $procExitCode) {
-                $u32 = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$procExitCode), 0)
-                "$procExitCode (0x{0:X8})" -f $u32
-            } else {
-                '<unknown>'
-            }
-            [Console]::Out.Flush()
-            Write-Warning "Session 1 process (PID $childPid) exited with code $codeDesc without writing $ExitPath."
+        $resolveArgs = @{
+            ExitPath          = $ExitPath
+            ExitReason        = $exitReason
+            ChildPid          = $childPid
+            ChildProc         = $childProc
+            ChildProcExitCode = $childProcExitCode
         }
+        $resolved = Resolve-GuestSession1Exit @resolveArgs
     } finally {
-        if ($null -ne $childProc) {
-            try {
-                $childProc.Dispose()
-            } catch {
-                Write-Verbose "Ignoring Session 1 process handle dispose error: $($_.Exception.Message)"
-            }
-        }
+        Close-GuestSession1Process -Process $childProc
     }
 
-    $childExit = 1
-    if ($hasExit) {
-        $rawExit = Get-Content -LiteralPath $ExitPath -Raw -ErrorAction SilentlyContinue
-        if ($null -ne $rawExit -and $rawExit.Trim() -match '^-?\d+$') {
-            $childExit = [int]$rawExit.Trim()
-        }
-    }
     return @{
-        ExitCode       = $childExit
+        ExitCode       = $resolved.ExitCode
         ChildPid       = $childPid
         ChildExited    = $childExited
-        SawExitFile    = $hasExit
-        ExitReason     = $exitReason
+        SawExitFile    = $resolved.SawExitFile
+        ExitReason     = $resolved.ExitReason
         TaskPollErrors = $taskPollErrors
     }
+}
+
+function Disable-GuestBackgroundService {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $svc = $null
+    try {
+        $svc = Get-Service -Name $Name -ErrorAction Stop
+    } catch {
+        if ($null -ne $_.CategoryInfo -and $_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+            return 'absent'
+        }
+        return "query-err:$($_.Exception.GetType().Name)"
+    }
+    if ($null -eq $svc) { return 'absent' }
+    $notes = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        Set-Service -Name $Name -StartupType Disabled -ErrorAction Stop
+        $notes.Add('disabled')
+    } catch {
+        $notes.Add("disable-err:$($_.Exception.GetType().Name)")
+    }
+    if ("$($svc.Status)" -eq 'Running') {
+        try {
+            Stop-Service -Name $Name -Force -NoWait -ErrorAction Stop
+            $notes.Add('stopping')
+        } catch {
+            $notes.Add("stop-err:$($_.Exception.GetType().Name)")
+        }
+    }
+    return ($notes -join '+')
+}
+
+function Disable-GuestNgenTasks {
+    $disabled = 0
+    $stopped = 0
+    $errors = 0
+    $tasks = @()
+    try {
+        $tasks = @(Get-ScheduledTask -TaskPath '\Microsoft\Windows\.NET Framework\' -ErrorAction Stop |
+            Where-Object { $_.TaskName -like '*NGEN*' })
+    } catch {
+        if ($null -ne $_.CategoryInfo -and $_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+            return @{ Disabled = 0; Stopped = 0; Errors = 0; QueryError = '' }
+        }
+        return @{ Disabled = 0; Stopped = 0; Errors = 1; QueryError = $_.Exception.GetType().Name }
+    }
+    foreach ($task in $tasks) {
+        try {
+            Disable-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null
+            $disabled++
+        } catch {
+            $errors++
+        }
+        if ($task.State -eq 'Running') {
+            try {
+                Stop-ScheduledTask -InputObject $task -ErrorAction Stop
+                $stopped++
+            } catch {
+                $errors++
+            }
+        }
+    }
+    return @{ Disabled = $disabled; Stopped = $stopped; Errors = $errors; QueryError = '' }
+}
+
+function Disable-GuestBackgroundMaintenance {
+    $maintState = 'ok'
+    $maintKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance'
+    try {
+        if (-not (Test-Path -LiteralPath $maintKey)) {
+            New-Item -Path $maintKey -Force -ErrorAction Stop | Out-Null
+        }
+        Set-ItemProperty -LiteralPath $maintKey -Name 'MaintenanceDisabled' -Type DWord -Value 1 -ErrorAction Stop
+    } catch {
+        $maintState = "err:$($_.Exception.GetType().Name)"
+    }
+    # Keep WSearch enabled on Windows 11 to preserve desktop indexer coverage.
+    $svcParts = @('UsoSvc', 'DiagTrack' | ForEach-Object { "$_=$(Disable-GuestBackgroundService -Name $_)" })
+    $ngen = Disable-GuestNgenTasks
+    $ngenQueryNote = if ([string]::IsNullOrEmpty($ngen.QueryError)) { '' } else { ", NgenQuery=err:$($ngen.QueryError)" }
+    Write-Host "=== Background maintenance suppression: MaintenanceDisabled=$maintState, Services=[$($svcParts -join ',')], NgenDisabled=$($ngen.Disabled), NgenStopped=$($ngen.Stopped), NgenErrors=$($ngen.Errors)$ngenQueryNote ==="
+}
+
+function Enable-GuestProcessCreationAudit {
+    $regState = 'ok'
+    $auditKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit'
+    try {
+        if (-not (Test-Path -LiteralPath $auditKey)) {
+            New-Item -Path $auditKey -Force -ErrorAction Stop | Out-Null
+        }
+        Set-ItemProperty -LiteralPath $auditKey -Name 'ProcessCreationIncludeCmdLine_Enabled' -Type DWord -Value 1 -ErrorAction Stop
+    } catch {
+        $regState = "err:$($_.Exception.GetType().Name)"
+    }
+    # Locale-independent GUID for Detailed Tracking -> Process Creation (Event 4688).
+    $auditExit = 'err'
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & auditpol.exe /set '/subcategory:{0CCE922B-69AE-11D9-BED3-505054503030}' /success:enable /failure:enable 2>&1 | Out-Null
+        $auditExit = "$LASTEXITCODE"
+    } catch {
+        $auditExit = "err:$($_.Exception.GetType().Name)"
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    Write-Host "=== Process creation audit (4688): CmdLineReg=$regState, AuditPolExit=$auditExit ==="
+}
+
+function Initialize-GuestRuntimeEnvironment {
+    # TaskScheduler/Operational is disabled by default on Windows Server; enable it best-effort
+    # so failure diagnostics capture task lifecycle events without modifying baked VM images.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & wevtutil.exe sl 'Microsoft-Windows-TaskScheduler/Operational' /e:true 2>&1 | Out-Null
+    } catch {
+        Write-Verbose "Skipping TaskScheduler/Operational enablement: $($_.Exception.Message)"
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    Disable-GuestBackgroundMaintenance
+    Enable-GuestProcessCreationAudit
 }
 
 # Win32-OpenSSH runs in Session 0 (non-interactive service WindowStation), where IFSTest's
@@ -341,17 +584,7 @@ if (-not $InSession1 -and (Get-Process -Id $PID).SessionId -eq 0) {
     $consoleUser = "$env:COMPUTERNAME\Administrator"
     Write-Host "=== Trampolining from Session 0 into interactive Session 1 as $consoleUser ===" -ForegroundColor Cyan
 
-    # TaskScheduler/Operational is disabled by default on Windows Server; enable it best-effort
-    # so failure diagnostics capture task lifecycle events without modifying baked VM images.
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        & wevtutil.exe sl 'Microsoft-Windows-TaskScheduler/Operational' /e:true 2>&1 | Out-Null
-    } catch {
-        Write-Verbose "Skipping TaskScheduler/Operational enablement: $($_.Exception.Message)"
-    } finally {
-        $ErrorActionPreference = $prevEap
-    }
+    Initialize-GuestRuntimeEnvironment
 
     $taskName = 'DokanCITests'
     $logPath = 'C:\ci\guest_tests.log'
@@ -365,18 +598,24 @@ if (-not $InSession1 -and (Get-Process -Id $PID).SessionId -eq 0) {
 
     $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/d /c `"powershell.exe $psArgs > `"$logPath`" 2>&1`""
     $principal = New-ScheduledTaskPrincipal -UserId $consoleUser -LogonType Interactive -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+    # Task Scheduler defaults to Priority 7 (BELOW_NORMAL_PRIORITY_CLASS with low
+    # I/O and memory priority); use 4 (NORMAL_PRIORITY_CLASS) so tests are not
+    # starved by post-boot background work.
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4 -ExecutionTimeLimit (New-TimeSpan -Hours 2)
     Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
 
     $childExited = $false
     $waitResult = $null
     try {
         Start-ScheduledTask -TaskName $taskName
-        $waitResult = Wait-GuestSession1Task `
-            -TaskName $taskName `
-            -LogPath $logPath `
-            -PidPath $pidPath `
-            -ExitPath $exitPath
+        $waitArgs = @{
+            TaskName                   = $taskName
+            LogPath                    = $logPath
+            PidPath                    = $pidPath
+            ExitPath                   = $exitPath
+            RunningStartTimeoutSeconds = 180
+        }
+        $waitResult = Wait-GuestSession1Task @waitArgs
         $childExited = $waitResult.ChildExited
     } finally {
         if (-not $childExited) {
@@ -754,6 +993,97 @@ function Write-KernelModuleSnapshot {
     return $current
 }
 
+function Test-IsNgenTaskEvent {
+    param([Parameter(Mandatory = $true)]$EventRecord)
+    $msg = if ($null -ne $EventRecord.Message) { [string]$EventRecord.Message } else { '' }
+    if (-not [string]::IsNullOrEmpty($msg)) {
+        return ($msg -match '(?i)\bNGEN\b')
+    }
+    try {
+        return (([string]$EventRecord.ToXml()) -match '(?i)\bNGEN\b')
+    } catch {
+        return $false
+    }
+}
+
+function Get-GuestSummaryEvents {
+    param(
+        [Parameter(Mandatory = $true)][string]$LogName,
+        [Parameter(Mandatory = $true)][string]$XPath,
+        [Parameter(Mandatory = $true)][int]$Limit,
+        [Parameter(Mandatory = $true)][scriptblock]$QueryEvents
+    )
+    try {
+        $events = @(& $QueryEvents $LogName $XPath $Limit | Where-Object { $null -ne $_ })
+        return @{ Ok = $true; Events = $events; Truncated = ($events.Count -ge $Limit) }
+    } catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') {
+            return @{ Ok = $true; Events = @(); Truncated = $false }
+        }
+        return @{ Ok = $false; Events = @(); Truncated = $false }
+    }
+}
+
+function Format-GuestSummaryCount {
+    param(
+        [Parameter(Mandatory = $true)][int]$Count,
+        [Parameter(Mandatory = $true)][bool]$Truncated
+    )
+    if ($Truncated) { return "${Count}+" }
+    return "$Count"
+}
+
+function Write-GuestBackgroundActivitySummary {
+    param(
+        [DateTime]$NowUtc = [DateTime]::UtcNow,
+        [int]$MaxEvents = 1000,
+        [scriptblock]$GetBootTime = {
+            $os = Get-CimInstance -ClassName Win32_OperatingSystem -OperationTimeoutSec 10 -ErrorAction SilentlyContinue
+            if ($null -ne $os) { return $os.LastBootUpTime }
+            return $null
+        },
+        [scriptblock]$QueryEvents = {
+            param([string]$LogName, [string]$XPath, [int]$Limit)
+            Get-WinEvent -LogName $LogName -FilterXPath $XPath -MaxEvents $Limit -ErrorAction Stop
+        },
+        [scriptblock]$WriteLine = { param([string]$Line) Write-Host $Line }
+    )
+    # Cover the full ephemeral VM boot (shards may exceed 60m); fall back to the
+    # last 60m only when LastBootUpTime is unavailable or ahead of $now. Note
+    # that TaskScheduler/Operational is disabled by default on Windows Server
+    # until Initialize-GuestRuntimeEnvironment enables it, so NgenStarts and
+    # NgenEnds only reflect events logged after that point.
+    $now = $NowUtc.ToUniversalTime()
+    $endUtc = $now.AddMinutes(5)
+    $boot = try { & $GetBootTime } catch { $null }
+    $bootUtc = if ($null -ne $boot) { ([DateTime]$boot).ToUniversalTime() } else { $null }
+    $sinceUtc = if ($null -ne $bootUtc -and $bootUtc -le $now) { $bootUtc } else { $now.AddMinutes(-60) }
+    $startStr = $sinceUtc.ToString('o')
+    $endStr = $endUtc.ToString('o')
+    $timeClause = "TimeCreated[@SystemTime>='$startStr' and @SystemTime<='$endStr']"
+
+    # Filter provider name case-insensitively in PowerShell: Windows emits 'disk'
+    # on Windows 11 and 'Disk' on Server 2019, and Event Log XPath is case-sensitive.
+    $diskRes = Get-GuestSummaryEvents -LogName 'System' -XPath "*[System[EventID=153 and $timeClause]]" -Limit $MaxEvents -QueryEvents $QueryEvents
+    $disk153 = if ($diskRes.Ok) {
+        $diskCount = @($diskRes.Events | Where-Object { $_.ProviderName -ieq 'disk' }).Count
+        Format-GuestSummaryCount -Count $diskCount -Truncated $diskRes.Truncated
+    } else {
+        'err'
+    }
+
+    $schedRes = Get-GuestSummaryEvents -LogName 'Microsoft-Windows-TaskScheduler/Operational' -XPath "*[System[(EventID=100 or EventID=102) and $timeClause]]" -Limit $MaxEvents -QueryEvents $QueryEvents
+    $ngenStarts = 'err'
+    $ngenEnds = 'err'
+    if ($schedRes.Ok) {
+        $ngenEvents = @($schedRes.Events | Where-Object { Test-IsNgenTaskEvent -EventRecord $_ })
+        $ngenStarts = Format-GuestSummaryCount -Count (@($ngenEvents | Where-Object { $_.Id -eq 100 }).Count) -Truncated $schedRes.Truncated
+        $ngenEnds = Format-GuestSummaryCount -Count (@($ngenEvents | Where-Object { $_.Id -eq 102 }).Count) -Truncated $schedRes.Truncated
+    }
+
+    & $WriteLine "=== Guest background activity summary: Disk153=$disk153, NgenStarts=$ngenStarts, NgenEnds=$ngenEnds, SinceUtc=$startStr ==="
+}
+
 function Assert-NoBugCheck {
     $bugChecks = Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1001; ProviderName = 'Microsoft-Windows-WER-SystemErrorReporting' } -ErrorAction SilentlyContinue
     if ($bugChecks) {
@@ -781,6 +1111,9 @@ try {
     Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management' -Name 'ClearPageFileAtShutdown' -Type DWord -Value 0
     # Keep MEMORY.DMP when free space on the VM disk (e.g. 20 GiB Server Core) is below Windows' default auto-delete threshold.
     Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -Name 'AlwaysKeepMemoryDump' -Type DWord -Value 1
+    if (-not $InSession1) {
+        Initialize-GuestRuntimeEnvironment
+    }
 
     if ((& bcdedit.exe /enum '{current}' | Out-String) -notmatch 'testsigning\s+Yes') {
         throw 'Test signing is not enabled in this image.'
@@ -996,6 +1329,11 @@ try {
     }
     $scriptExit = 1
 } finally {
+    try {
+        Write-GuestBackgroundActivitySummary
+    } catch {
+        Write-Host "=== Guest background activity summary: error=$($_.Exception.Message) ==="
+    }
     if (-not [string]::IsNullOrWhiteSpace($ExitFile)) {
         Write-AtomicAsciiFile -Path $ExitFile -Value "$scriptExit"
     }
