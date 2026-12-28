@@ -166,7 +166,17 @@ against the [`tests/ifstest/baselines`](../../tests/ifstest/baselines/schema.md)
 using the same `samples/*.ps1` harnesses as local runs. Because Win32-OpenSSH executes in non-interactive
 Session 0 (where IFSTest multi-process security tests using `CreateProcessWithLogonW` fail with
 `C0000095`), [`vm/run_guest_tests.ps1`](vm/run_guest_tests.ps1) trampolines into interactive Session 1
-(`AutoAdminLogon` / `WinSta0\Default`) via a one-shot Scheduled Task and streams output back over SSH;
+(`AutoAdminLogon` / `WinSta0\Default`) via a one-shot Scheduled Task at
+`-Priority 4` (`NORMAL_PRIORITY_CLASS`, with a 180s startup timeout once
+`Running`) and streams output back over SSH. Before launching tests, it enables
+`TaskScheduler/Operational` and Security Event `4688` command-line auditing
+best-effort, sets `MaintenanceDisabled=1`, disables/stops `UsoSvc`, `DiagTrack`,
+and `.NET Framework` `*NGEN*` scheduled tasks (keeping `WSearch` enabled on
+Windows 11 for desktop indexer coverage), and logs an end-of-shard
+`Guest background activity summary` line (`Disk153`, `NgenStarts`, `NgenEnds`,
+`SinceUtc`; `+` marks counts capped at `MaxEvents`, `err` marks a query error,
+and Windows Server `Ngen*` counts start only after `TaskScheduler/Operational`
+is enabled).
 [`scripts/run_ifstest.ps1`](../run_ifstest.ps1) and [`scripts/ifstest_baseline.ps1`](../ifstest_baseline.ps1)
 evaluate every HLK IFSTest result against the target baseline (failing CI on unexpected failures,
 status-code mismatches, disallowed `XPASS`es, unobserved active baseline entries, missing expected
@@ -188,8 +198,12 @@ on `kvm_amd` hosts to avoid a nested-AMD-SVM `int1` `#DB` `RIP+0` livelock in
 Windows PatchGuard `0x109`/`0x115`, and enables `hv_vpindex,hv_tlbflush` on all
 hosts for paravirtualized TLB shootdowns to speed up Driver Verifier runs and
 reduce `0xE1` IPI exposure), and
-(on test failures) `guest_diagnostics.txt` (recent `System`/`Application`/`TaskScheduler`/`WMI-Activity`
-events, live test processes, and trampoline state) are uploaded as `vm-logs-<os>-<shard>`.
+(on test failures) `guest_diagnostics.txt` (recent `System` split into
+non-`Dokan3` and `Dokan3`, `Application`, `TaskScheduler` lifecycle,
+`WMI-Activity`, and `/U`-redacted `ifstest.exe` Security `4688` events bounded
+from the initial test boot via `-SinceBootUtc` when available, live test and
+maintenance processes, key services and `fltmc filters`, and trampoline state)
+are uploaded as `vm-logs-<os>-<shard>`.
 
 ## Crashes and hangs
 

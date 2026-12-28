@@ -738,6 +738,11 @@ grep -Fq 'unexpectedly rebooted during All PreReboot' "$OUT_3F" || {
   cat "$OUT_3F" >&2
   exit 1
 }
+grep -Fxq "Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; & C:\\ci\\collect_guest_diagnostics.ps1 -SinceBootUtc '2026-11-27T19:00:00.0000000Z'" "$STATE_3F/diag_cmds" || {
+  echo "FAIL (3f): expected diagnostics -SinceBootUtc to preserve initial pre-reboot boot time" >&2
+  cat "$STATE_3F/diag_cmds" >&2
+  exit 1
+}
 
 # 3g. Staging (scp) failure inside installer shard fails fast without running PreReboot.
 STATE_3G="$VM_TEST_DIR/state-3g"
@@ -1348,7 +1353,7 @@ fi
 }
 for diag_cmd in \
     'Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; & C:\ci\collect_guest_diagnostics.ps1 -MissingDumpOnly' \
-    'Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; & C:\ci\collect_guest_diagnostics.ps1'; do
+    "Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; & C:\\ci\\collect_guest_diagnostics.ps1 -SinceBootUtc '2026-11-27T19:00:00.0000000Z'"; do
   grep -Fxq "$diag_cmd" "$STATE_3K/diag_cmds" || {
     echo "FAIL (3k): expected process-scoped ExecutionPolicy Bypass on '$diag_cmd'" >&2
     cat "$STATE_3K/diag_cmds" >&2

@@ -511,18 +511,24 @@ run_guest_with_watchdog() {
 
 DUMP_COLLECTED=false
 MINIDUMP_COLLECTED=false
-# Failure-only guest diagnostics (System/Application/TaskScheduler/WMI events, live test processes,
+# Failure-only guest diagnostics (System non-Dokan3/Dokan3, Application, TaskScheduler lifecycle,
+# WMI, and redacted ifstest.exe 4688 events, live test/maintenance processes, minifilters/services,
 # and trampoline files/task state). Runs collect_guest_diagnostics.ps1 staged into C:\ci\ so it
-# never slows passing runs or interferes with MEMORY.DMP collection.
+# never slows passing runs or interferes with MEMORY.DMP collection. Passes the initial test boot
+# timestamp via -SinceBootUtc when valid so post-crash/NMI/reset/reboot runs keep failing-boot logs.
 collect_failure_diagnostics() {
-  local test_rc="$1" dump_rc="$2" scenario_tag="${3:-}"
+  local test_rc="$1" dump_rc="$2" scenario_tag="${3:-}" since_boot="${4:-}"
   local diag_file="$RESULTS_DIR/guest_diagnostics${scenario_tag:+-$scenario_tag}.txt"
+  local diag_cmd="${PS_BYPASS}; & C:\\ci\\collect_guest_diagnostics.ps1"
+  if [[ "$since_boot" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,7})?(Z|[+-][0-9]{2}:[0-9]{2})$ ]]; then
+    diag_cmd+=" -SinceBootUtc '${since_boot}'"
+  fi
   log "Collecting failure diagnostics -> $diag_file"
   {
     printf '=== Host Context ===\nHost UTC: %s\nShard: %s\nTest exit code: %s\nDump check rc: %s\nNMI injected: %s\nSystem reset used: %s\nDump collected: %s\nMinidump collected: %s\n' \
       "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SHARD" "$test_rc" "$dump_rc" "$NMI_INJECTED" "$SYSTEM_RESET_USED" "$DUMP_COLLECTED" "$MINIDUMP_COLLECTED"
-    # shellcheck disable=SC2029 # PS_BYPASS expands locally; the rest runs in guest PowerShell.
-    timeout 45 ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 "${PS_BYPASS}; & C:\\ci\\collect_guest_diagnostics.ps1"
+    # shellcheck disable=SC2029 # diag_cmd expands locally (PS_BYPASS + regex-validated ISO-8601 timestamp).
+    timeout 45 ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 "$diag_cmd"
   } > "$diag_file" 2>&1 || true
 }
 
@@ -573,7 +579,10 @@ collect_minidump_fallback() {
 
 # Brings the guest back after a crash or hang if needed, then copies logs, scorecards and MEMORY.DMP.
 collect_results() {
-  local test_rc="$1" prev_boot="$2" scenario_tag="${3:-}" guest_up=false expect_crash=0 test_rc_zero=0
+  local test_rc="$1" prev_boot="$2" scenario_tag="${3:-}" since_boot="$2" guest_up=false expect_crash=0 test_rc_zero=0
+  if (( $# >= 4 )); then
+    since_boot="$4"
+  fi
   local tag_prefix="${scenario_tag:+${scenario_tag}-}"
   local post_crash_settle=8 post_nmi_settle=10 reset_settle=5 reset_attempt
   local nmi_reason="" nmi_diag_tag=""
@@ -735,7 +744,7 @@ collect_results() {
   fi
 
   if [[ "$SIMULATE" == "none" && ( $test_rc -ne 0 || $dump_rc -eq 42 || $dump_rc -eq 43 || "$SYSTEM_RESET_USED" == true ) ]]; then
-    collect_failure_diagnostics "$test_rc" "$dump_rc" "$scenario_tag"
+    collect_failure_diagnostics "$test_rc" "$dump_rc" "$scenario_tag" "$since_boot"
   fi
 
   # Best-effort graceful shutdown with a 5s cap (overlay is throw-away and artifacts are already copied).
@@ -796,7 +805,7 @@ boot_guest() {
 }
 
 run_installer_scenario() {
-  local scenario="$1" pre_boot_time="" reboot_before="" base_cmd="" pre_cmd="" post_cmd=""
+  local scenario="$1" pre_boot_time="" initial_boot_time="" reboot_before="" base_cmd="" pre_cmd="" post_cmd=""
   local t_phase scen_rc=0 scen_collect_rc=0 shutdown_rc=0 phase_secs=0
   SERIAL_LOG="$RESULTS_DIR/serial-${scenario}.log"
   QEMU_CRASH_LOG="$RESULTS_DIR/qemu-guest-errors-${scenario}.log"
@@ -813,6 +822,7 @@ run_installer_scenario() {
   fi
 
   pre_boot_time="$(get_guest_boot_time || true)"
+  initial_boot_time="$pre_boot_time"
   if ! stage_guest_files; then
     echo "ERROR: failed to stage installer files for ${scenario}." >&2
     scen_rc=1
@@ -866,7 +876,7 @@ run_installer_scenario() {
     fi
   fi
 
-  collect_results "$scen_rc" "$pre_boot_time" "$scenario" || scen_collect_rc=$?
+  collect_results "$scen_rc" "$pre_boot_time" "$scenario" "$initial_boot_time" || scen_collect_rc=$?
   test_rc="$scen_rc"
   collect_rc="$scen_collect_rc"
 }

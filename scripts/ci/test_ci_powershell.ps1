@@ -776,8 +776,50 @@ foreach ($neg in @(
 }
 Write-Output 'scripts/set_assembly_version.ps1 unit tests passed.'
 
-foreach ($fn in @('Read-GuestLogChunk', 'Open-GuestSession1Process', 'Wait-GuestSession1Task')) {
+foreach ($fn in @(
+    'Write-AtomicAsciiFile',
+    'Read-GuestLogChunk',
+    'Open-GuestSession1Process',
+    'Read-GuestSession1PidFile',
+    'Invoke-GuestSession1TaskPoll',
+    'Format-GuestSession1StartTimeout',
+    'Wait-GuestSession1Startup',
+    'Wait-GuestSession1Process',
+    'Format-GuestSession1ExitCode',
+    'Resolve-GuestSession1Exit',
+    'Close-GuestSession1Process',
+    'Wait-GuestSession1Task',
+    'Disable-GuestBackgroundService',
+    'Disable-GuestNgenTasks',
+    'Test-IsNgenTaskEvent',
+    'Get-GuestSummaryEvents',
+    'Format-GuestSummaryCount',
+    'Write-GuestBackgroundActivitySummary'
+)) {
     Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_tests.ps1' -FunctionName $fn)
+}
+
+# Write-AtomicAsciiFile: create + overwrite without Move-Item module auto-load
+$atomicFnText = Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_tests.ps1' -FunctionName 'Write-AtomicAsciiFile'
+if ($atomicFnText -match '(?m)^\s*Move-Item\b') {
+    throw 'Write-AtomicAsciiFile must use .NET File APIs instead of Move-Item to avoid startup module auto-loading.'
+}
+$atomicPath = Join-Path -Path $workDir -ChildPath 'atomic_pid.txt'
+Write-AtomicAsciiFile -Path $atomicPath -Value '1234'
+if ([System.IO.File]::ReadAllText($atomicPath) -cne '1234' -or (Test-Path -LiteralPath "$atomicPath.tmp")) {
+    throw 'Write-AtomicAsciiFile failed to create file cleanly.'
+}
+Write-AtomicAsciiFile -Path $atomicPath -Value '5678'
+if ([System.IO.File]::ReadAllText($atomicPath) -cne '5678' -or (Test-Path -LiteralPath "$atomicPath.tmp")) {
+    throw 'Write-AtomicAsciiFile failed to overwrite existing file cleanly.'
+}
+
+# Trampoline task must set -Priority 4 (NORMAL_PRIORITY_CLASS) and extend startup timeout while Running
+if ($guestText -notmatch 'New-ScheduledTaskSettingsSet[^\r\n]*-Priority\s+4\b') {
+    throw 'run_guest_tests.ps1 must pass -Priority 4 to New-ScheduledTaskSettingsSet.'
+}
+if ($guestText -notmatch 'RunningStartTimeoutSeconds\s*=\s*180\b') {
+    throw 'run_guest_tests.ps1 must pass RunningStartTimeoutSeconds = 180 to Wait-GuestSession1Task.'
 }
 
 $trampDir = Join-Path -Path $workDir -ChildPath 'trampoline_tests'
@@ -1049,6 +1091,262 @@ try {
 if (-not $threw -or $errMsg -notmatch 'never started Session 1' -or
     $errMsg -notmatch 'LastTaskResult=<unavailable>' -or $errMsg -notmatch 'CIM boom 0x80070002') {
     throw "Startup timeout case failed: threw=$threw msg='$errMsg'"
+}
+
+# RunningStartTimeoutSeconds extends the startup deadline once the task enters Running
+$c = Initialize-TrampolineCase 'running_extends_timeout'
+$extStart = Get-Date
+$proc = Get-MockProcess -ExitAfterMs 30 -ExitCode 0 -OnExit {
+    [System.IO.File]::WriteAllText($c.Exit, '0', [System.Text.Encoding]::ASCII)
+}
+$waitParams = @{
+    TaskName                   = 'DokanCITests'
+    LogPath                    = $c.Log
+    PidPath                    = $c.Pid
+    ExitPath                   = $c.Exit
+    StartTimeoutSeconds        = 1
+    RunningStartTimeoutSeconds = 3
+    PollIntervalMs             = 20
+    TaskPollIntervalMs         = 40
+    FinalDrainMs               = 0
+    GetTaskState               = {
+        param($Name)
+        if (((Get-Date) - $extStart).TotalMilliseconds -ge 1150) {
+            [System.IO.File]::WriteAllText($c.Pid, '6262', [System.Text.Encoding]::ASCII)
+        }
+        return 'Running'
+    }
+    GetProcessById             = { param($Id) return $proc }
+    LogWriter                  = { param([string]$t) }
+}
+$r = Wait-GuestSession1Task @waitParams
+if ($r.ExitCode -ne 0 -or -not $r.ChildExited -or $r.ChildPid -ne 6262 -or $r.ExitReason -ne 'ExitFile') {
+    throw "RunningStartTimeoutSeconds extension case failed: $($r | ConvertTo-Json -Compress)"
+}
+
+# RunningStartTimeoutSeconds does not extend the deadline while the task remains Queued
+$c = Initialize-TrampolineCase 'queued_no_extend'
+$threw = $false
+$errMsg = ''
+$waitParams = @{
+    TaskName                   = 'DokanCITests'
+    LogPath                    = $c.Log
+    PidPath                    = $c.Pid
+    ExitPath                   = $c.Exit
+    StartTimeoutSeconds        = 1
+    RunningStartTimeoutSeconds = 5
+    PollIntervalMs             = 20
+    TaskPollIntervalMs         = 40
+    FinalDrainMs               = 0
+    GetTaskState               = { param($Name) return 'Queued' }
+    GetTaskInfo                = { param($Name) return [pscustomobject]@{ LastTaskResult = 267009 } }
+    LogWriter                  = { param([string]$t) }
+}
+try {
+    [void](Wait-GuestSession1Task @waitParams)
+} catch {
+    $threw = $true
+    $errMsg = $_.Exception.Message
+}
+if (-not $threw -or $errMsg -notmatch 'within 1s \(State=Queued, LastTaskResult=267009\)') {
+    throw "Queued non-extension case failed: threw=$threw msg='$errMsg'"
+}
+
+# RunningStartTimeoutSeconds still bounds a Running task whose PID file never appears
+$c = Initialize-TrampolineCase 'running_extended_timeout_fires'
+$threw = $false
+$errMsg = ''
+$waitParams = @{
+    TaskName                   = 'DokanCITests'
+    LogPath                    = $c.Log
+    PidPath                    = $c.Pid
+    ExitPath                   = $c.Exit
+    StartTimeoutSeconds        = 1
+    RunningStartTimeoutSeconds = 2
+    PollIntervalMs             = 20
+    TaskPollIntervalMs         = 40
+    FinalDrainMs               = 0
+    GetTaskState               = { param($Name) return 'Running' }
+    GetTaskInfo                = { param($Name) return $null }
+    LogWriter                  = { param([string]$t) }
+}
+try {
+    [void](Wait-GuestSession1Task @waitParams)
+} catch {
+    $threw = $true
+    $errMsg = $_.Exception.Message
+}
+if (-not $threw -or $errMsg -notmatch 'within 2s \(State=Running') {
+    throw "Running extended timeout case failed: threw=$threw msg='$errMsg'"
+}
+
+# Disable-GuestBackgroundService & Disable-GuestNgenTasks: best-effort lookup error handling
+& {
+    $script:svcMode = 'running'
+    $script:svcStopped = $false
+    function Get-Service {
+        param([string]$Name)
+        if ($script:svcMode -eq 'missing') {
+            $rec = New-Object System.Management.Automation.ErrorRecord (
+                (New-Object System.InvalidOperationException "missing $Name"),
+                'NoServiceFoundForGivenName',
+                [System.Management.Automation.ErrorCategory]::ObjectNotFound,
+                $Name
+            )
+            throw $rec
+        }
+        if ($script:svcMode -eq 'throw') {
+            throw [System.InvalidOperationException]::new('SCM busy')
+        }
+        return [pscustomobject]@{ Name = $Name; Status = 'Running' }
+    }
+    function Set-Service {
+        [CmdletBinding(SupportsShouldProcess = $true)]
+        param([string]$Name, [string]$StartupType)
+        if ($PSCmdlet.ShouldProcess($Name, "Set-Service $StartupType")) { $null = $Name }
+    }
+    function Stop-Service {
+        [CmdletBinding(SupportsShouldProcess = $true)]
+        param([string]$Name, [switch]$Force, [switch]$NoWait)
+        if ($PSCmdlet.ShouldProcess($Name, "Stop-Service Force=$Force NoWait=$NoWait")) { $script:svcStopped = $true }
+    }
+    if ((Disable-GuestBackgroundService -Name 'UsoSvc') -ne 'disabled+stopping' -or -not $script:svcStopped) {
+        throw 'Disable-GuestBackgroundService running case failed.'
+    }
+    $script:svcMode = 'missing'
+    if ((Disable-GuestBackgroundService -Name 'UsoSvc') -ne 'absent') {
+        throw 'Disable-GuestBackgroundService ObjectNotFound case failed.'
+    }
+    $script:svcMode = 'throw'
+    $svcErr = Disable-GuestBackgroundService -Name 'UsoSvc'
+    if ($svcErr -ne 'query-err:InvalidOperationException') {
+        throw "Disable-GuestBackgroundService throwing lookup mismatch: $svcErr"
+    }
+
+    $script:ngenMode = 'throw'
+    function Get-ScheduledTask {
+        param([string]$TaskPath)
+        if ($script:ngenMode -eq 'missing') {
+            $rec = New-Object System.Management.Automation.ErrorRecord (
+                (New-Object System.Exception 'folder missing'),
+                'NotFound',
+                [System.Management.Automation.ErrorCategory]::ObjectNotFound,
+                $TaskPath
+            )
+            throw $rec
+        }
+        if ($script:ngenMode -eq 'throw') {
+            throw [System.TimeoutException]::new('CIM timeout')
+        }
+        return @(
+            [pscustomobject]@{ TaskName = '.NET Framework NGEN v4.0.30319'; State = 'Running' },
+            [pscustomobject]@{ TaskName = 'OtherTask'; State = 'Ready' }
+        )
+    }
+    function Disable-ScheduledTask { param($InputObject) }
+    function Stop-ScheduledTask {
+        [CmdletBinding(SupportsShouldProcess = $true)]
+        param($InputObject)
+        if ($PSCmdlet.ShouldProcess("$($InputObject.TaskName)", 'Stop-ScheduledTask')) { $null = $InputObject }
+    }
+    $ngenThrow = Disable-GuestNgenTasks
+    if ($ngenThrow.Errors -ne 1 -or $ngenThrow.QueryError -ne 'TimeoutException' -or $ngenThrow.Disabled -ne 0) {
+        throw "Disable-GuestNgenTasks throwing lookup mismatch: $($ngenThrow | ConvertTo-Json -Compress)"
+    }
+    $script:ngenMode = 'missing'
+    $ngenMissing = Disable-GuestNgenTasks
+    if ($ngenMissing.Errors -ne 0 -or $ngenMissing.QueryError -ne '' -or $ngenMissing.Disabled -ne 0) {
+        throw "Disable-GuestNgenTasks ObjectNotFound mismatch: $($ngenMissing | ConvertTo-Json -Compress)"
+    }
+    $script:ngenMode = 'ok'
+    $ngenOk = Disable-GuestNgenTasks
+    if ($ngenOk.Disabled -ne 1 -or $ngenOk.Stopped -ne 1 -or $ngenOk.Errors -ne 0 -or $ngenOk.QueryError -ne '') {
+        throw "Disable-GuestNgenTasks ok case mismatch: $($ngenOk | ConvertTo-Json -Compress)"
+    }
+}
+$rgtText = [System.IO.File]::ReadAllText((Resolve-Path 'scripts/ci/vm/run_guest_tests.ps1').Path)
+$initCallCount = ([regex]::Matches($rgtText, '(?m)^\s+Initialize-GuestRuntimeEnvironment\s*$')).Count
+if ($initCallCount -ne 2 -or
+    -not $rgtText.Contains("if (-not `$InSession1) {") -or
+    -not $rgtText.Contains('{0CCE922B-69AE-11D9-BED3-505054503030}') -or
+    -not $rgtText.Contains("'MaintenanceDisabled'")) {
+    throw "run_guest_tests.ps1 runtime-init wiring check failed (calls=$initCallCount)."
+}
+
+# Write-GuestBackgroundActivitySummary: case-insensitive disk 153, NGEN 100/102, XML fallback, and error handling
+$sumNow = [DateTime]::new(2026, 12, 28, 18, 0, 0, [DateTimeKind]::Utc)
+$sumBoot = $sumNow.AddMinutes(-15)
+$ngenXmlEv = [pscustomobject]@{ Id = 102; Message = '' }
+$ngenXmlEv | Add-Member -MemberType ScriptMethod -Name ToXml -Value {
+    '<Event><EventData><Data Name="TaskName">\Microsoft\Windows\.NET Framework\.NET Framework NGEN v4.0.30319</Data></EventData></Event>'
+}
+$sumLines = New-Object 'System.Collections.Generic.List[string]'
+$sumArgs = @{
+    NowUtc      = $sumNow
+    GetBootTime = { return $sumBoot }
+    QueryEvents = {
+        param([string]$LogName, [string]$XPath, [int]$Limit)
+        if ($XPath -notlike "*2026-12-28T17:45:00.0000000Z*" -or $XPath -notlike "*2026-12-28T18:05:00.0000000Z*") {
+            throw "Unexpected summary XPath: $XPath"
+        }
+        if ($LogName -eq 'System') {
+            return @(
+                [pscustomobject]@{ Id = 153; ProviderName = 'disk' },
+                [pscustomobject]@{ Id = 153; ProviderName = 'Disk' },
+                [pscustomobject]@{ Id = 153; ProviderName = 'OtherProvider' }
+            )
+        }
+        return @(
+            [pscustomobject]@{ Id = 100; Message = 'Task Scheduler started "\Microsoft\Windows\.NET Framework\.NET Framework NGEN v4.0.30319 64"' },
+            [pscustomobject]@{ Id = 100; Message = 'Task Scheduler started "\DokanCITests"' },
+            [pscustomobject]@{ Id = 100; Message = 'Task Scheduler started "\ChangeNotificationHelper"' },
+            $ngenXmlEv
+        )
+    }
+    WriteLine   = { param([string]$Line) $sumLines.Add($Line) }
+}
+Write-GuestBackgroundActivitySummary @sumArgs
+if ($sumLines.Count -ne 1 -or $sumLines[0] -ne '=== Guest background activity summary: Disk153=2, NgenStarts=1, NgenEnds=1, SinceUtc=2026-12-28T17:45:00.0000000Z ===') {
+    throw "Write-GuestBackgroundActivitySummary mismatch: $($sumLines -join ' | ')"
+}
+$sumLines.Clear()
+$sumErrArgs = @{
+    NowUtc      = $sumNow
+    GetBootTime = { return $sumNow.AddMinutes(2) }
+    QueryEvents = {
+        param([string]$LogName, [string]$XPath, [int]$Limit)
+        if ($LogName -eq 'System') {
+            $rec = New-Object System.Management.Automation.ErrorRecord (
+                (New-Object System.Exception 'No events were found.'),
+                'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand',
+                [System.Management.Automation.ErrorCategory]::ObjectNotFound,
+                $null
+            )
+            throw $rec
+        }
+        throw [System.InvalidOperationException]::new('channel unavailable')
+    }
+    WriteLine   = { param([string]$Line) $sumLines.Add($Line) }
+}
+Write-GuestBackgroundActivitySummary @sumErrArgs
+if ($sumLines.Count -ne 1 -or $sumLines[0] -ne '=== Guest background activity summary: Disk153=0, NgenStarts=err, NgenEnds=err, SinceUtc=2026-12-28T17:00:00.0000000Z ===') {
+    throw "Write-GuestBackgroundActivitySummary fallback/error mismatch: $($sumLines -join ' | ')"
+}
+$sumLines.Clear()
+$sumTruncArgs = @{
+    NowUtc      = $sumNow
+    MaxEvents   = 1
+    GetBootTime = { return $sumNow.AddMinutes(-90) }
+    QueryEvents = {
+        param([string]$LogName, [string]$XPath, [int]$Limit)
+        if ($LogName -eq 'System') { return @([pscustomobject]@{ Id = 153; ProviderName = 'disk' }) }
+        return @([pscustomobject]@{ Id = 100; Message = 'NGEN v4' })
+    }
+    WriteLine   = { param([string]$Line) $sumLines.Add($Line) }
+}
+Write-GuestBackgroundActivitySummary @sumTruncArgs
+if ($sumLines.Count -ne 1 -or $sumLines[0] -ne '=== Guest background activity summary: Disk153=1+, NgenStarts=1+, NgenEnds=0+, SinceUtc=2026-12-28T16:30:00.0000000Z ===') {
+    throw "Write-GuestBackgroundActivitySummary truncation mismatch: $($sumLines -join ' | ')"
 }
 
 # ExitFile written while child hangs on teardown -> grace timeout leaves ChildExited=$false so caller stops task
@@ -1503,7 +1801,16 @@ foreach ($diagFn in @(
     'Write-DumpStackLogs',
     'Write-CrashDumpSystemEvents',
     'Get-CrashdumpChannelEvents',
-    'Write-CrashdumpOperationalEvents'
+    'Write-CrashdumpOperationalEvents',
+    'Write-DiagSection',
+    'ConvertTo-DiagSinceBootUtc',
+    'Resolve-DiagTimeWindow',
+    'Get-DiagEventXPath',
+    'Protect-IfsTestCommandLine',
+    'Get-EventDataMap',
+    'Format-IfsTest4688Event',
+    'Write-IfsTestProcessCreationEvents',
+    'Write-DiagEvents'
 )) {
     Invoke-Expression (Import-AstFunction -FilePath $diagPath -FunctionName $diagFn)
 }
@@ -1799,6 +2106,168 @@ if ($boundedOut.Count -ne 2 -or
 $artEmpty = @(Write-DumpStackLogs -DumpStackDir $workDir -DumpStackFilter 'NoDumpStack*')
 if ($artEmpty.Count -ne 1 -or $artEmpty[0] -ne 'DumpStack: (none)') {
     throw "Write-DumpStackLogs empty mismatch: $($artEmpty -join ' | ')"
+}
+
+# ConvertTo-DiagSinceBootUtc & Resolve-DiagTimeWindow: clamp to initial test boot and cap future-dated bake events
+$winNow = [DateTime]::new(2026, 12, 28, 18, 0, 0, [DateTimeKind]::Utc)
+$parsedZ = ConvertTo-DiagSinceBootUtc -Value '2026-12-28T17:45:00.0000000Z'
+$parsedOff = ConvertTo-DiagSinceBootUtc -Value '2026-12-28T09:45:00.0000000-08:00'
+$parsedBare = ConvertTo-DiagSinceBootUtc -Value '2026-12-28T17:45:00'
+$parsedBad = ConvertTo-DiagSinceBootUtc -Value 'not-a-timestamp'
+$parsedEmpty = ConvertTo-DiagSinceBootUtc -Value ''
+if ($parsedZ -ne $winNow.AddMinutes(-15) -or $parsedOff -ne $winNow.AddMinutes(-15) -or
+    $parsedBare -ne $winNow.AddMinutes(-15) -or $null -ne $parsedBad -or $null -ne $parsedEmpty) {
+    throw "ConvertTo-DiagSinceBootUtc mismatch: z=$parsedZ off=$parsedOff bare=$parsedBare bad=$parsedBad"
+}
+$wClamped = Resolve-DiagTimeWindow -NowUtc $winNow -LookbackMinutes 60 -SinceBootUtc $winNow.AddMinutes(-15)
+if ($wClamped.StartUtc -ne $winNow.AddMinutes(-15) -or $wClamped.EndUtc -ne $winNow.AddMinutes(5)) {
+    throw "Resolve-DiagTimeWindow clamp mismatch: $($wClamped.StartUtc.ToString('o')) .. $($wClamped.EndUtc.ToString('o'))"
+}
+$wOlder = Resolve-DiagTimeWindow -NowUtc $winNow -LookbackMinutes 60 -SinceBootUtc $winNow.AddHours(-3)
+if ($wOlder.StartUtc -ne $winNow.AddMinutes(-60)) {
+    throw "Resolve-DiagTimeWindow older boot mismatch: $($wOlder.StartUtc.ToString('o'))"
+}
+$wFuture = Resolve-DiagTimeWindow -NowUtc $winNow -LookbackMinutes 60 -SinceBootUtc $winNow.AddHours(8)
+$wSmallSkew = Resolve-DiagTimeWindow -NowUtc $winNow -LookbackMinutes 60 -SinceBootUtc $winNow.AddMinutes(2)
+if ($wFuture.StartUtc -ne $winNow.AddMinutes(-60) -or $wFuture.EndUtc -ne $winNow.AddMinutes(5) -or
+    $wSmallSkew.StartUtc -ne $winNow.AddMinutes(-60)) {
+    throw "Resolve-DiagTimeWindow future boot mismatch: $($wFuture.StartUtc.ToString('o')) skew=$($wSmallSkew.StartUtc.ToString('o'))"
+}
+$wNull = Resolve-DiagTimeWindow -NowUtc $winNow -LookbackMinutes 30 -SinceBootUtc $null
+if ($wNull.StartUtc -ne $winNow.AddMinutes(-30)) {
+    throw "Resolve-DiagTimeWindow null boot mismatch: $($wNull.StartUtc.ToString('o'))"
+}
+if ($diagText -match 'Resolve-DiagTimeWindow[^\r\n]*LastBoot') {
+    throw 'collect_guest_diagnostics.ps1 must not clamp Resolve-DiagTimeWindow to current LastBootUpTime (drops pre-reboot events).'
+}
+
+# Get-DiagEventXPath & Write-DiagEvents: System Dokan3/non-Dokan3 split and TaskScheduler EventIds
+$diagQueries = New-Object 'System.Collections.Generic.List[string]'
+$mockDiagQuery = {
+    param([string]$Name, [string]$XPath, [int]$Max)
+    $diagQueries.Add("$Name|$XPath|$Max")
+    if ($XPath -like "*@Name='Dokan3'*") {
+        $rec = New-Object System.Management.Automation.ErrorRecord (
+            (New-Object System.Exception 'No events were found.'),
+            'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand',
+            [System.Management.Automation.ErrorCategory]::ObjectNotFound,
+            $null
+        )
+        throw $rec
+    }
+    return @($otherEv)
+}
+$nonDokanArgs = @{
+    LogName         = 'System'
+    Title           = 'EventLog: System (non-Dokan3)'
+    Levels          = @(1, 2, 3)
+    ExcludeProvider = 'Dokan3'
+    Limit           = 40
+    StartUtc        = $wClamped.StartUtc
+    EndUtc          = $wClamped.EndUtc
+    GetLogInfo      = { param($N) [pscustomobject]@{ IsEnabled = $true } }
+    QueryEvents     = $mockDiagQuery
+}
+$nonDokanOut = @(Write-DiagEvents @nonDokanArgs)
+$dokanArgs = @{
+    LogName         = 'System'
+    Title           = 'EventLog: System (Dokan3)'
+    Levels          = @(1, 2, 3)
+    IncludeProvider = 'Dokan3'
+    Limit           = 40
+    StartUtc        = $wClamped.StartUtc
+    EndUtc          = $wClamped.EndUtc
+    GetLogInfo      = { param($N) [pscustomobject]@{ IsEnabled = $true } }
+    QueryEvents     = $mockDiagQuery
+}
+$dokanOut = @(Write-DiagEvents @dokanArgs)
+if ($diagQueries.Count -ne 2 -or
+    -not $diagQueries[0].Contains("Provider[@Name!='Dokan3']") -or
+    -not $diagQueries[0].Contains('(Level=1 or Level=2 or Level=3)') -or
+    -not $diagQueries[1].Contains("Provider[@Name='Dokan3']") -or
+    ($nonDokanOut -join "`n") -notmatch '=== EventLog: System \(non-Dokan3\) ===' -or
+    ($nonDokanOut -join "`n") -notmatch 'Provider=volmgr' -or
+    ($dokanOut -join "`n") -notmatch '\(no matching events in window\)') {
+    throw "Write-DiagEvents split mismatch: queries=$($diagQueries -join '; ')"
+}
+$idXPath = Get-DiagEventXPath -StartUtc $wClamped.StartUtc -EndUtc $wClamped.EndUtc -EventIds @(100, 102)
+if ($idXPath -notlike '*(EventID=100 or EventID=102)*') {
+    throw "Get-DiagEventXPath EventIds mismatch: $idXPath"
+}
+if ($diagText -notmatch "-ExcludeProvider 'Dokan3'" -or $diagText -notmatch "-IncludeProvider 'Dokan3'") {
+    throw 'collect_guest_diagnostics.ps1 must query System non-Dokan3 and Dokan3 separately.'
+}
+
+# Protect-IfsTestCommandLine: case-sensitive /U redaction preserving /u username
+$redactCases = @(
+    @{ In = 'ifstest.exe /u dokan_ifstest /U Pa$$w0rd! /g Security M:\'; Out = 'ifstest.exe /u dokan_ifstest /U <redacted> /g Security M:\' },
+    @{ In = 'ifstest.exe /u dokan_ifstest /U "s3cr3t pass" M:\'; Out = 'ifstest.exe /u dokan_ifstest /U <redacted> M:\' },
+    @{ In = 'ifstest.exe /U "p\"q" /u alice'; Out = 'ifstest.exe /U <redacted> /u alice' },
+    @{ In = 'ifstest.exe /U "p\\" /u alice'; Out = 'ifstest.exe /U <redacted> /u alice' },
+    @{ In = 'ifstest.exe /U "" /u alice'; Out = 'ifstest.exe /U <redacted> /u alice' },
+    @{ In = 'ifstest.exe -U secret /U:secret2 /User keep'; Out = 'ifstest.exe -U <redacted> /U:<redacted> /User keep' },
+    @{ In = 'ifstest.exe /U "unclosed secret'; Out = 'ifstest.exe /U <redacted>' },
+    @{ In = 'ifstest.exe /x 1A4032A4 -B 6720 432'; Out = 'ifstest.exe /x 1A4032A4 -B 6720 432' },
+    @{ In = $null; Out = '' }
+)
+foreach ($rc in $redactCases) {
+    $actual = Protect-IfsTestCommandLine -CommandLine $rc.In
+    if ($actual -cne $rc.Out) {
+        throw "Protect-IfsTestCommandLine mismatch for '$($rc.In)': got '$actual', expected '$($rc.Out)'"
+    }
+}
+
+# Write-IfsTestProcessCreationEvents: filters NewProcessName to ifstest.exe, redacts /U, bounds output
+$ev4688Cmd = [pscustomobject]@{ TimeCreated = $winNow }
+$ev4688Cmd | Add-Member -MemberType ScriptMethod -Name ToXml -Value {
+    '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData><Data Name="NewProcessName">C:\Windows\System32\cmd.exe</Data><Data Name="CommandLine">cmd.exe /c ifstest.exe /U nope</Data></EventData></Event>'
+}
+$ev4688Parent = [pscustomobject]@{ TimeCreated = $winNow }
+$ev4688Parent | Add-Member -MemberType ScriptMethod -Name ToXml -Value {
+    '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData><Data Name="NewProcessId">0x100</Data><Data Name="ProcessId">0x80</Data><Data Name="SubjectUserName">Administrator</Data><Data Name="TargetUserName">-</Data><Data Name="NewProcessName">C:\HLK\ifstest.exe</Data><Data Name="CommandLine">ifstest.exe /u dokan_ifstest /U "top secret" M:\</Data></EventData></Event>'
+}
+$ev4688Child = [pscustomobject]@{ TimeCreated = $winNow.AddSeconds(1) }
+$ev4688Child | Add-Member -MemberType ScriptMethod -Name ToXml -Value {
+    '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData><Data Name="NewProcessId">0x200</Data><Data Name="ProcessId">0x100</Data><Data Name="SubjectUserName">SYSTEM</Data><Data Name="TargetUserName">dokan_ifstest</Data><Data Name="NewProcessName">C:\HLK\IFSTEST.EXE</Data><Data Name="CommandLine">ifstest.exe /x DEADBEEF -B 256 432</Data></EventData></Event>'
+}
+$p4688Args = @{
+    StartUtc    = $wClamped.StartUtc
+    EndUtc      = $wClamped.EndUtc
+    MaxMatches  = 2
+    ScanLimit   = 3
+    QueryEvents = { param($L, $X, $M) return @($ev4688Cmd, $ev4688Parent, $ev4688Child) }
+}
+$p4688Out = @(Write-IfsTestProcessCreationEvents @p4688Args)
+$p4688Joined = $p4688Out -join "`n"
+if ($p4688Out.Count -ne 3 -or
+    $p4688Joined -match 'top secret' -or
+    $p4688Joined -match 'cmd\.exe' -or
+    $p4688Joined -notmatch '/u dokan_ifstest /U <redacted> M:\\' -or
+    $p4688Joined -notmatch 'Target=dokan_ifstest Cmd=ifstest\.exe /x DEADBEEF -B 256 432' -or
+    $p4688Joined -notmatch 'scanned newest 3 Security 4688 events; showed 2, limit reached') {
+    throw "Write-IfsTestProcessCreationEvents mismatch: $p4688Joined"
+}
+$p4688CapArgs = @{
+    StartUtc    = $wClamped.StartUtc
+    EndUtc      = $wClamped.EndUtc
+    MaxMatches  = 1
+    ScanLimit   = 10
+    QueryEvents = { param($L, $X, $M) return @($ev4688Cmd, $ev4688Parent, $ev4688Child) }
+}
+$p4688CapOut = @(Write-IfsTestProcessCreationEvents @p4688CapArgs)
+if ($p4688CapOut.Count -ne 2 -or $p4688CapOut[1] -ne '(scanned newest 2 Security 4688 events; showed 1, limit reached)') {
+    throw "Write-IfsTestProcessCreationEvents MaxMatches truncation mismatch: $($p4688CapOut -join ' | ')"
+}
+$p4688ZeroCapArgs = @{
+    StartUtc    = $wClamped.StartUtc
+    EndUtc      = $wClamped.EndUtc
+    MaxMatches  = 10
+    ScanLimit   = 2
+    QueryEvents = { param($L, $X, $M) return @($ev4688Cmd, $ev4688Cmd) }
+}
+$p4688ZeroCapOut = @(Write-IfsTestProcessCreationEvents @p4688ZeroCapArgs)
+if ($p4688ZeroCapOut.Count -ne 1 -or $p4688ZeroCapOut[0] -ne '(no ifstest.exe 4688 events among 2 scanned, limit reached)') {
+    throw "Write-IfsTestProcessCreationEvents zero-match truncation mismatch: $($p4688ZeroCapOut -join ' | ')"
 }
 
 Write-Output 'run_guest_tests.ps1 trampoline, Driver Verifier unload gate & collect_guest_diagnostics.ps1 unit tests passed.'
