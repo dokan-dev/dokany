@@ -404,6 +404,9 @@ static NTSTATUS DokanHandleUnload(__in PREQUEST_CONTEXT RequestContext) {
   if (unloadState == DglUnloadInProgress) {
     ExReleaseResourceLite(&dokanGlobal->Resource);
     KeLeaveCriticalRegion();
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Unload busy: unload already in progress (state=%ld)",
+                       unloadState);
     return STATUS_DEVICE_BUSY;
   }
 
@@ -420,14 +423,22 @@ static NTSTATUS DokanHandleUnload(__in PREQUEST_CONTEXT RequestContext) {
   if (hasVcbs || hasMounts || activeDisks != 0 || activeWork != 0) {
     ExReleaseResourceLite(&dokanGlobal->Resource);
     KeLeaveCriticalRegion();
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Unload busy: hasVcbs=%lu hasMounts=%lu activeDisks=%ld "
+                       "activeWork=%ld",
+                       (ULONG)hasVcbs, (ULONG)hasMounts, activeDisks,
+                       activeWork);
     return STATUS_DEVICE_BUSY;
   }
 
   InterlockedExchange(&dokanGlobal->UnloadState, DglUnloadInProgress);
-  if (ReadAcquire(&dokanGlobal->ActiveControlHandles) > 1) {
+  LONG activeControls = ReadAcquire(&dokanGlobal->ActiveControlHandles);
+  if (activeControls > 1) {
     InterlockedExchange(&dokanGlobal->UnloadState, DglUnloadNone);
     ExReleaseResourceLite(&dokanGlobal->Resource);
     KeLeaveCriticalRegion();
+    DOKAN_LOG_FINE_IRP(RequestContext, "Unload busy: activeControlHandles=%ld",
+                       activeControls);
     return STATUS_DEVICE_BUSY;
   }
   ExReleaseResourceLite(&dokanGlobal->Resource);
