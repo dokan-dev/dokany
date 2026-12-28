@@ -1569,6 +1569,19 @@ DokanDispatchRead(__in PREQUEST_CONTEXT RequestContext);
 NTSTATUS
 DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext);
 
+// Checks kernel byte-range locks for a non-paging IRP_MJ_WRITE without
+// modifying IrpSp->Parameters.Write.ByteOffset. Returns TRUE when
+// RequestContext->Dcb is NULL, FileLockInUserMode is enabled, WriteToEof is
+// TRUE (cached FileSize is not authoritative; #1390, #1555), or no conflicting
+// lock is held. Caller must
+// hold Fcb->MainResource at least shared (or run inline on a STATUS_SUCCESS
+// oplock-break resume under the ACK or cleanup thread's FCB lock).
+_IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ BOOLEAN
+    DokanCheckWriteByteRangeLock(__in const REQUEST_CONTEXT *RequestContext,
+                                 __in PDokanFCB Fcb,
+                                 __in LARGE_INTEGER ResolvedOffset,
+                                 __in BOOLEAN WriteToEof);
+
 NTSTATUS
 DokanDispatchFlush(__in PREQUEST_CONTEXT RequestContext);
 

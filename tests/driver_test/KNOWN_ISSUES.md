@@ -36,7 +36,10 @@ timeout on unpatched build `26100`, `#1497`), `GAP-03` (synchronous
 (the `DokanEventWrite` cancel-routine race under Verifier, `#1403`, removed in
 commit `f89cc0d9`), `GAP-17` (open-descendant directory rename succeeding
 instead of returning `STATUS_ACCESS_DENIED`), `GAP-29` (case-sensitive pre-start
-`\System Volume Information` prefix matching, `#1488`), `GAP-32`
+`\System Volume Information` prefix matching, `#1488`), `GAP-31` (missing
+kernel byte-range lock check on non-paging non-append `IRP_MJ_WRITE`, `#894`;
+`FILE_WRITE_TO_END_OF_FILE` / `FILE_APPEND_DATA` writes still skip the check
+pending authoritative EOF tracking in `#1390` and `#1555`), `GAP-32`
 (case-sensitive `IsCachedDescendantFcb` prefix matching), and `GAP-33`
 (unsynchronized `Fcb->FileName` rename updates racing `FsRtlNotify*`, `#1544`)
 have been fixed and removed.
@@ -57,7 +60,6 @@ have been fixed and removed.
 | [GAP-18](#gap-18-filefslabelinformation-validation-diverges-from-ntfs) | FileFsLabelInformation Validation Diverges From NTFS | [#1495](https://github.com/dokan-dev/dokany/issues/1495) | Medium |
 | [GAP-21](#gap-21-fsctl_mountpoint_cleanup-accepts-unprivileged-and-filtered-admin-callers) | FSCTL_MOUNTPOINT_CLEANUP Accepts Unprivileged and Filtered-Admin Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
 | [GAP-26](#gap-26-ioctl_disk_get_length_info-hardcodes-500-mib-instead-of-dokan_default_disk_size) | IOCTL_DISK_GET_LENGTH_INFO Hardcodes 500 MiB Instead of DOKAN_DEFAULT_DISK_SIZE | Unfiled | Low |
-| [GAP-31](#gap-31-dokandispatchwrite-skips-fsrtlchecklockforwriteaccess) | DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess | [#894](https://github.com/dokan-dev/dokany/issues/894) | High |
 | [GAP-35](#gap-35-directory-enumeration-omits-reparsetag-from-easize-and-dwreserved0) | Directory Enumeration Omits ReparseTag From EaSize and dwReserved0 | [#716](https://github.com/dokan-dev/dokany/issues/716) | Medium |
 | [GAP-36](#gap-36-network-mount-causes-fltmc-instances-to-fail-with-0x80070057) | Network Mount Causes fltmc instances to Fail With 0x80070057 | [#1305](https://github.com/dokan-dev/dokany/issues/1305) | Medium |
 | [GAP-37](#gap-37-cleanup-dispatch-vs-completion-races) | Cleanup Dispatch-vs-Completion Races | [#1451](https://github.com/dokan-dev/dokany/issues/1451) | Medium |
@@ -251,28 +253,6 @@ partition IOCTLs in `sys/device.c` (`DokanPopulateDiskGeometry`,
 **Covered Tests:**
 
 - `IoctlSecurityAndBoundsSuite.DiskLengthInfoMatchesDefaultDiskSize` (`dokan_driver`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-31: DokanDispatchWrite Skips FsRtlCheckLockForWriteAccess
-
-**Tracking Issue:** [#894](https://github.com/dokan-dev/dokany/issues/894)
-
-`sys/read.c` (`DokanDispatchRead`) enforces kernel byte-range locks via
-`FsRtlCheckLockForReadAccess`, whereas `sys/write.c` (`DokanDispatchWrite`)
-never calls `FsRtlCheckLockForWriteAccess` in either its inline or large-write
-(`> EVENT_CONTEXT_MAX_SIZE`) non-paging branch. Non-paging writes overlapping
-another handle's exclusive or shared byte-range lock succeed instead of failing
-with `ERROR_LOCK_VIOLATION` (`STATUS_FILE_LOCK_CONFLICT`). See also `GAP-07` in
-`tests/fstest/CONFORMANCE_GAPS.md`.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `PagingAndFcbLockSuite.ExclusiveAndSharedByteRangeLockRejectsConflictingWrite` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 

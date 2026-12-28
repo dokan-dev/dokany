@@ -2731,9 +2731,8 @@ TEST(PagingAndFcbLockSuite, ByteRangeLockFcbChurn) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
-// Tracked as GAP-31 in baselines/dokan_driver.json: DokanDispatchWrite omits
-// FsRtlCheckLockForWriteAccess, letting non-paging writes succeed across
-// another handle's exclusive or shared byte-range lock.
+// Verifies non-paging inline and large writes fail with ERROR_LOCK_VIOLATION
+// when overlapping another handle's exclusive or shared byte-range lock (#894).
 TEST(PagingAndFcbLockSuite,
      ExclusiveAndSharedByteRangeLockRejectsConflictingWrite) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
@@ -2828,6 +2827,79 @@ TEST(PagingAndFcbLockSuite,
   EXPECT_NE(write_at_zero(h2.get(), 0x7Bu, kLockLength, &written), FALSE)
       << fstest::core::FormatWin32Error(::GetLastError());
   EXPECT_EQ(written, kLockLength);
+  h2.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Pins the end-to-end DOKAN_OPTION_FILELOCK_USER_MODE delegation contract:
+// DokanDispatchLock skips FsRtlProcessFileLock in this mode (leaving
+// Fcb->FileLock empty), so write-lock enforcement stays in user mode.
+TEST(PagingAndFcbLockSuite, UserModeFileLockDelegatesWriteLockCheck) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD self_pid = ::GetCurrentProcessId();
+  constexpr DWORD kLen = 64u;
+  auto fs = ControllableFs::Create(L"UserWriteLock");
+  fs->SeedFile(L"\\user_locked.bin", std::vector<uint8_t>(kLen, 0x11u));
+
+  auto lock_calls = std::make_shared<std::atomic<int>>(0);
+  auto write_calls = std::make_shared<std::atomic<int>>(0);
+  ScopedClearHooks clear_hooks{fs};
+  fs->SetHook(FsOp::kLockFile, [lock_calls, self_pid](const OpContext &ctx,
+                                                      NTSTATUS *st) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.normalized_path == L"\\USER_LOCKED.BIN") {
+      lock_calls->fetch_add(1, std::memory_order_acq_rel);
+    }
+    *st = STATUS_SUCCESS;
+    return true;
+  });
+  fs->SetHook(FsOp::kUnlockFile, [](const OpContext &, NTSTATUS *st) {
+    *st = STATUS_SUCCESS;
+    return true;
+  });
+  fs->SetHook(
+      FsOp::kWrite, [write_calls, self_pid](const OpContext &ctx, NTSTATUS *) {
+        if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+            ctx.normalized_path == L"\\USER_LOCKED.BIN") {
+          write_calls->fetch_add(1, std::memory_order_acq_rel);
+        }
+        return false;
+      });
+
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_FILELOCK_USER_MODE;
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring path = mount.Path(L"user_locked.bin");
+  fstest::core::UniqueHandle h1(
+      ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  fstest::core::UniqueHandle h2(
+      ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h1.valid() && h2.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  OVERLAPPED lock_ov{};
+  ASSERT_NE(::LockFileEx(h1.get(),
+                         LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                         /*dwReserved=*/0, kLen,
+                         /*nNumberOfBytesToLockHigh=*/0, &lock_ov),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_GE(lock_calls->load(std::memory_order_acquire), 1);
+
+  std::vector<uint8_t> buf(kLen, 0x22u);
+  DWORD written = 0;
+  EXPECT_NE(::WriteFile(h2.get(), buf.data(), kLen, &written, nullptr), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(written, kLen);
+  EXPECT_GE(write_calls->load(std::memory_order_acquire), 1);
+
+  h1.reset();
   h2.reset();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }

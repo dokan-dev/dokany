@@ -695,15 +695,17 @@ static VOID DokanCompleteFailedOplockIrp(__in_opt PVOID Context, __in PIRP Irp,
   DokanCompleteIrpRequest(Irp, Status);
 }
 
-// Rechecks kernel byte-range locks when a non-paging IRP_MJ_READ resumes from
-// an oplock break (DokanDispatchRead skipped FsRtlCheckLockForReadAccess when
-// DokanCheckOplock returned STATUS_PENDING). No FCB ERESOURCE is acquired here
-// because STATUS_SUCCESS resumes run inline under the ACK or cleanup thread's
-// FCB lock at <= APC_LEVEL (only non-success cancel completions arrive at
-// elevated IRQL and exit before this helper).
-static NTSTATUS DokanCheckResumedOplockReadLock(
-    __in const REQUEST_CONTEXT *RequestContext, __in PIRP Irp) {
-  if (RequestContext->IrpSp->MajorFunction != IRP_MJ_READ ||
+// Rechecks kernel byte-range locks when a non-paging IRP_MJ_READ or
+// IRP_MJ_WRITE resumes from an oplock break (dispatch skipped the lock check
+// when DokanCheckOplock returned STATUS_PENDING). No FCB ERESOURCE is acquired
+// here because STATUS_SUCCESS resumes run inline under the ACK or cleanup
+// thread's FCB lock at <= APC_LEVEL (only non-success cancel completions
+// arrive at elevated IRQL and exit before this helper).
+static NTSTATUS DokanCheckResumedOplockIoLock(
+    __in const REQUEST_CONTEXT *RequestContext, __in PIRP Irp,
+    __in_opt const EVENT_CONTEXT *EventContext) {
+  const UCHAR major = RequestContext->IrpSp->MajorFunction;
+  if ((major != IRP_MJ_READ && major != IRP_MJ_WRITE) ||
       FlagOn(Irp->Flags, IRP_PAGING_IO) || RequestContext->Dcb == NULL ||
       RequestContext->Dcb->FileLockInUserMode) {
     return STATUS_SUCCESS;
@@ -722,10 +724,24 @@ static NTSTATUS DokanCheckResumedOplockReadLock(
   }
 
   ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
-  if (!FsRtlCheckLockForReadAccess(&fcb->FileLock, Irp)) {
-    return STATUS_FILE_LOCK_CONFLICT;
+  if (major == IRP_MJ_READ) {
+    if (!FsRtlCheckLockForReadAccess(&fcb->FileLock, Irp)) {
+      return STATUS_FILE_LOCK_CONFLICT;
+    }
+    return STATUS_SUCCESS;
   }
 
+  if (EventContext == NULL) {
+    ASSERT(FALSE);
+    return STATUS_INVALID_PARAMETER;
+  }
+  const BOOLEAN writeToEof =
+      BooleanFlagOn(EventContext->FileFlags, DOKAN_WRITE_TO_END_OF_FILE);
+  if (!DokanCheckWriteByteRangeLock(RequestContext, fcb,
+                                    EventContext->Operation.Write.ByteOffset,
+                                    writeToEof)) {
+    return STATUS_FILE_LOCK_CONFLICT;
+  }
   return STATUS_SUCCESS;
 }
 
@@ -735,9 +751,9 @@ Routine Description:
 This routine is called by the oplock package when an oplock break has
 completed, allowing an Irp to resume execution. Intentionally non-paged so
 elevated-IRQL cancel completions do not fault. If Irp->IoStatus.Status is
-STATUS_SUCCESS and any resumed non-paging read passes the kernel byte-range
-lock check, the Irp is queued to the Fsp queue; otherwise it is completed with
-the error or lock-conflict status.
+STATUS_SUCCESS and any resumed non-paging read or write passes the kernel
+byte-range lock check, the Irp is queued to the Fsp queue; otherwise it is
+completed with the error or lock-conflict status.
 Arguments:
 Context - Pointer to the EventContext to be queued to the Fsp
 Irp - I/O Request Packet.
@@ -787,7 +803,8 @@ None.
     return;
   }
 
-  status = DokanCheckResumedOplockReadLock(&requestContext, Irp);
+  status = DokanCheckResumedOplockIoLock(&requestContext, Irp,
+                                         (const EVENT_CONTEXT *)Context);
   if (!NT_SUCCESS(status)) {
     DokanCompleteFailedOplockIrp(Context, Irp,
                                  requestContext.IrpSp->MajorFunction,

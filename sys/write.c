@@ -76,6 +76,63 @@ static _IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ NTSTATUS
   return status;
 }
 
+_IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ BOOLEAN
+    DokanCheckWriteByteRangeLock(__in const REQUEST_CONTEXT *RequestContext,
+                                 __in PDokanFCB Fcb,
+                                 __in LARGE_INTEGER ResolvedOffset,
+                                 __in BOOLEAN WriteToEof) {
+  if (RequestContext->Dcb == NULL || RequestContext->Dcb->FileLockInUserMode) {
+    return TRUE;
+  }
+  PIRP irp = RequestContext->Irp;
+  PIO_STACK_LOCATION irpSp = RequestContext->IrpSp;
+  ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
+  ASSERT(irpSp->MajorFunction == IRP_MJ_WRITE);
+  ASSERT(!FlagOn(irp->Flags, IRP_PAGING_IO));
+  // Cached Fcb->AdvancedFCBHeader.FileSize starts at 4096 and stays stale
+  // across appends (#1390, #1555), so the kernel cannot resolve the true EOF
+  // range for FILE_WRITE_TO_END_OF_FILE (-1) without risking false conflicts.
+  // Return TRUE instead of passing the -1 sentinel to
+  // FsRtlCheckLockForWriteAccess until authoritative EOF tracking lands.
+  if (WriteToEof) {
+    return TRUE;
+  }
+  // DokanDispatchWrite leaves IrpSp->Parameters.Write.ByteOffset intact for
+  // DokanValidateIrpIoReply. Check the resolved CurrentByteOffset for raw
+  // FILE_USE_FILE_POINTER_POSITION (-2) IRPs instead of the -2 sentinel.
+  if (irpSp->Parameters.Write.ByteOffset.QuadPart != ResolvedOffset.QuadPart) {
+    LARGE_INTEGER startOffset = ResolvedOffset;
+    LARGE_INTEGER length;
+    length.QuadPart = (LONGLONG)irpSp->Parameters.Write.Length;
+    return FsRtlFastCheckLockForWrite(
+        &Fcb->FileLock, &startOffset, &length, irpSp->Parameters.Write.Key,
+        irpSp->FileObject, IoGetRequestorProcess(irp));
+  }
+  return FsRtlCheckLockForWriteAccess(&Fcb->FileLock, irp);
+}
+
+static _IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ NTSTATUS
+    DokanCheckWriteOplockAndLock(__in const REQUEST_CONTEXT *RequestContext,
+                                 __in PDokanFCB Fcb,
+                                 __in PEVENT_CONTEXT NotifyContext,
+                                 __in LARGE_INTEGER ResolvedOffset,
+                                 __in BOOLEAN WriteToEof) {
+  // Check oplocks before byte-range locks per [MS-FSA] 2.1.5.4 and FastFAT.
+  // A non-NULL completion routine keeps FsRtlCheckOplock non-blocking.
+  NTSTATUS status = DokanCheckOplock(Fcb, RequestContext->Irp, NotifyContext,
+                                     DokanOplockComplete, DokanPrePostIrp);
+  if (status != STATUS_SUCCESS) {
+    return status;
+  }
+  // FsRtlCheckLockForWriteAccess and FsRtlFastCheckLockForWrite do not block.
+  if (!DokanCheckWriteByteRangeLock(RequestContext, Fcb, ResolvedOffset,
+                                    WriteToEof)) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    return STATUS_FILE_LOCK_CONFLICT;
+  }
+  return STATUS_SUCCESS;
+}
+
 NTSTATUS
 DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
   PFILE_OBJECT fileObject;
@@ -275,13 +332,12 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
       notifyContext = eventWriteContext;
     }
 
-    // Check whether we can proceed based on the state of the file oplocks.
-    // A non-NULL completion routine keeps FsRtlCheckOplock non-blocking.
+    // Check whether we can proceed based on file oplocks and byte-range locks.
     if (!isPagingIo) {
       DokanFCBLockRO(fcb);
       fcbLocked = TRUE;
-      status = DokanCheckOplock(fcb, RequestContext->Irp, notifyContext,
-                                DokanOplockComplete, DokanPrePostIrp);
+      status = DokanCheckWriteOplockAndLock(RequestContext, fcb, notifyContext,
+                                            byteOffset, writeToEoF);
       if (status != STATUS_SUCCESS) {
         if (status == STATUS_PENDING) {
           // DokanOplockComplete now owns notifyContext and any staged
