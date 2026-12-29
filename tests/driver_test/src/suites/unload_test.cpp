@@ -428,57 +428,248 @@ bool WaitForDriverServiceState(DWORD target_state, DWORD timeout_ms,
   }
 }
 
-bool EnsureDriverServiceRunning(DWORD timeout_ms, std::string *error_out) {
-  ScopedScHandle scm;
-  ScopedScHandle svc;
-  if (!OpenDokanDriverService(SERVICE_QUERY_STATUS | SERVICE_START, &scm, &svc,
-                              error_out)) {
+bool StartsWithIgnoreCase(std::wstring_view text,
+                          std::wstring_view prefix) noexcept {
+  return text.size() >= prefix.size() &&
+         fstest::core::EqualsIgnoreCase(text.substr(0u, prefix.size()), prefix);
+}
+
+std::wstring JoinWindowsDir(std::wstring_view windows_dir,
+                            std::wstring_view relative) {
+  while (!windows_dir.empty() && windows_dir.back() == L'\\') {
+    windows_dir.remove_suffix(1u);
+  }
+  if (windows_dir.empty()) {
+    return {};
+  }
+  std::wstring out;
+  out.reserve(windows_dir.size() + 1u + relative.size());
+  out.append(windows_dir);
+  out.push_back(L'\\');
+  out.append(relative);
+  return out;
+}
+
+// Converts common SCM driver ImagePath forms into a Win32 path for
+// GetFileAttributesW. Returns an empty string when raw_path is empty, uses an
+// unsupported NT root prefix, or needs a missing windows_dir.
+std::wstring NormalizeServiceBinaryPath(std::wstring_view raw_path,
+                                        std::wstring_view windows_dir) {
+  std::wstring_view path = raw_path;
+  if (path.size() >= 2u && path.front() == L'"' && path.back() == L'"') {
+    path.remove_prefix(1u);
+    path.remove_suffix(1u);
+  }
+  if (path.empty()) {
+    return {};
+  }
+  constexpr std::wstring_view kNtDosPrefix = L"\\??\\";
+  if (path.starts_with(kNtDosPrefix)) {
+    std::wstring out(L"\\\\?\\");
+    out.append(path.substr(kNtDosPrefix.size()));
+    return out;
+  }
+  constexpr std::wstring_view kSystemRootPrefix = L"\\SystemRoot\\";
+  if (StartsWithIgnoreCase(path, kSystemRootPrefix)) {
+    return JoinWindowsDir(windows_dir, path.substr(kSystemRootPrefix.size()));
+  }
+  constexpr std::wstring_view kSystem32Prefix = L"System32\\";
+  if (StartsWithIgnoreCase(path, kSystem32Prefix)) {
+    return JoinWindowsDir(windows_dir, path);
+  }
+  if (path.front() == L'\\' && !path.starts_with(L"\\\\")) {
+    return {};
+  }
+  return std::wstring(path);
+}
+
+std::wstring GetSystemWindowsDir() {
+  std::wstring buf(MAX_PATH, L'\0');
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const UINT len =
+        ::GetSystemWindowsDirectoryW(buf.data(), static_cast<UINT>(buf.size()));
+    if (len == 0u) {
+      return {};
+    }
+    if (len < buf.size()) {
+      buf.resize(len);
+      return buf;
+    }
+    buf.assign(static_cast<size_t>(len) + 1u, L'\0');
+  }
+  return {};
+}
+
+std::wstring ResolveServiceBinaryPath(const wchar_t *raw_path) {
+  if (raw_path == nullptr || raw_path[0] == L'\0') {
+    return {};
+  }
+  const DWORD needed = ::ExpandEnvironmentStringsW(raw_path, nullptr, 0u);
+  if (needed == 0u) {
+    return {};
+  }
+  std::wstring expanded(needed, L'\0');
+  const DWORD written =
+      ::ExpandEnvironmentStringsW(raw_path, expanded.data(), needed);
+  if (written == 0u || written > needed) {
+    return {};
+  }
+  expanded.resize(written - 1u);
+  return NormalizeServiceBinaryPath(expanded, GetSystemWindowsDir());
+}
+
+bool DriverBinaryFileExists(const std::wstring &win32_path) {
+  if (win32_path.empty()) {
     return false;
+  }
+#if !defined(_WIN64)
+  // A 32-bit test binary would otherwise probe SysWOW64\drivers instead of
+  // System32\drivers.
+  PVOID old_redirection = nullptr;
+  const BOOL redirection_disabled =
+      ::Wow64DisableWow64FsRedirection(&old_redirection);
+#endif
+  const DWORD attrs = ::GetFileAttributesW(win32_path.c_str());
+#if !defined(_WIN64)
+  if (redirection_disabled != FALSE) {
+    ::Wow64RevertWow64FsRedirection(old_redirection);
+  }
+#endif
+  return attrs != INVALID_FILE_ATTRIBUTES &&
+         (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u;
+}
+
+bool ConfiguredDriverBinaryExists(SC_HANDLE svc) {
+  static_assert(alignof(uint64_t) >= alignof(QUERY_SERVICE_CONFIGW));
+  // QueryServiceConfigW caps cbBufSize at 8 KiB.
+  constexpr DWORD kMaxConfigBytes = 8192u;
+  std::vector<uint64_t> storage;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    const DWORD buf_bytes =
+        static_cast<DWORD>(storage.size() * sizeof(uint64_t));
+    QUERY_SERVICE_CONFIGW *cfg = nullptr;
+    if (!storage.empty()) {
+      cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW *>(storage.data());
+    }
+    DWORD needed = 0;
+    if (::QueryServiceConfigW(svc, cfg, buf_bytes, &needed) != FALSE) {
+      return cfg != nullptr && DriverBinaryFileExists(ResolveServiceBinaryPath(
+                                   cfg->lpBinaryPathName));
+    }
+    if (::GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+        needed < sizeof(QUERY_SERVICE_CONFIGW) || needed > kMaxConfigBytes) {
+      return false;
+    }
+    const size_t words = (static_cast<size_t>(needed) + sizeof(uint64_t) - 1u) /
+                         sizeof(uint64_t);
+    storage.assign(words, 0u);
+  }
+  return false;
+}
+
+bool ShouldRetryDriverStartError(SC_HANDLE svc, DWORD err) {
+  if (err == ERROR_SERVICE_ALREADY_RUNNING || err == ERROR_SERVICE_START_HANG) {
+    return true;
+  }
+  // After SERVICE_STOPPED, Windows can return ERROR_FILE_NOT_FOUND while the
+  // prior driver image finishes unmapping even when the binary is on disk.
+  return err == ERROR_FILE_NOT_FOUND && ConfiguredDriverBinaryExists(svc);
+}
+
+enum class ControlProbeResult { kReady, kDraining, kFailed };
+
+ControlProbeResult ProbeRunningControlDevice(std::string *error_out) {
+  // ZwUnloadDriver leaves SCM reporting SERVICE_RUNNING until DokanUnload
+  // returns, even after the global symbolic link is deleted or marked
+  // delete-pending. Probe the control device so a draining driver is not
+  // mistaken for a healthy running instance.
+  auto probe = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  if (probe.ok()) {
+    return ControlProbeResult::kReady;
+  }
+  if (IsExpectedUnloadingControlOpenError(probe.error)) {
+    return ControlProbeResult::kDraining;
+  }
+  *error_out = "OpenGlobalControlDevice probe failed: " +
+               fstest::core::FormatWin32Error(probe.error);
+  return ControlProbeResult::kFailed;
+}
+
+bool TryStartStoppedDriverService(SC_HANDLE svc, DWORD *last_start_error,
+                                  int *file_not_found_retries_out,
+                                  std::string *error_out) {
+  if (::StartServiceW(svc, /*dwNumServiceArgs=*/0, nullptr) != FALSE) {
+    *last_start_error = ERROR_SUCCESS;
+    return true;
+  }
+  const DWORD err = ::GetLastError();
+  *last_start_error = err;
+  if (!ShouldRetryDriverStartError(svc, err)) {
+    *error_out = "StartServiceW failed: " + fstest::core::FormatWin32Error(err);
+    return false;
+  }
+  if (err == ERROR_FILE_NOT_FOUND && file_not_found_retries_out != nullptr) {
+    ++(*file_not_found_retries_out);
+  }
+  return true;
+}
+
+// Requires SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_START on svc;
+// without SERVICE_QUERY_CONFIG, ERROR_FILE_NOT_FOUND retries fail closed.
+bool EnsureDriverServiceRunningOnHandle(
+    SC_HANDLE svc, DWORD timeout_ms, std::string *error_out,
+    int *file_not_found_retries_out = nullptr) {
+  error_out->clear();
+  if (file_not_found_retries_out != nullptr) {
+    *file_not_found_retries_out = 0;
   }
   const ULONGLONG start = ::GetTickCount64();
   DWORD last_state = 0;
+  DWORD last_start_error = ERROR_SUCCESS;
   for (;;) {
     SERVICE_STATUS status{};
-    if (::QueryServiceStatus(svc.get(), &status) == FALSE) {
+    if (::QueryServiceStatus(svc, &status) == FALSE) {
       *error_out = "QueryServiceStatus failed: " +
                    fstest::core::FormatWin32Error(::GetLastError());
       return false;
     }
     last_state = status.dwCurrentState;
     if (last_state == SERVICE_RUNNING) {
-      // ZwUnloadDriver leaves SCM reporting SERVICE_RUNNING until DokanUnload
-      // returns, even after the global symbolic link is deleted or marked
-      // delete-pending. Probe the control device so a draining driver is not
-      // mistaken for a healthy running instance.
-      auto probe = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
-      if (probe.ok()) {
-        return true;
+      const ControlProbeResult probe = ProbeRunningControlDevice(error_out);
+      if (probe != ControlProbeResult::kDraining) {
+        return probe == ControlProbeResult::kReady;
       }
-      if (!IsExpectedUnloadingControlOpenError(probe.error)) {
-        *error_out = "OpenGlobalControlDevice probe failed: " +
-                     fstest::core::FormatWin32Error(probe.error);
-        return false;
-      }
-    }
-    if (last_state == SERVICE_STOPPED &&
-        ::StartServiceW(svc.get(), /*dwNumServiceArgs=*/0, nullptr) == FALSE) {
-      const DWORD err = ::GetLastError();
-      if (err != ERROR_SERVICE_ALREADY_RUNNING &&
-          err != ERROR_SERVICE_START_HANG) {
-        *error_out =
-            "StartServiceW failed: " + fstest::core::FormatWin32Error(err);
-        return false;
-      }
+    } else if (last_state == SERVICE_STOPPED &&
+               !TryStartStoppedDriverService(svc, &last_start_error,
+                                             file_not_found_retries_out,
+                                             error_out)) {
+      return false;
     }
     if (::GetTickCount64() - start >= timeout_ms) {
       *error_out =
           "Timed out waiting for Dokan driver service to restart "
           "(last state " +
-          std::to_string(last_state) + ")";
+          std::to_string(last_state);
+      if (last_start_error != ERROR_SUCCESS) {
+        *error_out += ", last StartServiceW error " +
+                      fstest::core::FormatWin32Error(last_start_error);
+      }
+      *error_out += ")";
       return false;
     }
     ::Sleep(kServicePollIntervalMs);
   }
+}
+
+bool EnsureDriverServiceRunning(DWORD timeout_ms, std::string *error_out) {
+  ScopedScHandle scm;
+  ScopedScHandle svc;
+  if (!OpenDokanDriverService(
+          SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_START, &scm,
+          &svc, error_out)) {
+    return false;
+  }
+  return EnsureDriverServiceRunningOnHandle(svc.get(), timeout_ms, error_out);
 }
 
 // Ensures the Dokan driver service is restarted on scope exit so an assertion
@@ -1964,6 +2155,191 @@ TEST(UnloadSuite, CloseAndFailedCreateImmediatelyAllowUnload) {
       << "Every raw network round returned STATUS_DEVICE_BUSY on the first "
          "FSCTL_UNLOAD across fresh driver reloads.";
 
+  ASSERT_NO_FATAL_FAILURE(VerifyFreshMountRoundTrip(timeout_ms));
+}
+
+TEST(UnloadSuite, NormalizeServiceBinaryPathHandlesDriverFormats) {
+  EXPECT_EQ(NormalizeServiceBinaryPath(L"", L"C:\\Windows"), L"");
+  EXPECT_EQ(NormalizeServiceBinaryPath(L"\"\"", L"C:\\Windows"), L"");
+  EXPECT_EQ(
+      NormalizeServiceBinaryPath(
+          L"\\??\\C:\\Windows\\System32\\drivers\\dokan3.sys", L"C:\\Windows"),
+      L"\\\\?\\C:\\Windows\\System32\\drivers\\dokan3.sys");
+  EXPECT_EQ(NormalizeServiceBinaryPath(L"\\??\\UNC\\server\\share\\dokan3.sys",
+                                       L"C:\\Windows"),
+            L"\\\\?\\UNC\\server\\share\\dokan3.sys");
+  EXPECT_EQ(NormalizeServiceBinaryPath(
+                L"\\SystemRoot\\System32\\drivers\\dokan3.sys", L"C:\\Windows"),
+            L"C:\\Windows\\System32\\drivers\\dokan3.sys");
+  EXPECT_EQ(
+      NormalizeServiceBinaryPath(L"\\systemroot\\System32\\drivers\\dokan3.sys",
+                                 L"C:\\Windows\\"),
+      L"C:\\Windows\\System32\\drivers\\dokan3.sys");
+  EXPECT_EQ(NormalizeServiceBinaryPath(L"System32\\drivers\\dokan3.sys",
+                                       L"C:\\Windows"),
+            L"C:\\Windows\\System32\\drivers\\dokan3.sys");
+  EXPECT_EQ(NormalizeServiceBinaryPath(L"system32\\drivers\\dokan3.sys",
+                                       L"C:\\Windows\\"),
+            L"C:\\Windows\\system32\\drivers\\dokan3.sys");
+  EXPECT_EQ(
+      NormalizeServiceBinaryPath(
+          L"\"\\SystemRoot\\System32\\drivers\\dokan3.sys\"", L"C:\\Windows"),
+      L"C:\\Windows\\System32\\drivers\\dokan3.sys");
+  EXPECT_EQ(NormalizeServiceBinaryPath(
+                L"C:\\Windows\\System32\\drivers\\dokan3.sys", L"C:\\Windows"),
+            L"C:\\Windows\\System32\\drivers\\dokan3.sys");
+  EXPECT_EQ(NormalizeServiceBinaryPath(
+                L"\\SystemRoot\\System32\\drivers\\dokan3.sys", L""),
+            L"");
+  EXPECT_EQ(NormalizeServiceBinaryPath(L"System32\\drivers\\dokan3.sys", L""),
+            L"");
+  EXPECT_EQ(NormalizeServiceBinaryPath(L"\\Device\\HarddiskVolume1\\dokan3.sys",
+                                       L"C:\\Windows"),
+            L"");
+
+  EXPECT_EQ(ResolveServiceBinaryPath(nullptr), L"");
+  EXPECT_EQ(ResolveServiceBinaryPath(L""), L"");
+
+  const std::wstring win_dir = GetSystemWindowsDir();
+  ASSERT_FALSE(win_dir.empty());
+  const std::wstring rel_driver =
+      L"System32\\drivers\\dokan" DOKAN_MAJOR_API_VERSION L".sys";
+  const std::wstring resolved = ResolveServiceBinaryPath(
+      L"%SystemRoot%"
+      L"\\System32\\drivers\\dokan" DOKAN_MAJOR_API_VERSION L".sys");
+  EXPECT_TRUE(fstest::core::EqualsIgnoreCase(
+      resolved, JoinWindowsDir(win_dir, rel_driver)))
+      << fstest::core::WideToUtf8(resolved);
+
+  EXPECT_FALSE(DriverBinaryFileExists(L""));
+  EXPECT_FALSE(DriverBinaryFileExists(win_dir));
+  EXPECT_FALSE(DriverBinaryFileExists(JoinWindowsDir(
+      win_dir, L"System32\\drivers\\dokan_nonexistent_test_driver.sys")));
+
+  ScopedScHandle scm;
+  ScopedScHandle svc;
+  std::string error;
+  ASSERT_TRUE(OpenDokanDriverService(SERVICE_QUERY_CONFIG, &scm, &svc, &error))
+      << error;
+  EXPECT_TRUE(ConfiguredDriverBinaryExists(svc.get()));
+  EXPECT_TRUE(
+      ShouldRetryDriverStartError(svc.get(), ERROR_SERVICE_ALREADY_RUNNING));
+  EXPECT_TRUE(ShouldRetryDriverStartError(svc.get(), ERROR_SERVICE_START_HANG));
+  EXPECT_TRUE(ShouldRetryDriverStartError(svc.get(), ERROR_FILE_NOT_FOUND));
+  EXPECT_FALSE(ShouldRetryDriverStartError(svc.get(), ERROR_ACCESS_DENIED));
+
+  ScopedScHandle status_scm;
+  ScopedScHandle status_svc;
+  ASSERT_TRUE(OpenDokanDriverService(SERVICE_QUERY_STATUS, &status_scm,
+                                     &status_svc, &error))
+      << error;
+  EXPECT_FALSE(
+      ShouldRetryDriverStartError(status_svc.get(), ERROR_FILE_NOT_FOUND));
+}
+
+struct ServiceHandles {
+  ScopedScHandle scm;
+  ScopedScHandle svc;  // Declared after scm so svc closes first.
+};
+
+void RunReloadAfterStoppedWorker(
+    const std::shared_ptr<ServiceHandles> &handles,
+    const std::shared_ptr<SyncBarrier> &barrier,
+    const std::shared_ptr<std::atomic<bool>> &stop,
+    const std::shared_ptr<std::string> &error_out,
+    const std::shared_ptr<std::atomic<int>> &retries_out, DWORD timeout_ms) {
+  if (!barrier->ArriveAndWait()) {
+    return;
+  }
+  const ULONGLONG stop_start = ::GetTickCount64();
+  for (;;) {
+    if (stop->load(std::memory_order_acquire)) {
+      return;
+    }
+    SERVICE_STATUS status{};
+    if (::QueryServiceStatus(handles->svc.get(), &status) == FALSE) {
+      *error_out = "QueryServiceStatus failed: " +
+                   fstest::core::FormatWin32Error(::GetLastError());
+      return;
+    }
+    if (status.dwCurrentState == SERVICE_STOPPED) {
+      break;
+    }
+    if (::GetTickCount64() - stop_start >= kServiceStopTimeoutMs) {
+      *error_out = "Timed out waiting for SERVICE_STOPPED (last state " +
+                   std::to_string(status.dwCurrentState) + ")";
+      return;
+    }
+    ::SwitchToThread();
+  }
+  int retries = 0;
+  std::string reload_err;
+  if (!EnsureDriverServiceRunningOnHandle(handles->svc.get(), timeout_ms,
+                                          &reload_err, &retries)) {
+    *error_out = std::move(reload_err);
+  }
+  retries_out->store(retries, std::memory_order_release);
+}
+
+TEST(UnloadSuite, ConcurrentReloadAfterServiceStoppedRetriesUnmapWindow) {
+  if (HasAbandonedMounts() || HasHarnessLeaks()) {
+    GTEST_SKIP()
+        << "Skipping driver unload after a prior abandoned mount or leak.";
+  }
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const uint64_t join_ms_64 = static_cast<uint64_t>(kServiceStopTimeoutMs) +
+                              static_cast<uint64_t>(timeout_ms) + 5000u;
+  const DWORD join_ms =
+      static_cast<DWORD>((std::min<uint64_t>)(join_ms_64, INFINITE - 1u));
+  ScopedDriverReloadGuard reload_guard(timeout_ms);
+
+  constexpr int kRounds = 20;
+  int total_retries = 0;
+  for (int round = 0; round < kRounds; ++round) {
+    SCOPED_TRACE("round=" + std::to_string(round));
+    auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+    ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+    auto handles = std::make_shared<ServiceHandles>();
+    std::string error;
+    ASSERT_TRUE(OpenDokanDriverService(
+        SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_START,
+        &handles->scm, &handles->svc, &error))
+        << error;
+
+    const FsctlOutcome unload =
+        SendUnloadWithBusyRetry(global.value->get(), timeout_ms);
+    ASSERT_TRUE(unload.succeeded_strict())
+        << "timed_out=" << unload.timed_out
+        << " status=" << fstest::core::FormatNtStatus(unload.status);
+
+    auto barrier = std::make_shared<SyncBarrier>(2);
+    auto stop = std::make_shared<std::atomic<bool>>(false);
+    auto worker_error = std::make_shared<std::string>();
+    auto round_retries = std::make_shared<std::atomic<int>>(0);
+    ScopedWorker worker(join_ms);
+    BarrierAbortGuard barrier_guard(barrier);
+    StopFlagGuard stop_guard(stop);
+    ASSERT_TRUE(worker.Start(
+        [handles, barrier, stop, worker_error, round_retries, timeout_ms] {
+          RunReloadAfterStoppedWorker(handles, barrier, stop, worker_error,
+                                      round_retries, timeout_ms);
+        }));
+    ASSERT_TRUE(barrier->ArriveAndWait());
+    global.value->reset();
+    ASSERT_TRUE(worker.Join(join_ms)) << "reload worker did not exit";
+    total_retries += round_retries->load(std::memory_order_acquire);
+    ASSERT_TRUE(worker_error->empty()) << *worker_error;
+  }
+
+  // Record rather than assert > 0 because hitting the unmap gap depends on
+  // scheduler timing and CPU count.
+  std::printf(
+      "[unload-test] concurrent reload observed %d ERROR_FILE_NOT_FOUND "
+      "retries across %d rounds\n",
+      total_retries, kRounds);
+  ::testing::Test::RecordProperty("file_not_found_retries",
+                                  std::to_string(total_retries));
   ASSERT_NO_FATAL_FAILURE(VerifyFreshMountRoundTrip(timeout_ms));
 }
 
