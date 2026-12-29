@@ -1344,7 +1344,7 @@ TEST(IoctlSecurityAndBoundsSuite, SetDebugModeRejectsUnauthorizedCallers) {
   // Elevated administrator succeeds and restores DOKAN_DEBUG_DEFAULT (1).
   auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
   ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
-  ULONG debug_mode = 1;
+  ULONG debug_mode = DOKAN_DEBUG_DEFAULT;
   const FsctlOutcome admin_out =
       SendFsctlBounded(global.value->get(), FSCTL_SET_DEBUG_MODE, &debug_mode,
                        sizeof(debug_mode), nullptr, 0, timeout_ms);
@@ -1352,6 +1352,137 @@ TEST(IoctlSecurityAndBoundsSuite, SetDebugModeRejectsUnauthorizedCallers) {
   EXPECT_EQ(admin_out.status, STATUS_SUCCESS)
       << fstest::core::FormatNtStatus(admin_out.status);
   EXPECT_EQ(admin_out.information, 0u);
+}
+
+void RunDebugModeToggleWorker(int worker_id, DWORD timeout_ms,
+                              const std::shared_ptr<SyncBarrier> &barrier,
+                              const std::shared_ptr<BoundedErrorLog> &errors) {
+  auto handle = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  if (!handle.ok()) {
+    errors->Add("OpenGlobalControlDevice failed: " +
+                fstest::core::FormatWin32Error(handle.error));
+    barrier->Abort();
+    return;
+  }
+  if (!barrier->ArriveAndWait()) {
+    return;
+  }
+  constexpr ULONG kIterations = 32u;
+  for (ULONG i = 0; i < kIterations; ++i) {
+    if (worker_id < 2) {
+      ULONG valid_mode =
+          (i + static_cast<ULONG>(worker_id)) & DOKAN_DEBUG_VALID_MASK;
+      const FsctlOutcome ok = SendFsctlBounded(
+          handle.value->get(), FSCTL_SET_DEBUG_MODE, &valid_mode,
+          sizeof(valid_mode), nullptr, 0, timeout_ms);
+      if (ok.timed_out || ok.status != STATUS_SUCCESS || ok.information != 0u) {
+        errors->Add("valid FSCTL_SET_DEBUG_MODE failed: " +
+                    fstest::core::FormatNtStatus(ok.status));
+        return;
+      }
+      ULONG invalid_mode = (i % 2u == 0u) ? 0x8u : 0xFFFFFFFFu;
+      const FsctlOutcome bad = SendFsctlBounded(
+          handle.value->get(), FSCTL_SET_DEBUG_MODE, &invalid_mode,
+          sizeof(invalid_mode), nullptr, 0, timeout_ms);
+      if (bad.timed_out || bad.status != STATUS_INVALID_PARAMETER ||
+          bad.information != 0u) {
+        errors->Add("invalid FSCTL_SET_DEBUG_MODE unexpected status: " +
+                    fstest::core::FormatNtStatus(bad.status));
+        return;
+      }
+      continue;
+    }
+    ULONG version = 0u;
+    const FsctlOutcome ver =
+        SendFsctlBounded(handle.value->get(), FSCTL_GET_VERSION, nullptr, 0,
+                         &version, sizeof(version), timeout_ms);
+    if (ver.timed_out || ver.status != STATUS_SUCCESS ||
+        version != static_cast<ULONG>(DOKAN_DRIVER_VERSION)) {
+      errors->Add("concurrent FSCTL_GET_VERSION failed: " +
+                  fstest::core::FormatNtStatus(ver.status));
+      return;
+    }
+  }
+}
+
+TEST(IoctlSecurityAndBoundsSuite, SetDebugModeValidatesMaskAndRestoresDefault) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  struct DebugModeRestoreGuard {
+    HANDLE handle;
+    DWORD timeout_ms;
+    bool armed = true;
+    ~DebugModeRestoreGuard() {
+      if (!armed) {
+        return;
+      }
+      ULONG mode = DOKAN_DEBUG_DEFAULT;
+      static_cast<void>(SendFsctlBounded(handle, FSCTL_SET_DEBUG_MODE, &mode,
+                                         sizeof(mode), nullptr, 0, timeout_ms));
+    }
+  } restore_guard{global.value->get(), timeout_ms};
+
+  for (ULONG mode = DOKAN_DEBUG_NONE; mode <= DOKAN_DEBUG_VALID_MASK; ++mode) {
+    SCOPED_TRACE("valid_mode=" + std::to_string(mode));
+    const FsctlOutcome out =
+        SendFsctlBounded(global.value->get(), FSCTL_SET_DEBUG_MODE, &mode,
+                         sizeof(mode), nullptr, 0, timeout_ms);
+    EXPECT_FALSE(out.timed_out);
+    EXPECT_EQ(out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(out.status);
+    EXPECT_EQ(out.information, 0u);
+  }
+
+  const std::array<ULONG, 4> kInvalidModes = {0x8u, 0x10u, 0x80000000u,
+                                              0xFFFFFFFFu};
+  for (ULONG mode : kInvalidModes) {
+    SCOPED_TRACE("invalid_mode=" + std::to_string(mode));
+    const FsctlOutcome out =
+        SendFsctlBounded(global.value->get(), FSCTL_SET_DEBUG_MODE, &mode,
+                         sizeof(mode), nullptr, 0, timeout_ms);
+    EXPECT_FALSE(out.timed_out);
+    EXPECT_EQ(out.status, STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(out.status);
+    EXPECT_EQ(out.information, 0u);
+  }
+
+  // Exercise concurrent InterlockedExchange writes to g_Debug alongside
+  // dispatch-path FSCTL_GET_VERSION calls (which also perform ReadNoFence reads
+  // of g_Debug in DOKAN_LOG_* on DBG builds).
+  {
+    constexpr int kWorkers = 4;
+    auto barrier = std::make_shared<SyncBarrier>(kWorkers);
+    auto errors = std::make_shared<BoundedErrorLog>();
+    std::array<ScopedWorker, kWorkers> workers;
+    BarrierAbortGuard barrier_guard(barrier);
+    for (int i = 0; i < kWorkers; ++i) {
+      ASSERT_TRUE(workers[static_cast<size_t>(i)].Start(
+          [i, timeout_ms, barrier, errors]() {
+            RunDebugModeToggleWorker(i, timeout_ms, barrier, errors);
+          }));
+    }
+    for (auto &worker : workers) {
+      EXPECT_TRUE(worker.Join(timeout_ms));
+    }
+    const std::vector<std::string> recorded = errors->Take();
+    for (const std::string &msg : recorded) {
+      ADD_FAILURE() << msg;
+    }
+  }
+
+  ULONG restore_mode = DOKAN_DEBUG_DEFAULT;
+  const FsctlOutcome restore_out =
+      SendFsctlBounded(global.value->get(), FSCTL_SET_DEBUG_MODE, &restore_mode,
+                       sizeof(restore_mode), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(restore_out.timed_out);
+  EXPECT_EQ(restore_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(restore_out.status);
+  EXPECT_EQ(restore_out.information, 0u);
+  if (restore_out.succeeded_strict()) {
+    restore_guard.armed = false;
+  }
 }
 
 // Verifies DokanGlobalEventRelease rejects zero and short odd byte lengths
@@ -2156,7 +2287,8 @@ TEST(IoctlSecurityAndBoundsSuite,
     }
 
     for (const ULONG metrics_len :
-         {ULONG{0}, ULONG{4}, static_cast<ULONG>(sizeof(VOLUME_METRICS) - 1)}) {
+         {ULONG{0}, ULONG{4},
+          static_cast<ULONG>(DOKAN_VOLUME_METRICS_V3_0_SIZE - 1u)}) {
       SCOPED_TRACE("volume_metrics_out_len=" + std::to_string(metrics_len));
       if (metrics_len > 0) {
         std::memset(out_buf.data(), kRejectPoisonByte, metrics_len);
@@ -2167,9 +2299,10 @@ TEST(IoctlSecurityAndBoundsSuite,
       EXPECT_FALSE(metrics_short.timed_out);
       EXPECT_EQ(metrics_short.status, STATUS_BUFFER_TOO_SMALL)
           << fstest::core::FormatNtStatus(metrics_short.status);
-      // PrepareOutputWithSize returns before setting IoStatus.Information when
-      // metrics_len == 0 (NULL SystemBuffer), and for async handles completing
-      // synchronously with NT_ERROR the I/O manager leaves UserIosb untouched.
+      // DokanGetVolumeMetrics clears IoStatus.Information to 0 on
+      // STATUS_BUFFER_TOO_SMALL, though on async handles completing
+      // synchronously with NT_ERROR the I/O manager leaves the zero-initialized
+      // UserIosb untouched, so this only pins the caller-visible value.
       EXPECT_EQ(metrics_short.information, 0u);
       if (metrics_len > 0) {
         EXPECT_TRUE(
@@ -2217,6 +2350,68 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_NO_FATAL_FAILURE(RunMalformedReplyCase(
       "query_security_buffer_length_wrap", MalformedReplyTarget::kQuerySecurity,
       kWrapLen, STATUS_SUCCESS, timeout_ms));
+}
+
+TEST(IoctlSecurityAndBoundsSuite, GetVolumeMetricsPrefixCopyAndBounds) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  auto opened_disk =
+      OpenNtObject(KernelDeviceToNtPath(session.info().device_name),
+                   FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(opened_disk.ok())
+      << fstest::core::FormatNtStatus(opened_disk.status);
+  const HANDLE disk = opened_disk.value->get();
+
+  constexpr ULONG kV30Size = DOKAN_VOLUME_METRICS_V3_0_SIZE;
+  static_assert(kV30Size == 72u);
+  std::array<uint8_t, 128> buf{};
+
+  buf.fill(kRejectPoisonByte);
+  const FsctlOutcome short_out =
+      SendFsctlBounded(disk, FSCTL_GET_VOLUME_METRICS, nullptr, 0, buf.data(),
+                       kV30Size - 1u, timeout_ms);
+  EXPECT_FALSE(short_out.timed_out);
+  EXPECT_EQ(short_out.status, STATUS_BUFFER_TOO_SMALL)
+      << fstest::core::FormatNtStatus(short_out.status);
+  // Pins the caller-visible IOSB value (left untouched by the I/O manager on
+  // synchronous NT_ERROR completion of an async handle).
+  EXPECT_EQ(short_out.information, 0u);
+  EXPECT_TRUE(AllBytesEqual(buf.data(), 0u, buf.size(), kRejectPoisonByte));
+
+  const std::array<ULONG, 3> kValidLens = {kV30Size, kV30Size + 1u, 128u};
+  for (const ULONG out_len : kValidLens) {
+    SCOPED_TRACE("out_len=" + std::to_string(out_len));
+    buf.fill(kRejectPoisonByte);
+    const FsctlOutcome out =
+        SendFsctlBounded(disk, FSCTL_GET_VOLUME_METRICS, nullptr, 0, buf.data(),
+                         out_len, timeout_ms);
+    EXPECT_FALSE(out.timed_out);
+    ASSERT_EQ(out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(out.status);
+    EXPECT_EQ(out.information, kV30Size);
+
+    VOLUME_METRICS metrics{};
+    std::memcpy(&metrics, buf.data(), sizeof(metrics));
+    EXPECT_EQ(metrics.StructSize, kV30Size);
+    EXPECT_EQ(metrics.Reserved, 0u);
+    EXPECT_TRUE(
+        AllBytesEqual(buf.data(), kV30Size, buf.size(), kRejectPoisonByte));
+  }
+
+  opened_disk.value->reset();
+  bool primary_release = false;
+  ASSERT_TRUE(session.Release(timeout_ms, &primary_release));
+  EXPECT_TRUE(primary_release);
+  slot_guard.Disarm();
 }
 
 void RunVolumeControlFsctlAuthCheck(const MountConfig &config,
@@ -8318,7 +8513,8 @@ void ExpectEventDriverInfoHeader(const EVENT_DRIVER_INFO &info,
   EXPECT_EQ(info.DriverVersion, static_cast<ULONG>(DOKAN_DRIVER_VERSION));
   EXPECT_EQ(info.MinorVersion, DOKAN_DRIVER_MINOR_VERSION);
   EXPECT_EQ(info.Status, expected_status);
-  EXPECT_EQ(info.SupportedFeatures, DOKAN_SUPPORTED_FEATURES);
+  EXPECT_EQ(info.SupportedFeatures,
+            DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS);
 }
 
 FsctlOutcome SendPackedEventStart(HANDLE global,
@@ -8898,6 +9094,8 @@ TEST(IoctlSecurityAndBoundsSuite,
       for (ULONG i = 0; i < mp_count; ++i) {
         if (::_wcsicmp(mp_list[i].MountPoint, expected_mp.c_str()) == 0) {
           found_mount = true;
+          EXPECT_EQ(mp_list[i].Type,
+                    static_cast<ULONG>(DOKAN_DISK_FILE_SYSTEM));
           EXPECT_EQ(mp_list[i].MountOptions & DOKAN_EVENT_PRIVATE_MASK, 0ULL);
           break;
         }
@@ -8909,6 +9107,245 @@ TEST(IoctlSecurityAndBoundsSuite,
   ReleaseDeviceByDriverInfo(info, timeout_ms);
   ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
   slot_guard.Disarm();
+}
+
+bool WaitForRawMountGone(const std::wstring &mount_point, bool has_optional,
+                         DWORD timeout_ms) {
+  if (has_optional) {
+    return WaitUntilMountAbsent(mount_point, timeout_ms);
+  }
+  const std::wstring dos_name = std::wstring(1u, mount_point[0]) + L":";
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  std::array<wchar_t, 512> target{};
+  for (;;) {
+    ::SetLastError(ERROR_SUCCESS);
+    if (::QueryDosDeviceW(dos_name.c_str(), target.data(),
+                          static_cast<DWORD>(target.size())) == 0 &&
+        ::GetLastError() == ERROR_FILE_NOT_FOUND) {
+      return true;
+    }
+    if (::GetTickCount64() >= deadline) {
+      return false;
+    }
+    WaitBoundedMs(20u);
+  }
+}
+
+// Verifies EVENT_DRIVER_INFO.SupportedFeatures matches the loaded driver's
+// actual compile-time build gates (0x3 on {1,1}, 0x0 on {0,0}). Standard {1,1}
+// CI runs also pin 0x3 unconditionally via ExpectEventDriverInfoHeader.
+TEST(IoctlSecurityAndBoundsSuite, EventStartReportsSupportedFeaturesForBuild) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  ULONG version = 0u;
+  const FsctlOutcome ver_out =
+      SendFsctlBounded(global.value->get(), FSCTL_GET_VERSION, nullptr, 0,
+                       &version, sizeof(version), timeout_ms);
+  ASSERT_FALSE(ver_out.timed_out);
+  bool has_optional = false;
+  if (ver_out.status == STATUS_SUCCESS) {
+    has_optional = true;
+    EXPECT_EQ(ver_out.information, sizeof(version));
+    EXPECT_EQ(version, static_cast<ULONG>(DOKAN_DRIVER_VERSION));
+  } else {
+    ASSERT_EQ(ver_out.status, STATUS_INVALID_DEVICE_REQUEST)
+        << fstest::core::FormatNtStatus(ver_out.status);
+  }
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawEventStartParams mismatch_params;
+  mismatch_params.user_version = DOKAN_DRIVER_VERSION + 1u;
+  mismatch_params.mount_point = slot.mount_point();
+  EVENT_DRIVER_INFO mismatch_info{};
+  const FsctlOutcome mismatch_out =
+      SendPackedEventStart(global.value->get(), PackEventStart(mismatch_params),
+                           &mismatch_info, timeout_ms);
+  if (mismatch_out.ok() &&
+      mismatch_info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+    ReleaseDeviceByDriverInfo(mismatch_info, timeout_ms);
+  }
+  ASSERT_FALSE(mismatch_out.timed_out);
+  ASSERT_EQ(mismatch_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(mismatch_out.status);
+  ASSERT_EQ(mismatch_out.information, sizeof(mismatch_info));
+  EXPECT_EQ(mismatch_info.Status, static_cast<ULONG>(DOKAN_START_FAILED));
+  EXPECT_EQ(mismatch_info.DriverVersion,
+            static_cast<ULONG>(DOKAN_DRIVER_VERSION));
+
+  RawEventStartParams net_params;
+  net_params.device_type = DOKAN_NETWORK_FILE_SYSTEM;
+  net_params.flags = DOKAN_EVENT_CURRENT_SESSION;
+  net_params.mount_point = slot.mount_point();
+  EVENT_DRIVER_INFO net_info{};
+  const FsctlOutcome net_out = SendPackedEventStart(
+      global.value->get(), PackEventStart(net_params), &net_info, timeout_ms);
+  const bool has_network =
+      net_out.ok() && net_info.Status == static_cast<ULONG>(DOKAN_MOUNTED);
+  if (has_network) {
+    ReleaseDeviceByDriverInfo(net_info, timeout_ms);
+  }
+  ASSERT_FALSE(net_out.timed_out);
+  ASSERT_EQ(net_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(net_out.status);
+  ASSERT_EQ(net_out.information, sizeof(net_info));
+  if (has_network) {
+    ASSERT_TRUE(
+        WaitForRawMountGone(slot.mount_point(), has_optional, timeout_ms));
+  } else {
+    EXPECT_EQ(net_info.Status, static_cast<ULONG>(DOKAN_START_FAILED));
+  }
+
+  RawEventStartParams disk_params;
+  disk_params.device_type = DOKAN_DISK_FILE_SYSTEM;
+  disk_params.flags = DOKAN_EVENT_CURRENT_SESSION;
+  disk_params.mount_point = slot.mount_point();
+  EVENT_DRIVER_INFO disk_info{};
+  const FsctlOutcome disk_out = SendPackedEventStart(
+      global.value->get(), PackEventStart(disk_params), &disk_info, timeout_ms);
+  const bool disk_mounted =
+      disk_out.ok() && disk_info.Status == static_cast<ULONG>(DOKAN_MOUNTED);
+  if (disk_mounted) {
+    ReleaseDeviceByDriverInfo(disk_info, timeout_ms);
+  }
+  ASSERT_FALSE(disk_out.timed_out);
+  ASSERT_EQ(disk_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(disk_out.status);
+  ASSERT_EQ(disk_out.information, sizeof(disk_info));
+  ASSERT_TRUE(disk_mounted);
+  ASSERT_TRUE(
+      WaitForRawMountGone(slot.mount_point(), has_optional, timeout_ms));
+  slot_guard.Disarm();
+
+  const ULONG64 expected_features =
+      (has_network ? DOKAN_FEATURE_NETWORK_FS : 0ULL) |
+      (has_optional ? DOKAN_FEATURE_OPTIONAL_FSCTLS : 0ULL);
+  std::printf(
+      "[SupportedFeatures] observed=0x%llx expected=0x%llx "
+      "(network=%d optional=%d)\n",
+      static_cast<unsigned long long>(disk_info.SupportedFeatures),
+      static_cast<unsigned long long>(expected_features), has_network ? 1 : 0,
+      has_optional ? 1 : 0);
+  EXPECT_EQ(mismatch_info.SupportedFeatures, expected_features);
+  EXPECT_EQ(net_info.SupportedFeatures, expected_features);
+  EXPECT_EQ(disk_info.SupportedFeatures, expected_features);
+  EXPECT_EQ(disk_info.SupportedFeatures & DOKAN_FEATURE_PRIVATE_MASK, 0ULL);
+}
+
+bool QueryRawMountPointList(HANDLE global, DWORD timeout_ms,
+                            std::vector<uint8_t> *raw_out, size_t *bytes_out) {
+  ULONG cap = 16u * 1024u;
+  for (;;) {
+    raw_out->assign(cap, 0u);
+    const FsctlOutcome res =
+        SendFsctlBounded(global, FSCTL_EVENT_MOUNTPOINT_LIST, nullptr, 0,
+                         raw_out->data(), cap, timeout_ms);
+    if (res.timed_out) {
+      return false;
+    }
+    if (res.status == STATUS_SUCCESS) {
+      if (res.information > raw_out->size()) {
+        return false;
+      }
+      *bytes_out = res.information;
+      return true;
+    }
+    if (res.status != STATUS_BUFFER_OVERFLOW || cap >= (4u * 1024u * 1024u)) {
+      return false;
+    }
+    cap *= 2u;
+  }
+}
+
+bool FindRawMountPointEntry(HANDLE global, const std::wstring &expected_mp,
+                            DWORD timeout_ms, EVENT_MOUNT_POINT_INFO *out) {
+  std::vector<uint8_t> raw;
+  size_t total = 0u;
+  if (!QueryRawMountPointList(global, timeout_ms, &raw, &total)) {
+    return false;
+  }
+  size_t offset = 0u;
+  while (total - offset >= DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE) {
+    EVENT_MOUNT_POINT_INFO hdr{};
+    std::memcpy(&hdr, raw.data() + offset,
+                DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE);
+    const size_t remaining = total - offset;
+    if (hdr.NextEntryOffset != 0u && (hdr.NextEntryOffset & 7u) != 0u) {
+      return false;
+    }
+    const size_t limit =
+        hdr.NextEntryOffset != 0u ? hdr.NextEntryOffset : remaining;
+    if (limit > remaining ||
+        hdr.StructSize < DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE ||
+        hdr.StructSize > limit) {
+      return false;
+    }
+    if (hdr.MountPointLength > 0u &&
+        (hdr.MountPointLength % sizeof(WCHAR)) == 0u &&
+        hdr.MountPointOffset >= hdr.StructSize &&
+        hdr.MountPointOffset <= limit &&
+        hdr.MountPointLength <= limit - hdr.MountPointOffset) {
+      std::wstring mp(hdr.MountPointLength / sizeof(WCHAR), L'\0');
+      std::memcpy(mp.data(), raw.data() + offset + hdr.MountPointOffset,
+                  hdr.MountPointLength);
+      if (::_wcsicmp(mp.c_str(), expected_mp.c_str()) == 0) {
+        *out = hdr;
+        return true;
+      }
+    }
+    if (hdr.NextEntryOffset == 0u) {
+      break;
+    }
+    offset += hdr.NextEntryOffset;
+  }
+  return false;
+}
+
+TEST(IoctlSecurityAndBoundsSuite, MountPointListEncodesNormalizedWireType) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  const std::array<ULONG, 2> kDeviceTypes = {DOKAN_DISK_FILE_SYSTEM,
+                                             DOKAN_NETWORK_FILE_SYSTEM};
+  for (const ULONG device_type : kDeviceTypes) {
+    SCOPED_TRACE("device_type=" + std::to_string(device_type));
+    MountSlot slot;
+    std::string error;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    SlotAbandonGuard slot_guard(&slot);
+
+    RawEventStartParams params;
+    params.device_type = device_type;
+    params.flags = DOKAN_EVENT_CURRENT_SESSION;
+    params.mount_point = slot.mount_point();
+    EVENT_DRIVER_INFO info{};
+    const FsctlOutcome start_out = SendPackedEventStart(
+        global.value->get(), PackEventStart(params), &info, timeout_ms);
+    ASSERT_FALSE(start_out.timed_out);
+    ASSERT_EQ(start_out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(start_out.status);
+    ASSERT_EQ(info.Status, static_cast<ULONG>(DOKAN_MOUNTED));
+
+    const std::wstring expected_mp =
+        std::wstring(L"\\DosDevices\\") +
+        static_cast<wchar_t>(::towupper(slot.mount_point()[0])) + L":";
+    EVENT_MOUNT_POINT_INFO wire_entry{};
+    const bool found = FindRawMountPointEntry(global.value->get(), expected_mp,
+                                              timeout_ms, &wire_entry);
+    ReleaseDeviceByDriverInfo(info, timeout_ms);
+    ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+    slot_guard.Disarm();
+
+    ASSERT_TRUE(found) << fstest::core::WideToUtf8(expected_mp);
+    EXPECT_EQ(wire_entry.StructSize, DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE);
+    EXPECT_EQ(wire_entry.Type, device_type);
+  }
 }
 
 TEST(IoctlSecurityAndBoundsSuite, PackedReplyBatchFramingAndValidation) {
@@ -14842,8 +15279,8 @@ bool VerifyActiveEmptyUncNetworkMount(const std::wstring &dev_nt,
     *detail_out = "mount entry missing for " + fstest::core::WideToUtf8(dev_nt);
     return false;
   }
-  if (entry->type != FILE_DEVICE_NETWORK_FILE_SYSTEM ||
-      !entry->unc_name.empty() || entry->session_id != expected_session_id ||
+  if (entry->type != DOKAN_NETWORK_FILE_SYSTEM || !entry->unc_name.empty() ||
+      entry->session_id != expected_session_id ||
       (entry->mount_options & DOKAN_EVENT_CURRENT_SESSION) == 0ULL) {
     *detail_out =
         "unexpected mount entry: type=" + std::to_string(entry->type) +
@@ -15315,7 +15752,7 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_TRUE(SnapshotActiveMountEntries(&active, &error)) << error;
   const MountEntrySnapshot *entry = FindMountEntryByDevice(active, device_nt);
   ASSERT_NE(entry, nullptr) << fstest::core::WideToUtf8(device_nt);
-  EXPECT_EQ(entry->type, static_cast<ULONG>(FILE_DEVICE_NETWORK_FILE_SYSTEM));
+  EXPECT_EQ(entry->type, static_cast<ULONG>(DOKAN_NETWORK_FILE_SYSTEM));
   EXPECT_EQ(entry->unc_name, cfg.unc_name);
   EXPECT_EQ(entry->session_id, cur_session_id);
   EXPECT_NE(entry->mount_options & DOKAN_EVENT_CURRENT_SESSION, 0ULL);

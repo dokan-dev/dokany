@@ -23,19 +23,21 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <ntifs.h>
 
-// Dokan debug log options
-#define DOKAN_DEBUG_NONE 0
-#define DOKAN_DEBUG_DEFAULT 1
-#define DOKAN_DEBUG_LOCK 2
-#define DOKAN_DEBUG_OPLOCKS 4
+#include "../public.h"
 
-// Build-time override for the initial g_Debug mask.
+// Build-time override for the initial g_Debug mask (see DOKAN_DEBUG_* in
+// public.h).
 #ifndef DOKAN_INITIAL_DEBUG_MODE
 #define DOKAN_INITIAL_DEBUG_MODE DOKAN_DEBUG_DEFAULT
 #endif
 
-// Whether DbgPrint is enabled or not.
-extern ULONG g_Debug;
+// Active DOKAN_DEBUG_* bitmask. Updated atomically via InterlockedExchange in
+// FSCTL_SET_DEBUG_MODE and read via ReadNoFence.
+extern volatile ULONG g_Debug;
+
+FORCEINLINE ULONG DokanGetDebugMode(VOID) {
+  return (ULONG)ReadNoFence((const volatile LONG *)&g_Debug);
+}
 
 typedef struct _DOKAN_LOG_ENTRY {
   LIST_ENTRY ListEntry;
@@ -92,10 +94,20 @@ VOID DokanShutdownLogCache(VOID);
 
 // Main print function which should not be used directly.
 // Uses __VA_OPT__ (supported by MSVC's conforming preprocessor under /std:c11).
-#define DDbgPrint(Format, ...)                                        \
-  KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,                 \
-             "[" DOKAN_DRIVER_NAME_STR "]" Format "\n" __VA_OPT__(, ) \
-                 __VA_ARGS__));
+// Guarded by #if DBG because KdPrintEx expands to nothing when !DBG; skipping
+// DokanGetDebugMode() avoids an un-eliminable volatile load in Release builds.
+#if DBG
+#define DDbgPrint(Format, ...)                                            \
+  do {                                                                    \
+    if (DokanGetDebugMode() != 0u) {                                      \
+      KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,                 \
+                 "[" DOKAN_DRIVER_NAME_STR "]" Format "\n" __VA_OPT__(, ) \
+                     __VA_ARGS__));                                       \
+    }                                                                     \
+  } while (0)
+#else
+#define DDbgPrint(Format, ...) ((void)0)
+#endif
 
 #define DOKAN_PUSH_LOG(RequestContext, Format, ...)                          \
   {                                                                          \
@@ -114,9 +126,7 @@ VOID DokanShutdownLogCache(VOID);
 #define DOKAN_CACHED_LOG(RequestContext, Format, ...)                   \
   {                                                                     \
     KIRQL Kirql = KeGetCurrentIrql();                                   \
-    if (g_Debug) {                                                      \
-      DDbgPrint("[%d]" Format, Kirql __VA_OPT__(, ) __VA_ARGS__)        \
-    }                                                                   \
+    DDbgPrint("[%d]" Format, Kirql __VA_OPT__(, ) __VA_ARGS__);         \
     if (Kirql == PASSIVE_LEVEL && IsLogCacheEnabled()) {                \
       DOKAN_PUSH_LOG(RequestContext, Format __VA_OPT__(, ) __VA_ARGS__) \
     }                                                                   \
@@ -124,11 +134,9 @@ VOID DokanShutdownLogCache(VOID);
 
 // Log without caching the message. Must be only used for logging during the log
 // caching workflow.
-#define DOKAN_NO_CACHE_LOG(Format)                                       \
-  {                                                                      \
-    if (g_Debug) {                                                       \
-      DDbgPrint("[%d]" DOKAN_LOG_HEADER ": " Format, KeGetCurrentIrql()) \
-    }                                                                    \
+#define DOKAN_NO_CACHE_LOG(Format)                                      \
+  {                                                                     \
+    DDbgPrint("[%d]" DOKAN_LOG_HEADER ": " Format, KeGetCurrentIrql()); \
   }
 
 // Debug print header that should always be used by the print function.
@@ -215,15 +223,15 @@ VOID DokanShutdownLogCache(VOID);
 #define DOKAN_LOG_END_MJ(RequestContext, Status)                               \
   do {                                                                         \
     if ((RequestContext)->DoNotComplete) {                                     \
-      if (g_Debug && !(RequestContext)->DoNotLogActivity) {                    \
+      if (!(RequestContext)->DoNotLogActivity) {                               \
         DDbgPrint("[%d]" DOKAN_LOG_HEADER "[%p]: End - Irp not completed %s",  \
                   KeGetCurrentIrql(), (RequestContext)->Irp,                   \
-                  DokanGetNTSTATUSStr(Status))                                 \
+                  DokanGetNTSTATUSStr(Status));                                \
       }                                                                        \
     } else if ((Status) == STATUS_PENDING) {                                   \
-      if (g_Debug && !(RequestContext)->DoNotLogActivity) {                    \
+      if (!(RequestContext)->DoNotLogActivity) {                               \
         DDbgPrint("[%d]" DOKAN_LOG_HEADER "[%p]: End - Irp is marked pending", \
-                  KeGetCurrentIrql(), (RequestContext)->Irp)                   \
+                  KeGetCurrentIrql(), (RequestContext)->Irp);                  \
       }                                                                        \
     } else {                                                                   \
       DOKAN_LOG_FINE_IRP((RequestContext), "End - %s Information=%llx",        \

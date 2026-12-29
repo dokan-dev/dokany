@@ -169,6 +169,11 @@ BOOL DokanHasPendingEventReply(_In_opt_ const DOKAN_IO_EVENT *IoEvent) {
          (IoEvent->EventResult != NULL || IoEvent->HasFallbackStatus);
 }
 
+static BOOL IsKnownNoReplyMajorFunction(ULONG MajorFunction) {
+  return MajorFunction == IRP_MJ_CLOSE ||
+         MajorFunction == DOKAN_IRP_LOG_MESSAGE;
+}
+
 BOOL DokanSetupIoEventForProcessing(PDOKAN_IO_EVENT IoEvent) {
   // The event should not have a pending result from a previous request.
   assert(IoEvent->EventResult == NULL);
@@ -184,6 +189,13 @@ BOOL DokanSetupIoEventForProcessing(PDOKAN_IO_EVENT IoEvent) {
 
   if (major == DOKAN_IRP_LOG_MESSAGE) {
     return TRUE;
+  }
+  if (IoEvent->EventContext->SerialNumber == 0 &&
+      !IsKnownNoReplyMajorFunction(major)) {
+    // SerialNumber == 0 denotes a no-reply notification. Skip OpenTable lookup
+    // and refuse admission for any major function without an explicit no-reply
+    // handler so reply-producing dispatchers never emit a serial-0 reply.
+    return FALSE;
   }
   if (major == IRP_MJ_CREATE) {
     return openId == 0;
@@ -229,19 +241,25 @@ BOOL DokanSetupIoEventForProcessing(PDOKAN_IO_EVENT IoEvent) {
 
 VOID DokanRejectInvalidOpenId(PDOKAN_IO_EVENT IoEvent) {
   const ULONG major = IoEvent->EventContext->MajorFunction;
+  const ULONG serial = IoEvent->EventContext->SerialNumber;
   if (major == IRP_MJ_CLOSE) {
     DbgPrint(
         "Dokan Warning: Ignoring IRP_MJ_CLOSE with invalid or closed OpenId "
         "0x%llx (serial %lu).\n",
-        (unsigned long long)IoEvent->EventContext->Context,
-        IoEvent->EventContext->SerialNumber);
+        (unsigned long long)IoEvent->EventContext->Context, serial);
+    return;
+  }
+  if (serial == 0) {
+    DbgPrint(
+        "Dokan Warning: Ignoring no-reply IRP 0x%lx (OpenId 0x%llx, "
+        "serial 0).\n",
+        major, (unsigned long long)IoEvent->EventContext->Context);
     return;
   }
   DbgPrint(
       "Dokan Warning: Rejecting IRP 0x%lx with invalid or closed OpenId "
       "0x%llx (serial %lu).\n",
-      major, (unsigned long long)IoEvent->EventContext->Context,
-      IoEvent->EventContext->SerialNumber);
+      major, (unsigned long long)IoEvent->EventContext->Context, serial);
   NTSTATUS status = STATUS_INVALID_HANDLE;
   if (major == IRP_MJ_CREATE) {
     status = STATUS_INVALID_PARAMETER;
@@ -249,6 +267,25 @@ VOID DokanRejectInvalidOpenId(PDOKAN_IO_EVENT IoEvent) {
   // Reply even for canceled or timed-out IRPs: DokanCompleteIrp ignores
   // unmatched serial numbers and discards any matching orphaned POSIX rename.
   CompleteDispatchErrorInternal(IoEvent, status, /*ForceClearContext=*/TRUE);
+}
+
+VOID HandleUnknownEvent(PDOKAN_IO_EVENT IoEvent) {
+  const ULONG serial = IoEvent->EventContext->SerialNumber;
+  DokanDbgPrintW(
+      L"Dokan Warning: Unsupported IRP 0x%x (serial %lu), event Info = 0x%p.\n",
+      (unsigned int)IoEvent->EventContext->MajorFunction, serial,
+      (const void *)IoEvent->EventContext);
+  if (serial == 0) {
+    // SerialNumber == 0 denotes a no-reply notification.
+    ReleaseDokanOpenInfo(IoEvent);
+    return;
+  }
+  if (!DokanPrepareDispatchResult(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
+                                  /*ClearNonPoolBuffer=*/TRUE, NULL)) {
+    return;
+  }
+  IoEvent->EventResult->Status = STATUS_INVALID_PARAMETER;
+  EventCompletion(IoEvent);
 }
 
 VOID DokanCompleteDispatchError(PDOKAN_IO_EVENT IoEvent, NTSTATUS Status) {

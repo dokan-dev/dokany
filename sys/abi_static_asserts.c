@@ -34,7 +34,11 @@ typedef LONG NTSTATUS;
 
 #include <stddef.h>
 
+// Include under 1-byte ambient packing to verify sys/public.h enforces its own
+// explicit #pragma pack(push, 8) / #pragma pack(pop) on every wire struct.
+#pragma pack(push, 1)
 #include "public.h"
+#pragma pack(pop)
 #include "core/create_rules.h"
 #include "core/fileinfo_rules.h"
 
@@ -219,7 +223,9 @@ DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, SupportedFeatures) == 32,
 DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, DeviceName) == 40,
                     "EVENT_DRIVER_INFO.DeviceName offset changed");
 
-DOKAN_STATIC_ASSERT(sizeof(VOLUME_METRICS) == 72,
+DOKAN_STATIC_ASSERT(DOKAN_VOLUME_METRICS_V3_0_SIZE == 72u,
+                    "DOKAN_VOLUME_METRICS_V3_0_SIZE changed");
+DOKAN_STATIC_ASSERT(sizeof(VOLUME_METRICS) == DOKAN_VOLUME_METRICS_V3_0_SIZE,
                     "VOLUME_METRICS size changed");
 DOKAN_STATIC_ASSERT(_Alignof(VOLUME_METRICS) == 8,
                     "VOLUME_METRICS alignment changed");
@@ -236,7 +242,10 @@ DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS, LargeIRPRegistrationCanceled) ==
 DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS, FsctlVolumeLabelCount) == 64,
                     "VOLUME_METRICS.FsctlVolumeLabelCount offset drift");
 
-DOKAN_STATIC_ASSERT(sizeof(EVENT_MOUNT_POINT_INFO) == 48,
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE == 48u,
+                    "DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE changed");
+DOKAN_STATIC_ASSERT(sizeof(EVENT_MOUNT_POINT_INFO) ==
+                        DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE,
                     "EVENT_MOUNT_POINT_INFO size changed");
 DOKAN_STATIC_ASSERT(_Alignof(EVENT_MOUNT_POINT_INFO) == 8,
                     "EVENT_MOUNT_POINT_INFO alignment changed");
@@ -377,9 +386,42 @@ DOKAN_STATIC_ASSERT(sizeof(DOKAN_EVENT_ALTERNATIVE_STREAM_ON) ==
                             sizeof(ULONG64) &&
                         sizeof(DOKAN_EVENT_DEBUG_OPLOCKS) == sizeof(ULONG64),
                     "DOKAN_EVENT_* constants must be 64-bit unsigned");
-DOKAN_STATIC_ASSERT((DOKAN_SUPPORTED_FEATURES & DOKAN_FEATURE_PRIVATE_MASK) ==
-                        0ULL,
-                    "DOKAN_SUPPORTED_FEATURES overlaps private mask");
+DOKAN_STATIC_ASSERT(DOKAN_FEATURE_NETWORK_FS == (1ULL << 0),
+                    "DOKAN_FEATURE_NETWORK_FS value drift");
+DOKAN_STATIC_ASSERT(DOKAN_FEATURE_OPTIONAL_FSCTLS == (1ULL << 1),
+                    "DOKAN_FEATURE_OPTIONAL_FSCTLS value drift");
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_FEATURE_NETWORK_FS) == sizeof(ULONG64) &&
+                        sizeof(DOKAN_FEATURE_OPTIONAL_FSCTLS) ==
+                            sizeof(ULONG64),
+                    "DOKAN_FEATURE_* constants must be 64-bit unsigned");
+DOKAN_STATIC_ASSERT(
+    ((DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS) &
+     DOKAN_FEATURE_PRIVATE_MASK) == 0ULL,
+    "DOKAN_FEATURE_* standard bits overlap DOKAN_FEATURE_PRIVATE_MASK");
+DOKAN_STATIC_ASSERT(
+    (DOKAN_FEATURE_NETWORK_FS + DOKAN_FEATURE_OPTIONAL_FSCTLS) ==
+        (DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS),
+    "DOKAN_FEATURE_* bits overlap");
+
+// Normalized wire filesystem types, debug-mode mask, and default disk size.
+DOKAN_STATIC_ASSERT(DOKAN_DISK_FILE_SYSTEM == 0u,
+                    "DOKAN_DISK_FILE_SYSTEM value drift");
+DOKAN_STATIC_ASSERT(DOKAN_NETWORK_FILE_SYSTEM == 1u,
+                    "DOKAN_NETWORK_FILE_SYSTEM value drift");
+DOKAN_STATIC_ASSERT(DOKAN_DEBUG_NONE == 0u, "DOKAN_DEBUG_NONE value drift");
+DOKAN_STATIC_ASSERT(DOKAN_DEBUG_DEFAULT == 1u,
+                    "DOKAN_DEBUG_DEFAULT value drift");
+DOKAN_STATIC_ASSERT(DOKAN_DEBUG_LOCK == 2u, "DOKAN_DEBUG_LOCK value drift");
+DOKAN_STATIC_ASSERT(DOKAN_DEBUG_OPLOCKS == 4u,
+                    "DOKAN_DEBUG_OPLOCKS value drift");
+DOKAN_STATIC_ASSERT(DOKAN_DEBUG_VALID_MASK == 0x7u,
+                    "DOKAN_DEBUG_VALID_MASK value drift");
+DOKAN_STATIC_ASSERT((DOKAN_DEBUG_DEFAULT + DOKAN_DEBUG_LOCK +
+                     DOKAN_DEBUG_OPLOCKS) == DOKAN_DEBUG_VALID_MASK,
+                    "DOKAN_DEBUG_* bits overlap");
+DOKAN_STATIC_ASSERT(DOKAN_DEFAULT_DISK_SIZE == 1073741824ULL &&
+                        sizeof(DOKAN_DEFAULT_DISK_SIZE) == sizeof(ULONG64),
+                    "DOKAN_DEFAULT_DISK_SIZE value or width drift");
 
 // Layer 1 sys/core/create_rules.h constants pinned to Windows/WDK values.
 DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_ATTRIBUTE_TEMPORARY ==

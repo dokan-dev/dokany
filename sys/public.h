@@ -31,9 +31,54 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #define MAX_PATH 260
 #endif
 
-#define DOKAN_DRIVER_VERSION 0x0000300
+// Immutable 3.x wire-ABI epoch (opaque unsigned ULONG). Always compare with
+// unsigned != (never signed or ordered < / >).
+#ifndef DOKAN_DRIVER_VERSION
+#define DOKAN_DRIVER_VERSION 0x0000300u
+#endif
+// Informational minor wire revision within the 3.x epoch; never used to reject
+// a mount or replace feature-bit and StructSize negotiation.
 #define DOKAN_DRIVER_MINOR_VERSION 0u
-#define DOKAN_SUPPORTED_FEATURES 0ULL
+
+// Standard feature bits reported by the loaded driver in
+// EVENT_DRIVER_INFO.SupportedFeatures (derived from the driver's compile-time
+// build gates; user mode must inspect the driver-reported mask rather than
+// assuming a compile-time default).
+#define DOKAN_FEATURE_NETWORK_FS (1ULL << 0)
+#define DOKAN_FEATURE_OPTIONAL_FSCTLS (1ULL << 1)
+// Reserved 3.x DOKAN_FEATURE_* bits (comment-only; never advertised in
+// SupportedFeatures or accepted as active until implemented):
+//   bit  2: DIRECT_IO (#1403)
+//   bit  3: METADATA_CACHE (#1390)
+//   bit  4: DATA_CACHE (#1391)
+//   bit  5: STAGED_EVENTS (staged outbound events via 0x817)
+//   bit  6: FLUSH_VOLUME (#1665)
+//   bit  7: ASYNC_CANCEL (#1386)
+//   bit  8: USER_FSCTL (#544)
+//   bit  9: USER_LOCK_EX (#1571)
+//   bit 10: RAW_CREATE_SD (#316)
+//   bit 11: SET_SECURITY_TOKEN (#1707)
+//   bit 12: QUERY_ON_CREATE (#899, optional)
+//   bit 13: SETFILE_NOTIFY_MASK (#1175)
+//   bit 14: DRIVELESS_UNC (#879)
+//   bit 15: MULTI_MOUNT (#136)
+//   bit 16: TARGET_SESSION (#1196)
+//   bit 17: REPARSE_POINTS
+//   bit 18: HARD_LINKS
+//   bit 19: EXTENDED_ATTRIBUTES
+//   bit 20: OPEN_BY_FILE_ID
+//   bit 21: DIR_CASE_SENSITIVE
+//   bit 22: NOTIFY_EX
+//   bit 23: TWO_PHASE_MOUNT (#136, #1488)
+//   bit 24: SAME_USER_SESSIONS (#1328)
+//   bit 25: POSIX_DISPOSITION (#1659)
+//   bit 26: TRANSIENT_DIR_SCAN (#1158)
+//   bit 27: NORMALIZED_NAME
+//   bit 28: INITIAL_VOLUME_IDENTITY
+//   bit 29: NAMESPACE_OUTCOME (#1661)
+//   bit 30: VOLUME_CONTROL
+//   bits 31..55: unassigned upstream 3.x pool
+//   bits 56..63: DOKAN_FEATURE_PRIVATE_MASK (implementation-private)
 
 // Maximum byte size of an inline outbound EVENT_CONTEXT frame (must remain a
 // multiple of 8 so 8-byte-rounded frame lengths never cross this threshold).
@@ -108,18 +153,37 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #define FSCTL_UNLOAD \
   CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0x814, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
-#define DRIVER_FUNC_INSTALL 0x01
-#define DRIVER_FUNC_REMOVE 0x02
+// Custom FSCTL slot reservations (FILE_DEVICE_FILE_SYSTEM, FILE_ANY_ACCESS).
+// All 3.x reservations below are comment-only and inactive until implemented:
+//   0x802..0x803: retired unused; never reuse
+//   0x807..0x80A: historical unused; do not reuse
+//   0x815: FSCTL_EVENT_COMPLETE_DIRECT (METHOD_IN_DIRECT, 0x00092055u, #1403)
+//   0x816: FSCTL_INVALIDATE_CACHE (METHOD_BUFFERED, 0x00092058u, #1390, #1391)
+//   0x817: FSCTL_EVENT_FETCH (METHOD_OUT_DIRECT, 0x0009205Eu, staged events)
+//   0x818: FSCTL_GET_DRIVER_INFO (METHOD_BUFFERED, 0x00092060u, optional FSCTL)
+//   0x819: FSCTL_ADD_MOUNT_POINT (METHOD_BUFFERED, 0x00092064u, #136)
+//   0x81A: FSCTL_REMOVE_MOUNT_POINT (METHOD_BUFFERED, 0x00092068u, #136)
+//   0x81B: FSCTL_NOTIFY_EX (METHOD_BUFFERED, 0x0009206Cu, extended notify)
+//   0x81C: FSCTL_PUBLISH_MOUNT (METHOD_BUFFERED, 0x00092070u, #136, #1488)
+//   0x81D..0x8FF: unassigned upstream 3.x pool
+//   0x900..0x9FF: permanently reserved for implementation-private extensions
 
+// EVENT_DRIVER_INFO.Status values (2 is retired unused).
 #define DOKAN_MOUNTED 1
-#define DOKAN_USED 2
 #define DOKAN_START_FAILED 3
-
-#define DOKAN_DEVICE_MAX 10
 
 #define DOKAN_DEFAULT_SECTOR_SIZE 512
 #define DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE 512
-#define DOKAN_DEFAULT_DISK_SIZE 1024 * 1024 * 1024
+#define DOKAN_DEFAULT_DISK_SIZE (1024ULL * 1024ULL * 1024ULL)
+
+// Driver debug log bitmask accepted by FSCTL_SET_DEBUG_MODE. Bits outside
+// DOKAN_DEBUG_VALID_MASK are rejected with STATUS_INVALID_PARAMETER.
+#define DOKAN_DEBUG_NONE 0u
+#define DOKAN_DEBUG_DEFAULT 1u
+#define DOKAN_DEBUG_LOCK 2u
+#define DOKAN_DEBUG_OPLOCKS 4u
+#define DOKAN_DEBUG_VALID_MASK \
+  (DOKAN_DEBUG_DEFAULT | DOKAN_DEBUG_LOCK | DOKAN_DEBUG_OPLOCKS)
 
 // used in CCB->Flags and FCB->Flags
 #define DOKAN_FILE_DIRECTORY 1
@@ -136,14 +200,25 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #define DOKAN_FILE_CHANGE_LAST_WRITE 2048
 #define DOKAN_FCB_STATE_DELETE_PENDING 4096
 
-// used in DOKAN_START->DeviceType
-#define DOKAN_DISK_FILE_SYSTEM 0
-#define DOKAN_NETWORK_FILE_SYSTEM 1
+// Used in EVENT_START.DeviceType and EVENT_MOUNT_POINT_INFO.Type.
+#define DOKAN_DISK_FILE_SYSTEM 0u
+#define DOKAN_NETWORK_FILE_SYSTEM 1u
 
 // The minimum FCB garbage collection interval, below which the parameter is
 // ignored (instantaneous deletion with an interval of 0 is more efficient than
 // using the machinery with a tight interval).
 #define MIN_FCB_GARBAGE_COLLECTION_INTERVAL 500
+
+// Pin all wire structs and unions to 8-byte packing (/Zp8) so sizeof, _Alignof,
+// and offsetof remain identical across Win32, x64, and ARM64 regardless of a
+// caller's ambient /Zp setting.
+//
+// StructSize growth rule (single-owner upstream 3.x only;
+// implementation-private extensions must use 0x900..0x9FF FSCTLs instead of
+// appending to shared structs): every 3.x growth step of an 8-byte-aligned
+// extensible struct must append a multiple of 8 bytes with zero implicit
+// padding on Win32, x64, and ARM64, and assert sizeof(V3_k) > sizeof(V3_{k-1}).
+#pragma pack(push, 8)
 
 /*
  * This structure is used for copying UNICODE_STRING from the kernel mode driver
@@ -331,7 +406,12 @@ typedef struct _EVENT_CONTEXT {
   } Operation;
 } EVENT_CONTEXT, *PEVENT_CONTEXT;
 
-// The output from FSCTL_GET_VOLUME_METRICS.
+#define DOKAN_VOLUME_METRICS_V3_0_SIZE 72u
+
+// The output from FSCTL_GET_VOLUME_METRICS. Callers must provide at least
+// DOKAN_VOLUME_METRICS_V3_0_SIZE bytes; the driver copies the largest complete
+// known version prefix that fits in OutputBufferLength, sets StructSize and
+// IoStatus.Information to that copied byte count, and zeroes Reserved.
 typedef struct _VOLUME_METRICS {
   ULONG StructSize;
   ULONG Reserved;
@@ -457,7 +537,23 @@ typedef struct _EVENT_INFORMATION {
 // Per-mount debug flags; require an elevated caller (DokanIsCallerPrivileged).
 #define DOKAN_EVENT_DEBUG_LOCK (1ULL << 11)
 #define DOKAN_EVENT_DEBUG_OPLOCKS (1ULL << 12)
-// Upper byte reserved for implementation-private flags and feature bits.
+// Bits 0..12 are translated explicitly between wire DOKAN_EVENT_* and SDK
+// DOKAN_OPTION_* (never cast directly); DOKAN_EVENT_* bits 10..12 are
+// wire-only.
+// Bits 13..55 use 1:1 bit numbering between DOKAN_EVENT_* and DOKAN_OPTION_*.
+// Reserved bits below are comment-only and inactive until implemented:
+//   bit 13: DOKAN_EVENT_POSIX_UNLINK_RENAME (#1659)
+//   bit 14: DOKAN_EVENT_SAME_USER_SESSIONS (#1328)
+//   bit 15: DOKAN_EVENT_TARGET_SESSION (#1196)
+//   bit 16: DOKAN_EVENT_NO_INITIAL_MOUNT (#136)
+//   bit 17: DOKAN_EVENT_REMOTE_DISK (#1331; single vetted mode, never raw
+//           DeviceCharacteristics)
+//   bit 18: reserved-zero on the wire (SDK-only DOKAN_OPTION_ASYNC, #1386)
+//   bits 19..55: unassigned upstream 3.x pool (1:1 with DOKAN_OPTION_*;
+//           multi-value policies such as DataCachePolicy belong in the
+//           EVENT_START tail)
+// Upper byte (bits 56..63) permanently reserved for implementation-private
+// flags and feature bits; never assigned or rejected by standard upstream code.
 #define DOKAN_EVENT_PRIVATE_MASK 0xFF00000000000000ULL
 #define DOKAN_FEATURE_PRIVATE_MASK 0xFF00000000000000ULL
 
@@ -478,9 +574,10 @@ typedef struct _EVENT_INFORMATION {
 // determined to be another dokan drive owned by the same Windows user.
 #define DOKAN_DRIVER_INFO_OLD_DRIVE_UNMOUNTED 4
 
-// Dokan determined that the preferred drive letter was in use by a dokan drive
-// owned by a different Windows user. If this is set, then
-// DOKAN_DRIVER_INFO_AUTO_ASSIGNED is also set.
+// Dokan found a conflicting Dokan mount entry at the requested mount point that
+// was not cleared (different or missing owner SID, entry still present after
+// unmount, or a concurrent mount). For drive-letter mounts,
+// DOKAN_DRIVER_INFO_AUTO_ASSIGN_REQUESTED is also set.
 #define DOKAN_DRIVER_INFO_OLD_DRIVE_LEFT_MOUNTED 8
 
 // The dokan driver is returning a mount response to the DLL before the mount
@@ -544,6 +641,8 @@ typedef struct _DOKAN_RENAME_INFORMATION {
 #pragma warning(pop)
 #endif
 
+#define DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE 48u
+
 /**
  * \struct EVENT_MOUNT_POINT_INFO
  * \brief Variable-length 8-byte-aligned kernel-userland wire entry for
@@ -551,20 +650,30 @@ typedef struct _DOKAN_RENAME_INFORMATION {
  *
  * String offsets are relative to the start of the enclosing entry, and lengths
  * are UTF-16 byte counts excluding the trailing NUL terminator written into the
- * zeroed output buffer. NextEntryOffset is 0 on the final entry.
+ * zeroed output buffer. MountPoint uses the normalized \\DosDevices\\... wire
+ * form (for example, \\DosDevices\\M: or \\DosDevices\\C:\\path) when
+ * non-empty. NextEntryOffset is 0 on the final entry.
  */
 typedef struct _EVENT_MOUNT_POINT_INFO {
-  /** Byte size of the fixed header (>= sizeof(EVENT_MOUNT_POINT_INFO)). */
+  /**
+   * Byte size of the fixed header (>= DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE).
+   */
   ULONG StructSize;
   /** 8-byte-aligned byte offset to the next entry, or 0 on the last entry. */
   ULONG NextEntryOffset;
-  /** File System Type */
+  /**
+   * File system type: DOKAN_DISK_FILE_SYSTEM (0u) or
+   * DOKAN_NETWORK_FILE_SYSTEM (1u).
+   */
   ULONG Type;
   /** Session ID of calling process */
   ULONG SessionId;
   /** Contains information about the flags on the mount */
   ULONG64 MountOptions;
-  /** Relative offset to MountPoint UTF-16 string, or 0 when empty. */
+  /**
+   * Relative offset to normalized \\DosDevices\\... MountPoint UTF-16 string,
+   * or 0 when empty.
+   */
   ULONG MountPointOffset;
   /** UTF-16 byte length of MountPoint excluding trailing NUL. */
   ULONG MountPointLength;
@@ -578,8 +687,20 @@ typedef struct _EVENT_MOUNT_POINT_INFO {
   ULONG DeviceNameLength;
 } EVENT_MOUNT_POINT_INFO, *PEVENT_MOUNT_POINT_INFO;
 
-// Dokan Major IRP values dispatched to userland for custom request with
-// EVENT_CONTEXT.
+// EVENT_CONTEXT.MajorFunction ranges:
+//   0x00..0x1B: WDK IRP_MJ_* values
+//   0x1C..0x1F: reserved (WDK headroom)
+//   0x20..0x7F: upstream custom DOKAN_IRP_* values (feature-gated in 3.x)
+//     0x20: DOKAN_IRP_LOG_MESSAGE (active; SerialNumber == 0, no reply)
+//     0x21: reserved for DOKAN_IRP_ORPHAN_CREATE (#1461; SerialNumber == 0,
+//           no reply)
+//     0x22: reserved for DOKAN_IRP_CANCEL_REQUEST (#1386; SerialNumber == 0,
+//           no reply)
+//     0x23..0x7F: unassigned upstream 3.x pool (feature-gated)
+//   0x80..0xFF: unassigned/reserved
+//
+// Any outbound EVENT_CONTEXT with SerialNumber == 0 denotes a no-reply
+// notification; user mode must never send a reply frame for it.
 #define DOKAN_IRP_LOG_MESSAGE 0x20
 
 // Driver log message disptached during DOKAN_IRP_LOG_MESSAGE event.
@@ -587,5 +708,7 @@ typedef struct _DOKAN_LOG_MESSAGE {
   ULONG MessageLength;
   CHAR Message[1];
 } DOKAN_LOG_MESSAGE, *PDOKAN_LOG_MESSAGE;
+
+#pragma pack(pop)
 
 #endif // PUBLIC_H_
