@@ -4919,10 +4919,10 @@ void RunOverlapSectionCreationCase(const std::shared_ptr<ControllableFs> &fs,
   fs->TrackGate(gate);
   const DWORD self_pid = ::GetCurrentProcessId();
   const std::wstring norm_key = ControllableFs::NormalizeKey(node_key);
-  auto parked = std::make_shared<std::atomic<bool>>(false);
+  auto destructive_hits = std::make_shared<std::atomic<int>>(0);
   ScopedClearHooks clear_hooks(fs);
-  fs->SetHook(FsOp::kCreate, [gate, parked, norm_key, self_pid, fail_create](
-                                 const OpContext &ctx, NTSTATUS *st) {
+  fs->SetHook(FsOp::kCreate, [gate, destructive_hits, norm_key, self_pid,
+                              fail_create](const OpContext &ctx, NTSTATUS *st) {
     if (ctx.normalized_path != norm_key) {
       return false;
     }
@@ -4933,11 +4933,17 @@ void RunOverlapSectionCreationCase(const std::shared_ptr<ControllableFs> &fs,
       return true;
     }
     if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
-      if (!parked->exchange(true, std::memory_order_acq_rel)) {
+      if (destructive_hits->fetch_add(1, std::memory_order_acq_rel) == 0) {
         gate->Enter();
       }
       if (fail_create) {
-        *st = STATUS_ACCESS_DENIED;
+        // On non-removable local disk volumes, fileinfo.sys reissues
+        // destructive creates failing with STATUS_ACCESS_DENIED via
+        // FltReissueSynchronousIo. That retry can race the unblocked
+        // CreateFileMappingW into STATUS_USER_MAPPED_FILE. fileinfo.sys skips
+        // STATUS_OBJECT_NAME_INVALID, and it stays distinct from
+        // DokanCoreNormalizeCreateReply's STATUS_INVALID_PARAMETER fallback.
+        *st = STATUS_OBJECT_NAME_INVALID;
         return true;
       }
     }
@@ -4993,9 +4999,10 @@ void RunOverlapSectionCreationCase(const std::shared_ptr<ControllableFs> &fs,
   ASSERT_TRUE(map_worker.Join(timeout_ms));
   fs->ClearHooks();
 
+  EXPECT_EQ(destructive_hits->load(std::memory_order_acquire), 1);
   if (fail_create) {
     EXPECT_EQ(create_err->load(std::memory_order_acquire),
-              static_cast<DWORD>(ERROR_ACCESS_DENIED));
+              static_cast<DWORD>(ERROR_INVALID_NAME));
     EXPECT_TRUE(map_ok->load(std::memory_order_acquire));
   } else {
     EXPECT_EQ(create_err->load(std::memory_order_acquire),
