@@ -179,9 +179,11 @@ BOOL DOKANAPI DokanServiceDelete(LPCWSTR ServiceName);
  * the driver from unloading. While the driver is draining before
  * SERVICE_STOPPED, opening the global control device fails with
  * ERROR_FILE_NOT_FOUND or ERROR_ACCESS_DENIED. After SERVICE_STOPPED is
- * reported, image unmap can still leave a brief window where StartServiceW
- * fails with ERROR_SERVICE_ALREADY_RUNNING or ERROR_SERVICE_START_HANG, or
- * replacing the driver binary fails with ERROR_SHARING_VIOLATION. Because
+ * reported, image unmap may still be finishing after the driver object name is
+ * unlinked; during that brief window, StartServiceW can fail with
+ * ERROR_FILE_NOT_FOUND (even while the driver binary remains on disk),
+ * ERROR_SERVICE_ALREADY_RUNNING, or ERROR_SERVICE_START_HANG, and replacing the
+ * driver binary can fail with ERROR_SHARING_VIOLATION. Because
  * teardown completes via ZwUnloadDriver rather than SERVICE_CONTROL_STOP, SCM
  * reports WIN32_EXIT_CODE 31 (ERROR_GEN_FAILURE) while stopped. A plain stop
  * request (such as "sc stop") marks the control devices unload-pending without

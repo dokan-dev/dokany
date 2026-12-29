@@ -9,6 +9,8 @@ namespace {
 
 constexpr DWORD kStopWaitTimeoutMs = 2000;
 constexpr DWORD kStopPollIntervalMs = 100;
+constexpr DWORD kStartRetryTimeoutMs = 5000;
+constexpr DWORD kStartPollIntervalMs = 50;
 // Fallback only when MSI properties are absent; must match $(var.MajorVersion)
 // in dokan_wix/version.xml and DOKAN_DRIVER_SERVICE in dokan/dokanc.h.
 constexpr LPCWSTR kDefaultServiceName = L"Dokan3";
@@ -344,16 +346,96 @@ std::wstring BuildDriverBinaryPath(const std::wstring &lower_service_name) {
   return L"%SystemRoot%\\System32\\drivers\\" + lower_service_name + L".sys";
 }
 
-HRESULT StartDriverService(SC_HANDLE svc, const std::wstring &service_name) {
-  if (!StartServiceW(svc, 0, nullptr)) {
-    DWORD err = GetLastError();
-    if (err != ERROR_SERVICE_ALREADY_RUNNING) {
-      WcaLog(LOGMSG_STANDARD, "StartServiceW(%ls) failed (%lu).",
-             service_name.c_str(), err);
-      return HRESULT_FROM_WIN32(err);
-    }
+bool DriverBinaryExists(const std::wstring &driver_path) {
+  std::wstring expanded_path;
+  if (FAILED(ExpandEnvString(driver_path, &expanded_path)) ||
+      expanded_path.empty()) {
+    return false;
   }
-  return S_OK;
+  const DWORD attrs = GetFileAttributesW(expanded_path.c_str());
+  return attrs != INVALID_FILE_ATTRIBUTES &&
+         (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+enum class StartAttemptResult { kRunning, kRetry, kFail, kQueryFailed };
+
+StartAttemptResult ClassifyStartFailure(SC_HANDLE svc,
+                                        const std::wstring &service_name,
+                                        const std::wstring &driver_path,
+                                        DWORD *err) {
+  if (*err == ERROR_SERVICE_ALREADY_RUNNING) {
+    // QueryServiceStatus refreshes SCM's cached driver state after
+    // ZwUnloadDriver; treat the service as started only while it is running or
+    // starting.
+    SERVICE_STATUS status = {};
+    if (!QueryServiceStatus(svc, &status)) {
+      const DWORD query_err = GetLastError();
+      WcaLog(LOGMSG_STANDARD,
+             "QueryServiceStatus(%ls) failed (%lu) after "
+             "ERROR_SERVICE_ALREADY_RUNNING.",
+             service_name.c_str(), query_err);
+      if (query_err != ERROR_SUCCESS) {
+        *err = query_err;
+      }
+      return StartAttemptResult::kQueryFailed;
+    }
+    if (status.dwCurrentState == SERVICE_RUNNING ||
+        status.dwCurrentState == SERVICE_START_PENDING) {
+      return StartAttemptResult::kRunning;
+    }
+    return StartAttemptResult::kRetry;
+  }
+  if (*err == ERROR_SERVICE_START_HANG) {
+    return StartAttemptResult::kRetry;
+  }
+  // After SERVICE_STOPPED, Windows can return ERROR_FILE_NOT_FOUND while the
+  // prior driver image finishes unmapping even when the binary is on disk.
+  if (*err == ERROR_FILE_NOT_FOUND && DriverBinaryExists(driver_path)) {
+    return StartAttemptResult::kRetry;
+  }
+  return StartAttemptResult::kFail;
+}
+
+HRESULT StartDriverService(SC_HANDLE svc, const std::wstring &service_name,
+                           const std::wstring &driver_path) {
+  const ULONGLONG start_ms = GetTickCount64();
+  DWORD retries = 0;
+  DWORD err = ERROR_SUCCESS;
+  StartAttemptResult outcome = StartAttemptResult::kFail;
+  for (;;) {
+    outcome = StartAttemptResult::kRunning;
+    err = ERROR_SUCCESS;
+    if (!StartServiceW(svc, 0, nullptr)) {
+      err = GetLastError();
+      outcome = ClassifyStartFailure(svc, service_name, driver_path, &err);
+    }
+    if (outcome == StartAttemptResult::kRunning) {
+      if (retries > 0) {
+        WcaLog(LOGMSG_STANDARD,
+               "StartServiceW(%ls) succeeded (err=%lu) after %lu retries.",
+               service_name.c_str(), err, retries);
+      }
+      return S_OK;
+    }
+    if (outcome != StartAttemptResult::kRetry ||
+        GetTickCount64() - start_ms >= kStartRetryTimeoutMs) {
+      break;
+    }
+    ++retries;
+    Sleep(kStartPollIntervalMs);
+  }
+  if (outcome == StartAttemptResult::kQueryFailed) {
+    return HRESULT_FROM_WIN32(err);
+  }
+  if (retries > 0) {
+    WcaLog(LOGMSG_STANDARD,
+           "StartServiceW(%ls) failed (%lu) after %lu retries.",
+           service_name.c_str(), err, retries);
+  } else {
+    WcaLog(LOGMSG_STANDARD, "StartServiceW(%ls) failed (%lu).",
+           service_name.c_str(), err);
+  }
+  return HRESULT_FROM_WIN32(err);
 }
 
 bool IsDriverFilePendingRename(const std::wstring &service_name) {
@@ -643,7 +725,7 @@ HRESULT InstallAndStartDriverService(const std::wstring &service_name) {
 
   EnsureDriverEventLog(lower_name);
 
-  hr = StartDriverService(svc.Get(), service_name);
+  hr = StartDriverService(svc.Get(), service_name, driver_path);
   if (FAILED(hr)) {
     return hr;
   }
@@ -688,7 +770,7 @@ HRESULT RepairExistingDriverService(const std::wstring &service_name,
 
   bool pending_rename = IsDriverFilePendingRename(service_name);
   if (current_state == SERVICE_STOPPED && !pending_rename) {
-    HRESULT hr = StartDriverService(svc.Get(), service_name);
+    HRESULT hr = StartDriverService(svc.Get(), service_name, driver_path);
     if (FAILED(hr)) {
       return hr;
     }
