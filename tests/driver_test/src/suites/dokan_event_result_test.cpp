@@ -924,6 +924,7 @@ TEST(DokanEventResultSuite, SetupIoEventForProcessingAndRejectInvalidOpenId) {
   {
     EVENT_CONTEXT context{};
     context.MajorFunction = IRP_MJ_CREATE;
+    context.SerialNumber = 21u;
     context.ProcessId = 20u;
     context.Context = 0u;
     DOKAN_IO_EVENT io_event{};
@@ -942,6 +943,7 @@ TEST(DokanEventResultSuite, SetupIoEventForProcessingAndRejectInvalidOpenId) {
   {
     EVENT_CONTEXT context{};
     context.MajorFunction = IRP_MJ_QUERY_VOLUME_INFORMATION;
+    context.SerialNumber = 22u;
     context.Context = 0u;
     DOKAN_IO_EVENT io_event{};
     io_event.DokanInstance = &instance;
@@ -966,6 +968,7 @@ TEST(DokanEventResultSuite, SetupIoEventForProcessingAndRejectInvalidOpenId) {
   {
     EVENT_CONTEXT context{};
     context.MajorFunction = IRP_MJ_READ;
+    context.SerialNumber = 31u;
     context.ProcessId = 30u;
     context.Context = live_id;
     context.FileFlags = DOKAN_PAGING_IO | DOKAN_WRITE_TO_END_OF_FILE |
@@ -1012,6 +1015,146 @@ TEST(DokanEventResultSuite, SetupIoEventForProcessingAndRejectInvalidOpenId) {
   ASSERT_NE(DokanOpenEntryRelease(&open_info.TableEntry), FALSE);
   EXPECT_NE(open_info.TableEntry.ClosePending, FALSE);
   EXPECT_EQ(open_info.TableEntry.CloseProcessId, 888u);
+}
+
+void ExpectIgnoredNoReplyReject(PDOKAN_INSTANCE instance, UCHAR major,
+                                ULONG64 open_id, ULONG serial) {
+  ScopedStubState stub_guard;
+  EVENT_CONTEXT context{};
+  context.MajorFunction = major;
+  context.SerialNumber = serial;
+  context.ProcessId = 321u;
+  context.Context = open_id;
+  DOKAN_IO_EVENT io_event{};
+  io_event.DokanInstance = instance;
+  io_event.EventContext = &context;
+
+  ASSERT_EQ(DokanSetupIoEventForProcessing(&io_event), FALSE);
+  EXPECT_EQ(io_event.DokanOpenInfo, nullptr);
+  DokanRejectInvalidOpenId(&io_event);
+  EXPECT_FALSE(DokanHasPendingEventReply(&io_event));
+  EXPECT_EQ(io_event.EventResult, nullptr);
+  EXPECT_EQ(io_event.HasFallbackStatus, FALSE);
+  EXPECT_EQ(g_stub.default_pool_calls, 0);
+  EXPECT_EQ(g_stub.event_completion_calls, 0);
+  EXPECT_EQ(g_stub.release_open_info_calls, 0);
+}
+
+TEST(DokanEventResultSuite, UnknownAndZeroSerialEventsEmitNoReply) {
+  DOKAN_OPEN_INFO open_info{};
+  DokanOpenEntryInit(&open_info.TableEntry);
+  open_info.UserContext = 0xAABBCCDDEEFF0011ULL;
+
+  DOKAN_OPTIONS options{};
+  DOKAN_INSTANCE instance{};
+  instance.DokanOptions = &options;
+  ASSERT_NE(DokanOpenTableInit(&instance.OpenTable), FALSE);
+  ScopedInstanceOpenTable table_guard(&instance.OpenTable);
+
+  const ULONG64 live_id =
+      DokanOpenTableInsert(&instance.OpenTable, &open_info.TableEntry);
+  ASSERT_NE(live_id, 0u);
+  const ULONG64 unknown_id = (777ULL << DOKAN_OPEN_TABLE_SHARD_BITS) | 1ULL;
+
+  // Unknown MajorFunction notifications and unexpected SerialNumber == 0
+  // frames for reply-expecting IRPs skip OpenTable lookup (even for zero,
+  // invalid, or live OpenIds), refuse admission, and emit no reply when
+  // DispatchEvent routes them to DokanRejectInvalidOpenId.
+  const UCHAR kSerialZeroMajors[] = {IRP_MJ_CREATE,
+                                     IRP_MJ_READ,
+                                     IRP_MJ_QUERY_VOLUME_INFORMATION,
+                                     IRP_MJ_QUERY_EA,
+                                     0x21u,
+                                     0x22u,
+                                     0xFEu};
+  const ULONG64 kContexts[] = {0u, unknown_id, live_id};
+  for (const UCHAR major : kSerialZeroMajors) {
+    for (const ULONG64 ctx : kContexts) {
+      SCOPED_TRACE(static_cast<int>(major));
+      SCOPED_TRACE(ctx);
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectIgnoredNoReplyReject(&instance, major, ctx, 0u));
+      EXPECT_EQ(open_info.TableEntry.RefCount, 1);
+    }
+  }
+
+  // Direct HandleUnknownEvent with SerialNumber == 0 releases any attached
+  // DokanOpenInfo (including NULL) without allocating or sending a reply.
+  for (PDOKAN_OPEN_INFO attached :
+       {static_cast<PDOKAN_OPEN_INFO>(nullptr), &open_info}) {
+    SCOPED_TRACE(attached != nullptr ? "attached_open_info" : "null_open_info");
+    ScopedStubState stub_guard;
+    g_stub.release_open_info_clears_ptr = true;
+    EVENT_CONTEXT context{};
+    context.MajorFunction = 0x22u;
+    context.SerialNumber = 0u;
+    context.Context = attached != nullptr ? live_id : 0u;
+    DOKAN_IO_EVENT io_event{};
+    io_event.DokanInstance = &instance;
+    io_event.EventContext = &context;
+    io_event.DokanOpenInfo = attached;
+
+    HandleUnknownEvent(&io_event);
+    EXPECT_FALSE(DokanHasPendingEventReply(&io_event));
+    EXPECT_EQ(io_event.EventResult, nullptr);
+    EXPECT_EQ(io_event.HasFallbackStatus, FALSE);
+    EXPECT_EQ(io_event.DokanOpenInfo, nullptr);
+    EXPECT_EQ(g_stub.default_pool_calls, 0);
+    EXPECT_EQ(g_stub.event_completion_calls, 0);
+    EXPECT_EQ(g_stub.release_open_info_calls, 1);
+  }
+
+  // Unknown MajorFunction with non-zero SerialNumber still resolves OpenTable
+  // and replies with STATUS_INVALID_PARAMETER (or fallback error on OOM).
+  for (const bool fail_pool : {false, true}) {
+    SCOPED_TRACE(fail_pool ? "oom_fallback" : "default_pool");
+    ScopedStubState stub_guard;
+    g_stub.fail_default_pool = fail_pool;
+    EVENT_CONTEXT context{};
+    context.MajorFunction = 0x22u;
+    context.SerialNumber = 77u;
+    context.Context = live_id;
+    DOKAN_IO_EVENT io_event{};
+    io_event.DokanInstance = &instance;
+    io_event.EventContext = &context;
+
+    ASSERT_NE(DokanSetupIoEventForProcessing(&io_event), FALSE);
+    EXPECT_EQ(io_event.DokanOpenInfo, &open_info);
+    EXPECT_EQ(open_info.TableEntry.RefCount, 2);
+
+    HandleUnknownEvent(&io_event);
+    EXPECT_TRUE(DokanHasPendingEventReply(&io_event));
+    EXPECT_EQ(g_stub.default_pool_calls, 1);
+    if (!fail_pool) {
+      ASSERT_NE(io_event.EventResult, nullptr);
+      EXPECT_EQ(io_event.EventResult->SerialNumber, 77u);
+      EXPECT_EQ(g_stub.event_completion_calls, 1);
+      EXPECT_EQ(g_stub.completed_status, STATUS_INVALID_PARAMETER);
+      EXPECT_EQ(g_stub.completed_buffer_length, 0u);
+      FreeResult(&io_event);
+    } else {
+      EXPECT_EQ(io_event.EventResult, nullptr);
+      EXPECT_EQ(g_stub.event_completion_calls, 0);
+      EXPECT_EQ(g_stub.release_open_info_calls, 1);
+      EXPECT_EQ(io_event.HasFallbackStatus, TRUE);
+      EXPECT_EQ(io_event.FallbackStatus, STATUS_INSUFFICIENT_RESOURCES);
+    }
+    // Stubbed EventCompletion/ReleaseDokanOpenInfo do not decrement RefCount.
+    EXPECT_EQ(DokanOpenEntryRelease(&open_info.TableEntry), FALSE);
+    EXPECT_EQ(open_info.TableEntry.RefCount, 1);
+  }
+
+  // IRP_MJ_CLOSE failing admission with any serial is also dropped by
+  // DokanRejectInvalidOpenId without replying.
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectIgnoredNoReplyReject(&instance, IRP_MJ_CLOSE, unknown_id, 0u));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectIgnoredNoReplyReject(&instance, IRP_MJ_CLOSE, unknown_id, 77u));
+
+  PDOKAN_OPEN_ENTRY taken =
+      DokanOpenTableTakeForClose(&instance.OpenTable, live_id, 999u);
+  ASSERT_EQ(taken, &open_info.TableEntry);
+  EXPECT_NE(DokanOpenEntryRelease(taken), FALSE);
 }
 
 TEST(DokanEventResultSuite,

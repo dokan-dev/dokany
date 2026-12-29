@@ -50,6 +50,39 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #define DOKAN_ENABLE_OPTIONAL_FSCTLS 1
 #endif
 
+// Standard feature mask reported by this driver build in
+// EVENT_DRIVER_INFO.SupportedFeatures. Bits 56..63 (DOKAN_FEATURE_PRIVATE_MASK)
+// stay zero in standard builds.
+#if DOKAN_ENABLE_NETWORK_FS
+#define DOKAN_BUILD_FEATURE_NETWORK_FS DOKAN_FEATURE_NETWORK_FS
+#else
+#define DOKAN_BUILD_FEATURE_NETWORK_FS 0ULL
+#endif
+
+#if DOKAN_ENABLE_OPTIONAL_FSCTLS
+#define DOKAN_BUILD_FEATURE_OPTIONAL_FSCTLS DOKAN_FEATURE_OPTIONAL_FSCTLS
+#else
+#define DOKAN_BUILD_FEATURE_OPTIONAL_FSCTLS 0ULL
+#endif
+
+#define DOKAN_BUILD_SUPPORTED_FEATURES \
+  (DOKAN_BUILD_FEATURE_NETWORK_FS | DOKAN_BUILD_FEATURE_OPTIONAL_FSCTLS)
+
+_Static_assert(
+    (DOKAN_BUILD_SUPPORTED_FEATURES & DOKAN_FEATURE_PRIVATE_MASK) == 0ULL,
+    "DOKAN_BUILD_SUPPORTED_FEATURES overlaps DOKAN_FEATURE_PRIVATE_MASK");
+#if DOKAN_ENABLE_NETWORK_FS && DOKAN_ENABLE_OPTIONAL_FSCTLS
+_Static_assert(DOKAN_BUILD_SUPPORTED_FEATURES == 0x3ULL,
+               "Full {1,1} build must report NETWORK_FS | OPTIONAL_FSCTLS");
+#elif !DOKAN_ENABLE_NETWORK_FS && !DOKAN_ENABLE_OPTIONAL_FSCTLS
+_Static_assert(DOKAN_BUILD_SUPPORTED_FEATURES == 0ULL,
+               "Minimal {0,0} build must report zero standard feature bits");
+#endif
+
+static inline ULONG64 DokanGetSupportedFeatures(VOID) {
+  return DOKAN_BUILD_SUPPORTED_FEATURES;
+}
+
 //
 // DEFINES
 //

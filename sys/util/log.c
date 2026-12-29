@@ -34,7 +34,11 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #endif
 #include DOKAN_MSG_HEADER
 
-ULONG g_Debug = DOKAN_INITIAL_DEBUG_MODE;
+_Static_assert(((unsigned long long)(DOKAN_INITIAL_DEBUG_MODE) &
+                ~(unsigned long long)DOKAN_DEBUG_VALID_MASK) == 0ULL,
+               "DOKAN_INITIAL_DEBUG_MODE contains bits outside "
+               "DOKAN_DEBUG_VALID_MASK");
+volatile ULONG g_Debug = DOKAN_INITIAL_DEBUG_MODE;
 // Number of active Dokan volumes with driver log caching enabled. Updated
 // exclusively under g_DokanLogEntryList.Resource via WriteRelease and read
 // lock-free via ReadAcquire in IsLogCacheEnabled; global (Vcb == NULL) logs are

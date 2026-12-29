@@ -2792,7 +2792,7 @@ static VOID FillEventDriverInfoHeader(__out PEVENT_DRIVER_INFO DriverInfo,
   DriverInfo->DriverVersion = DOKAN_DRIVER_VERSION;
   DriverInfo->MinorVersion = DOKAN_DRIVER_MINOR_VERSION;
   DriverInfo->Status = Status;
-  DriverInfo->SupportedFeatures = DOKAN_SUPPORTED_FEATURES;
+  DriverInfo->SupportedFeatures = DokanGetSupportedFeatures();
 }
 
 static NTSTATUS CompleteEventStartFailed(__in PREQUEST_CONTEXT RequestContext) {
@@ -3199,9 +3199,9 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   }
 
   parsed.Header.Flags &= ~DOKAN_EVENT_PRIVATE_MASK;
-  // Standard 3.0.0 advertises DOKAN_SUPPORTED_FEATURES == 0ULL and ignores
-  // RequestedFeatures; DOKAN_FEATURE_PRIVATE_MASK stays reserved for
-  // extensions.
+  // Standard builds advertise DokanGetSupportedFeatures() from compile-time
+  // build gates and currently ignore RequestedFeatures;
+  // DOKAN_FEATURE_PRIVATE_MASK stays reserved for extensions.
 
   switch (parsed.Header.DeviceType) {
     case DOKAN_DISK_FILE_SYSTEM:
@@ -3472,8 +3472,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
       (parsed.Header.Flags & DOKAN_EVENT_DISPATCH_DRIVER_LOGS) != 0;
   dcb->AllowIpcBatching =
       (parsed.Header.Flags & DOKAN_EVENT_ALLOW_IPC_BATCHING) != 0;
-  ULONG debugSnapshot =
-      (ULONG)InterlockedCompareExchange((volatile LONG *)&g_Debug, 0, 0);
+  ULONG debugSnapshot = DokanGetDebugMode();
   dcb->LockDebugEnabled = (parsed.Header.Flags & DOKAN_EVENT_DEBUG_LOCK) != 0 ||
                           (debugSnapshot & DOKAN_DEBUG_LOCK) != 0;
   dcb->LogOplocks = (parsed.Header.Flags & DOKAN_EVENT_DEBUG_OPLOCKS) != 0 ||

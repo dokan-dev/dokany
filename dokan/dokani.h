@@ -237,8 +237,8 @@ typedef struct _DOKAN_IO_EVENT {
   /**
    * TRUE when allocating EventResult failed and SendAndPullEventInformation
    * must send a stack-allocated fallback reply carrying FallbackStatus. Remains
-   * FALSE for events that expect no kernel reply (such as IRP_MJ_CLOSE and
-   * DOKAN_IRP_LOG_MESSAGE).
+   * FALSE for events that expect no kernel reply (such as IRP_MJ_CLOSE,
+   * DOKAN_IRP_LOG_MESSAGE, and any SerialNumber == 0 notification).
    */
   BOOL HasFallbackStatus;
   /**
@@ -357,19 +357,28 @@ BOOL DokanTryGetEventInformationLength(ULONG BufferSize,
                                        PULONG EventInfoLength);
 
 // Resolves IoEvent->EventContext->Context against OpenTable and populates
-// IoEvent->DokanOpenInfo and IoEvent->DokanFileInfo. Skips lookup for
-// DOKAN_IRP_LOG_MESSAGE, requires Context == 0 for IRP_MJ_CREATE, allows
-// Context == 0 otherwise only for IRP_MJ_QUERY_VOLUME_INFORMATION, removes and
-// transfers the table reference for IRP_MJ_CLOSE, and acquires a reference for
-// all other IRPs. Returns FALSE when the OpenId is invalid or already closed.
+// IoEvent->DokanOpenInfo and IoEvent->DokanFileInfo. Skips lookup and returns
+// TRUE for DOKAN_IRP_LOG_MESSAGE; skips lookup and returns FALSE for any other
+// SerialNumber == 0 event except IRP_MJ_CLOSE (unknown notifications and
+// unexpected serial-0 reply-expecting IRPs); requires Context == 0 for
+// IRP_MJ_CREATE; allows Context == 0 otherwise only for
+// IRP_MJ_QUERY_VOLUME_INFORMATION; removes and transfers the table reference
+// for IRP_MJ_CLOSE; and acquires a reference for all other IRPs. Returns FALSE
+// when the OpenId is invalid or already closed.
 BOOL DokanSetupIoEventForProcessing(PDOKAN_IO_EVENT IoEvent);
 
 // Handles an event for which DokanSetupIoEventForProcessing returned FALSE.
-// Logs and ignores IRP_MJ_CLOSE without replying; otherwise replies with
-// STATUS_INVALID_PARAMETER for IRP_MJ_CREATE or STATUS_INVALID_HANDLE for all
-// other IRPs, clearing reply Context before completion (or in FallbackContext
-// on default-pool allocation failure).
+// Logs and ignores IRP_MJ_CLOSE and any SerialNumber == 0 notification without
+// replying; otherwise replies with STATUS_INVALID_PARAMETER for IRP_MJ_CREATE
+// or STATUS_INVALID_HANDLE for all other IRPs, clearing reply Context before
+// completion (or in FallbackContext on default-pool allocation failure).
 VOID DokanRejectInvalidOpenId(PDOKAN_IO_EVENT IoEvent);
+
+// Handles an unsupported EVENT_CONTEXT.MajorFunction. Logs and releases any
+// acquired DokanOpenInfo without replying when SerialNumber == 0; otherwise
+// replies with STATUS_INVALID_PARAMETER (or releases DokanOpenInfo and records
+// fallback STATUS_INSUFFICIENT_RESOURCES on default-pool allocation failure).
+VOID HandleUnknownEvent(PDOKAN_IO_EVENT IoEvent);
 
 // Replies with Status using a default result buffer and calls EventCompletion.
 // When default-pool allocation fails, calls ReleaseDokanOpenInfo and records

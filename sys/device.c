@@ -722,24 +722,45 @@ IsVolumeOpen(__in PDokanVCB Vcb, __in PFILE_OBJECT FileObject) {
   return FileObject != NULL && FileObject->FsContext == &Vcb->VolumeFileHeader;
 }
 
+static ULONG GetVolumeMetricsPrefixSize(_In_ ULONG OutputBufferLength) {
+  _Static_assert(sizeof(VOLUME_METRICS) == DOKAN_VOLUME_METRICS_V3_0_SIZE,
+                 "Update GetVolumeMetricsPrefixSize for new VOLUME_METRICS "
+                 "version");
+  // Round down to the largest complete known VOLUME_METRICS version prefix.
+  if (OutputBufferLength >= DOKAN_VOLUME_METRICS_V3_0_SIZE) {
+    return DOKAN_VOLUME_METRICS_V3_0_SIZE;
+  }
+  return 0u;
+}
+
 NTSTATUS DokanGetVolumeMetrics(__in PREQUEST_CONTEXT RequestContext) {
   if (RequestContext->Vcb == NULL) {
     return STATUS_INVALID_DEVICE_REQUEST;
   }
-  VOLUME_METRICS* outputBuffer;
-  if (!PREPARE_OUTPUT(RequestContext->Irp, outputBuffer,
-                      /*SetInformationOnFailure=*/TRUE)) {
+  const ULONG outLen = GetProvidedOutputSize(RequestContext->Irp);
+  const ULONG copyLen = GetVolumeMetricsPrefixSize(outLen);
+  if (copyLen == 0u) {
+    RequestContext->Irp->IoStatus.Information = 0;
     return STATUS_BUFFER_TOO_SMALL;
   }
+  PVOID outputBuffer = PrepareOutputWithSize(RequestContext->Irp, copyLen,
+                                             /*SetInformationOnFailure=*/FALSE);
+  if (outputBuffer == NULL) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+  VOLUME_METRICS snapshot;
   DokanVCBLockRO(RequestContext->Vcb);
-  *outputBuffer = RequestContext->Vcb->VolumeMetrics;
-  outputBuffer->StructSize = sizeof(VOLUME_METRICS);
-  outputBuffer->Reserved = 0;
-  outputBuffer->FsctlVolumeLabelCount = (ULONG64)InterlockedCompareExchange64(
+  snapshot = RequestContext->Vcb->VolumeMetrics;
+  snapshot.FsctlVolumeLabelCount = (ULONG64)InterlockedCompareExchange64(
       (LONG64 volatile *)&RequestContext->Vcb->VolumeMetrics
           .FsctlVolumeLabelCount,
       0, 0);
   DokanVCBUnlock(RequestContext->Vcb);
+  snapshot.StructSize = copyLen;
+  snapshot.Reserved = 0;
+  RtlCopyMemory(outputBuffer, &snapshot, copyLen);
+  RequestContext->Irp->IoStatus.Information = copyLen;
   return STATUS_SUCCESS;
 }
 

@@ -3104,7 +3104,8 @@ void ExpectStartFailedHeader(const EVENT_DRIVER_INFO &reply) {
   EXPECT_EQ(reply.StructSize, sizeof(EVENT_DRIVER_INFO));
   EXPECT_EQ(reply.DriverVersion, static_cast<ULONG>(DOKAN_DRIVER_VERSION));
   EXPECT_EQ(reply.MinorVersion, DOKAN_DRIVER_MINOR_VERSION);
-  EXPECT_EQ(reply.SupportedFeatures, DOKAN_SUPPORTED_FEATURES);
+  EXPECT_EQ(reply.SupportedFeatures,
+            DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS);
   EXPECT_EQ(reply.Status, static_cast<ULONG>(DOKAN_START_FAILED));
   EXPECT_EQ(reply.DeviceNumber, 0u);
   EXPECT_EQ(reply.MountId, 0u);

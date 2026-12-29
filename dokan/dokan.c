@@ -29,6 +29,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <conio.h>
 #include <limits.h>
 #include <process.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <tchar.h>
@@ -370,17 +371,6 @@ static DWORD ResolvePullThreadsAndIpcBatching(const DOKAN_OPTIONS *DokanOptions,
     *OutAllowIpcBatching = allowIpcBatching;
   }
   return mainPullThreadCount;
-}
-
-VOID HandleUnknownEvent(PDOKAN_IO_EVENT IoEvent) {
-  DokanDbgPrintW(L"Dokan Warning: Unsupported IRP 0x%x, event Info = 0x%p.\n",
-                 IoEvent->EventContext->MajorFunction, IoEvent->EventContext);
-  if (!DokanPrepareDispatchResult(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
-                                  /*ClearNonPoolBuffer=*/TRUE, NULL)) {
-    return;
-  }
-  IoEvent->EventResult->Status = STATUS_INVALID_PARAMETER;
-  EventCompletion(IoEvent);
 }
 
 VOID DispatchEvent(PDOKAN_IO_EVENT IoEvent) {
@@ -1555,23 +1545,33 @@ static BOOL DecodeSingleMountPointEntry(_In_reads_bytes_(Remaining)
       sizeof(((PDOKAN_MOUNT_POINT_INFO)0)->DeviceName) / sizeof(WCHAR);
   *Kept = FALSE;
   *NextEntryOffset = 0;
-  if (Remaining < sizeof(EVENT_MOUNT_POINT_INFO)) {
+  if (Remaining < DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE) {
     return FALSE;
   }
-  EVENT_MOUNT_POINT_INFO hdr;
-  memcpy(&hdr, EntryBytes, sizeof(hdr));
+  ULONG wireStructSize = 0;
+  ULONG wireNextOffset = 0;
+  memcpy(&wireStructSize,
+         EntryBytes + offsetof(EVENT_MOUNT_POINT_INFO, StructSize),
+         sizeof(wireStructSize));
+  memcpy(&wireNextOffset,
+         EntryBytes + offsetof(EVENT_MOUNT_POINT_INFO, NextEntryOffset),
+         sizeof(wireNextOffset));
   ULONG entryLimit = Remaining;
-  if (hdr.NextEntryOffset != 0) {
-    if ((hdr.NextEntryOffset & 7u) != 0 || hdr.NextEntryOffset > Remaining ||
-        hdr.NextEntryOffset < sizeof(EVENT_MOUNT_POINT_INFO)) {
+  if (wireNextOffset != 0) {
+    if ((wireNextOffset & 7u) != 0 || wireNextOffset > Remaining ||
+        wireNextOffset < DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE) {
       return FALSE;
     }
-    entryLimit = hdr.NextEntryOffset;
+    entryLimit = wireNextOffset;
   }
-  if (hdr.StructSize < sizeof(EVENT_MOUNT_POINT_INFO) ||
-      hdr.StructSize > entryLimit) {
+  if (wireStructSize < DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE ||
+      wireStructSize > entryLimit) {
     return FALSE;
   }
+  EVENT_MOUNT_POINT_INFO hdr = {0};
+  const size_t copyLen =
+      wireStructSize > sizeof(hdr) ? sizeof(hdr) : (size_t)wireStructSize;
+  memcpy(&hdr, EntryBytes, copyLen);
   BOOL keep = !UncOnly || hdr.UNCNameLength > 0;
   PDOKAN_MOUNT_POINT_INFO dst = keep ? Dest : NULL;
   if (dst != NULL) {

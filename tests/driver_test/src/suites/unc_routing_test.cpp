@@ -29,6 +29,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/file_ops.h"
 #include "fstest/core/nt_types.h"
 #include "fstest/core/status.h"
+#include "sys/public.h"
 
 #include <gtest/gtest.h>
 
@@ -733,7 +734,7 @@ TEST(UncRoutingSuite, LocalAndDirectoryMountWithUnusedUncNameDoesNotStrip) {
     DOKAN_MOUNT_POINT_INFO info{};
     ASSERT_TRUE(FindMountPointInfoByDevice(device_name, &info))
         << "device=" << WideToUtf8(device_name);
-    EXPECT_EQ(info.Type, static_cast<ULONG>(FILE_DEVICE_DISK_FILE_SYSTEM));
+    EXPECT_EQ(info.Type, static_cast<ULONG>(DOKAN_DISK_FILE_SYSTEM));
     EXPECT_TRUE(EqualsIgnoreCase(info.UNCName, unc_name))
         << "stored_unc=" << WideToUtf8(info.UNCName);
 

@@ -1186,7 +1186,9 @@ static BOOLEAN AppendMountPointEntry(__in PIRP Irp,
   PEVENT_MOUNT_POINT_INFO entry = (PEVENT_MOUNT_POINT_INFO)entryBase;
   entry->StructSize = sizeof(EVENT_MOUNT_POINT_INFO);
   entry->NextEntryOffset = 0;
-  entry->Type = Control->Type;
+  entry->Type = (Control->Type == FILE_DEVICE_NETWORK_FILE_SYSTEM)
+                    ? DOKAN_NETWORK_FILE_SYSTEM
+                    : DOKAN_DISK_FILE_SYSTEM;
   entry->SessionId = Control->SessionId;
   entry->MountOptions = Control->MountOptions;
   entry->MountPointOffset = mpOffset;

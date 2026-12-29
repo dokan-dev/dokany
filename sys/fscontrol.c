@@ -482,8 +482,15 @@ DokanGlobalUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
       }
       PULONG pDebug = NULL;
       GET_IRP_BUFFER_OR_RETURN(RequestContext->Irp, pDebug);
-      g_Debug = *pDebug;
-      DOKAN_LOG_FINE_IRP(RequestContext, "Set debug mode: %d", g_Debug);
+      const ULONG newDebug = *pDebug;
+      if ((newDebug & ~DOKAN_DEBUG_VALID_MASK) != 0u) {
+        DOKAN_LOG_FINE_IRP(RequestContext, "Invalid debug mode: 0x%lx",
+                           newDebug);
+        RequestContext->Irp->IoStatus.Information = 0;
+        return STATUS_INVALID_PARAMETER;
+      }
+      (void)InterlockedExchange((volatile LONG *)&g_Debug, (LONG)newDebug);
+      DOKAN_LOG_FINE_IRP(RequestContext, "Set debug mode: %lu", newDebug);
       return STATUS_SUCCESS;
     }
 

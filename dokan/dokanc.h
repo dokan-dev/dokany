@@ -208,8 +208,8 @@ BOOL DOKANAPI DokanNetworkProviderUninstall(void);
 
 /**
  * \brief Change the current debug log level in the driver.
- * 
- * See DOKAN_DEBUG_* in util/log.h of the driver folder
+ *
+ * See DOKAN_DEBUG_* in public.h of the driver folder
  * for the different options.
  */
 BOOL DOKANAPI DokanSetDebugMode(ULONG Mode);
