@@ -207,6 +207,36 @@ DOKAN_CORE_IO_RANGE_STATUS DokanCoreResolveIoRange(
   return DokanCoreIoRangeOk;
 }
 
+bool DokanCoreValidateWriteReplyFlags(uint32_t flags, bool is_success,
+                                      int64_t end_of_file,
+                                      int64_t allocation_size) {
+  if ((flags & ~DOKAN_CORE_WRITE_REPLY_VALID_FLAGS) != 0u) {
+    return false;
+  }
+  if ((flags & DOKAN_CORE_WRITE_REPLY_EOF_EXTENDED) != 0u &&
+      (flags & DOKAN_CORE_WRITE_REPLY_GROWTH_KNOWN) == 0u) {
+    return false;
+  }
+  if (!is_success) {
+    return true;
+  }
+  if ((flags & DOKAN_CORE_WRITE_REPLY_HAS_SIZES) != 0u) {
+    return end_of_file >= 0 && allocation_size >= 0;
+  }
+  return end_of_file == 0 && allocation_size == 0;
+}
+
+static bool DokanCoreValidateReportedEndOffset(
+    const DOKAN_CORE_IO_REPLY_INPUT *input) {
+  if (!input->is_write) {
+    return !input->has_end_offset;
+  }
+  if (input->has_end_offset) {
+    return input->reported_end_offset >= (int64_t)input->reply_length;
+  }
+  return input->reported_end_offset == 0;
+}
+
 DOKAN_CORE_IO_REPLY_ACTION DokanCoreValidateIoReply(
     const DOKAN_CORE_IO_REPLY_INPUT *input,
     DOKAN_CORE_IO_REPLY_PLAN *out_plan) {
@@ -225,7 +255,8 @@ DOKAN_CORE_IO_REPLY_ACTION DokanCoreValidateIoReply(
   if (input->is_append && (!input->is_write || input->is_paging_io)) {
     return DokanCoreIoReplyInvalid;
   }
-  if (input->reply_length > input->requested_length) {
+  if (input->reply_length > input->requested_length ||
+      !DokanCoreValidateReportedEndOffset(input)) {
     return DokanCoreIoReplyInvalid;
   }
   if (input->reply_length == 0u) {
@@ -243,19 +274,15 @@ DOKAN_CORE_IO_REPLY_ACTION DokanCoreValidateIoReply(
     out_plan->end_offset =
         input->resolved_start_offset + (int64_t)input->reply_length;
     out_plan->has_valid_end_offset = true;
-  } else {
-    // dokan/write.c currently computes -1 + writtenLength (writtenLength - 1)
-    // for FILE_WRITE_TO_END_OF_FILE (GAP-45). Reject negative values, but keep
-    // 0 <= reported_end_offset < reply_length succeeding without publishing an
-    // end offset until the append ABI returns the resolved EOF (#1555).
-    if (input->reported_end_offset < 0) {
-      return DokanCoreIoReplyInvalid;
-    }
-    if (input->reported_end_offset >= (int64_t)input->reply_length) {
-      out_plan->end_offset = input->reported_end_offset;
-      out_plan->has_valid_end_offset = true;
-    }
+  } else if (input->has_end_offset) {
+    out_plan->end_offset = input->reported_end_offset;
+    out_plan->has_valid_end_offset = true;
   }
+  // Until DOKAN_OPERATIONS::WriteFile exposes a resolved append end offset
+  // (#1555), FILE_WRITE_TO_END_OF_FILE replies with has_end_offset == false
+  // (and reported_end_offset == 0, verified above) leave has_valid_end_offset
+  // false; flip the missing else branch to DokanCoreIoReplyInvalid once the
+  // user-mode callback reports it.
 
   out_plan->bytes_transferred = input->reply_length;
   out_plan->update_modified_flags = input->is_write;

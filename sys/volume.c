@@ -485,7 +485,7 @@ VOID DokanCompleteQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext,
   }
 
   // Address the variable-length tail via FIELD_OFFSET rather than the fixed
-  // 8-byte EventInfo->Buffer array member. ValidateMatchedReplyPayloadLocked
+  // 8-byte EventInfo->Buffer array member. ValidateReplyBatch
   // already verified EventInfo->BufferLength fits within EventInfo->Length.
   const UCHAR *replyPayload =
       (const UCHAR *)EventInfo + FIELD_OFFSET(EVENT_INFORMATION, Buffer);

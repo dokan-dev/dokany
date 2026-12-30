@@ -182,17 +182,19 @@ VOID DispatchQuerySecurity(PDOKAN_IO_EVENT IoEvent) {
   }
 
   IoEvent->EventResult->Status = status;
+  IoEvent->EventResult->BufferLength = 0;
+  IoEvent->EventResult->Operation.Security.LengthNeeded = 0;
 
-  if (status != STATUS_SUCCESS && status != STATUS_BUFFER_OVERFLOW) {
-    IoEvent->EventResult->BufferLength = 0;
-  } else {
+  if (status == STATUS_BUFFER_OVERFLOW ||
+      (status == STATUS_SUCCESS && bufferLength < lengthNeeded)) {
+    // Filesystem applications should return STATUS_BUFFER_OVERFLOW when the
+    // caller buffer is too small; normalize before sending because the driver
+    // rejects STATUS_SUCCESS replies whose BufferLength exceeds the caller
+    // buffer.
+    IoEvent->EventResult->Status = STATUS_BUFFER_OVERFLOW;
+    IoEvent->EventResult->Operation.Security.LengthNeeded = lengthNeeded;
+  } else if (status == STATUS_SUCCESS) {
     IoEvent->EventResult->BufferLength = lengthNeeded;
-
-    if (bufferLength < lengthNeeded) {
-      // Filesystem Application should return STATUS_BUFFER_OVERFLOW in this
-      // case.
-      IoEvent->EventResult->Status = STATUS_BUFFER_OVERFLOW;
-    }
   }
 
   DokanFilenameStringRelease(fileName);

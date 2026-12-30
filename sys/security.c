@@ -22,6 +22,23 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "dokan.h"
 
+_Static_assert(sizeof(SECURITY_DESCRIPTOR_RELATIVE) == 20u,
+               "SECURITY_DESCRIPTOR_RELATIVE size changed");
+_Static_assert(FIELD_OFFSET(SID, SubAuthority) +
+                       SID_MAX_SUB_AUTHORITIES * sizeof(ULONG) ==
+                   68u,
+               "Maximum SID size changed");
+_Static_assert(sizeof(((ACL *)0)->AclSize) == 2u && (0xFFFFu & ~3u) == 65532u,
+               "Maximum 4-byte-aligned ACL size changed");
+_Static_assert(DOKAN_MAX_SELF_RELATIVE_SD_BYTES == 131220u,
+               "DOKAN_MAX_SELF_RELATIVE_SD_BYTES value drift");
+_Static_assert(DOKAN_MAX_SELF_RELATIVE_SD_BYTES ==
+                   sizeof(SECURITY_DESCRIPTOR_RELATIVE) +
+                       2u * (FIELD_OFFSET(SID, SubAuthority) +
+                             SID_MAX_SUB_AUTHORITIES * sizeof(ULONG)) +
+                       2u * (0xFFFFu & ~3u),
+               "DOKAN_MAX_SELF_RELATIVE_SD_BYTES formula drift");
+
 NTSTATUS
 DokanDispatchQuerySecurity(__in PREQUEST_CONTEXT RequestContext) {
   NTSTATUS status = STATUS_INVALID_PARAMETER;
@@ -145,13 +162,39 @@ VOID DokanCompleteQuerySecurity(__in PREQUEST_CONTEXT RequestContext,
       RequestContext->IrpSp->Parameters.QuerySecurity.SecurityInformation;
   RequestContext->Irp->IoStatus.Information = 0;
 
-  if (EventInfo->Status == STATUS_BUFFER_OVERFLOW ||
-      (EventInfo->Status == STATUS_SUCCESS &&
-       bufferLength < EventInfo->BufferLength)) {
-    RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
-    RequestContext->Irp->IoStatus.Status = STATUS_BUFFER_OVERFLOW;
+  if (EventInfo->Operation.Security.Reserved0 != 0) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Non-zero QuerySecurity Reserved0 0x%08lX.",
+                       EventInfo->Operation.Security.Reserved0);
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+  } else if (EventInfo->Status == STATUS_BUFFER_OVERFLOW) {
+    const ULONG lengthNeeded = EventInfo->Operation.Security.LengthNeeded;
+    if (EventInfo->BufferLength != 0 || lengthNeeded <= bufferLength ||
+        lengthNeeded < sizeof(SECURITY_DESCRIPTOR_RELATIVE) ||
+        lengthNeeded > DOKAN_MAX_SELF_RELATIVE_SD_BYTES) {
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "Invalid QuerySecurity overflow reply BufLen=%lu CallerLen=%lu "
+          "LengthNeeded=%lu.",
+          EventInfo->BufferLength, bufferLength, lengthNeeded);
+      RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    } else {
+      RequestContext->Irp->IoStatus.Information = lengthNeeded;
+      RequestContext->Irp->IoStatus.Status = STATUS_BUFFER_OVERFLOW;
+    }
   } else if (EventInfo->Status == STATUS_SUCCESS) {
-    DokanCopyQuerySecurityReply(RequestContext, EventInfo, securityInfo);
+    if (EventInfo->Operation.Security.LengthNeeded != 0 ||
+        bufferLength < EventInfo->BufferLength) {
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "Invalid QuerySecurity success reply BufLen=%lu CallerLen=%lu "
+          "LengthNeeded=%lu.",
+          EventInfo->BufferLength, bufferLength,
+          EventInfo->Operation.Security.LengthNeeded);
+      RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    } else {
+      DokanCopyQuerySecurityReply(RequestContext, EventInfo, securityInfo);
+    }
   } else if (NT_SUCCESS(EventInfo->Status)) {
     DOKAN_LOG_FINE_IRP(RequestContext,
                        "Unexpected non-zero NT_SUCCESS status 0x%08X.",

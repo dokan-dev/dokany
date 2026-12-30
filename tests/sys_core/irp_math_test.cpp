@@ -589,6 +589,7 @@ TEST(IrpMathTest, ValidateIoReplyFailureZeroesInfo) {
       .is_success = false,
       .is_write = false,
       .is_append = false,
+      .has_end_offset = false,
       .is_synchronous_io = true,
       .is_paging_io = false,
   };
@@ -600,6 +601,7 @@ TEST(IrpMathTest, ValidateIoReplyFailureZeroesInfo) {
       .is_success = true,
       .is_write = true,
       .is_append = false,
+      .has_end_offset = true,
       .is_synchronous_io = true,
       .is_paging_io = false,
   };
@@ -647,6 +649,7 @@ TEST(IrpMathTest, ValidateIoReplyFailureZeroesInfo) {
           .is_success = false,
           .is_write = mode.is_write,
           .is_append = mode.is_append,
+          .has_end_offset = mode.is_write,
           .is_synchronous_io = mode.is_sync,
           .is_paging_io = mode.is_paging,
       };
@@ -696,6 +699,7 @@ TEST(IrpMathTest, ValidateIoReplyOversizedRejected) {
           .is_success = true,
           .is_write = mode.is_write,
           .is_append = mode.is_append,
+          .has_end_offset = mode.is_write,
           .is_synchronous_io = mode.is_sync,
           .is_paging_io = mode.is_paging,
       };
@@ -717,6 +721,7 @@ TEST(IrpMathTest, ValidateIoReplyOversizedRejected) {
           .is_success = true,
           .is_write = is_write,
           .is_append = false,
+          .has_end_offset = false,
           .is_synchronous_io = true,
           .is_paging_io = false,
       };
@@ -741,6 +746,7 @@ TEST(IrpMathTest, ValidateIoReplyOversizedRejected) {
         .is_success = true,
         .is_write = false,
         .is_append = true,
+        .has_end_offset = false,
         .is_synchronous_io = true,
         .is_paging_io = false,
     };
@@ -757,6 +763,7 @@ TEST(IrpMathTest, ValidateIoReplyOversizedRejected) {
         .is_success = true,
         .is_write = true,
         .is_append = true,
+        .has_end_offset = true,
         .is_synchronous_io = false,
         .is_paging_io = true,
     };
@@ -780,7 +787,7 @@ TEST(IrpMathTest, ValidateIoReplyZeroByteSuppressesMetadata) {
   };
   for (const auto &mode : kModes) {
     for (const uint32_t requested : {0u, 1u, 4096u}) {
-      for (const int64_t reported : {int64_t{-1}, int64_t{8192}, INT64_MAX}) {
+      for (const int64_t reported : {int64_t{0}, int64_t{8192}, INT64_MAX}) {
         const DOKAN_CORE_IO_REPLY_INPUT input = {
             .resolved_start_offset = 8192,
             .reported_end_offset = reported,
@@ -789,6 +796,7 @@ TEST(IrpMathTest, ValidateIoReplyZeroByteSuppressesMetadata) {
             .is_success = true,
             .is_write = mode.is_write,
             .is_append = false,
+            .has_end_offset = mode.is_write && reported != 0,
             .is_synchronous_io = mode.is_sync,
             .is_paging_io = mode.is_paging,
         };
@@ -805,6 +813,45 @@ TEST(IrpMathTest, ValidateIoReplyZeroByteSuppressesMetadata) {
     }
   }
 
+  // Zero-byte writes still validate has_end_offset / reported_end_offset, and
+  // reads always reject has_end_offset == true.
+  for (const bool has_end : {false, true}) {
+    const DOKAN_CORE_IO_REPLY_INPUT bad_write = {
+        .resolved_start_offset = 8192,
+        .reported_end_offset = has_end ? int64_t{-1} : int64_t{8192},
+        .requested_length = 16u,
+        .reply_length = 0u,
+        .is_success = true,
+        .is_write = true,
+        .is_append = false,
+        .has_end_offset = has_end,
+        .is_synchronous_io = true,
+        .is_paging_io = false,
+    };
+    DOKAN_CORE_IO_REPLY_PLAN plan = MakePoisonedReplyPlan();
+    EXPECT_EQ(DokanCoreValidateIoReply(&bad_write, &plan),
+              DokanCoreIoReplyInvalid);
+    ExpectZeroedReplyPlan(plan);
+  }
+  for (const uint32_t reply_len : {0u, 16u}) {
+    const DOKAN_CORE_IO_REPLY_INPUT bad_read = {
+        .resolved_start_offset = 0,
+        .reported_end_offset = static_cast<int64_t>(reply_len),
+        .requested_length = 16u,
+        .reply_length = reply_len,
+        .is_success = true,
+        .is_write = false,
+        .is_append = false,
+        .has_end_offset = true,
+        .is_synchronous_io = true,
+        .is_paging_io = false,
+    };
+    DOKAN_CORE_IO_REPLY_PLAN plan = MakePoisonedReplyPlan();
+    EXPECT_EQ(DokanCoreValidateIoReply(&bad_read, &plan),
+              DokanCoreIoReplyInvalid);
+    ExpectZeroedReplyPlan(plan);
+  }
+
   // Short vs. full non-zero paging reads and writes.
   for (const bool is_write : {false, true}) {
     for (const bool is_paging : {false, true}) {
@@ -816,6 +863,7 @@ TEST(IrpMathTest, ValidateIoReplyZeroByteSuppressesMetadata) {
           .is_success = true,
           .is_write = is_write,
           .is_append = false,
+          .has_end_offset = false,
           .is_synchronous_io = false,
           .is_paging_io = is_paging,
       };
@@ -832,6 +880,7 @@ TEST(IrpMathTest, ValidateIoReplyZeroByteSuppressesMetadata) {
           .is_success = true,
           .is_write = is_write,
           .is_append = false,
+          .has_end_offset = false,
           .is_synchronous_io = false,
           .is_paging_io = is_paging,
       };
@@ -860,33 +909,76 @@ TEST(IrpMathTest, ValidateIoReplyNonAppendComputesEndInKernel) {
       {"exact_int64_max_u32", kMaxMinusU32, UINT32_MAX, UINT32_MAX, INT64_MAX},
       {"short_reply_fits_int64_max", INT64_MAX - 4, 8u, 4u, INT64_MAX},
   };
-  constexpr int64_t kBogusReported[] = {INT64_MIN, -5,     -1,
-                                        0,         999999, INT64_MAX};
+  // Non-append reads ignore reported_end_offset; non-append writes accept
+  // either (has_end_offset == false, reported == 0) or (has_end_offset == true,
+  // reported >= reply_length, even if smaller or larger than start + reply) and
+  // always compute end_offset = start + reply in the kernel.
+  for (const auto &tc : kValid) {
+    SCOPED_TRACE(tc.name);
+    struct ReportedCase {
+      bool is_write;
+      bool has_end;
+      int64_t reported;
+    };
+    const ReportedCase kReported[] = {
+        {false, false, 0},
+        {false, false, -5},
+        {false, false, INT64_MAX},
+        {true, false, 0},
+        {true, true, static_cast<int64_t>(tc.reply)},
+        {true, true, tc.expected_end},
+        {true, true, INT64_MAX},
+    };
+    for (const auto &rc : kReported) {
+      const DOKAN_CORE_IO_REPLY_INPUT input = {
+          .resolved_start_offset = tc.start,
+          .reported_end_offset = rc.reported,
+          .requested_length = tc.requested,
+          .reply_length = tc.reply,
+          .is_success = true,
+          .is_write = rc.is_write,
+          .is_append = false,
+          .has_end_offset = rc.has_end,
+          .is_synchronous_io = true,
+          .is_paging_io = false,
+      };
+      DOKAN_CORE_IO_REPLY_PLAN plan = MakePoisonedReplyPlan();
+      EXPECT_EQ(DokanCoreValidateIoReply(&input, &plan), DokanCoreIoReplyOk);
+      EXPECT_EQ(plan.bytes_transferred, tc.reply);
+      EXPECT_EQ(plan.end_offset, tc.expected_end);
+      EXPECT_TRUE(plan.has_valid_end_offset);
+      EXPECT_EQ(plan.update_modified_flags, rc.is_write);
+      EXPECT_TRUE(plan.update_current_offset);
+      EXPECT_FALSE(plan.zero_paging_tail);
+    }
 
-  for (const bool is_write : {false, true}) {
-    for (const auto &tc : kValid) {
-      SCOPED_TRACE(tc.name);
-      for (const int64_t reported : kBogusReported) {
-        const DOKAN_CORE_IO_REPLY_INPUT input = {
-            .resolved_start_offset = tc.start,
-            .reported_end_offset = reported,
-            .requested_length = tc.requested,
-            .reply_length = tc.reply,
-            .is_success = true,
-            .is_write = is_write,
-            .is_append = false,
-            .is_synchronous_io = true,
-            .is_paging_io = false,
-        };
-        DOKAN_CORE_IO_REPLY_PLAN plan = MakePoisonedReplyPlan();
-        EXPECT_EQ(DokanCoreValidateIoReply(&input, &plan), DokanCoreIoReplyOk);
-        EXPECT_EQ(plan.bytes_transferred, tc.reply);
-        EXPECT_EQ(plan.end_offset, tc.expected_end);
-        EXPECT_TRUE(plan.has_valid_end_offset);
-        EXPECT_EQ(plan.update_modified_flags, is_write);
-        EXPECT_TRUE(plan.update_current_offset);
-        EXPECT_FALSE(plan.zero_paging_tail);
-      }
+    // Non-append writes reject reported < reply_length when has_end_offset is
+    // set, and reject non-zero reported when has_end_offset is clear.
+    const ReportedCase kBadWriteReported[] = {
+        {true, true, INT64_MIN},
+        {true, true, -1},
+        {true, true, static_cast<int64_t>(tc.reply) - 1},
+        {true, false, -1},
+        {true, false, 1},
+        {true, false, tc.expected_end},
+    };
+    for (const auto &rc : kBadWriteReported) {
+      const DOKAN_CORE_IO_REPLY_INPUT input = {
+          .resolved_start_offset = tc.start,
+          .reported_end_offset = rc.reported,
+          .requested_length = tc.requested,
+          .reply_length = tc.reply,
+          .is_success = true,
+          .is_write = true,
+          .is_append = false,
+          .has_end_offset = rc.has_end,
+          .is_synchronous_io = true,
+          .is_paging_io = false,
+      };
+      DOKAN_CORE_IO_REPLY_PLAN plan = MakePoisonedReplyPlan();
+      EXPECT_EQ(DokanCoreValidateIoReply(&input, &plan),
+                DokanCoreIoReplyInvalid);
+      ExpectZeroedReplyPlan(plan);
     }
   }
 
@@ -911,12 +1003,13 @@ TEST(IrpMathTest, ValidateIoReplyNonAppendComputesEndInKernel) {
       SCOPED_TRACE(tc.name);
       const DOKAN_CORE_IO_REPLY_INPUT input = {
           .resolved_start_offset = tc.start,
-          .reported_end_offset = 10,
+          .reported_end_offset = 0,
           .requested_length = tc.requested,
           .reply_length = tc.reply,
           .is_success = true,
           .is_write = is_write,
           .is_append = false,
+          .has_end_offset = false,
           .is_synchronous_io = true,
           .is_paging_io = false,
       };
@@ -928,11 +1021,12 @@ TEST(IrpMathTest, ValidateIoReplyNonAppendComputesEndInKernel) {
   }
 }
 
-TEST(IrpMathTest, ValidateIoReplyAppendGap45Compat) {
+TEST(IrpMathTest, ValidateIoReplyAppendHasEndOffset) {
   struct Case {
     const char *name;
     uint32_t requested;
     uint32_t written;
+    bool has_end_offset;
     int64_t reported;
     DOKAN_CORE_IO_REPLY_ACTION expected_action;
     bool expected_has_end;
@@ -940,29 +1034,48 @@ TEST(IrpMathTest, ValidateIoReplyAppendGap45Compat) {
     bool expected_modified;
   };
   constexpr Case kCases[] = {
-      {"zero_written_neg_one", 10u, 0u, -1, DokanCoreIoReplyOk, false, 0,
-       false},
-      {"zero_written_zero", 10u, 0u, 0, DokanCoreIoReplyOk, false, 0, false},
-      {"neg_one_written_10", 10u, 10u, -1, DokanCoreIoReplyInvalid, false, 0,
-       false},
-      {"int64_min_written_1", 10u, 1u, INT64_MIN, DokanCoreIoReplyInvalid,
+      {"zero_written_no_flag_zero", 10u, 0u, false, 0, DokanCoreIoReplyOk,
        false, 0, false},
-      {"gap45_written_1_reported_0", 1u, 1u, 0, DokanCoreIoReplyOk, false, 0,
+      {"zero_written_no_flag_neg_one", 10u, 0u, false, -1,
+       DokanCoreIoReplyInvalid, false, 0, false},
+      {"zero_written_no_flag_pos", 10u, 0u, false, 5, DokanCoreIoReplyInvalid,
+       false, 0, false},
+      {"zero_written_flag_zero", 10u, 0u, true, 0, DokanCoreIoReplyOk, false, 0,
+       false},
+      {"zero_written_flag_pos", 10u, 0u, true, 500, DokanCoreIoReplyOk, false,
+       0, false},
+      {"zero_written_flag_neg_one", 10u, 0u, true, -1, DokanCoreIoReplyInvalid,
+       false, 0, false},
+      {"no_flag_zero_written_1", 1u, 1u, false, 0, DokanCoreIoReplyOk, false, 0,
        true},
-      {"gap45_written_10_reported_0", 10u, 10u, 0, DokanCoreIoReplyOk, false, 0,
-       true},
-      {"gap45_written_10_reported_9", 10u, 10u, 9, DokanCoreIoReplyOk, false, 0,
-       true},
-      {"gap45_u32max_minus_1", UINT32_MAX, UINT32_MAX,
-       static_cast<int64_t>(UINT32_MAX) - 1, DokanCoreIoReplyOk, false, 0,
-       true},
-      {"exact_written_10_reported_10", 10u, 10u, 10, DokanCoreIoReplyOk, true,
+      {"no_flag_zero_written_10", 10u, 10u, false, 0, DokanCoreIoReplyOk, false,
+       0, true},
+      {"no_flag_nonzero_written_10_short", 10u, 10u, false, 9,
+       DokanCoreIoReplyInvalid, false, 0, false},
+      {"no_flag_nonzero_written_10_exact", 10u, 10u, false, 10,
+       DokanCoreIoReplyInvalid, false, 0, false},
+      {"no_flag_neg_one_written_10", 10u, 10u, false, -1,
+       DokanCoreIoReplyInvalid, false, 0, false},
+      {"flag_neg_one_written_10", 10u, 10u, true, -1, DokanCoreIoReplyInvalid,
+       false, 0, false},
+      {"flag_int64_min_written_1", 10u, 1u, true, INT64_MIN,
+       DokanCoreIoReplyInvalid, false, 0, false},
+      {"flag_written_1_reported_0", 1u, 1u, true, 0, DokanCoreIoReplyInvalid,
+       false, 0, false},
+      {"flag_written_10_reported_0", 10u, 10u, true, 0, DokanCoreIoReplyInvalid,
+       false, 0, false},
+      {"flag_written_10_reported_9", 10u, 10u, true, 9, DokanCoreIoReplyInvalid,
+       false, 0, false},
+      {"flag_u32max_minus_1", UINT32_MAX, UINT32_MAX, true,
+       static_cast<int64_t>(UINT32_MAX) - 1, DokanCoreIoReplyInvalid, false, 0,
+       false},
+      {"flag_exact_written_10", 10u, 10u, true, 10, DokanCoreIoReplyOk, true,
        10, true},
-      {"valid_written_10_reported_500", 10u, 10u, 500, DokanCoreIoReplyOk, true,
-       500, true},
-      {"valid_written_10_reported_max", 10u, 10u, INT64_MAX, DokanCoreIoReplyOk,
-       true, INT64_MAX, true},
-      {"valid_u32max_exact", UINT32_MAX, UINT32_MAX,
+      {"flag_valid_written_10_500", 10u, 10u, true, 500, DokanCoreIoReplyOk,
+       true, 500, true},
+      {"flag_valid_written_10_max", 10u, 10u, true, INT64_MAX,
+       DokanCoreIoReplyOk, true, INT64_MAX, true},
+      {"flag_valid_u32max_exact", UINT32_MAX, UINT32_MAX, true,
        static_cast<int64_t>(UINT32_MAX), DokanCoreIoReplyOk, true,
        static_cast<int64_t>(UINT32_MAX), true},
   };
@@ -978,6 +1091,7 @@ TEST(IrpMathTest, ValidateIoReplyAppendGap45Compat) {
           .is_success = true,
           .is_write = true,
           .is_append = true,
+          .has_end_offset = tc.has_end_offset,
           .is_synchronous_io = is_sync,
           .is_paging_io = false,
       };
@@ -1009,6 +1123,7 @@ TEST(IrpMathTest, ValidateIoReplyCurrentOffsetSyncNonPagingOnly) {
             .is_success = true,
             .is_write = is_write,
             .is_append = false,
+            .has_end_offset = is_write,
             .is_synchronous_io = is_sync,
             .is_paging_io = is_paging,
         };
@@ -1023,6 +1138,47 @@ TEST(IrpMathTest, ValidateIoReplyCurrentOffsetSyncNonPagingOnly) {
       }
     }
   }
+}
+
+TEST(IrpMathTest, ValidateWriteReplyFlagsAndSizes) {
+  constexpr uint32_t kHasEnd = DOKAN_CORE_WRITE_REPLY_HAS_END_OFFSET;
+  constexpr uint32_t kHasSizes = DOKAN_CORE_WRITE_REPLY_HAS_SIZES;
+  constexpr uint32_t kGrowth = DOKAN_CORE_WRITE_REPLY_GROWTH_KNOWN;
+  constexpr uint32_t kExtended = DOKAN_CORE_WRITE_REPLY_EOF_EXTENDED;
+
+  // Unknown bits and EOF_EXTENDED without GROWTH_KNOWN fail even on !success.
+  for (const bool is_success : {false, true}) {
+    EXPECT_FALSE(DokanCoreValidateWriteReplyFlags(0x10u, is_success, 0, 0));
+    EXPECT_FALSE(
+        DokanCoreValidateWriteReplyFlags(0x80000000u, is_success, 0, 0));
+    EXPECT_FALSE(
+        DokanCoreValidateWriteReplyFlags(UINT32_MAX, is_success, 0, 0));
+    EXPECT_FALSE(DokanCoreValidateWriteReplyFlags(kExtended, is_success, 0, 0));
+    EXPECT_FALSE(DokanCoreValidateWriteReplyFlags(kHasEnd | kExtended,
+                                                  is_success, 0, 0));
+    EXPECT_TRUE(DokanCoreValidateWriteReplyFlags(0u, is_success, 0, 0));
+    EXPECT_TRUE(DokanCoreValidateWriteReplyFlags(kGrowth, is_success, 0, 0));
+    EXPECT_TRUE(DokanCoreValidateWriteReplyFlags(kGrowth | kExtended,
+                                                 is_success, 0, 0));
+  }
+
+  // On success, HAS_SIZES requires both >= 0; clear requires both == 0.
+  EXPECT_TRUE(DokanCoreValidateWriteReplyFlags(kHasSizes, true, 0, 0));
+  EXPECT_TRUE(
+      DokanCoreValidateWriteReplyFlags(kHasSizes, true, INT64_MAX, INT64_MAX));
+  EXPECT_TRUE(DokanCoreValidateWriteReplyFlags(
+      kHasEnd | kHasSizes | kGrowth | kExtended, true, 8192, 4096));
+  EXPECT_FALSE(DokanCoreValidateWriteReplyFlags(kHasSizes, true, -1, 0));
+  EXPECT_FALSE(DokanCoreValidateWriteReplyFlags(kHasSizes, true, 0, -1));
+  EXPECT_FALSE(
+      DokanCoreValidateWriteReplyFlags(kHasSizes, true, INT64_MIN, INT64_MIN));
+  EXPECT_FALSE(DokanCoreValidateWriteReplyFlags(0u, true, 1, 0));
+  EXPECT_FALSE(DokanCoreValidateWriteReplyFlags(0u, true, 0, 1));
+  EXPECT_FALSE(DokanCoreValidateWriteReplyFlags(kHasEnd, true, -1, 0));
+
+  // On !success, size payloads are ignored when flags themselves are valid.
+  EXPECT_TRUE(DokanCoreValidateWriteReplyFlags(0u, false, 123, 456));
+  EXPECT_TRUE(DokanCoreValidateWriteReplyFlags(kHasSizes, false, -1, -1));
 }
 
 }  // namespace

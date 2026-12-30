@@ -1961,7 +1961,8 @@ static DECLSPEC_NOINLINE VOID DokanHandleCreateCompletionMetadataAndNotify(
   }
   // Bump SizeEpoch unconditionally on overwrite/supersede completion (even if
   // reconciledFileSize matches a stale cached FileSize) so a delayed
-  // pre-overwrite query reply cannot resurrect the old size.
+  // pre-overwrite query reply cannot resurrect the old size. Keep in sync with
+  // DokanClassifyCreateSizeEffect / DokanClassifySizeEpochEffect (sys/event.c).
   KIRQL oldIrql;
   KeAcquireSpinLock(&Fcb->SizeLock, &oldIrql);
   InterlockedExchange64(&Fcb->AdvancedFCBHeader.FileSize.QuadPart,

@@ -41,6 +41,7 @@ typedef LONG NTSTATUS;
 #pragma pack(pop)
 #include "core/create_rules.h"
 #include "core/fileinfo_rules.h"
+#include "core/irp_math.h"
 #include "core/wire_validate.h"
 
 #define DOKAN_STATIC_ASSERT(expr, msg) _Static_assert((expr), msg)
@@ -74,11 +75,132 @@ DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Reserved0) == 28,
                     "EVENT_INFORMATION.Reserved0 offset changed");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation) == 32,
                     "EVENT_INFORMATION.Operation offset changed");
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Operation) == 32,
+                    "EVENT_INFORMATION.Operation size changed");
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Operation.Reserved) == 32,
+                    "EVENT_INFORMATION.Operation.Reserved size changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.Reserved) == 32,
+                    "EVENT_INFORMATION.Operation.Reserved offset changed");
+
+// EVENT_INFORMATION.Operation.Create (32 bytes, 0 implicit padding).
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Operation.Create) == 32,
+                    "EVENT_INFORMATION.Operation.Create size changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.Create.Flags) == 32,
+                    "EVENT_INFORMATION.Operation.Create.Flags drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.Create.Information) ==
+                        36,
+                    "EVENT_INFORMATION.Operation.Create.Information drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION,
+                             Operation.Create.GrantedAccess) == 40,
+                    "EVENT_INFORMATION.Operation.Create.GrantedAccess drift");
+DOKAN_STATIC_ASSERT(
+    sizeof(((EVENT_INFORMATION *)0)->Operation.Create.GrantedAccess) == 4,
+    "EVENT_INFORMATION.Operation.Create.GrantedAccess must be 32-bit");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.Create.Reserved0) ==
+                        44,
+                    "EVENT_INFORMATION.Operation.Create.Reserved0 drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.Create.EndOfFile) ==
+                        48,
+                    "EVENT_INFORMATION.Operation.Create.EndOfFile drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION,
+                             Operation.Create.AllocationSize) == 56,
+                    "EVENT_INFORMATION.Operation.Create.AllocationSize drift");
+
+// EVENT_INFORMATION.Operation.Read (8 bytes, 0 implicit padding).
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Operation.Read) == 8,
+                    "EVENT_INFORMATION.Operation.Read size changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.Read.Flags) == 32,
+                    "EVENT_INFORMATION.Operation.Read.Flags drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.Read.DirectLength) ==
+                        36,
+                    "EVENT_INFORMATION.Operation.Read.DirectLength drift");
+
+// EVENT_INFORMATION.Operation.Write (32 bytes, 0 implicit padding).
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Operation.Write) == 32,
+                    "EVENT_INFORMATION.Operation.Write size changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.Write.BytesWritten) ==
+                        32,
+                    "EVENT_INFORMATION.Operation.Write.BytesWritten drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.Write.Flags) == 36,
+                    "EVENT_INFORMATION.Operation.Write.Flags drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.Write.EndOffset) ==
+                        40,
+                    "EVENT_INFORMATION.Operation.Write.EndOffset drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.Write.EndOfFile) ==
+                        48,
+                    "EVENT_INFORMATION.Operation.Write.EndOfFile drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION,
+                             Operation.Write.AllocationSize) == 56,
+                    "EVENT_INFORMATION.Operation.Write.AllocationSize drift");
+
+// EVENT_INFORMATION.Operation.SetFile (32 bytes, 0 implicit padding).
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Operation.SetFile) == 32,
+                    "EVENT_INFORMATION.Operation.SetFile size changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.SetFile.Flags) == 32,
+                    "EVENT_INFORMATION.Operation.SetFile.Flags drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.SetFile.Outcome) ==
+                        36,
+                    "EVENT_INFORMATION.Operation.SetFile.Outcome drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION,
+                             Operation.SetFile.NotifyFilter) == 40,
+                    "EVENT_INFORMATION.Operation.SetFile.NotifyFilter drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.SetFile.Reserved0) ==
+                        44,
+                    "EVENT_INFORMATION.Operation.SetFile.Reserved0 drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.SetFile.EndOfFile) ==
+                        48,
+                    "EVENT_INFORMATION.Operation.SetFile.EndOfFile drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION,
+                             Operation.SetFile.AllocationSize) == 56,
+                    "EVENT_INFORMATION.Operation.SetFile.AllocationSize drift");
+
+// EVENT_INFORMATION.Operation.Cleanup (8 bytes, 0 implicit padding).
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Operation.Cleanup) == 8,
+                    "EVENT_INFORMATION.Operation.Cleanup size changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.Cleanup.Flags) == 32,
+                    "EVENT_INFORMATION.Operation.Cleanup.Flags drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.Cleanup.Outcome) ==
+                        36,
+                    "EVENT_INFORMATION.Operation.Cleanup.Outcome drift");
+
+// EVENT_INFORMATION.Operation.Security (8 bytes, 0 implicit padding).
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Operation.Security) == 8,
+                    "EVENT_INFORMATION.Operation.Security size changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION,
+                             Operation.Security.LengthNeeded) == 32,
+                    "EVENT_INFORMATION.Operation.Security.LengthNeeded drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.Security.Reserved0) ==
+                        36,
+                    "EVENT_INFORMATION.Operation.Security.Reserved0 drift");
+
+// EVENT_INFORMATION.Operation.Directory (8 bytes, 0 implicit padding).
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Operation.Directory) == 8,
+                    "EVENT_INFORMATION.Operation.Directory size changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.Directory.Index) ==
+                        32,
+                    "EVENT_INFORMATION.Operation.Directory.Index drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION,
+                             Operation.Directory.Reserved0) == 36,
+                    "EVENT_INFORMATION.Operation.Directory.Reserved0 drift");
+
+// EVENT_INFORMATION.Operation.ResetTimeout (8 bytes, 0 implicit padding).
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Operation.ResetTimeout) ==
+                        8,
+                    "EVENT_INFORMATION.Operation.ResetTimeout size changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION,
+                             Operation.ResetTimeout.Timeout) == 32,
+                    "EVENT_INFORMATION.Operation.ResetTimeout.Timeout drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION,
+                             Operation.ResetTimeout.Reserved0) == 36,
+                    "EVENT_INFORMATION.Operation.ResetTimeout.Reserved0 drift");
+
+// EVENT_INFORMATION.Operation.AccessToken (8 bytes, 0 implicit padding).
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Operation.AccessToken) ==
+                        8,
+                    "EVENT_INFORMATION.Operation.AccessToken size changed");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.AccessToken.Handle) ==
                         32,
                     "EVENT_INFORMATION.Operation.AccessToken.Handle drift");
-DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Operation) == 32,
-                    "EVENT_INFORMATION.Operation size changed");
 DOKAN_STATIC_ASSERT(
     sizeof(((EVENT_INFORMATION *)0)->Operation.AccessToken.Handle) == 8,
     "EVENT_INFORMATION.Operation.AccessToken.Handle must be 64-bit");
@@ -194,6 +316,79 @@ DOKAN_STATIC_ASSERT((DOKAN_DELETE_ON_CLOSE + DOKAN_PAGING_IO +
                     "DOKAN_EVENT_FILE_FLAGS_MASK bits overlap");
 DOKAN_STATIC_ASSERT(DOKAN_CREATE_REPLY_DIRECTORY == 1u,
                     "DOKAN_CREATE_REPLY_DIRECTORY value drift");
+DOKAN_STATIC_ASSERT(DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS == 2u,
+                    "DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS value drift");
+DOKAN_STATIC_ASSERT(DOKAN_CREATE_REPLY_HAS_SIZES == 4u,
+                    "DOKAN_CREATE_REPLY_HAS_SIZES value drift");
+DOKAN_STATIC_ASSERT(DOKAN_CREATE_REPLY_VALID_FLAGS == 7u,
+                    "DOKAN_CREATE_REPLY_VALID_FLAGS value drift");
+DOKAN_STATIC_ASSERT((DOKAN_CREATE_REPLY_DIRECTORY +
+                     DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS +
+                     DOKAN_CREATE_REPLY_HAS_SIZES) ==
+                        DOKAN_CREATE_REPLY_VALID_FLAGS,
+                    "DOKAN_CREATE_REPLY_VALID_FLAGS bits overlap");
+
+DOKAN_STATIC_ASSERT(DOKAN_WRITE_REPLY_HAS_END_OFFSET == 1u,
+                    "DOKAN_WRITE_REPLY_HAS_END_OFFSET value drift");
+DOKAN_STATIC_ASSERT(DOKAN_WRITE_REPLY_HAS_SIZES == 2u,
+                    "DOKAN_WRITE_REPLY_HAS_SIZES value drift");
+DOKAN_STATIC_ASSERT(DOKAN_WRITE_REPLY_GROWTH_KNOWN == 4u,
+                    "DOKAN_WRITE_REPLY_GROWTH_KNOWN value drift");
+DOKAN_STATIC_ASSERT(DOKAN_WRITE_REPLY_EOF_EXTENDED == 8u,
+                    "DOKAN_WRITE_REPLY_EOF_EXTENDED value drift");
+DOKAN_STATIC_ASSERT(DOKAN_WRITE_REPLY_VALID_FLAGS == 0xFu,
+                    "DOKAN_WRITE_REPLY_VALID_FLAGS value drift");
+DOKAN_STATIC_ASSERT((DOKAN_WRITE_REPLY_HAS_END_OFFSET +
+                     DOKAN_WRITE_REPLY_HAS_SIZES +
+                     DOKAN_WRITE_REPLY_GROWTH_KNOWN +
+                     DOKAN_WRITE_REPLY_EOF_EXTENDED) ==
+                        DOKAN_WRITE_REPLY_VALID_FLAGS,
+                    "DOKAN_WRITE_REPLY_VALID_FLAGS bits overlap");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_WRITE_REPLY_HAS_END_OFFSET ==
+                        DOKAN_WRITE_REPLY_HAS_END_OFFSET,
+                    "DOKAN_CORE_WRITE_REPLY_HAS_END_OFFSET drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_WRITE_REPLY_HAS_SIZES ==
+                        DOKAN_WRITE_REPLY_HAS_SIZES,
+                    "DOKAN_CORE_WRITE_REPLY_HAS_SIZES drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_WRITE_REPLY_GROWTH_KNOWN ==
+                        DOKAN_WRITE_REPLY_GROWTH_KNOWN,
+                    "DOKAN_CORE_WRITE_REPLY_GROWTH_KNOWN drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_WRITE_REPLY_EOF_EXTENDED ==
+                        DOKAN_WRITE_REPLY_EOF_EXTENDED,
+                    "DOKAN_CORE_WRITE_REPLY_EOF_EXTENDED drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_WRITE_REPLY_VALID_FLAGS ==
+                        DOKAN_WRITE_REPLY_VALID_FLAGS,
+                    "DOKAN_CORE_WRITE_REPLY_VALID_FLAGS drift");
+
+DOKAN_STATIC_ASSERT(DOKAN_SETFILE_REPLY_HAS_SIZES == 1u,
+                    "DOKAN_SETFILE_REPLY_HAS_SIZES value drift");
+
+DOKAN_STATIC_ASSERT(DOKAN_CLEANUP_OUTCOME_UNKNOWN == 0u,
+                    "DOKAN_CLEANUP_OUTCOME_UNKNOWN value drift");
+DOKAN_STATIC_ASSERT(DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING == 1u,
+                    "DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING value drift");
+DOKAN_STATIC_ASSERT(DOKAN_CLEANUP_OUTCOME_DECLINED == 2u,
+                    "DOKAN_CLEANUP_OUTCOME_DECLINED value drift");
+DOKAN_STATIC_ASSERT(DOKAN_CLEANUP_OUTCOME_REMOVED == 3u,
+                    "DOKAN_CLEANUP_OUTCOME_REMOVED value drift");
+
+DOKAN_STATIC_ASSERT(DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE == 1u,
+                    "DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE value drift");
+DOKAN_STATIC_ASSERT(DOKAN_CLEANUP_FLAG_OPEN_CANCELLED == 2u,
+                    "DOKAN_CLEANUP_FLAG_OPEN_CANCELLED value drift");
+
+DOKAN_STATIC_ASSERT(sizeof(SECURITY_DESCRIPTOR_RELATIVE) == 20u,
+                    "SECURITY_DESCRIPTOR_RELATIVE size changed");
+DOKAN_STATIC_ASSERT(FIELD_OFFSET(SID, SubAuthority) +
+                            SID_MAX_SUB_AUTHORITIES * sizeof(ULONG) ==
+                        68u,
+                    "Maximum SID size changed");
+DOKAN_STATIC_ASSERT(sizeof(((ACL *)0)->AclSize) == 2u &&
+                        (0xFFFFu & ~3u) == 65532u,
+                    "Maximum 4-byte-aligned ACL size changed");
+DOKAN_STATIC_ASSERT(DOKAN_MAX_SELF_RELATIVE_SD_BYTES == 131220u,
+                    "DOKAN_MAX_SELF_RELATIVE_SD_BYTES value drift");
+
 DOKAN_STATIC_ASSERT(DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED == 1u,
                     "DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED value drift");
 

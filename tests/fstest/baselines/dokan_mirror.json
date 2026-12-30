@@ -11,11 +11,11 @@
           "gap": "GAP-38"
         },
         "CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo": {
-          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files (#1424)",
+          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h) defines GrantedAccess and DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS, but dokan3.dll does not yet populate them and DokanCompleteCreate (sys/create.c) does not yet consume them or update AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files (#1424)",
           "gap": "GAP-06"
         },
         "CreateOpenTest.MaximumAllowedReadOnlyRejectsWritableMappingAndNarrowsShare": {
-          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c) never narrows AccessState->PreviouslyGrantedAccess on READONLY files, so PAGE_READWRITE mapping succeeds and a peer open without FILE_SHARE_WRITE fails with ERROR_SHARING_VIOLATION (#1424)",
+          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h) defines GrantedAccess and DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS, but dokan3.dll does not yet populate them and DokanCompleteCreate (sys/create.c) does not yet consume them or narrow AccessState->PreviouslyGrantedAccess on READONLY files, so PAGE_READWRITE mapping succeeds and a peer open without FILE_SHARE_WRITE fails with ERROR_SHARING_VIOLATION (#1424)",
           "gap": "GAP-06"
         },
         "CreateOpenTest.NtCreateFileInitialAllocationSize": {
@@ -103,7 +103,7 @@
           "gap": "GAP-24"
         },
         "DataIoTest.SyncAppendWriteAdvancesFilePositionToNewEof": {
-          "reason": "dokan3.sys forwards raw FILE_WRITE_TO_END_OF_FILE (-1) to user mode (sys/write.c) and dokan3.dll computes CurrentByteOffset as ByteOffset + writtenLength (dokan/write.c); DokanCompleteWrite skips updating CurrentByteOffset for 0 <= reported < writtenLength, leaving the file position unchanged instead of advancing to the new EOF on synchronous append writes (#1555)",
+          "reason": "dokan3.sys forwards raw FILE_WRITE_TO_END_OF_FILE (-1) to user mode (sys/write.c) and dokan3.dll leaves DOKAN_WRITE_REPLY_HAS_END_OFFSET clear with EndOffset == 0 on append writes because DOKAN_OPERATIONS::WriteFile has no resolved end-offset output (dokan/write.c); DokanTryCompleteWrite skips updating CurrentByteOffset and cached FileSize, leaving the file position unchanged instead of advancing to the new EOF on synchronous append writes (#1555)",
           "gap": "GAP-45"
         },
         "DataIoTest.WriteOnDirectoryHandleFailsInvalidFunction": {
@@ -377,7 +377,7 @@
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesSizeFilter": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c) only emits FILE_NOTIFY_CHANGE_SIZE when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB growth notifications unless a host minifilter first updates FileSize via DokanCompleteQueryInformation (sys/fileinfo.c) (#1555)",
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096, and because dokan3.dll (dokan/write.c) does not yet set DOKAN_WRITE_REPLY_GROWTH_KNOWN / DOKAN_WRITE_REPLY_EOF_EXTENDED, DokanApplyWriteEndLocked (sys/write.c) emits FILE_NOTIFY_CHANGE_SIZE only when the write end exceeds cached FileSize, suppressing sub-4 KiB growth notifications unless a host minifilter first updates FileSize via DokanCompleteQueryInformation (sys/fileinfo.c) (#1555)",
           "gap": "GAP-13",
           "allow_xpass": true
         },
@@ -386,7 +386,7 @@
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesStreamSizeFilterSubCluster": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096 and DokanCompleteWrite (sys/write.c) only emits FILE_NOTIFY_CHANGE_SIZE (mapped to FILE_NOTIFY_CHANGE_STREAM_SIZE by DokanNotifyReportChange0 in sys/dokan.c) when CurrentByteOffset exceeds FileSize, suppressing sub-4 KiB stream growth unless a host minifilter refreshes FileSize first (#1555)",
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096, and because dokan3.dll (dokan/write.c) does not yet set DOKAN_WRITE_REPLY_GROWTH_KNOWN / DOKAN_WRITE_REPLY_EOF_EXTENDED, DokanApplyWriteEndLocked (sys/write.c) emits FILE_NOTIFY_CHANGE_SIZE (mapped to FILE_NOTIFY_CHANGE_STREAM_SIZE by DokanNotifyReportChange0 in sys/dokan.c) only when the write end exceeds cached FileSize, suppressing sub-4 KiB stream growth unless a host minifilter refreshes FileSize first (#1555)",
           "gap": "GAP-13",
           "allow_xpass": true
         },
@@ -551,7 +551,7 @@
           "gap": "GAP-22"
         },
         "LocksOplocksTest.ByteRangeLockAbove4KiBBreaksReadOplock": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.AllocationSize to 4096, DokanCompleteWrite (sys/write.c) updates only FileSize and never AllocationSize, and DokanCommonLockControl (sys/lock.c) invokes DokanCheckOplock only when ByteOffset < AllocationSize, skipping Read oplock breaks on locks at offset >= 4096 even while the FCB stays live unless a host minifilter first refreshes AllocationSize via DokanCompleteQueryInformation (sys/fileinfo.c) (#1390, #1411)",
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.AllocationSize to 4096, DokanAdvanceFcbSizesMax (sys/write.c) advances AllocationSize only when DOKAN_WRITE_REPLY_HAS_SIZES is set (not yet sent by dokan/write.c), and DokanCommonLockControl (sys/lock.c) invokes DokanCheckOplock only when ByteOffset < AllocationSize, skipping Read oplock breaks on locks at offset >= 4096 even while the FCB stays live unless a host minifilter first refreshes AllocationSize via DokanCompleteQueryInformation (sys/fileinfo.c) (#1390, #1411)",
           "gap": "GAP-11",
           "allow_xpass": true
         },
@@ -568,7 +568,7 @@
           "gap": "GAP-11"
         },
         "LocksOplocksTest.OplockRequestRejectedWhileByteRangeLockAbove4KiBHeld": {
-          "reason": "dokan3.sys DokanInitializeFcb initializes AdvancedFCBHeader.AllocationSize to 4096, DokanCompleteWrite never updates AllocationSize, and DokanOplockRequest passes AllocationSize to FsRtlCheckLockForOplockRequest; shared oplock requests can be granted despite locks at offset >= 4096 unless a host minifilter first refreshes AllocationSize via FileStandardInformation/FileNetworkOpenInformation/FileAllInformation (#1411)",
+          "reason": "dokan3.sys DokanInitializeFcb initializes AdvancedFCBHeader.AllocationSize to 4096, DokanAdvanceFcbSizesMax (sys/write.c) advances AllocationSize only when DOKAN_WRITE_REPLY_HAS_SIZES is set (not yet sent by dokan/write.c), and DokanOplockRequest passes AllocationSize to FsRtlCheckLockForOplockRequest; shared oplock requests can be granted despite locks at offset >= 4096 unless a host minifilter first refreshes AllocationSize via FileStandardInformation/FileNetworkOpenInformation/FileAllInformation (#1411)",
           "gap": "GAP-11",
           "allow_xpass": true
         },
@@ -601,7 +601,7 @@
           "gap": "GAP-04"
         },
         "SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights": {
-          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not return DACL-permitted rights (#1424)",
+          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h) defines GrantedAccess and DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS, but dokan3.dll does not yet populate them and DokanCompleteCreate (sys/create.c) does not yet consume them or update AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not return DACL-permitted rights (#1424)",
           "gap": "GAP-06"
         },
         "SecurityAclTest.SetSecurityOwnerRejectsWhenCallerDropsRestorePrivilege": {

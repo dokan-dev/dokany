@@ -88,6 +88,13 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #ifndef VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE
 #define VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE (1024 * 16)
 #endif
+// Maximum byte size of a valid self-relative SECURITY_DESCRIPTOR:
+// sizeof(SECURITY_DESCRIPTOR_RELATIVE) (20) + 2 max SIDs (68 each, 15
+// sub-authorities) + 2 max 4-byte-aligned ACLs (65532 each) = 131220 bytes.
+// Bounds EVENT_INFORMATION.Operation.Security.LengthNeeded on
+// IRP_MJ_QUERY_SECURITY STATUS_BUFFER_OVERFLOW replies (distinct from the
+// 16 KiB EVENT_START VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE cap).
+#define DOKAN_MAX_SELF_RELATIVE_SD_BYTES (20u + 2u * 68u + 2u * 65532u)
 
 // Custom FSCTL function-code ranges for CTL_CODE(FILE_DEVICE_FILE_SYSTEM, ...).
 // Codes 0x900..0x9FF are reserved for implementation-private extensions and are
@@ -220,6 +227,71 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 // Flags for EVENT_INFORMATION.Operation.Create.Flags.
 #define DOKAN_CREATE_REPLY_DIRECTORY 1u
+// Valid only on MAXIMUM_ALLOWED opens; GrantedAccess must be 0 when clear.
+#define DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS (1u << 1)
+// EndOfFile and AllocationSize carry non-negative file sizes.
+#define DOKAN_CREATE_REPLY_HAS_SIZES (1u << 2)
+#define DOKAN_CREATE_REPLY_VALID_FLAGS                                    \
+  (DOKAN_CREATE_REPLY_DIRECTORY | DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS | \
+   DOKAN_CREATE_REPLY_HAS_SIZES)
+
+// Flags for EVENT_INFORMATION.Operation.Write.Flags.
+// EndOffset carries the resolved post-write end offset (>= BytesWritten on
+// NT_SUCCESS); when clear, EndOffset must be 0 on NT_SUCCESS. When
+// BytesWritten == 0, end-offset and CurrentByteOffset updates are suppressed.
+// On non-append writes with BytesWritten > 0, this flag is optional and the
+// driver computes the end offset from the resolved start offset plus
+// BytesWritten. On non-empty non-paging FILE_WRITE_TO_END_OF_FILE writes, this
+// flag supplies the resolved append end offset for advancing cached FileSize
+// and (on synchronous I/O) CurrentByteOffset; without this flag (prior to
+// mandatory append-offset enforcement in #1555), an accepted append leaves
+// CurrentByteOffset unchanged, though DOKAN_WRITE_REPLY_HAS_SIZES can still
+// advance cached FileSize.
+#define DOKAN_WRITE_REPLY_HAS_END_OFFSET (1u << 0)
+// EndOfFile and AllocationSize carry non-negative post-write sizes on
+// NT_SUCCESS; when clear, both must be 0 on NT_SUCCESS.
+#define DOKAN_WRITE_REPLY_HAS_SIZES (1u << 1)
+// Backend authoritatively reports whether the write extended logical EOF via
+// DOKAN_WRITE_REPLY_EOF_EXTENDED (ignored on paging writes).
+#define DOKAN_WRITE_REPLY_GROWTH_KNOWN (1u << 2)
+// Write extended logical EOF; requires DOKAN_WRITE_REPLY_GROWTH_KNOWN.
+#define DOKAN_WRITE_REPLY_EOF_EXTENDED (1u << 3)
+#define DOKAN_WRITE_REPLY_VALID_FLAGS                               \
+  (DOKAN_WRITE_REPLY_HAS_END_OFFSET | DOKAN_WRITE_REPLY_HAS_SIZES | \
+   DOKAN_WRITE_REPLY_GROWTH_KNOWN | DOKAN_WRITE_REPLY_EOF_EXTENDED)
+
+// Flags for EVENT_INFORMATION.Operation.SetFile.Flags.
+// Valid only on FileAllocationInformation and FileEndOfFileInformation;
+// EndOfFile and AllocationSize must be >= 0 when set and 0 when clear on
+// NT_SUCCESS. Disposition replies carry no DeletePending echo; the driver
+// applies the validated request's delete intent on STATUS_SUCCESS.
+#define DOKAN_SETFILE_REPLY_HAS_SIZES (1u << 0)
+// Reserved 3.x Operation.SetFile.Flags bits (comment-only; must be 0 in 3.0.0):
+//   bit 1 (2u): HAS_OUTCOME (feature bit 29, #1661)
+//   bit 2 (4u): HAS_NOTIFY_FILTER (feature bit 13, #1175)
+
+// Values for EVENT_INFORMATION.Operation.Cleanup.Outcome (guarded for headers
+// that also include dokan.h).
+#ifndef DOKAN_CLEANUP_OUTCOME_UNKNOWN
+#define DOKAN_CLEANUP_OUTCOME_UNKNOWN 0u
+#endif
+#ifndef DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING
+#define DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING 1u
+#endif
+#ifndef DOKAN_CLEANUP_OUTCOME_DECLINED
+#define DOKAN_CLEANUP_OUTCOME_DECLINED 2u
+#endif
+#ifndef DOKAN_CLEANUP_OUTCOME_REMOVED
+#define DOKAN_CLEANUP_OUTCOME_REMOVED 3u
+#endif
+
+// Flags for CLEANUP_CONTEXT.Flags.
+// Closing handle had FILE_DELETE_ON_CLOSE armed on a non-final cleanup (when
+// not suppressed as a cancelled open).
+#define DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE (1u << 0)
+// FO_FILE_OPEN_CANCELLED is set on the closing FILE_OBJECT (the open was
+// cancelled after IRP_MJ_CREATE succeeded).
+#define DOKAN_CLEANUP_FLAG_OPEN_CANCELLED (1u << 1)
 
 // Flags for CREATE_CONTEXT.CreateFlags.
 // Set on FILE_OPEN_IF, FILE_OVERWRITE_IF, and FILE_SUPERSEDE when
@@ -355,7 +427,7 @@ typedef struct _CREATE_CONTEXT {
 } CREATE_CONTEXT, *PCREATE_CONTEXT;
 
 typedef struct _CLEANUP_CONTEXT {
-  // Reserved; 0 in 3.0.0.
+  // Bitmask of DOKAN_CLEANUP_FLAG_* values.
   ULONG Flags;
   // Reserved; 0 in 3.0.0.
   ULONG Reserved0;
@@ -585,18 +657,20 @@ typedef struct _VOLUME_METRICS {
 // Reserved0, MetadataOffset, MetadataBytes (reserved for a future 3.x trailing
 // metadata slice; #1390, #1391), and Reserved[0..5] must all be 0 in 3.0.0.
 // On FSCTL_EVENT_WRITE (0x806), FSCTL_RESET_TIMEOUT (0x80B), and
-// FSCTL_GET_ACCESS_TOKEN (0x80C), Flags and PullEventTimeoutMs must both be 0.
-// On FSCTL_EVENT_PROCESS_N_PULL (0x812), DOKAN_EVENT_INFO_NONBLOCKING and
-// non-zero PullEventTimeoutMs are allowed on frame 0 only; trailing frames
-// (index >= 1) must set Flags == 0 and PullEventTimeoutMs == 0. Unknown Flags
-// bits or non-zero reserved/disallowed fields fail with
-// STATUS_INVALID_PARAMETER (before applying any frame in a batch). On 0x812,
-// frame-0 Length, Flags, and reserved-field rejections leave the mount active,
-// whereas multi-frame/trailing-frame validation failures on a non-zero frame-0
-// SerialNumber (including batching disabled, truncated trailing entries,
-// zero/duplicate/unsorted serials, and invalid trailing Flags,
-// PullEventTimeoutMs, or reserved fields) also log the error and queue a
-// deferred unmount to avoid hanging pending requests.
+// FSCTL_GET_ACCESS_TOKEN (0x80C), Flags, PullEventTimeoutMs, and BufferLength
+// must all be 0. On FSCTL_EVENT_PROCESS_N_PULL (0x812),
+// DOKAN_EVENT_INFO_NONBLOCKING and non-zero PullEventTimeoutMs are allowed on
+// frame 0 only; trailing frames (index >= 1) must set Flags == 0 and
+// PullEventTimeoutMs == 0; and standalone SerialNumber == 0 control frames must
+// set BufferLength == 0. Unknown Flags bits or non-zero reserved/disallowed
+// fields fail with STATUS_INVALID_PARAMETER (before applying any frame in a
+// batch). On 0x812, frame-0 Length, Flags, reserved-field, and
+// SerialNumber == 0 BufferLength rejections leave the mount active, whereas
+// reply-batch validation failures on a non-zero frame-0 SerialNumber (including
+// BufferLength > Length - DOKAN_EVENT_INFO_HEADER_SIZE on any frame, batching
+// disabled, truncated trailing entries, zero/duplicate/unsorted serials, and
+// invalid trailing Flags, PullEventTimeoutMs, or reserved fields) also log the
+// error and queue a deferred unmount to avoid hanging pending requests.
 //
 // FSCTL_GET_ACCESS_TOKEN requires OutputBufferLength >=
 // DOKAN_EVENT_INFO_HEADER_SIZE (smaller fails with STATUS_BUFFER_TOO_SMALL);
@@ -607,9 +681,28 @@ typedef struct _VOLUME_METRICS {
 // the driver stores it once on the open's CCB and echoes it in subsequent
 // EVENT_CONTEXT.Context frames until IRP_MJ_CLOSE. Callers must set Context to
 // 0 on all non-create replies (the driver does not store Context from
-// non-create replies). BufferLength must fit in Length -
-// DOKAN_EVENT_INFO_HEADER_SIZE except for IRP_MJ_WRITE (bytes written) and
-// IRP_MJ_QUERY_SECURITY with STATUS_BUFFER_OVERFLOW (required descriptor size).
+// non-create replies).
+//
+// BufferLength unconditionally specifies the number of inline payload bytes in
+// Buffer[0..BufferLength) and must satisfy BufferLength <= Length -
+// DOKAN_EVENT_INFO_HEADER_SIZE on every frame, with no per-IRP exemptions. It
+// must also be 0 on 0x806, 0x80B, 0x80C, 0x812 SerialNumber == 0 control
+// frames, the reserved 0x815 direct-completion FSCTL (#1403), IRP_MJ_WRITE
+// replies (which report bytes written in Operation.Write.BytesWritten), and
+// IRP_MJ_QUERY_SECURITY replies with STATUS_BUFFER_OVERFLOW (which report the
+// required descriptor size in Operation.Security.LengthNeeded). On 0x812, an
+// in-bounds non-zero BufferLength on IRP_MJ_WRITE or on IRP_MJ_QUERY_SECURITY
+// with STATUS_BUFFER_OVERFLOW fails only that IRP with STATUS_INVALID_PARAMETER
+// (IoStatus.Information == 0) without unmounting.
+//
+// On IRP_MJ_QUERY_SECURITY, Operation.Security.Reserved0 must be 0. With
+// STATUS_BUFFER_OVERFLOW, Operation.Security.LengthNeeded must be strictly
+// greater than the caller's QuerySecurity.Length and within
+// [sizeof(SECURITY_DESCRIPTOR_RELATIVE), DOKAN_MAX_SELF_RELATIVE_SD_BYTES]
+// ([20, 131220] bytes); otherwise the IRP fails with STATUS_INVALID_PARAMETER
+// (IoStatus.Information == 0). With STATUS_SUCCESS,
+// Operation.Security.LengthNeeded must be 0 and BufferLength must not exceed
+// the caller's QuerySecurity.Length (else STATUS_INVALID_PARAMETER).
 typedef struct _EVENT_INFORMATION {
   ULONG Length;
   ULONG Flags;
@@ -620,27 +713,68 @@ typedef struct _EVENT_INFORMATION {
   ULONG Reserved0;
   union {
     struct {
-      ULONG Index;
-    } Directory;
-    struct {
+      // Bitmask of DOKAN_CREATE_REPLY_* values.
       ULONG Flags;
       ULONG Information;
+      ACCESS_MASK GrantedAccess;
+      // Reserved; must be 0 in 3.0.0.
+      ULONG Reserved0;
+      LARGE_INTEGER EndOfFile;
+      LARGE_INTEGER AllocationSize;
     } Create;
     struct {
-      LARGE_INTEGER CurrentByteOffset;
+      // Both fields must be 0 on 0x812; DirectLength is reserved for 0x815
+      // (#1403).
+      ULONG Flags;
+      ULONG DirectLength;
     } Read;
     struct {
-      LARGE_INTEGER CurrentByteOffset;
+      ULONG BytesWritten;
+      // Bitmask of DOKAN_WRITE_REPLY_* values.
+      ULONG Flags;
+      LARGE_INTEGER EndOffset;
+      LARGE_INTEGER EndOfFile;
+      LARGE_INTEGER AllocationSize;
     } Write;
     struct {
-      UCHAR DeletePending;
-    } Delete;
+      // Bitmask of DOKAN_SETFILE_REPLY_* values.
+      ULONG Flags;
+      // Reserved for feature bit 29 (#1661); must be 0 in 3.0.0.
+      ULONG Outcome;
+      // Reserved for feature bit 13 (#1175); must be 0 in 3.0.0.
+      ULONG NotifyFilter;
+      // Reserved; must be 0 in 3.0.0.
+      ULONG Reserved0;
+      LARGE_INTEGER EndOfFile;
+      LARGE_INTEGER AllocationSize;
+    } SetFile;
+    struct {
+      // Reserved; must be 0 in 3.0.0.
+      ULONG Flags;
+      // One of DOKAN_CLEANUP_OUTCOME_*.
+      ULONG Outcome;
+    } Cleanup;
+    struct {
+      ULONG LengthNeeded;
+      // Reserved; must be 0 in 3.0.0.
+      ULONG Reserved0;
+    } Security;
+    struct {
+      ULONG Index;
+      // Reserved; must be 0 in 3.0.0.
+      ULONG Reserved0;
+    } Directory;
     struct {
       ULONG Timeout;
+      // Reserved; must be 0 in 3.0.0.
+      ULONG Reserved0;
     } ResetTimeout;
     struct {
       ULONG64 Handle;
     } AccessToken;
+    // Callers should zero unused bytes of Operation (bytes 8..31 behind 8-byte
+    // arms and all 32 bytes on replies without a defined arm) for future 3.x
+    // extensibility; in 3.0.0 the driver checks only the named reserved fields.
     ULONG64 Reserved[4];
   } Operation;
   ULONG64 Context;

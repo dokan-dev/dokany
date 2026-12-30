@@ -593,16 +593,7 @@ BOOL DokanPrepareDispatchResult(PDOKAN_IO_EVENT IoEvent, ULONG SizeOfEventInfo,
   return FALSE;
 }
 
-static DWORD GetEventInfoSize(ULONG MajorFunction,
-                              const EVENT_INFORMATION *EventInfo) {
-  if (MajorFunction == IRP_MJ_WRITE ||
-      (MajorFunction == IRP_MJ_QUERY_SECURITY &&
-       EventInfo->Status == STATUS_BUFFER_OVERFLOW)) {
-    // For writes, BufferLength carries bytes written rather than inline Buffer
-    // bytes; for QuerySecurity buffer-overflow replies, it carries the required
-    // security descriptor byte size.
-    return sizeof(EVENT_INFORMATION);
-  }
+static DWORD GetEventInfoSize(const EVENT_INFORMATION *EventInfo) {
   ULONG eventInfoSize = 0;
   if (!DokanTryGetEventInformationLength(EventInfo->BufferLength,
                                          &eventInfoSize)) {
@@ -640,8 +631,7 @@ static VOID PrepareEventResultReply(_In_ const DOKAN_IO_EVENT *IoEvent,
   assert(IoEvent->EventResult != NULL);
   assert(IoEvent->EventContext != NULL);
   PEVENT_INFORMATION eventInfo = IoEvent->EventResult;
-  DWORD inputLength =
-      GetEventInfoSize(IoEvent->EventContext->MajorFunction, eventInfo);
+  DWORD inputLength = GetEventInfoSize(eventInfo);
   eventInfo->Length = inputLength;
   eventInfo->PullEventTimeoutMs = PullTimeoutMs;
 

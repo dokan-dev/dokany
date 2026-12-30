@@ -1157,9 +1157,13 @@ static VOID DokanCompletePosixRenameWorkItem(_In_ PVOID IoObject,
       (PVOID const volatile *)&reqCtx->Irp->Tail.Overlay
           .DriverContext[DRIVER_CONTEXT_EVENT]);
   PDokanFCB contendedFcb = NULL;
+  ULONG deferredSetFileFlags = 0;
+  ULONG deferredSetFileOutcome = 0;
   if (pending != NULL) {
     contendedFcb = pending->ContendedFcb;
     pending->ContendedFcb = NULL;
+    deferredSetFileFlags = pending->DeferredSetFileFlags;
+    deferredSetFileOutcome = pending->DeferredSetFileOutcome;
   }
 
   FsRtlEnterFileSystem();
@@ -1181,6 +1185,8 @@ static VOID DokanCompletePosixRenameWorkItem(_In_ PVOID IoObject,
     }
     EVENT_INFORMATION synth = {0};
     synth.Status = STATUS_SUCCESS;
+    synth.Operation.SetFile.Flags = deferredSetFileFlags;
+    synth.Operation.SetFile.Outcome = deferredSetFileOutcome;
     const BOOLEAN forceNonDir =
         (BOOLEAN)(attempt >= DOKAN_DEFERRED_RENAME_LOCK_ATTEMPTS);
     ++attempt;
@@ -1236,6 +1242,8 @@ static BOOLEAN DokanDispatchSetInfoCompletion(
     return TRUE;
   }
   pending->ContendedFcb = contendedFcb;
+  pending->DeferredSetFileFlags = EventInfo->Operation.SetFile.Flags;
+  pending->DeferredSetFileOutcome = EventInfo->Operation.SetFile.Outcome;
   IrpEntry->EventInfo = NULL;
   PIO_WORKITEM workItem = IrpEntry->CancelWorkItem;
   IrpEntry->CancelWorkItem = NULL;
@@ -1293,7 +1301,7 @@ static VOID DokanCompleteWriteWorkItem(_In_ PVOID IoObject,
     // while queued: DokanEventRelease drains pending IRPs before waiting on
     // CancelWorkRundown (unblocking any MainResource RW holder waiting on user
     // mode) and cleans up change-notification waiters only afterward.
-    DokanFinishDeferredWrite(reqCtx, irpEntry->DeferredWriteEndOffset);
+    DokanFinishDeferredWrite(reqCtx, &irpEntry->DeferredWriteResult);
     NTSTATUS finalStatus = reqCtx->Irp->IoStatus.Status;
     if (finalStatus == STATUS_PENDING) {
       finalStatus = STATUS_DRIVER_INTERNAL_ERROR;
@@ -1322,12 +1330,10 @@ static VOID DokanCompleteWriteWorkItem(_In_ PVOID IoObject,
 // IoAllocateWorkItem failure (IrpEntry stays caller-owned with
 // CancelRundownAcquired == FALSE).
 static _IRQL_requires_max_(APC_LEVEL)
-    _IRQL_requires_same_ _Check_return_ BOOLEAN
-    DokanTryEnqueueDeferredWrite(__inout PDokanDCB Dcb,
-                                 __in PDEVICE_OBJECT DeviceObject,
-                                 __inout PDokanFCB Fcb,
-                                 __inout PIRP_ENTRY IrpEntry,
-                                 __in LONG64 DeferredWriteEnd) {
+    _IRQL_requires_same_ _Check_return_ BOOLEAN DokanTryEnqueueDeferredWrite(
+        __inout PDokanDCB Dcb, __in PDEVICE_OBJECT DeviceObject,
+        __inout PDokanFCB Fcb, __inout PIRP_ENTRY IrpEntry,
+        __in const DOKAN_DEFERRED_WRITE_RESULT *DeferredWrite) {
   if (!ExAcquireRundownProtection(&Dcb->CancelWorkRundown)) {
     return FALSE;
   }
@@ -1335,7 +1341,7 @@ static _IRQL_requires_max_(APC_LEVEL)
   // FSCTL_EVENT_PROCESS_N_PULL input buffer is transient and may be
   // overwritten or freed once DokanCompleteIrp returns.
   IrpEntry->CancelRundownAcquired = TRUE;
-  IrpEntry->DeferredWriteEndOffset = DeferredWriteEnd;
+  IrpEntry->DeferredWriteResult = *DeferredWrite;
   IrpEntry->EventInfo = NULL;
 
   KIRQL oldIrql;
@@ -1388,8 +1394,8 @@ static _IRQL_requires_max_(APC_LEVEL) _Check_return_ BOOLEAN
     DokanDispatchWriteCompletion(__inout PIRP_ENTRY IrpEntry,
                                  __in const EVENT_INFORMATION *EventInfo) {
   PREQUEST_CONTEXT reqCtx = &IrpEntry->RequestContext;
-  LONG64 deferredWriteEnd = 0;
-  if (DokanTryCompleteWrite(reqCtx, EventInfo, &deferredWriteEnd)) {
+  DOKAN_DEFERRED_WRITE_RESULT deferredWrite = {0};
+  if (DokanTryCompleteWrite(reqCtx, EventInfo, &deferredWrite)) {
     return TRUE;
   }
 
@@ -1404,13 +1410,13 @@ static _IRQL_requires_max_(APC_LEVEL) _Check_return_ BOOLEAN
       fcb->Vcb != NULL && fcb->Vcb->Dcb == dcb &&
       ReadAcquire(&dcb->Condition) < DcbDeletePending &&
       DokanTryEnqueueDeferredWrite(dcb, reqCtx->DeviceObject, fcb, IrpEntry,
-                                   deferredWriteEnd)) {
+                                   &deferredWrite)) {
     return FALSE;
   }
 
   // Fall back synchronously on teardown, rundown, or IoAllocateWorkItem OOM so
   // the uncontended write hot path avoids pre-allocating a work item per IRP.
-  DokanFinishDeferredWrite(reqCtx, deferredWriteEnd);
+  DokanFinishDeferredWrite(reqCtx, &deferredWrite);
   return TRUE;
 }
 
@@ -1508,27 +1514,6 @@ static BOOLEAN DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
     DokanReleaseVcbOpenRef(vcb);
   }
   return TRUE;
-}
-
-static BOOLEAN ValidateMatchedReplyPayloadLocked(
-    __in PIRP_ENTRY IrpEntry, __in PEVENT_INFORMATION EventInfo,
-    __in ULONG MinHeaderSize) {
-  // Canceled entries with Irp == NULL may reference freed stack locations; skip
-  // IrpSp inspection and let DetachMatchedIrpLocked discard the entry.
-  if (IrpEntry->RequestContext.Irp == NULL ||
-      IrpEntry->RequestContext.IrpSp == NULL) {
-    return TRUE;
-  }
-  ULONG majorFunction = IrpEntry->RequestContext.IrpSp->MajorFunction;
-  // For writes, BufferLength carries bytes written rather than inline Buffer
-  // bytes. For QuerySecurity buffer-overflow replies, BufferLength reports the
-  // required security descriptor size rather than inline payload bytes.
-  BOOLEAN readsInlineBuffer = majorFunction != IRP_MJ_WRITE &&
-                              !(majorFunction == IRP_MJ_QUERY_SECURITY &&
-                                EventInfo->Status == STATUS_BUFFER_OVERFLOW);
-  return (BOOLEAN)DokanCoreValidateReplyPayload(
-      EventInfo->Length, MinHeaderSize, EventInfo->BufferLength,
-      readsInlineBuffer != FALSE);
 }
 
 typedef struct _PENDING_IRP_SCAN {
@@ -1810,10 +1795,10 @@ static VOID DokanQueueBadUsageRelease(__in PDOKAN_LOGGER Logger,
 }
 
 // Validates framing, strictly increasing non-zero SerialNumber order, allowed
-// Flags, trailing-frame PullEventTimeoutMs == 0, and must-be-zero
-// reserved/metadata fields for every frame in the kernel-private
-// METHOD_BUFFERED SystemBuffer at PASSIVE_LEVEL before acquiring
-// PendingIrp.ListLock or detaching any IRP.
+// Flags, trailing-frame PullEventTimeoutMs == 0, must-be-zero
+// reserved/metadata fields, and unconditional inline BufferLength bounds for
+// every frame in the kernel-private METHOD_BUFFERED SystemBuffer at
+// PASSIVE_LEVEL before acquiring PendingIrp.ListLock or detaching any IRP.
 static NTSTATUS ValidateReplyBatch(__in const DokanDCB *Dcb,
                                    __in const CHAR *Buffer,
                                    __in ULONG BufferLength,
@@ -1845,6 +1830,11 @@ static NTSTATUS ValidateReplyBatch(__in const DokanDCB *Dcb,
     if ((!isFirstFrame && eventInfo->PullEventTimeoutMs != 0) ||
         !DokanValidateEventInfoReserved(eventInfo, validFlags)) {
       *BatchError = DokanReplyBatchErrorInvalidHeader;
+      return STATUS_INVALID_PARAMETER;
+    }
+    if (!DokanCoreValidateReplyPayload(eventInfo->Length, MinHeaderSize,
+                                       eventInfo->BufferLength)) {
+      *BatchError = DokanReplyBatchErrorPayloadTooLarge;
       return STATUS_INVALID_PARAMETER;
     }
     lastSerialNumber = eventInfo->SerialNumber;
@@ -1888,12 +1878,6 @@ static NTSTATUS CollectReplyBatchLocked(
     PIRP_ENTRY irpEntry =
         FindPendingIrpBySerialLocked(listHead, &scan, eventInfo->SerialNumber);
     if (irpEntry != NULL) {
-      if (!ValidateMatchedReplyPayloadLocked(irpEntry, eventInfo,
-                                             MinHeaderSize)) {
-        *BadUsageByCaller = TRUE;
-        *BatchError = DokanReplyBatchErrorPayloadTooLarge;
-        return STATUS_INVALID_PARAMETER;
-      }
       scan.Cursor = irpEntry->ListEntry.Flink;
       DetachMatchedIrpLocked(irpEntry, eventInfo, Lists);
     } else if (!IsListEmpty(&Dcb->OrphanedPosixRenames)) {
@@ -1978,7 +1962,7 @@ static BOOLEAN DokanFileAllReplyMayBumpSizeEpoch(__in const IRP_ENTRY *IrpEntry,
   if (IrpEntry->RequestContext.QuerySizeEpoch != DokanReadFcbSizeEpoch(Fcb)) {
     return FALSE;
   }
-  // ValidateMatchedReplyPayloadLocked already verified BufferLength fits within
+  // ValidateReplyBatch already verified BufferLength fits within
   // Length - FIELD_OFFSET(EVENT_INFORMATION, Buffer).
   FILE_STANDARD_INFORMATION stdInfo;
   const UCHAR *replyPayload =
@@ -1996,10 +1980,35 @@ static BOOLEAN DokanFileAllReplyMayBumpSizeEpoch(__in const IRP_ENTRY *IrpEntry,
                    DokanReadFcbFileSize(Fcb) != stdInfo.EndOfFile.QuadPart);
 }
 
+// Returns TRUE when a valid DOKAN_CREATE_REPLY_HAS_SIZES reply carries an
+// EndOfFile or (EOF-clamped) AllocationSize differing from the cached FCB
+// values on a non-directory open. Conservatively marks a size-epoch barrier
+// whether or not DokanCompleteCreate applies the reported sizes; keep in sync
+// with DokanCompleteCreate and DokanHandleCreateCompletionMetadataAndNotify
+// (sys/create.c).
+static BOOLEAN DokanCreateReplyHasSizeChange(
+    __in const EVENT_INFORMATION *EventInfo, __in const DokanFCB *Fcb) {
+  const ULONG createFlags = EventInfo->Operation.Create.Flags;
+  if ((createFlags & DOKAN_CREATE_REPLY_HAS_SIZES) == 0u ||
+      (createFlags & ~DOKAN_CREATE_REPLY_VALID_FLAGS) != 0u ||
+      EventInfo->Operation.Create.Reserved0 != 0u) {
+    return FALSE;
+  }
+  const LONG64 endOfFile = EventInfo->Operation.Create.EndOfFile.QuadPart;
+  const LONG64 allocSize = EventInfo->Operation.Create.AllocationSize.QuadPart;
+  if (endOfFile < 0 || allocSize < 0) {
+    return FALSE;
+  }
+  const LONG64 clampedAlloc = allocSize < endOfFile ? endOfFile : allocSize;
+  return (BOOLEAN)(DokanReadFcbFileSize(Fcb) != endOfFile ||
+                   DokanReadFcbAllocationSize(Fcb) != clampedAlloc);
+}
+
 // Mirrors DokanCompleteCreate, DokanCoreNormalizeCreateReply,
 // DokanFinalizeSuccessfulCreate, and
 // DokanHandleCreateCompletionMetadataAndNotify (sys/create.c,
-// sys/core/create_rules.c). Only exact STATUS_SUCCESS survives
+// sys/core/create_rules.c); keep in sync with those functions. Only exact
+// STATUS_SUCCESS survives
 // DokanCoreNormalizeCreateReply as NT_SUCCESS (all non-zero NT_SUCCESS codes
 // are rewritten to STATUS_INVALID_PARAMETER). Reading
 // Ccb->PendingOverwriteCounted is race-free here because the IRP is detached
@@ -2049,16 +2058,51 @@ static ULONG DokanClassifyCreateSizeEffect(
                 createInfo == FILE_OVERWRITTEN);
   const BOOLEAN isSuperseded = (BOOLEAN)(origDisposition == FILE_SUPERSEDE &&
                                          createInfo == FILE_SUPERSEDED);
-  if (isOverwritten || isSuperseded) {
+  if (isOverwritten || isSuperseded ||
+      DokanCreateReplyHasSizeChange(EventInfo, Fcb)) {
     return DOKAN_SIZE_EFFECT_BARRIER;
   }
   return releaseFlag;
 }
 
+// Mirrors DokanTryCompleteWrite / DokanAdvanceFcbSizesMax (sys/write.c) via
+// DokanValidateIrpIoReply and DokanWriteResultNeedsFcbUpdate; keep in sync with
+// sys/write.c.
+static ULONG DokanClassifyWriteSizeEffect(
+    __in const IRP *Irp, __in const IO_STACK_LOCATION *IrpSp,
+    __in const EVENT_INFORMATION *EventInfo, __in const DokanFCB *Fcb,
+    __in ULONG OverwriteState) {
+  if ((Irp->Flags & IRP_PAGING_IO) != 0 || IrpSp->FileObject == NULL) {
+    return DOKAN_SIZE_EFFECT_NONE;
+  }
+  DOKAN_CORE_IO_REPLY_PLAN plan = {0};
+  const DOKAN_CORE_IO_REPLY_ACTION action = DokanValidateIrpIoReply(
+      IrpSp->FileObject, IrpSp->Parameters.Write.ByteOffset,
+      IrpSp->Parameters.Write.Length, EventInfo, /*IsWrite=*/TRUE,
+      /*IsPagingIo=*/FALSE, &plan);
+  if (action != DokanCoreIoReplyOk || plan.bytes_transferred == 0) {
+    return DOKAN_SIZE_EFFECT_NONE;
+  }
+  const LONG pending = ReadAcquire(&Fcb->PendingOverwriteCount);
+  const ULONG released = OverwriteState & DOKAN_SIZE_BARRIER_RELEASE_MASK;
+  const BOOLEAN hasRemainingOverwrite =
+      (BOOLEAN)(pending > 0 && (ULONG)pending > released);
+  DOKAN_DEFERRED_WRITE_RESULT writeResult = {0};
+  DokanInitDeferredWriteResult(EventInfo, (BOOLEAN)plan.has_valid_end_offset,
+                               (LONG64)plan.end_offset, &writeResult);
+  return DokanWriteResultNeedsFcbUpdate(Fcb, &writeResult,
+                                        hasRemainingOverwrite)
+             ? DOKAN_SIZE_EFFECT_BARRIER
+             : DOKAN_SIZE_EFFECT_NONE;
+}
+
 // Classifies a matched CompleteList entry (with non-NULL Irp, IrpSp, EventInfo,
-// Ccb, and Fcb) across all five DokanBumpFcbSizeEpochLocked call sites in sys/
-// and both PendingOverwriteCount holders (DOKAN_PENDING_TRUNCATE_COUNTED and
-// Ccb->PendingOverwriteCounted). OverwriteState carries earlier non-bumping
+// Ccb, and Fcb) across all four DokanBumpFcbSizeEpochLocked call sites in sys/
+// (sys/create.c DokanHandleCreateCompletionMetadataAndNotify, sys/fileinfo.c
+// DokanPublishQueryFileSizes and DokanApplyCompletedSetFileSize, and
+// sys/write.c DokanAdvanceFcbSizesMax) and both PendingOverwriteCount holders
+// (DOKAN_PENDING_TRUNCATE_COUNTED and Ccb->PendingOverwriteCounted); keep in
+// sync with those call sites. OverwriteState carries earlier non-bumping
 // reservation releases and 0 -> 1 DOKAN_FILE_DIRECTORY transitions on Fcb from
 // earlier entries in the same batch, so a covered write after a failed
 // resize/overwrite is not misclassified as bumping SizeEpoch.
@@ -2082,7 +2126,8 @@ static ULONG DokanClassifySizeEpochEffect(__in const IRP_ENTRY *IrpEntry,
           irpSp->Parameters.SetFile.FileInformationClass;
       if (succeeded && (irp->Flags & IRP_PAGING_IO) == 0 &&
           (infoClass == FileEndOfFileInformation ||
-           infoClass == FileAllocationInformation)) {
+           infoClass == FileAllocationInformation) &&
+          DokanValidateSetFileReply(infoClass, eventInfo)) {
         return DOKAN_SIZE_EFFECT_BARRIER;
       }
       return BooleanFlagOn(IrpEntry->RequestContext.Flags,
@@ -2090,22 +2135,10 @@ static ULONG DokanClassifySizeEpochEffect(__in const IRP_ENTRY *IrpEntry,
                  ? DOKAN_SIZE_EFFECT_RELEASE_OVERWRITE
                  : DOKAN_SIZE_EFFECT_NONE;
     }
-    case IRP_MJ_WRITE: {
-      if (!succeeded || (irp->Flags & IRP_PAGING_IO) != 0) {
-        return DOKAN_SIZE_EFFECT_NONE;
-      }
-      const LONG pending = ReadAcquire(&Fcb->PendingOverwriteCount);
-      const ULONG released = OverwriteState & DOKAN_SIZE_BARRIER_RELEASE_MASK;
-      const BOOLEAN hasRemainingOverwrite =
-          (BOOLEAN)(pending > 0 && (ULONG)pending > released);
-      const LONG64 writeEnd =
-          eventInfo->Operation.Write.CurrentByteOffset.QuadPart;
-      if ((eventInfo->BufferLength > 0 && hasRemainingOverwrite) ||
-          DokanReadFcbFileSize(Fcb) < writeEnd) {
-        return DOKAN_SIZE_EFFECT_BARRIER;
-      }
-      return DOKAN_SIZE_EFFECT_NONE;
-    }
+    case IRP_MJ_WRITE:
+      return succeeded ? DokanClassifyWriteSizeEffect(irp, irpSp, eventInfo,
+                                                      Fcb, OverwriteState)
+                       : DOKAN_SIZE_EFFECT_NONE;
     case IRP_MJ_QUERY_INFORMATION:
       if (succeeded && DokanFileAllReplyMayBumpSizeEpoch(IrpEntry, Fcb)) {
         return DOKAN_SIZE_EFFECT_BARRIER;

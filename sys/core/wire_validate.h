@@ -78,12 +78,11 @@ bool DokanCoreValidateEventInfoReserved(
     uint32_t meta_bytes,
     const uint64_t reserved6[DOKAN_CORE_EVENT_INFO_RESERVED_COUNT]);
 
-// Validates that an inline reply payload of `buffer_length` bytes fits within
-// `[buffer_offset, struct_size)` when `reads_inline_buffer` is true, and always
-// verifies `struct_size >= buffer_offset`.
+// Validates unconditionally that `struct_size >= buffer_offset` and that an
+// inline reply payload of `buffer_length` bytes fits within
+// `[buffer_offset, struct_size)` without overflow (no per-IRP exemptions).
 bool DokanCoreValidateReplyPayload(uint32_t struct_size, uint32_t buffer_offset,
-                                   uint32_t buffer_length,
-                                   bool reads_inline_buffer);
+                                   uint32_t buffer_length);
 
 // Validates a variable-length trailing slice `[offset, offset + length)` inside
 // a `total_bytes` message whose fixed header spans `header_size` bytes.

@@ -158,11 +158,8 @@ DokanSetDispositionInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
   }
 
   FileInfo->DeletePending = DeleteFileFlag;
-  result =
-      DokanOperations->SetFileDisposition(FileName, dispositionFlags, FileInfo);
-  // Double set to ensure FS callback did not mutate DeletePending.
-  FileInfo->DeletePending = DeleteFileFlag;
-  return result;
+  return DokanOperations->SetFileDisposition(FileName, dispositionFlags,
+                                             FileInfo);
 }
 
 NTSTATUS
@@ -348,16 +345,7 @@ VOID DispatchSetInformation(PDOKAN_IO_EVENT IoEvent) {
     return;
   }
 
-  ULONG requestedLength = 0;
-  if (fileInformationClass == FileRenameInformation ||
-      fileInformationClass == FileRenameInformationEx) {
-    PDOKAN_RENAME_INFORMATION renameInfo =
-        (PDOKAN_RENAME_INFORMATION)((PCHAR)IoEvent->EventContext +
-                                    IoEvent->EventContext->Operation.SetFile
-                                        .BufferOffset);
-    requestedLength = renameInfo->FileNameLength;
-  }
-  if (!DokanPrepareDispatchResult(IoEvent, requestedLength,
+  if (!DokanPrepareDispatchResult(IoEvent, 0,
                                   /*UseExtraMemoryPool=*/FALSE,
                                   /*ClearNonPoolBuffer=*/TRUE, fileName)) {
     return;
@@ -421,31 +409,15 @@ VOID DispatchSetInformation(PDOKAN_IO_EVENT IoEvent) {
   IoEvent->EventResult->BufferLength = 0;
   IoEvent->EventResult->Status = status;
 
-  if (status == STATUS_SUCCESS) {
-    if (fileInformationClass == FileDispositionInformation ||
-        fileInformationClass == FileDispositionInformationEx) {
-      IoEvent->EventResult->Operation.Delete.DeletePending =
-          IoEvent->DokanFileInfo.DeletePending;
-      DbgPrint("  dispositionInfo->DeletePending = %d\n",
-               IoEvent->DokanFileInfo.DeletePending);
-    } else if (fileInformationClass == FileRenameInformation ||
-               fileInformationClass == FileRenameInformationEx) {
-      if (renamedFileName != NULL &&
-          !DokanFilenameTableRename(&IoEvent->DokanInstance->FileNameTable,
-                                    IoEvent->DokanOpenInfo->NameSlot,
-                                    renamedFileName)) {
-        DokanDbgPrint(
-            "Dokan Warning: Failed to update cached filename after "
-            "rename.\n");
-      }
-      PDOKAN_RENAME_INFORMATION renameInfo =
-          (PDOKAN_RENAME_INFORMATION)((PCHAR)IoEvent->EventContext +
-                                      IoEvent->EventContext->Operation.SetFile
-                                          .BufferOffset);
-      IoEvent->EventResult->BufferLength = renameInfo->FileNameLength;
-      CopyMemory(IoEvent->EventResult->Buffer, renameInfo->FileName,
-                 renameInfo->FileNameLength);
-    }
+  if (status == STATUS_SUCCESS &&
+      (fileInformationClass == FileRenameInformation ||
+       fileInformationClass == FileRenameInformationEx) &&
+      renamedFileName != NULL && IoEvent->DokanOpenInfo != NULL &&
+      !DokanFilenameTableRename(&IoEvent->DokanInstance->FileNameTable,
+                                IoEvent->DokanOpenInfo->NameSlot,
+                                renamedFileName)) {
+    DokanDbgPrint(
+        "Dokan Warning: Failed to update cached filename after rename.\n");
   }
 
   DbgPrint("\tDispatchSetInformation result =  %lx\n", status);

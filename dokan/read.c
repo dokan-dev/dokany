@@ -60,9 +60,6 @@ VOID DispatchRead(PDOKAN_IO_EVENT IoEvent) {
       IoEvent->EventResult->Status = STATUS_END_OF_FILE;
     } else {
       IoEvent->EventResult->BufferLength = readLength;
-      IoEvent->EventResult->Operation.Read.CurrentByteOffset.QuadPart =
-          IoEvent->EventContext->Operation.Read.ByteOffset.QuadPart +
-          readLength;
     }
   }
 

@@ -90,29 +90,34 @@ TEST(WireValidateTest, ValidateReplyFrameBoundariesAlignmentAndOverflow) {
   EXPECT_EQ(advance, 0u);
 }
 
-TEST(WireValidateTest, ValidateReplyPayloadBoundsAndExemptions) {
+TEST(WireValidateTest, ValidateReplyPayloadStrictInlineBounds) {
   constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
   constexpr uint32_t kBufOff = 128u;
 
-  // struct_size < buffer_offset always fails, even when not reading inline.
-  EXPECT_FALSE(DokanCoreValidateReplyPayload(127u, kBufOff, 0u, true));
-  EXPECT_FALSE(DokanCoreValidateReplyPayload(127u, kBufOff, 0u, false));
-  EXPECT_FALSE(DokanCoreValidateReplyPayload(0u, kBufOff, 0u, false));
+  // struct_size < buffer_offset always fails.
+  EXPECT_FALSE(DokanCoreValidateReplyPayload(127u, kBufOff, 0u));
+  EXPECT_FALSE(DokanCoreValidateReplyPayload(0u, kBufOff, 0u));
+  EXPECT_FALSE(DokanCoreValidateReplyPayload(0u, kBufOff, kMaxU32));
 
-  // Header-only frame (struct_size == 128).
-  EXPECT_TRUE(DokanCoreValidateReplyPayload(128u, kBufOff, 0u, true));
-  EXPECT_FALSE(DokanCoreValidateReplyPayload(128u, kBufOff, 1u, true));
+  // Header-only frame (struct_size == 128) allows zero inline bytes only.
+  EXPECT_TRUE(DokanCoreValidateReplyPayload(128u, kBufOff, 0u));
+  EXPECT_FALSE(DokanCoreValidateReplyPayload(128u, kBufOff, 1u));
+  EXPECT_FALSE(DokanCoreValidateReplyPayload(128u, kBufOff, kMaxU32));
 
-  // Default 136-byte frame holds up to 8 inline bytes.
-  EXPECT_TRUE(DokanCoreValidateReplyPayload(136u, kBufOff, 8u, true));
-  EXPECT_FALSE(DokanCoreValidateReplyPayload(136u, kBufOff, 9u, true));
-  EXPECT_FALSE(DokanCoreValidateReplyPayload(136u, kBufOff, kMaxU32, true));
-  EXPECT_FALSE(DokanCoreValidateReplyPayload(136u, kBufOff,
-                                             kMaxU32 - kBufOff + 1u, true));
+  // Default 136-byte frame holds up to 8 inline bytes; no per-IRP exemptions.
+  EXPECT_TRUE(DokanCoreValidateReplyPayload(136u, kBufOff, 0u));
+  EXPECT_TRUE(DokanCoreValidateReplyPayload(136u, kBufOff, 8u));
+  EXPECT_FALSE(DokanCoreValidateReplyPayload(136u, kBufOff, 9u));
+  EXPECT_FALSE(DokanCoreValidateReplyPayload(136u, kBufOff, 65536u));
+  EXPECT_FALSE(DokanCoreValidateReplyPayload(136u, kBufOff, kMaxU32));
+  EXPECT_FALSE(
+      DokanCoreValidateReplyPayload(136u, kBufOff, kMaxU32 - kBufOff + 1u));
 
-  // Exempt replies (e.g. write bytes written, QuerySecurity required size).
-  EXPECT_TRUE(DokanCoreValidateReplyPayload(128u, kBufOff, kMaxU32, false));
-  EXPECT_TRUE(DokanCoreValidateReplyPayload(136u, kBufOff, 65536u, false));
+  // Upper-bound uint32_t frame sizes without overflow.
+  EXPECT_TRUE(
+      DokanCoreValidateReplyPayload(kMaxU32, kBufOff, kMaxU32 - kBufOff));
+  EXPECT_FALSE(
+      DokanCoreValidateReplyPayload(kMaxU32, kBufOff, kMaxU32 - kBufOff + 1u));
 }
 
 TEST(WireValidateTest, ValidateTrailingSliceBoundariesAndWraparound) {
