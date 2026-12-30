@@ -157,8 +157,15 @@ void AsyncRequestGuard::CancelAndDrain() noexcept {
 }
 
 ::testing::AssertionResult StartPendingOplockRequest(HANDLE handle, DWORD level,
-                                                     AsyncRequestGuard *guard) {
+                                                     AsyncRequestGuard *guard,
+                                                     DWORD *err_out) {
+  if (err_out != nullptr) {
+    *err_out = ERROR_SUCCESS;
+  }
   if (guard == nullptr) {
+    if (err_out != nullptr) {
+      *err_out = ERROR_INVALID_PARAMETER;
+    }
     return ::testing::AssertionFailure()
            << "StartPendingOplockRequest called with null AsyncRequestGuard";
   }
@@ -166,6 +173,9 @@ void AsyncRequestGuard::CancelAndDrain() noexcept {
   auto req = std::make_unique<AsyncRequest>(
       static_cast<DWORD>(sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)));
   if (!req->valid()) {
+    if (err_out != nullptr) {
+      *err_out = ERROR_OUTOFMEMORY;
+    }
     return ::testing::AssertionFailure() << "Failed to allocate AsyncRequest";
   }
   REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
@@ -183,6 +193,9 @@ void AsyncRequestGuard::CancelAndDrain() noexcept {
            << "FSCTL_REQUEST_OPLOCK completed synchronously";
   }
   const DWORD err = ::GetLastError();
+  if (err_out != nullptr) {
+    *err_out = err;
+  }
   if (err != ERROR_IO_PENDING) {
     return ::testing::AssertionFailure() << "FSCTL_REQUEST_OPLOCK failed: "
                                          << fstest::core::FormatWin32Error(err);

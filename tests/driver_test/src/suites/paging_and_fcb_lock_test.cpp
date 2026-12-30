@@ -4288,6 +4288,125 @@ bool IsDestructiveCreateDisposition(ULONG disposition) noexcept {
          disposition == FILE_SUPERSEDE;
 }
 
+// Isolates a mapped test file from external-process creates (such as
+// MsMpEng.exe) from before seeding through the post-unmap recovery open.
+// Records only external creates that can trigger STATUS_CANNOT_BREAK_OPLOCK,
+// STATUS_SHARING_VIOLATION / ERROR_SHARING_VIOLATION, or
+// ERROR_OPLOCK_NOT_GRANTED on FSCTL_REQUEST_OPLOCK(RWH). Plain attribute-only
+// opens are not recorded, so they alone never trigger a retry.
+struct MappedOverwriteCreateFilter {
+  std::atomic<bool> allow_self_non_destructive{true};
+  std::atomic<int> self_destructive_count{0};
+  std::atomic<int> external_conflicting_count{0};
+  std::atomic<ULONGLONG> last_external_conflicting_tick{0};
+};
+
+bool IsConflictingExternalCreate(const OpContext &ctx) noexcept {
+  constexpr ACCESS_MASK kAttributeOnlyMask =
+      FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+  // Match DokanGetEffectiveCreateAccess (sys/create.c) so privilege-granted
+  // rights stripped from DesiredAccess (such as ACCESS_SYSTEM_SECURITY) stay
+  // classified as non-attribute-only.
+  ACCESS_MASK effective_access = ctx.desired_access;
+  if (ctx.security_context != nullptr) {
+    const DOKAN_ACCESS_STATE &access_state = ctx.security_context->AccessState;
+    effective_access |= access_state.RemainingDesiredAccess |
+                        access_state.PreviouslyGrantedAccess |
+                        access_state.OriginalDesiredAccess;
+  }
+  const bool requires_oplock =
+      (ctx.create_options & fstest::nt::kFileOpenRequiringOplock) != 0;
+  const bool non_attribute_only =
+      effective_access == 0 || (effective_access & ~kAttributeOnlyMask) != 0;
+  return requires_oplock || non_attribute_only ||
+         IsDestructiveCreateDisposition(ctx.create_disposition);
+}
+
+std::shared_ptr<MappedOverwriteCreateFilter> InstallMappedOverwriteCreateFilter(
+    const std::shared_ptr<ControllableFs> &fs, const std::wstring &node_key) {
+  auto filter = std::make_shared<MappedOverwriteCreateFilter>();
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_key);
+  fs->SetHook(FsOp::kCreate, [filter, norm_key, self_pid](const OpContext &ctx,
+                                                          NTSTATUS *st) {
+    if (ctx.normalized_path != norm_key) {
+      return false;
+    }
+    const bool is_self =
+        ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid;
+    if (!is_self) {
+      if (IsConflictingExternalCreate(ctx)) {
+        filter->last_external_conflicting_tick.store(::GetTickCount64(),
+                                                     std::memory_order_release);
+        filter->external_conflicting_count.fetch_add(1,
+                                                     std::memory_order_acq_rel);
+      }
+      *st = STATUS_ACCESS_DENIED;
+      return true;
+    }
+    if (!IsDestructiveCreateDisposition(ctx.create_disposition)) {
+      if (filter->allow_self_non_destructive.load(std::memory_order_acquire)) {
+        return false;
+      }
+      // Reject non-destructive same-PID minifilter probes (such as
+      // fileinfo.sys) during the destructive-create phase.
+      *st = STATUS_ACCESS_DENIED;
+      return true;
+    }
+    filter->self_destructive_count.fetch_add(1, std::memory_order_acq_rel);
+    return false;
+  });
+  return filter;
+}
+
+bool ObservedConflictingExternalCreate(
+    const MappedOverwriteCreateFilter &filter, int before_count,
+    ULONGLONG attempt_tick, ULONGLONG deadline) {
+  // Cover both an already-rejected external create still unwinding in
+  // DokanCompleteCreate and an admitted one still queued for FsOp::kCreate.
+  constexpr ULONGLONG kUnwindGraceMs = 500;
+  constexpr ULONGLONG kDispatchPollMs = 250;
+  const ULONGLONG now = ::GetTickCount64();
+  if (now >= deadline) {
+    return false;
+  }
+  const ULONGLONG last =
+      filter.last_external_conflicting_tick.load(std::memory_order_acquire);
+  if (last != 0 && attempt_tick >= last &&
+      attempt_tick - last <= kUnwindGraceMs) {
+    ::Sleep(5);
+    return ::GetTickCount64() < deadline;
+  }
+  const ULONGLONG poll_deadline = std::min(deadline, now + kDispatchPollMs);
+  while (filter.external_conflicting_count.load(std::memory_order_acquire) ==
+         before_count) {
+    const ULONGLONG tick = ::GetTickCount64();
+    if (tick >= poll_deadline) {
+      // Re-read after preemption past poll_deadline, but stay inside deadline.
+      return tick < deadline && filter.external_conflicting_count.load(
+                                    std::memory_order_acquire) != before_count;
+    }
+    ::Sleep(5);
+  }
+  return ::GetTickCount64() < deadline;
+}
+
+template <typename Fn>
+void RetryWhileConflictingExternalCreate(
+    const MappedOverwriteCreateFilter &filter, ULONGLONG deadline,
+    Fn &&attempt_and_should_retry) {
+  for (;;) {
+    const int before_ext =
+        filter.external_conflicting_count.load(std::memory_order_acquire);
+    const ULONGLONG attempt_tick = ::GetTickCount64();
+    if (!attempt_and_should_retry() ||
+        !ObservedConflictingExternalCreate(filter, before_ext, attempt_tick,
+                                           deadline)) {
+      return;
+    }
+  }
+}
+
 struct DestructiveCreateAttempt {
   const char *label;
   ACCESS_MASK access;
@@ -4295,13 +4414,40 @@ struct DestructiveCreateAttempt {
   ULONG extra_options;
 };
 
-void AssertDestructiveCreatesRejected(const std::wstring &nt_path,
-                                      const std::atomic<int> &create_count,
-                                      NTSTATUS expected_status,
-                                      bool include_atomic_oplock,
-                                      NTSTATUS alt_atomic_oplock_status = 0) {
+fstest::core::NtResult<fstest::core::UniqueHandle> RunDestructiveCreateAttempt(
+    const std::wstring &nt_path, const DestructiveCreateAttempt &attempt,
+    const MappedOverwriteCreateFilter &filter, NTSTATUS expected_status,
+    DWORD timeout_ms) {
   constexpr ULONG kSyncFile = fstest::nt::kFileNonDirectoryFile |
                               fstest::nt::kFileSynchronousIoNonalert;
+  const bool is_atomic_oplock =
+      (attempt.extra_options & fstest::nt::kFileOpenRequiringOplock) != 0;
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  fstest::core::NtResult<fstest::core::UniqueHandle> res;
+  RetryWhileConflictingExternalCreate(filter, deadline, [&] {
+    res = fstest::core::NtCreateFilePath(
+        nt_path, attempt.access, FILE_ATTRIBUTE_NORMAL, kShareAll,
+        attempt.disposition, kSyncFile | attempt.extra_options);
+    // An admitted external create (such as MsMpEng.exe) reserves ShareAccess
+    // and any FILE_OPEN_REQUIRING_OPLOCK atomic oplock before reaching
+    // FsOp::kCreate, so retry only transient conflicts that differ from
+    // expected_status.
+    if (res.status == expected_status) {
+      return false;
+    }
+    const bool atomic_conflict =
+        is_atomic_oplock && res.status == fstest::nt::kStatusCannotBreakOplock;
+    return atomic_conflict || res.status == STATUS_SHARING_VIOLATION;
+  });
+  return res;
+}
+
+void AssertDestructiveCreatesRejected(const std::wstring &nt_path,
+                                      const MappedOverwriteCreateFilter &filter,
+                                      NTSTATUS expected_status,
+                                      bool include_atomic_oplock,
+                                      DWORD timeout_ms,
+                                      NTSTATUS alt_atomic_oplock_status = 0) {
   const std::array<DestructiveCreateAttempt, 4> attempts = {{
       {"FILE_OVERWRITE", FILE_WRITE_DATA | SYNCHRONIZE,
        fstest::nt::kFileOverwrite, 0u},
@@ -4316,10 +4462,10 @@ void AssertDestructiveCreatesRejected(const std::wstring &nt_path,
   for (size_t i = 0; i < count; ++i) {
     const auto &attempt = attempts[i];
     SCOPED_TRACE(attempt.label);
-    const int before = create_count.load(std::memory_order_acquire);
-    auto res = fstest::core::NtCreateFilePath(
-        nt_path, attempt.access, FILE_ATTRIBUTE_NORMAL, kShareAll,
-        attempt.disposition, kSyncFile | attempt.extra_options);
+    const int before =
+        filter.self_destructive_count.load(std::memory_order_acquire);
+    auto res = RunDestructiveCreateAttempt(nt_path, attempt, filter,
+                                           expected_status, timeout_ms);
     const bool is_atomic_oplock =
         (attempt.extra_options & fstest::nt::kFileOpenRequiringOplock) != 0;
     if (is_atomic_oplock && alt_atomic_oplock_status != 0) {
@@ -4330,7 +4476,8 @@ void AssertDestructiveCreatesRejected(const std::wstring &nt_path,
       EXPECT_EQ(res.status, expected_status)
           << fstest::core::FormatNtStatus(res.status);
     }
-    EXPECT_EQ(create_count.load(std::memory_order_acquire), before);
+    EXPECT_EQ(filter.self_destructive_count.load(std::memory_order_acquire),
+              before);
   }
 }
 
@@ -4340,30 +4487,53 @@ void AssertDestructiveCreatesRejected(const std::wstring &nt_path,
 // oplocks while a writable user mapping exists, so request RWH when only a
 // read-only or SEC_IMAGE section pins the FCB.
 void AssertLiveFcbCleanUnwind(const std::wstring &path,
-                              bool has_writable_mapping) {
+                              bool has_writable_mapping,
+                              const MappedOverwriteCreateFilter &filter,
+                              DWORD timeout_ms) {
   const DWORD probe_share = has_writable_mapping ? FILE_SHARE_WRITE : 0u;
-  fstest::core::UniqueHandle probe(::CreateFileW(
-      path.c_str(), GENERIC_READ, probe_share, nullptr, OPEN_EXISTING,
-      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
-  ASSERT_TRUE(probe.valid())
-      << fstest::core::FormatWin32Error(::GetLastError());
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  fstest::core::UniqueHandle probe;
+  DWORD open_err = ERROR_SUCCESS;
+  RetryWhileConflictingExternalCreate(filter, deadline, [&] {
+    probe.reset(::CreateFileW(
+        path.c_str(), GENERIC_READ, probe_share, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+    if (probe.valid()) {
+      return false;
+    }
+    open_err = ::GetLastError();
+    return open_err == ERROR_SHARING_VIOLATION;
+  });
+  ASSERT_TRUE(probe.valid()) << "Live-FCB unwind probe open failed: "
+                             << fstest::core::FormatWin32Error(open_err);
 
-  if (!has_writable_mapping) {
-    AsyncRequestGuard oplock_guard;
-    ASSERT_TRUE(StartPendingOplockRequest(probe.get(),
-                                          OPLOCK_LEVEL_CACHE_READ |
-                                              OPLOCK_LEVEL_CACHE_WRITE |
-                                              OPLOCK_LEVEL_CACHE_HANDLE,
-                                          &oplock_guard));
-    oplock_guard.CancelAndDrain();
+  if (has_writable_mapping) {
+    return;
   }
+  constexpr DWORD kRwh = OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE |
+                         OPLOCK_LEVEL_CACHE_HANDLE;
+  ::testing::AssertionResult oplock_res = ::testing::AssertionFailure();
+  RetryWhileConflictingExternalCreate(filter, deadline, [&] {
+    AsyncRequestGuard oplock_guard;
+    DWORD err = ERROR_SUCCESS;
+    oplock_res =
+        StartPendingOplockRequest(probe.get(), kRwh, &oplock_guard, &err);
+    if (oplock_res) {
+      oplock_guard.CancelAndDrain();
+      return false;
+    }
+    return err == ERROR_OPLOCK_NOT_GRANTED;
+  });
+  ASSERT_TRUE(oplock_res);
 }
 
 void AssertUserMappedOverwriteBlockedAndRecovers(
     const std::shared_ptr<ControllableFs> &fs, const std::wstring &path,
     const std::wstring &node_key, DWORD open_access, DWORD fl_protect,
-    DWORD map_access) {
+    DWORD map_access, DWORD timeout_ms) {
   const std::vector<uint8_t> seed(kFileSize, 0x4Du);
+  ScopedClearHooks clear_hooks(fs);
+  auto filter = InstallMappedOverwriteCreateFilter(fs, node_key);
   fs->SeedFile(node_key, seed);
 
   fstest::core::UniqueHandle mapping;
@@ -4383,27 +4553,7 @@ void AssertUserMappedOverwriteBlockedAndRecovers(
         << fstest::core::FormatWin32Error(::GetLastError());
   }
 
-  const DWORD self_pid = ::GetCurrentProcessId();
-  auto create_count = std::make_shared<std::atomic<int>>(0);
-  ScopedClearHooks clear_hooks(fs);
-  const std::wstring norm_key = ControllableFs::NormalizeKey(node_key);
-  fs->SetHook(FsOp::kCreate, [create_count, norm_key, self_pid](
-                                 const OpContext &ctx, NTSTATUS *st) {
-    if (ctx.normalized_path != norm_key) {
-      return false;
-    }
-    if (!IsDestructiveCreateDisposition(ctx.create_disposition)) {
-      // Reject non-destructive PreCreate minifilter probes (e.g., WdFilter)
-      // so they neither inflate create_count nor hold scan handles open during
-      // FILE_OPEN_REQUIRING_OPLOCK checks.
-      *st = STATUS_ACCESS_DENIED;
-      return true;
-    }
-    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
-      create_count->fetch_add(1, std::memory_order_acq_rel);
-    }
-    return false;
-  });
+  filter->allow_self_non_destructive.store(false, std::memory_order_release);
 
   // With PAGE_READWRITE, FsRtlOplockFsctrl grants FILE_OPEN_REQUIRING_OPLOCK
   // on Server 2016-2022 (so DokanPrepareOverwriteOrSupersedeCreate rejects and
@@ -4413,16 +4563,16 @@ void AssertUserMappedOverwriteBlockedAndRecovers(
   // the atomic oplock and unwind on STATUS_USER_MAPPED_FILE.
   const NTSTATUS alt_atomic_status =
       (fl_protect == PAGE_READWRITE) ? STATUS_OPLOCK_NOT_GRANTED : 0;
-  AssertDestructiveCreatesRejected(fstest::core::VerbatimToNtPath(path),
-                                   *create_count, STATUS_USER_MAPPED_FILE,
-                                   /*include_atomic_oplock=*/true,
-                                   alt_atomic_status);
-  fs->ClearHooks();
+  AssertDestructiveCreatesRejected(
+      fstest::core::VerbatimToNtPath(path), *filter, STATUS_USER_MAPPED_FILE,
+      /*include_atomic_oplock=*/true, timeout_ms, alt_atomic_status);
 
   // Verify zero leaked share-access or atomic-oplock reservations on the same
-  // live FCB while the mapping still pins it.
-  ASSERT_NO_FATAL_FAILURE(
-      AssertLiveFcbCleanUnwind(path, fl_protect == PAGE_READWRITE));
+  // live FCB while the mapping still pins it. Keep external creates blocked
+  // through the recovery open below until clear_hooks runs on return.
+  filter->allow_self_non_destructive.store(true, std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(AssertLiveFcbCleanUnwind(
+      path, fl_protect == PAGE_READWRITE, *filter, timeout_ms));
 
   view.reset();
   mapping.reset();
@@ -4446,7 +4596,10 @@ void AssertUserMappedOverwriteBlockedAndRecovers(
 
 void AssertImageMappedOverwriteBlockedAndRecovers(
     const std::shared_ptr<ControllableFs> &fs, const std::wstring &path,
-    const std::wstring &node_key, const std::vector<uint8_t> &pe_bytes) {
+    const std::wstring &node_key, const std::vector<uint8_t> &pe_bytes,
+    DWORD timeout_ms) {
+  ScopedClearHooks clear_hooks(fs);
+  auto filter = InstallMappedOverwriteCreateFilter(fs, node_key);
   fs->SeedFile(node_key, pe_bytes);
 
   fstest::core::UniqueHandle h_exec(
@@ -4465,49 +4618,32 @@ void AssertImageMappedOverwriteBlockedAndRecovers(
   EXPECT_EQ(*static_cast<const volatile uint8_t *>(exec_view.get()),
             static_cast<uint8_t>('M'));
 
-  const DWORD self_pid = ::GetCurrentProcessId();
-  auto create_count = std::make_shared<std::atomic<int>>(0);
-  ScopedClearHooks clear_hooks(fs);
-  const std::wstring norm_key = ControllableFs::NormalizeKey(node_key);
-  fs->SetHook(FsOp::kCreate, [create_count, norm_key, self_pid](
-                                 const OpContext &ctx, NTSTATUS *st) {
-    if (ctx.normalized_path != norm_key) {
-      return false;
-    }
-    if (!IsDestructiveCreateDisposition(ctx.create_disposition)) {
-      *st = STATUS_ACCESS_DENIED;
-      return true;
-    }
-    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
-      create_count->fetch_add(1, std::memory_order_acq_rel);
-    }
-    return false;
-  });
+  filter->allow_self_non_destructive.store(false, std::memory_order_release);
 
   const std::wstring nt_path = fstest::core::VerbatimToNtPath(path);
   {
-    // With h_exec still open (UncleanCount == 1), FILE_OPEN_REQUIRING_OPLOCK
-    // is evaluated by FsRtlOplockFsctrl ahead of the image-section check, so
-    // keep the atomic-oplock rejection case in the mapping-only phase below
-    // (UncleanCount == 0).
+    // Keep this phase focused on plain destructive creates while h_exec is
+    // open; open-handle SEC_IMAGE ordering with FILE_OPEN_REQUIRING_OPLOCK is
+    // covered by LocksOplocksTest.ImageMappedOverwriteOplockOrdering.
     SCOPED_TRACE("with_handle_open");
-    AssertDestructiveCreatesRejected(nt_path, *create_count,
-                                     STATUS_SHARING_VIOLATION,
-                                     /*include_atomic_oplock=*/false);
+    AssertDestructiveCreatesRejected(nt_path, *filter, STATUS_SHARING_VIOLATION,
+                                     /*include_atomic_oplock=*/false,
+                                     timeout_ms);
   }
   h_exec.reset();
   {
     SCOPED_TRACE("with_only_sec_image_mapping");
-    AssertDestructiveCreatesRejected(nt_path, *create_count,
-                                     STATUS_SHARING_VIOLATION,
-                                     /*include_atomic_oplock=*/true);
+    AssertDestructiveCreatesRejected(nt_path, *filter, STATUS_SHARING_VIOLATION,
+                                     /*include_atomic_oplock=*/true,
+                                     timeout_ms);
   }
-  fs->ClearHooks();
 
   // Verify zero leaked share-access or atomic-oplock reservations on the same
-  // live FCB while the SEC_IMAGE view still pins it.
-  ASSERT_NO_FATAL_FAILURE(
-      AssertLiveFcbCleanUnwind(path, /*has_writable_mapping=*/false));
+  // live FCB while the SEC_IMAGE view still pins it. Keep external creates
+  // blocked through the recovery open below until clear_hooks runs on return.
+  filter->allow_self_non_destructive.store(true, std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(AssertLiveFcbCleanUnwind(
+      path, /*has_writable_mapping=*/false, *filter, timeout_ms));
 
   exec_view.reset();
   exec_sec.reset();
@@ -4830,18 +4966,19 @@ TEST(PagingAndFcbLockSuite,
       ASSERT_NO_FATAL_FAILURE(AssertUserMappedOverwriteBlockedAndRecovers(
           fs, mount.Path(L"mapped_rw.dat"), L"\\mapped_rw.dat",
           GENERIC_READ | GENERIC_WRITE, PAGE_READWRITE,
-          FILE_MAP_READ | FILE_MAP_WRITE));
+          FILE_MAP_READ | FILE_MAP_WRITE, timeout_ms));
     }
     {
       SCOPED_TRACE("read_only_data_mapping");
       ASSERT_NO_FATAL_FAILURE(AssertUserMappedOverwriteBlockedAndRecovers(
           fs, mount.Path(L"mapped_ro.dat"), L"\\mapped_ro.dat", GENERIC_READ,
-          PAGE_READONLY, FILE_MAP_READ));
+          PAGE_READONLY, FILE_MAP_READ, timeout_ms));
     }
     {
       SCOPED_TRACE("sec_image_mapping");
       ASSERT_NO_FATAL_FAILURE(AssertImageMappedOverwriteBlockedAndRecovers(
-          fs, mount.Path(L"mapped_img.dll"), L"\\mapped_img.dll", pe_bytes));
+          fs, mount.Path(L"mapped_img.dll"), L"\\mapped_img.dll", pe_bytes,
+          timeout_ms));
     }
 
     ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
