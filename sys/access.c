@@ -86,10 +86,9 @@ typedef struct _DOKAN_CALLER_TOKENS {
   HANDLE ClientHandle;
 } DOKAN_CALLER_TOKENS, *PDOKAN_CALLER_TOKENS;
 
-// Re-inserts IrpEntry in ascending SerialNumber order (matching
-// RegisterPendingIrpMain) so DokanCompleteIrp's single-pass sorted-batch scan
-// never skips newer IRPs. Signed difference handles 32-bit wraparound while
-// fewer than 2^31 IRPs are pending concurrently. Caller holds
+// Re-inserts IrpEntry in ascending monotonic 64-bit SerialNumber order
+// (matching RegisterPendingIrpMain) so DokanCompleteIrp's single-pass
+// sorted-batch scan never skips newer IRPs. Caller holds
 // Dcb->PendingIrp.ListLock.
 static VOID InsertPendingIrpSorted(__in PDokanDCB Dcb,
                                    __in PIRP_ENTRY IrpEntry) {
@@ -97,7 +96,7 @@ static VOID InsertPendingIrpSorted(__in PDokanDCB Dcb,
   PLIST_ENTRY insertAfter = listHead->Blink;
   while (insertAfter != listHead) {
     PIRP_ENTRY existing = CONTAINING_RECORD(insertAfter, IRP_ENTRY, ListEntry);
-    if ((LONG)(existing->SerialNumber - IrpEntry->SerialNumber) <= 0) {
+    if (existing->SerialNumber <= IrpEntry->SerialNumber) {
       break;
     }
     insertAfter = insertAfter->Blink;
@@ -112,7 +111,7 @@ static VOID InsertPendingIrpSorted(__in PDokanDCB Dcb,
 // cancel routine cleared so the caller can inspect paged-pool ACCESS_STATE and
 // token objects at PASSIVE_LEVEL. Caller holds Dcb->PendingIrp.ListLock.
 static PIRP_ENTRY ClaimPendingCreateIrpLocked(
-    __in PDokanDCB Dcb, __in ULONG SerialNumber, __out PIRP *PendingIrp,
+    __in PDokanDCB Dcb, __in ULONG64 SerialNumber, __out PIRP *PendingIrp,
     __out PIO_STACK_LOCATION *PendingIrpSp) {
   *PendingIrp = NULL;
   *PendingIrpSp = NULL;
@@ -773,7 +772,7 @@ static BOOLEAN IsSameUserNoMorePrivileged(_In_ PACCESS_TOKEN CallerToken,
 // pool allocation runs.
 static NTSTATUS CapturePendingCreateToken(_In_ PDokanDCB Dcb,
                                           _In_ PDokanVCB Vcb,
-                                          _In_ ULONG SerialNumber,
+                                          _In_ ULONG64 SerialNumber,
                                           _Outptr_ PACCESS_TOKEN *TokenOut) {
   *TokenOut = NULL;
 
@@ -1137,9 +1136,10 @@ static NTSTATUS ValidateAccessTokenRequest(
                        "Invalid EVENT_INFORMATION input header");
     return STATUS_INVALID_PARAMETER;
   }
-  if (GetProvidedOutputSize(RequestContext->Irp) != sizeof(EVENT_INFORMATION)) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "Wrong output buffer length");
-    return STATUS_INVALID_PARAMETER;
+  if (GetProvidedOutputSize(RequestContext->Irp) <
+      DOKAN_EVENT_INFO_HEADER_SIZE) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Output buffer too small");
+    return STATUS_BUFFER_TOO_SMALL;
   }
   if (RequestContext->Irp->Cancel) {
     return STATUS_CANCELLED;
@@ -1171,7 +1171,7 @@ DokanGetAccessToken(__in PREQUEST_CONTEXT RequestContext) {
   }
 
   PDokanVCB vcb = RequestContext->Vcb;
-  ULONG serialNumber = eventInfo->SerialNumber;
+  ULONG64 serialNumber = eventInfo->SerialNumber;
   PACCESS_TOKEN reqToken = NULL;
   PACCESS_TOKEN dupToken = NULL;
   ACCESS_MASK desiredAccess = 0;
@@ -1181,7 +1181,7 @@ DokanGetAccessToken(__in PREQUEST_CONTEXT RequestContext) {
                                      &reqToken);
   if (!NT_SUCCESS(status)) {
     DOKAN_LOG_FINE_IRP(RequestContext,
-                       "Failed to capture pending create token for %lu: 0x%x",
+                       "Failed to capture pending create token for %llu: 0x%x",
                        serialNumber, status);
     goto cleanup;
   }
@@ -1215,11 +1215,12 @@ DokanGetAccessToken(__in PREQUEST_CONTEXT RequestContext) {
     goto cleanup;
   }
 
-  RtlZeroMemory(eventInfo, sizeof(*eventInfo));
-  eventInfo->StructSize = sizeof(EVENT_INFORMATION);
+  const ULONG copyLen = DOKAN_EVENT_INFO_HEADER_SIZE;
+  RtlZeroMemory(eventInfo, copyLen);
+  eventInfo->Length = copyLen;
   eventInfo->SerialNumber = serialNumber;
   eventInfo->Operation.AccessToken.Handle = (ULONG64)(ULONG_PTR)userHandle;
-  RequestContext->Irp->IoStatus.Information = sizeof(EVENT_INFORMATION);
+  RequestContext->Irp->IoStatus.Information = copyLen;
   status = STATUS_SUCCESS;
 
 cleanup:

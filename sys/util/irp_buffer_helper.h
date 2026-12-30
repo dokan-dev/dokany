@@ -160,16 +160,31 @@ DokanValidateIrpIoReply(_In_ const FILE_OBJECT *FileObject,
   return DokanCoreValidateIoReply(&input, OutPlan);
 }
 
-// Returns the input EVENT_INFORMATION header when the IRP provides at least the
-// fixed header (up to Buffer) and StructSize lies within
-// [FIELD_OFFSET(EVENT_INFORMATION, Buffer), inputSize]; otherwise returns NULL.
+// Validates EVENT_INFORMATION.Flags against ValidFlags and requires Reserved0,
+// MetadataOffset, MetadataBytes, and Reserved[0..5] to be zero.
+static inline BOOLEAN DokanValidateEventInfoReserved(
+    _In_ const EVENT_INFORMATION *EventInfo, _In_ ULONG ValidFlags) {
+  return (BOOLEAN)DokanCoreValidateEventInfoReserved(
+      (uint32_t)EventInfo->Flags, (uint32_t)ValidFlags,
+      (uint32_t)EventInfo->Reserved0, (uint32_t)EventInfo->MetadataOffset,
+      (uint32_t)EventInfo->MetadataBytes, EventInfo->Reserved);
+}
+
+// Returns the input EVENT_INFORMATION header for single-frame control FSCTLs
+// (FSCTL_EVENT_WRITE, FSCTL_RESET_TIMEOUT, FSCTL_GET_ACCESS_TOKEN) when the IRP
+// provides at least DOKAN_EVENT_INFO_HEADER_SIZE bytes, Length lies within
+// [DOKAN_EVENT_INFO_HEADER_SIZE, inputSize], Flags and PullEventTimeoutMs are
+// 0, and all reserved/metadata fields are 0; otherwise returns NULL.
 static inline PEVENT_INFORMATION GetValidatedEventInfoInput(_In_ PIRP Irp) {
-  const ULONG minHeaderSize = (ULONG)FIELD_OFFSET(EVENT_INFORMATION, Buffer);
+  const ULONG minHeaderSize = DOKAN_EVENT_INFO_HEADER_SIZE;
   ULONG inputSize = GetProvidedInputSize(Irp);
   PEVENT_INFORMATION eventInfo = (PEVENT_INFORMATION)GetInputBuffer(Irp);
   if (eventInfo == NULL || inputSize < minHeaderSize ||
-      eventInfo->StructSize < minHeaderSize ||
-      eventInfo->StructSize > inputSize) {
+      eventInfo->Length < minHeaderSize || eventInfo->Length > inputSize) {
+    return NULL;
+  }
+  if (eventInfo->PullEventTimeoutMs != 0 ||
+      !DokanValidateEventInfoReserved(eventInfo, /*ValidFlags=*/0u)) {
     return NULL;
   }
   return eventInfo;

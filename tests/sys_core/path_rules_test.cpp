@@ -1169,42 +1169,42 @@ TEST(PathRulesTest, PlanTargetRenameComposesParentAndLeafSafely) {
 }
 
 TEST(PathRulesTest, CalcRenameEventLengthAlignmentOverflowAndMaxFrame) {
-  constexpr uint32_t kEventBase = 176u;
+  constexpr uint32_t kEventBase = 128u;
   constexpr uint32_t kRenameHeader = 8u;
   constexpr uint32_t kMaxFrame = 32768u;  // EVENT_CONTEXT_MAX_SIZE
 
   uint32_t len = 99u;
 
-  // Basic alignment: 176 + 8 + 10 + 2 = 196 -> aligned to 200.
+  // Basic alignment: 128 + 8 + 10 + 2 = 148 -> aligned to 152.
   ASSERT_TRUE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 10u,
                                              kMaxFrame, &len));
-  EXPECT_EQ(len, 200u);
+  EXPECT_EQ(len, 152u);
 
-  // Already 8-byte aligned: 176 + 8 + 6 + 2 = 192 -> stays 192.
+  // Already 8-byte aligned: 128 + 8 + 6 + 2 = 144 -> stays 144.
   ASSERT_TRUE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 6u,
                                              kMaxFrame, &len));
-  EXPECT_EQ(len, 192u);
+  EXPECT_EQ(len, 144u);
 
   // Exact EVENT_CONTEXT_MAX_SIZE boundary:
-  // 176 + 8 + 32582 + 2 = 32768 (aligned = 32768) passes;
-  // 176 + 8 + 32584 + 2 = 32770 (aligned = 32776 > 32768) fails.
-  ASSERT_TRUE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 32582u,
+  // 128 + 8 + 32630 + 2 = 32768 (aligned = 32768) passes;
+  // 128 + 8 + 32632 + 2 = 32770 (aligned = 32776 > 32768) fails.
+  ASSERT_TRUE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 32630u,
                                              kMaxFrame, &len));
   EXPECT_EQ(len, kMaxFrame);
 
-  // Rounding up to exact boundary: 176 + 8 + 32576 + 2 = 32762 -> 32768.
-  ASSERT_TRUE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 32576u,
+  // Rounding up to exact boundary: 128 + 8 + 32624 + 2 = 32762 -> 32768.
+  ASSERT_TRUE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 32624u,
                                              kMaxFrame, &len));
   EXPECT_EQ(len, kMaxFrame);
 
   len = 77u;
-  EXPECT_FALSE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 32584u,
+  EXPECT_FALSE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 32632u,
                                               kMaxFrame, &len));
   EXPECT_EQ(len, 0u);
 
   // Unaligned max_frame_size rejects frames whose 8-byte rounding exceeds max.
   EXPECT_FALSE(DokanCoreCalcRenameEventLength(kEventBase, kRenameHeader, 10u,
-                                              198u, &len));
+                                              150u, &len));
   EXPECT_EQ(len, 0u);
 
   // Zero/odd/NULL arguments fail closed.

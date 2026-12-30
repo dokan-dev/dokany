@@ -136,7 +136,7 @@ static BOOLEAN DokanCollectExpiredPendingIrps(
 
     RemoveEntryList(thisEntry);
 
-    DOKAN_LOG_("Timeout Irp %ld", irpEntry->SerialNumber);
+    DOKAN_LOG_("Timeout Irp %llu", irpEntry->SerialNumber);
 
     irp = irpEntry->RequestContext.Irp;
 

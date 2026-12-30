@@ -485,7 +485,7 @@ static BOOLEAN DokanValidateDirEntryShortNames(
 }
 
 // Validates an untrusted METHOD_BUFFERED directory reply payload (already
-// bounded against EventInfo->StructSize by DokanCoreValidateReplyPayload)
+// bounded against EventInfo->Length by DokanCoreValidateReplyPayload)
 // before copying it into the caller's output buffer. Rejects zero-length
 // NT_SUCCESS / STATUS_BUFFER_OVERFLOW replies as a Dokan wire rule matching
 // MatchFiles (dokan/directory.c), which always emits at least one entry on

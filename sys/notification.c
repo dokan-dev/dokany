@@ -94,6 +94,9 @@ AllocateEventContextRaw(__in ULONG EventContextLength) {
 
   eventContext = &driverEventContext->EventContext;
   eventContext->Length = (ULONG)alignedLength;
+  eventContext->HeaderSize = (USHORT)sizeof(EVENT_CONTEXT);
+  eventContext->Reserved0 = 0;
+  eventContext->EventFlags = 0;
 
   return eventContext;
 }

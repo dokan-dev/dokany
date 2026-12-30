@@ -497,7 +497,7 @@ void RunRawCleanupNotifyPump(const std::shared_ptr<RawCleanupNotifyState> &st) {
   std::vector<uint64_t> out_buf(EVENT_CONTEXT_MAX_SIZE / sizeof(uint64_t), 0u);
   const auto *raw = reinterpret_cast<const uint8_t *>(out_buf.data());
   EVENT_INFORMATION pull_in{};
-  pull_in.StructSize = static_cast<ULONG>(sizeof(pull_in));
+  pull_in.Length = static_cast<ULONG>(sizeof(pull_in));
   pull_in.PullEventTimeoutMs = 200u;
 
   while (!st->stop.load(std::memory_order_acquire)) {
@@ -520,7 +520,7 @@ void RunRawCleanupNotifyPump(const std::shared_ptr<RawCleanupNotifyState> &st) {
       continue;
     }
     EVENT_INFORMATION reply{};
-    reply.StructSize = static_cast<ULONG>(sizeof(reply));
+    reply.Length = static_cast<ULONG>(sizeof(reply));
     reply.SerialNumber = ev->SerialNumber;
     reply.Context = ev->Context;
     reply.Status = STATUS_NOT_IMPLEMENTED;
@@ -1402,7 +1402,7 @@ TEST(IssueTrackingSuite, FailedDeleteCleanupReplyEmitsNoRemoved) {
   ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
 
   EVENT_INFORMATION arm_probe{};
-  arm_probe.StructSize = static_cast<ULONG>(sizeof(arm_probe));
+  arm_probe.Length = static_cast<ULONG>(sizeof(arm_probe));
   arm_probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
   const FsctlOutcome armed = SendFsctlBounded(
       session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL, &arm_probe,
@@ -2950,7 +2950,7 @@ bool BuildSampleSelfRelativeSd(std::vector<uint8_t> *out) {
   return sd_len > 0;
 }
 
-ULONG BuildAlignedRawReply(ULONG serial, NTSTATUS status, ULONG64 context,
+ULONG BuildAlignedRawReply(ULONG64 serial, NTSTATUS status, ULONG64 context,
                            const void *payload, ULONG payload_len,
                            std::vector<uint64_t> *out_words) {
   static_assert(alignof(EVENT_INFORMATION) <= alignof(uint64_t));
@@ -2960,7 +2960,7 @@ ULONG BuildAlignedRawReply(ULONG serial, NTSTATUS status, ULONG64 context,
   const size_t words = (total + sizeof(uint64_t) - 1u) / sizeof(uint64_t);
   out_words->assign(words, 0u);
   auto *reply = reinterpret_cast<PEVENT_INFORMATION>(out_words->data());
-  reply->StructSize = static_cast<ULONG>(total);
+  reply->Length = static_cast<ULONG>(total);
   reply->SerialNumber = serial;
   reply->Status = status;
   reply->Context = context;
@@ -3133,7 +3133,7 @@ void RunRawWriteOnceCtxPump(const std::shared_ptr<RawWriteOnceCtxState> &st) {
   std::vector<uint64_t> reply_words;
   const auto *raw = reinterpret_cast<const uint8_t *>(out_buf.data());
   EVENT_INFORMATION pull_in{};
-  pull_in.StructSize = static_cast<ULONG>(sizeof(pull_in));
+  pull_in.Length = static_cast<ULONG>(sizeof(pull_in));
   pull_in.PullEventTimeoutMs = 200u;
 
   while (!st->stop.load(std::memory_order_acquire)) {
@@ -3282,7 +3282,7 @@ TEST(IssueTrackingSuite, KernelIgnoresNonCreateReplyContext) {
   ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
 
   EVENT_INFORMATION arm_probe{};
-  arm_probe.StructSize = static_cast<ULONG>(sizeof(arm_probe));
+  arm_probe.Length = static_cast<ULONG>(sizeof(arm_probe));
   arm_probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
   const FsctlOutcome armed = SendFsctlBounded(
       session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL, &arm_probe,

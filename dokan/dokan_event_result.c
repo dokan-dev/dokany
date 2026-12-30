@@ -26,6 +26,40 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <assert.h>
 #include <stdint.h>
 
+BOOL DokanValidateEventContextFrame(_In_reads_bytes_opt_(RemainingBytes)
+                                        const EVENT_CONTEXT *Context,
+                                    _In_ size_t RemainingBytes,
+                                    _Out_ size_t *OutAdvance) {
+  *OutAdvance = 0u;
+  if (Context == NULL || RemainingBytes < DOKAN_EVENT_CONTEXT_V3_0_SIZE) {
+    DokanDbgPrintW(
+        L"Dokan Error: Truncated EVENT_CONTEXT frame (remaining=%Iu).\n",
+        RemainingBytes);
+    return FALSE;
+  }
+  assert(((uintptr_t)Context % 8u) == 0u);
+  ULONG contextLength = Context->Length;
+  size_t advance = 0u;
+  if (!DokanCoreStepEventContextBatch(RemainingBytes, contextLength,
+                                      DOKAN_EVENT_CONTEXT_V3_0_SIZE,
+                                      &advance)) {
+    DokanDbgPrintW(
+        L"Dokan Error: Invalid EVENT_CONTEXT length %lu (remaining=%Iu).\n",
+        contextLength, RemainingBytes);
+    return FALSE;
+  }
+  USHORT headerSize = Context->HeaderSize;
+  if (headerSize < DOKAN_EVENT_CONTEXT_V3_0_SIZE ||
+      (ULONG)headerSize > contextLength) {
+    DokanDbgPrintW(
+        L"Dokan Error: Invalid EVENT_CONTEXT HeaderSize %u (length=%lu).\n",
+        (unsigned int)headerSize, contextLength);
+    return FALSE;
+  }
+  *OutAdvance = advance;
+  return TRUE;
+}
+
 BOOL DokanTryGetEventInformationLength(ULONG BufferSize,
                                        PULONG EventInfoLength) {
   if (EventInfoLength == NULL) {
@@ -117,24 +151,27 @@ static NTSTATUS CreateDispatchCommonInternal(PDOKAN_IO_EVENT IoEvent,
          IoEvent->EventResultSize >= expectedLength);
   assert(((uintptr_t)&IoEvent->EventResult->Buffer[0] % 64) == 0);
 
-  IoEvent->EventResult->StructSize = sizeof(EVENT_INFORMATION);
+  IoEvent->EventResult->Length = sizeof(EVENT_INFORMATION);
+  IoEvent->EventResult->Flags = 0;
   IoEvent->EventResult->SerialNumber = IoEvent->EventContext->SerialNumber;
-  IoEvent->EventResult->Context = IoEvent->EventContext->Context;
+  IoEvent->EventResult->Reserved0 = 0;
+  // Context is create-only; only DispatchCreate populates it on a successful
+  // IRP_MJ_CREATE after inserting into OpenTable.
+  IoEvent->EventResult->Context = 0;
+  IoEvent->EventResult->MetadataOffset = 0;
+  IoEvent->EventResult->MetadataBytes = 0;
+  ZeroMemory(IoEvent->EventResult->Reserved,
+             sizeof(IoEvent->EventResult->Reserved));
   return STATUS_SUCCESS;
 }
 
 static VOID RecordFallbackError(_Inout_ PDOKAN_IO_EVENT IoEvent,
-                                NTSTATUS Status, BOOL ForceClearContext) {
+                                NTSTATUS Status) {
   assert(IoEvent != NULL);
   assert(IoEvent->EventContext != NULL);
   assert(IoEvent->EventResult == NULL);
 
-  BOOL hadOpenInfo = IoEvent->DokanOpenInfo != NULL;
   ReleaseDokanOpenInfo(IoEvent);
-
-  const ULONG major = IoEvent->EventContext->MajorFunction;
-  BOOL clearContext = ForceClearContext || major == IRP_MJ_CREATE ||
-                      (hadOpenInfo && IoEvent->DokanOpenInfo == NULL);
 
   IoEvent->HasFallbackStatus = TRUE;
   // Preserve the dispatch error status (including for IRP_MJ_CLEANUP) so
@@ -142,26 +179,6 @@ static VOID RecordFallbackError(_Inout_ PDOKAN_IO_EVENT IoEvent,
   // latching FinalDeleteCompleted/Unlinked before normalizing the outward
   // IRP_MJ_CLEANUP status to STATUS_SUCCESS.
   IoEvent->FallbackStatus = Status;
-  IoEvent->FallbackContext = clearContext ? 0 : IoEvent->EventContext->Context;
-}
-
-static VOID CompleteDispatchErrorInternal(PDOKAN_IO_EVENT IoEvent,
-                                          NTSTATUS Status,
-                                          BOOL ForceClearContext) {
-  BOOL ignoredDefaultPoolFailed = FALSE;
-  if (CreateDispatchCommonInternal(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
-                                   /*ClearNonPoolBuffer=*/TRUE,
-                                   &ignoredDefaultPoolFailed) ==
-      STATUS_SUCCESS) {
-    IoEvent->EventResult->BufferLength = 0;
-    IoEvent->EventResult->Status = Status;
-    if (ForceClearContext) {
-      IoEvent->EventResult->Context = 0;
-    }
-    EventCompletion(IoEvent);
-  } else {
-    RecordFallbackError(IoEvent, Status, ForceClearContext);
-  }
 }
 
 BOOL DokanHasPendingEventReply(_In_opt_ const DOKAN_IO_EVENT *IoEvent) {
@@ -241,12 +258,13 @@ BOOL DokanSetupIoEventForProcessing(PDOKAN_IO_EVENT IoEvent) {
 
 VOID DokanRejectInvalidOpenId(PDOKAN_IO_EVENT IoEvent) {
   const ULONG major = IoEvent->EventContext->MajorFunction;
-  const ULONG serial = IoEvent->EventContext->SerialNumber;
+  const ULONG64 serial = IoEvent->EventContext->SerialNumber;
   if (major == IRP_MJ_CLOSE) {
     DbgPrint(
         "Dokan Warning: Ignoring IRP_MJ_CLOSE with invalid or closed OpenId "
-        "0x%llx (serial %lu).\n",
-        (unsigned long long)IoEvent->EventContext->Context, serial);
+        "0x%llx (serial %llu).\n",
+        (unsigned long long)IoEvent->EventContext->Context,
+        (unsigned long long)serial);
     return;
   }
   if (serial == 0) {
@@ -258,23 +276,25 @@ VOID DokanRejectInvalidOpenId(PDOKAN_IO_EVENT IoEvent) {
   }
   DbgPrint(
       "Dokan Warning: Rejecting IRP 0x%lx with invalid or closed OpenId "
-      "0x%llx (serial %lu).\n",
-      major, (unsigned long long)IoEvent->EventContext->Context, serial);
+      "0x%llx (serial %llu).\n",
+      major, (unsigned long long)IoEvent->EventContext->Context,
+      (unsigned long long)serial);
   NTSTATUS status = STATUS_INVALID_HANDLE;
   if (major == IRP_MJ_CREATE) {
     status = STATUS_INVALID_PARAMETER;
   }
   // Reply even for canceled or timed-out IRPs: DokanCompleteIrp ignores
   // unmatched serial numbers and discards any matching orphaned POSIX rename.
-  CompleteDispatchErrorInternal(IoEvent, status, /*ForceClearContext=*/TRUE);
+  DokanCompleteDispatchError(IoEvent, status);
 }
 
 VOID HandleUnknownEvent(PDOKAN_IO_EVENT IoEvent) {
-  const ULONG serial = IoEvent->EventContext->SerialNumber;
+  const ULONG64 serial = IoEvent->EventContext->SerialNumber;
   DokanDbgPrintW(
-      L"Dokan Warning: Unsupported IRP 0x%x (serial %lu), event Info = 0x%p.\n",
-      (unsigned int)IoEvent->EventContext->MajorFunction, serial,
-      (const void *)IoEvent->EventContext);
+      L"Dokan Warning: Unsupported IRP 0x%x (serial %llu), event Info = "
+      L"0x%p.\n",
+      (unsigned int)IoEvent->EventContext->MajorFunction,
+      (unsigned long long)serial, (const void *)IoEvent->EventContext);
   if (serial == 0) {
     // SerialNumber == 0 denotes a no-reply notification.
     ReleaseDokanOpenInfo(IoEvent);
@@ -289,7 +309,17 @@ VOID HandleUnknownEvent(PDOKAN_IO_EVENT IoEvent) {
 }
 
 VOID DokanCompleteDispatchError(PDOKAN_IO_EVENT IoEvent, NTSTATUS Status) {
-  CompleteDispatchErrorInternal(IoEvent, Status, /*ForceClearContext=*/FALSE);
+  BOOL ignoredDefaultPoolFailed = FALSE;
+  if (CreateDispatchCommonInternal(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
+                                   /*ClearNonPoolBuffer=*/TRUE,
+                                   &ignoredDefaultPoolFailed) ==
+      STATUS_SUCCESS) {
+    IoEvent->EventResult->BufferLength = 0;
+    IoEvent->EventResult->Status = Status;
+    EventCompletion(IoEvent);
+  } else {
+    RecordFallbackError(IoEvent, Status);
+  }
 }
 
 BOOL DokanPrepareDispatchResult(PDOKAN_IO_EVENT IoEvent, ULONG SizeOfEventInfo,
@@ -305,7 +335,7 @@ BOOL DokanPrepareDispatchResult(PDOKAN_IO_EVENT IoEvent, ULONG SizeOfEventInfo,
   }
   DokanFilenameStringRelease(FileName);
   if (defaultPoolFailed) {
-    RecordFallbackError(IoEvent, status, /*ForceClearContext=*/FALSE);
+    RecordFallbackError(IoEvent, status);
   } else {
     DokanCompleteDispatchError(IoEvent, status);
   }
@@ -344,7 +374,6 @@ static VOID ClearIoEventReplyState(_Inout_ PDOKAN_IO_EVENT IoEvent) {
   IoEvent->PoolAllocated = FALSE;
   IoEvent->HasFallbackStatus = FALSE;
   IoEvent->FallbackStatus = STATUS_SUCCESS;
-  IoEvent->FallbackContext = 0;
 }
 
 static VOID ReleaseIoEventBuffers(_Inout_ PDOKAN_IO_EVENT IoEvent) {
@@ -362,7 +391,7 @@ static VOID PrepareEventResultReply(_In_ const DOKAN_IO_EVENT *IoEvent,
   PEVENT_INFORMATION eventInfo = IoEvent->EventResult;
   DWORD inputLength =
       GetEventInfoSize(IoEvent->EventContext->MajorFunction, eventInfo);
-  eventInfo->StructSize = inputLength;
+  eventInfo->Length = inputLength;
   eventInfo->PullEventTimeoutMs = PullTimeoutMs;
 
   Reply->EventInfo = eventInfo;
@@ -378,10 +407,11 @@ static VOID PrepareFallbackReply(_In_ const DOKAN_IO_EVENT *IoEvent,
                                  _Out_ DOKAN_PENDING_REPLY *Reply) {
   assert(IoEvent->EventContext != NULL);
   ZeroMemory(FallbackReply, sizeof(*FallbackReply));
-  FallbackReply->StructSize = sizeof(EVENT_INFORMATION);
+  FallbackReply->Length = sizeof(EVENT_INFORMATION);
   FallbackReply->SerialNumber = IoEvent->EventContext->SerialNumber;
   FallbackReply->Status = IoEvent->FallbackStatus;
-  FallbackReply->Context = IoEvent->FallbackContext;
+  // Context is create-only and never echoed on error or non-create replies.
+  FallbackReply->Context = 0;
   FallbackReply->BufferLength = 0;
   FallbackReply->PullEventTimeoutMs = PullTimeoutMs;
 

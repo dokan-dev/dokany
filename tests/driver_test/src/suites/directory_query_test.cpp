@@ -89,7 +89,7 @@ constexpr size_t kChainBufBytes = 512u;
 
 EVENT_INFORMATION MakeNonBlockingProbe() {
   EVENT_INFORMATION probe{};
-  probe.StructSize = sizeof(probe);
+  probe.Length = sizeof(probe);
   probe.SerialNumber = 0;
   probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
   return probe;
@@ -101,7 +101,7 @@ FsctlOutcome ArmRawSession(HANDLE disk, DWORD timeout_ms) {
                           sizeof(probe), nullptr, 0, timeout_ms);
 }
 
-std::vector<uint8_t> BuildDirReply(ULONG serial, NTSTATUS status,
+std::vector<uint8_t> BuildDirReply(ULONG64 serial, NTSTATUS status,
                                    ULONG64 context, ULONG dir_index,
                                    const uint8_t *payload, ULONG payload_len,
                                    ULONG reported_buffer_len) {
@@ -110,7 +110,7 @@ std::vector<uint8_t> BuildDirReply(ULONG serial, NTSTATUS status,
                                       static_cast<size_t>(payload_len));
   std::vector<uint8_t> buf(total, 0u);
   auto *reply = reinterpret_cast<PEVENT_INFORMATION>(buf.data());
-  reply->StructSize = static_cast<ULONG>(total);
+  reply->Length = static_cast<ULONG>(total);
   reply->SerialNumber = serial;
   reply->Status = status;
   reply->Context = context;
@@ -374,10 +374,10 @@ void SendRawReply(HANDLE disk, const void *reply, ULONG reply_size,
                                      reply_size, nullptr, 0, timeout_ms));
 }
 
-void ReplySimpleCreate(HANDLE disk, ULONG serial, ULONG64 context,
+void ReplySimpleCreate(HANDLE disk, ULONG64 serial, ULONG64 context,
                        ULONG create_flags, DWORD timeout_ms) {
   EVENT_INFORMATION reply{};
-  reply.StructSize = sizeof(reply);
+  reply.Length = sizeof(reply);
   reply.SerialNumber = serial;
   reply.Status = STATUS_SUCCESS;
   reply.Context = context;
@@ -391,7 +391,7 @@ void ReplyIncidental(HANDLE disk, const EVENT_CONTEXT *ev, DWORD timeout_ms) {
     return;
   }
   EVENT_INFORMATION reply{};
-  reply.StructSize = sizeof(reply);
+  reply.Length = sizeof(reply);
   reply.SerialNumber = ev->SerialNumber;
   reply.Context = ev->Context;
   if (ev->MajorFunction == kIrpMjCreate) {

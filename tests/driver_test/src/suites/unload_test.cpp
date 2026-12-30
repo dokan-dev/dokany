@@ -2619,13 +2619,13 @@ void UnloadAndReloadClean(const ScopedDriverReloadGuard &reload_guard,
 
 // Sends a single valid-header EVENT_INFORMATION with a non-zero unmatched
 // SerialNumber followed by 4 trailing bytes. DokanParsePullInput forwards the
-// resulting BatchDisabled/Truncated step status to CollectReplyBatchLocked,
-// which sets BadUsageByCaller and queues DokanDeferredReleaseWorkItem on
+// resulting BatchDisabled/Truncated step status to DokanCompleteIrp's pre-lock
+// ValidateReplyBatch, which queues DokanDeferredReleaseWorkItem on
 // DelayedWorkQueue in PsInitialSystemProcess (sys/event.c, sys/timeout.c).
 FsctlOutcome SendMalformedReplyForDeferredRelease(HANDLE device_handle,
                                                   DWORD timeout_ms) {
   EVENT_INFORMATION hdr{};
-  hdr.StructSize = static_cast<ULONG>(sizeof(EVENT_INFORMATION));
+  hdr.Length = static_cast<ULONG>(sizeof(EVENT_INFORMATION));
   hdr.SerialNumber = 0x7FFFFF01u;
   hdr.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
   std::vector<uint8_t> payload(sizeof(EVENT_INFORMATION) + 4u, 0u);

@@ -324,7 +324,7 @@ int RunIdlePullMountHelper(const std::vector<std::wstring> &args) {
   }
 
   EVENT_INFORMATION probe{};
-  probe.StructSize = sizeof(probe);
+  probe.Length = sizeof(probe);
   probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
   DWORD bytes = 0;
   if (!::DeviceIoControl(sync_pull.get(), FSCTL_EVENT_PROCESS_N_PULL, &probe,
@@ -338,7 +338,7 @@ int RunIdlePullMountHelper(const std::vector<std::wstring> &args) {
   // until the parent terminates this process; keepalive closure handles
   // unmount.
   EVENT_INFORMATION pull_in{};
-  pull_in.StructSize = sizeof(pull_in);
+  pull_in.Length = sizeof(pull_in);
   pull_in.PullEventTimeoutMs = 0;
   std::vector<uint8_t> out(EVENT_CONTEXT_MAX_SIZE, 0);
   while (::DeviceIoControl(sync_pull.get(), FSCTL_EVENT_PROCESS_N_PULL,
@@ -1936,7 +1936,7 @@ struct AlignedEventInfoBuffer {
   std::vector<uint64_t> words;
   ULONG byte_size = 0;
 
-  EVENT_INFORMATION *Reset(ULONG serial_number, ULONG64 context,
+  EVENT_INFORMATION *Reset(ULONG64 serial_number, ULONG64 context,
                            ULONG payload_bytes = 0) {
     constexpr size_t kBufOffset = offsetof(EVENT_INFORMATION, Buffer);
     const size_t total =
@@ -1947,7 +1947,7 @@ struct AlignedEventInfoBuffer {
     words.assign(word_count, 0u);
     byte_size = static_cast<ULONG>(total);
     auto *info = reinterpret_cast<EVENT_INFORMATION *>(words.data());
-    info->StructSize = byte_size;
+    info->Length = byte_size;
     info->SerialNumber = serial_number;
     info->Context = context;
     info->BufferLength = payload_bytes;
@@ -2311,7 +2311,7 @@ void RunRawPullFiniteTimeoutPhase(const MountSlot &slot, DWORD timeout_ms,
   ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
 
   EVENT_INFORMATION pull_in{};
-  pull_in.StructSize = sizeof(pull_in);
+  pull_in.Length = sizeof(pull_in);
   pull_in.PullEventTimeoutMs = 100;
   std::vector<uint8_t> pull_out(EVENT_CONTEXT_MAX_SIZE, 0);
   bool observed_idle_timeout = false;
@@ -2368,7 +2368,7 @@ void RunRawPullUnmountRound(const MountSlot &slot, DWORD timeout_ms,
     // so io_probes enter DokanEventNotification rather than the pre-wait dummy
     // handle branch (sys/create.c).
     EVENT_INFORMATION warmup_in{};
-    warmup_in.StructSize = sizeof(warmup_in);
+    warmup_in.Length = sizeof(warmup_in);
     warmup_in.PullEventTimeoutMs = 1;
     std::vector<uint8_t> warmup_out(EVENT_CONTEXT_MAX_SIZE, 0);
     const FsctlOutcome warmup =
@@ -3057,7 +3057,7 @@ void RunPullTimerUnmountRaceRound(const MountSlot &slot, int round,
         return;
       }
       EVENT_INFORMATION in{};
-      in.StructSize = sizeof(in);
+      in.Length = sizeof(in);
       in.PullEventTimeoutMs = pull_ms;
       std::vector<uint8_t> out(EVENT_CONTEXT_MAX_SIZE, 0);
       const FsctlOutcome res = SendFsctlBounded(
@@ -3190,7 +3190,7 @@ TEST(TeardownAndMountSuite, PullFiniteTimeoutContractsNear100Ms) {
   long_guard.req = std::make_unique<AsyncRequest>(EVENT_CONTEXT_MAX_SIZE);
   ASSERT_TRUE(long_guard.req->valid());
   EVENT_INFORMATION long_in{};
-  long_in.StructSize = sizeof(long_in);
+  long_in.Length = sizeof(long_in);
   long_in.PullEventTimeoutMs = 4000;
   for (int attempt = 0; attempt < 16; ++attempt) {
     long_guard.req->Reset();
@@ -3207,7 +3207,7 @@ TEST(TeardownAndMountSuite, PullFiniteTimeoutContractsNear100Ms) {
   const ULONGLONG long_park_ms = ::GetTickCount64();
 
   EVENT_INFORMATION short_in{};
-  short_in.StructSize = sizeof(short_in);
+  short_in.Length = sizeof(short_in);
   short_in.PullEventTimeoutMs = 100;
   AsyncRequestGuard short_guard;
   short_guard.handle = short_handle.get();
@@ -4109,7 +4109,7 @@ void ReplyToRawLogPumpEvent(const uint8_t *frame, size_t frame_len,
     return;
   }
   alignas(8) EVENT_INFORMATION reply{};
-  reply.StructSize = static_cast<ULONG>(sizeof(reply));
+  reply.Length = static_cast<ULONG>(sizeof(reply));
   reply.SerialNumber = ev.SerialNumber;
   reply.Context = ev.Context;
   if (ev.MajorFunction == kLogPumpIrpMjCreate) {
@@ -4169,7 +4169,7 @@ void RunRawLogPump(const std::shared_ptr<RawLogPumpState> &state) {
   std::vector<uint64_t> out_buf(EVENT_CONTEXT_MAX_SIZE / sizeof(uint64_t), 0u);
   const auto *raw = reinterpret_cast<const uint8_t *>(out_buf.data());
   alignas(8) EVENT_INFORMATION pull_in{};
-  pull_in.StructSize = static_cast<ULONG>(sizeof(pull_in));
+  pull_in.Length = static_cast<ULONG>(sizeof(pull_in));
   pull_in.PullEventTimeoutMs = 50u;
 
   while (!state->stop->load(std::memory_order_acquire)) {

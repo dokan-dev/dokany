@@ -135,7 +135,7 @@ struct RawReplyBuffer {
   std::vector<uint64_t> words;
   ULONG byte_size = 0;
 
-  EVENT_INFORMATION *Reset(ULONG serial_number, ULONG64 context,
+  EVENT_INFORMATION *Reset(ULONG64 serial_number, ULONG64 context,
                            ULONG payload_bytes = 0) {
     constexpr size_t kBufOffset = offsetof(EVENT_INFORMATION, Buffer);
     const size_t total =
@@ -146,7 +146,7 @@ struct RawReplyBuffer {
     words.assign(word_count, 0u);
     byte_size = static_cast<ULONG>(total);
     auto *reply = reinterpret_cast<EVENT_INFORMATION *>(words.data());
-    reply->StructSize = byte_size;
+    reply->Length = byte_size;
     reply->SerialNumber = serial_number;
     reply->Context = context;
     reply->BufferLength = payload_bytes;
@@ -1510,9 +1510,16 @@ TEST(RenameFlagsSuite, OversizedSetInformationAndVolumeRootRenameRejected) {
         << error;
     EXPECT_GE(after_basic.large_irp_canceled, before.large_irp_canceled + 1u);
 
-    // 2. Oversized simple rename whose destination exceeds
-    // EVENT_CONTEXT_MAX_SIZE (32600-byte leaf <= 65534 max UNICODE_STRING).
-    const std::wstring huge_leaf(16300u, L'z');
+    // 2. Oversized simple rename whose frame exceeds EVENT_CONTEXT_MAX_SIZE by
+    // one WCHAR once sizeof(EVENT_CONTEXT), the DOKAN_RENAME_INFORMATION
+    // header, the leading '\', and the trailing NUL are counted (matching
+    // DokanCoreCalcRenameEventLength; leaf stays <= 65534 max UNICODE_STRING).
+    constexpr size_t kRenameOverheadBytes =
+        sizeof(EVENT_CONTEXT) + offsetof(DOKAN_RENAME_INFORMATION, FileName) +
+        2u * sizeof(WCHAR);
+    constexpr size_t kOversizedLeafChars =
+        (EVENT_CONTEXT_MAX_SIZE - kRenameOverheadBytes) / sizeof(WCHAR) + 1u;
+    const std::wstring huge_leaf(kOversizedLeafChars, L'z');
     const auto ren_st =
         fstest::core::SetRenameInfo(h.get(), huge_leaf, nullptr, false);
     EXPECT_EQ(ren_st.status, STATUS_INVALID_PARAMETER)

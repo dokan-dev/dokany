@@ -496,8 +496,9 @@ typedef struct _DokanDiskControlBlock {
   USHORT MountGlobally;
   USHORT FileLockInUserMode;
 
-  // to make a unique id for pending IRP
-  ULONG SerialNumber;
+  // Monotonic per-mount unique ID for pending IRPs (updated via
+  // InterlockedIncrement64; 0 is skipped).
+  volatile LONG64 SerialNumber;
 
   ULONG MountId;
   // Monotonic DOKAN_DCB_CONDITION state accessed via ReadAcquire and
@@ -1578,7 +1579,7 @@ typedef struct _REQUEST_CONTEXT {
 // this structure is also used to store event notification IRP
 typedef struct _IRP_ENTRY {
   LIST_ENTRY ListEntry;
-  ULONG SerialNumber;
+  ULONG64 SerialNumber;
   REQUEST_CONTEXT RequestContext;
   BOOLEAN CancelRoutineFreeMemory;
   NTSTATUS AsyncStatus;
@@ -1913,7 +1914,7 @@ typedef struct _DOKAN_PENDING_RENAME {
   USHORT Length;
   BOOLEAN IsPosixNodeReplace;
   BOOLEAN CancelRundownAcquired;
-  ULONG SerialNumber;
+  ULONG64 SerialNumber;
   LARGE_INTEGER ExpireTickCount;
   PDokanDCB Dcb;
   PDokanVCB Vcb;

@@ -603,7 +603,7 @@ VOID DokanPullEventsLocked(__in PDokanDCB Dcb, __inout PIRP Irp,
 typedef struct _DOKAN_PULL_INPUT {
   ULONG WaitTimeoutMs;
   ULONG Flags;
-  ULONG SerialNumber;
+  ULONG64 SerialNumber;
   BOOLEAN HasReply;
 } DOKAN_PULL_INPUT, *PDOKAN_PULL_INPUT;
 
@@ -615,7 +615,7 @@ static NTSTATUS DokanParsePullInput(__in PREQUEST_CONTEXT RequestContext,
   if (inputBufferLength == 0) {
     return STATUS_SUCCESS;
   }
-  const ULONG minHeaderSize = (ULONG)FIELD_OFFSET(EVENT_INFORMATION, Buffer);
+  const ULONG minHeaderSize = DOKAN_EVENT_INFO_HEADER_SIZE;
   PEVENT_INFORMATION eventInfo =
       (PEVENT_INFORMATION)RequestContext->Irp->AssociatedIrp.SystemBuffer;
   if (inputBufferLength < minHeaderSize || eventInfo == NULL) {
@@ -623,17 +623,21 @@ static NTSTATUS DokanParsePullInput(__in PREQUEST_CONTEXT RequestContext,
   }
   uint32_t nextOffset = 0u;
   DOKAN_CORE_REPLY_STEP_STATUS stepStatus = DokanCoreStepReplyBatch(
-      inputBufferLength, /*offset=*/0u, minHeaderSize, eventInfo->StructSize,
-      eventInfo->SerialNumber, /*last_serial_number=*/0u,
+      inputBufferLength, /*offset=*/0u, minHeaderSize, eventInfo->Length,
+      eventInfo->SerialNumber, /*last_serial_number=*/0ULL,
       RequestContext->Dcb->AllowIpcBatching != 0, /*allow_zero_sentinel=*/true,
       &nextOffset);
   // Defer multi-frame batching/trailing-fragment violations on live replies to
-  // CollectReplyBatchLocked so bad-usage logging and deferred unmount still
-  // run.
+  // DokanCompleteIrp's pre-lock batch validation so bad-usage logging and
+  // deferred unmount still run.
   if (stepStatus != DokanCoreReplyStepOk &&
       !(eventInfo->SerialNumber != 0 &&
         (stepStatus == DokanCoreReplyStepBatchDisabled ||
          stepStatus == DokanCoreReplyStepTruncated))) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (!DokanValidateEventInfoReserved(eventInfo,
+                                      DOKAN_EVENT_INFO_VALID_FLAGS)) {
     return STATUS_INVALID_PARAMETER;
   }
   Parsed->WaitTimeoutMs = eventInfo->PullEventTimeoutMs;

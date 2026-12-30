@@ -520,6 +520,8 @@ TEST(WireValidateTest, ValidateCountedUtf16LEAlignmentEmptyAndEmbeddedNul) {
 
 TEST(WireValidateTest, StepReplyBatchPolicyFramingAndSerialOrder) {
   constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+  constexpr uint64_t kAboveU32 = static_cast<uint64_t>(kMaxU32) + 1ULL;
   constexpr uint32_t kMinHdr = 128u;
   uint32_t next_offset = 77u;
 
@@ -537,8 +539,8 @@ TEST(WireValidateTest, StepReplyBatchPolicyFramingAndSerialOrder) {
     uint32_t buffer_len;
     uint32_t offset;
     uint32_t struct_size;
-    uint32_t serial;
-    uint32_t last_serial;
+    uint64_t serial;
+    uint64_t last_serial;
     bool allow_batching;
     bool allow_zero_sentinel;
     DOKAN_CORE_REPLY_STEP_STATUS expected_status;
@@ -588,8 +590,9 @@ TEST(WireValidateTest, StepReplyBatchPolicyFramingAndSerialOrder) {
       // High offset near UINT32_MAX without offset+advance wraparound.
       {"high_offset_exact_final", kMaxU32, kMaxU32 - 128u, 128u, 5u, 4u, true,
        false, DokanCoreReplyStepOk, kMaxU32},
-      // Serial rules: zero disallowed unless sentinel; equal allowed;
-      // decreasing rejected.
+      // Serial rules: zero disallowed unless sentinel; strictly increasing
+      // 64-bit serials required (equal and decreasing rejected, including
+      // across the 32-bit boundary and near UINT64_MAX).
       {"serial_zero_disallowed", 136u, 0u, 136u, 0u, 0u, false, false,
        DokanCoreReplyStepInvalidSerial, 0u},
       {"serial_zero_sentinel_exact", 136u, 0u, 136u, 0u, 0u, false, true,
@@ -602,10 +605,25 @@ TEST(WireValidateTest, StepReplyBatchPolicyFramingAndSerialOrder) {
        true, true, DokanCoreReplyStepInvalidSerial, 0u},
       {"serial_zero_sentinel_rejects_nonzero_offset", 272u, 136u, 136u, 0u, 1u,
        true, true, DokanCoreReplyStepInvalidSerial, 136u},
-      {"serial_equal_accepted", 272u, 136u, 136u, 7u, 7u, true, false,
-       DokanCoreReplyStepOk, 272u},
+      {"serial_equal_rejected", 272u, 136u, 136u, 7u, 7u, true, false,
+       DokanCoreReplyStepInvalidSerial, 136u},
       {"serial_decreasing_rejected", 272u, 136u, 136u, 6u, 7u, true, false,
        DokanCoreReplyStepInvalidSerial, 136u},
+      {"serial_crosses_u32_max", 272u, 136u, 136u, kAboveU32, kMaxU32, true,
+       false, DokanCoreReplyStepOk, 272u},
+      {"serial_above_u32_low_zero_not_sentinel", 136u, 0u, 136u, kAboveU32, 0u,
+       false, false, DokanCoreReplyStepOk, 136u},
+      {"serial_above_u32_same_low32_increasing", 272u, 136u, 136u,
+       kAboveU32 + 5ULL, 5ULL, true, false, DokanCoreReplyStepOk, 272u},
+      {"serial_above_u32_equal_rejected", 272u, 136u, 136u, kAboveU32 + 5ULL,
+       kAboveU32 + 5ULL, true, false, DokanCoreReplyStepInvalidSerial, 136u},
+      {"serial_above_u32_decreasing_high_rejected", 272u, 136u, 136u,
+       kAboveU32 + 9ULL, (2ULL << 32) + 1ULL, true, false,
+       DokanCoreReplyStepInvalidSerial, 136u},
+      {"serial_u64_max_accepted", 272u, 136u, 136u, kMaxU64, kMaxU64 - 1ULL,
+       true, false, DokanCoreReplyStepOk, 272u},
+      {"serial_u64_max_duplicate_rejected", 272u, 136u, 136u, kMaxU64, kMaxU64,
+       true, false, DokanCoreReplyStepInvalidSerial, 136u},
   };
 
   for (const auto &tc : kCases) {
@@ -620,12 +638,13 @@ TEST(WireValidateTest, StepReplyBatchPolicyFramingAndSerialOrder) {
   }
 
   // Multi-frame walk: 3 frames (unaligned 129 -> 136, aligned 136 -> 272,
-  // unaligned exact final 131 -> 403) with equal then increasing serials.
+  // unaligned exact final 131 -> 403) with strictly increasing 64-bit serials
+  // crossing UINT32_MAX.
   constexpr uint32_t kTotalLen = 136u + 136u + 131u;
   uint32_t offset = 0u;
-  uint32_t last_serial = 0u;
+  uint64_t last_serial = 0u;
   const uint32_t sizes[] = {129u, 136u, 131u};
-  const uint32_t serials[] = {10u, 10u, 11u};
+  const uint64_t serials[] = {kMaxU32, kAboveU32, kMaxU64};
   for (size_t i = 0; i < 3; ++i) {
     ASSERT_EQ(DokanCoreStepReplyBatch(kTotalLen, offset, kMinHdr, sizes[i],
                                       serials[i], last_serial, true, false,
@@ -638,8 +657,58 @@ TEST(WireValidateTest, StepReplyBatchPolicyFramingAndSerialOrder) {
   EXPECT_EQ(offset, kTotalLen);
 }
 
+TEST(WireValidateTest, ValidateEventInfoReservedFlagsAndZeroFields) {
+  static_assert(DOKAN_CORE_EVENT_INFO_RESERVED_COUNT == 6u);
+  constexpr uint64_t kZeroReserved[DOKAN_CORE_EVENT_INFO_RESERVED_COUNT] = {};
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+
+  EXPECT_FALSE(DokanCoreValidateEventInfoReserved(0u, 0u, 0u, 0u, 0u, nullptr));
+  EXPECT_TRUE(
+      DokanCoreValidateEventInfoReserved(0u, 0u, 0u, 0u, 0u, kZeroReserved));
+  EXPECT_TRUE(
+      DokanCoreValidateEventInfoReserved(0u, 1u, 0u, 0u, 0u, kZeroReserved));
+  EXPECT_TRUE(
+      DokanCoreValidateEventInfoReserved(1u, 1u, 0u, 0u, 0u, kZeroReserved));
+  EXPECT_TRUE(DokanCoreValidateEventInfoReserved(0x5u, 0x7u, 0u, 0u, 0u,
+                                                 kZeroReserved));
+
+  // Unknown or disallowed flag bits fail (including bit 0 when valid_flags==0).
+  EXPECT_FALSE(
+      DokanCoreValidateEventInfoReserved(1u, 0u, 0u, 0u, 0u, kZeroReserved));
+  EXPECT_FALSE(
+      DokanCoreValidateEventInfoReserved(2u, 1u, 0u, 0u, 0u, kZeroReserved));
+  EXPECT_FALSE(
+      DokanCoreValidateEventInfoReserved(3u, 1u, 0u, 0u, 0u, kZeroReserved));
+  EXPECT_FALSE(DokanCoreValidateEventInfoReserved(0x80000000u, 1u, 0u, 0u, 0u,
+                                                  kZeroReserved));
+  EXPECT_FALSE(DokanCoreValidateEventInfoReserved(kMaxU32, 1u, 0u, 0u, 0u,
+                                                  kZeroReserved));
+
+  // Non-zero Reserved0, MetadataOffset, and MetadataBytes fail.
+  for (const uint32_t bad : {1u, 128u, 0x80000000u, kMaxU32}) {
+    SCOPED_TRACE(bad);
+    EXPECT_FALSE(
+        DokanCoreValidateEventInfoReserved(0u, 1u, bad, 0u, 0u, kZeroReserved));
+    EXPECT_FALSE(
+        DokanCoreValidateEventInfoReserved(0u, 1u, 0u, bad, 0u, kZeroReserved));
+    EXPECT_FALSE(
+        DokanCoreValidateEventInfoReserved(0u, 1u, 0u, 0u, bad, kZeroReserved));
+  }
+
+  // Every slot of Reserved[0..5] rejects both low-bit and high-bit values.
+  for (uint32_t i = 0u; i < DOKAN_CORE_EVENT_INFO_RESERVED_COUNT; ++i) {
+    for (const uint64_t bad : {1ULL, 1ULL << 32, 1ULL << 63}) {
+      SCOPED_TRACE(i);
+      uint64_t reserved[DOKAN_CORE_EVENT_INFO_RESERVED_COUNT] = {};
+      reserved[i] = bad;
+      EXPECT_FALSE(
+          DokanCoreValidateEventInfoReserved(0u, 1u, 0u, 0u, 0u, reserved));
+    }
+  }
+}
+
 TEST(WireValidateTest, AlignEventContextLengthRoundingAndOverflow) {
-  constexpr uint32_t kHdr = 176u;
+  constexpr uint32_t kHdr = 128u;
   constexpr uint32_t kOverhead = 200u;
   constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
   uint32_t aligned = 0xDEADBEEFu;
@@ -692,7 +761,7 @@ TEST(WireValidateTest, AlignEventContextLengthRoundingAndOverflow) {
 }
 
 TEST(WireValidateTest, StepEventContextBatchValidationAndWalk) {
-  constexpr uint32_t kHdr = 176u;
+  constexpr uint32_t kHdr = 128u;
   size_t advance = 0xDEADBEEFu;
 
   // Invalid arguments.
@@ -717,9 +786,9 @@ TEST(WireValidateTest, StepEventContextBatchValidationAndWalk) {
     EXPECT_EQ(advance, 0u);
   }
 
-  // Multi-frame exact walk of 3 aligned frames (184 + 192 + 176 = 552).
-  const uint32_t frames[] = {184u, 192u, 176u};
-  size_t remaining = 184u + 192u + 176u;
+  // Multi-frame exact walk of 3 aligned frames (136 + 144 + 128 = 408).
+  const uint32_t frames[] = {kHdr + 8u, kHdr + 16u, kHdr};
+  size_t remaining = frames[0] + frames[1] + frames[2];
   for (uint32_t frame_len : frames) {
     ASSERT_TRUE(
         DokanCoreStepEventContextBatch(remaining, frame_len, kHdr, &advance));
@@ -735,7 +804,7 @@ uint32_t LegacyPointerAlign(uint32_t size, uint32_t align) {
 }
 
 TEST(WireValidateTest, PlanCreateEventLayoutMaximumLengthAndOverflow) {
-  constexpr uint32_t kBase = 176u;
+  constexpr uint32_t kBase = 128u;
   constexpr uint32_t kAccessOff = 40u;
   constexpr uint32_t kCreateOff = 40u;
   constexpr uint32_t kHdr = 4u;
@@ -844,16 +913,16 @@ TEST(WireValidateTest, PlanCreateEventLayoutMaximumLengthAndOverflow) {
     }
   }
 
-  // Exact EVENT_CONTEXT_MAX_SIZE boundary: 176 + 8 + 8 + (32574 + 2) = 32768.
+  // Exact EVENT_CONTEXT_MAX_SIZE boundary: 128 + 8 + 8 + (32622 + 2) = 32768.
   ASSERT_TRUE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, kHdr,
-                                       kStruct, 8u, 0u, 0u, 0u, 32574u,
+                                       kStruct, 8u, 0u, 0u, 0u, 32622u,
                                        kMaxFrame, &layout));
   EXPECT_EQ(layout.raw_event_length, kMaxFrame);
   EXPECT_EQ(layout.aligned_event_length, kMaxFrame);
 
   // Exceeding EVENT_CONTEXT_MAX_SIZE by 2 bytes fails closed and zeroes output.
   EXPECT_FALSE(DokanCorePlanCreateEvent(kBase, kAccessOff, kCreateOff, kHdr,
-                                        kStruct, 8u, 0u, 0u, 0u, 32576u,
+                                        kStruct, 8u, 0u, 0u, 0u, 32624u,
                                         kMaxFrame, &layout));
   EXPECT_EQ(layout.aligned_event_length, 0u);
 
