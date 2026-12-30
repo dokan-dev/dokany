@@ -157,12 +157,20 @@
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
           "gap": "GAP-23"
         },
+        "DeleteTest.DispositionInfoExForceImageSectionCheckPosixReturnsCannotDelete": {
+          "reason": "dokan3.sys DokanPrepareDispositionDispatch (sys/fileinfo.c) rejects FILE_DISPOSITION_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED before image-section checks until POSIX disposition is implemented",
+          "gap": "GAP-21"
+        },
         "DeleteTest.DispositionInfoExPosixOnEmptyDirectory": {
-          "reason": "Dokan does not unlink directory immediately under FILE_DISPOSITION_POSIX_SEMANTICS",
+          "reason": "dokan3.sys rejects FILE_DISPOSITION_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED until POSIX disposition is implemented",
+          "gap": "GAP-21"
+        },
+        "DeleteTest.DispositionInfoExPosixOnReadOnlyFailsCannotDelete": {
+          "reason": "dokan3.sys DokanPrepareDispositionDispatch (sys/fileinfo.c) rejects FILE_DISPOSITION_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED before read-only checks until POSIX disposition is implemented",
           "gap": "GAP-21"
         },
         "DeleteTest.DispositionInfoExPosixUnlinkAndReuseName": {
-          "reason": "Dokan does not unlink file immediately under FILE_DISPOSITION_POSIX_SEMANTICS",
+          "reason": "dokan3.sys rejects FILE_DISPOSITION_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED until POSIX disposition is implemented",
           "gap": "GAP-21"
         },
         "DeleteTest.HardLinkLegacyDeletePreservesOtherLink": {
@@ -614,7 +622,7 @@
           "gap": "GAP-36"
         },
         "StreamsTest.PosixDeleteFileWhileStreamHandleOpenUnlinksName": {
-          "reason": "Dokan does not unlink a file immediately under POSIX FileDispositionInformationEx while a named stream handle is open",
+          "reason": "dokan3.sys rejects FILE_DISPOSITION_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED until POSIX disposition is implemented",
           "gap": "GAP-21"
         },
         "StreamsTest.SparseNamedStreamZeroDataAndAllocatedRanges": {
@@ -624,6 +632,10 @@
         "StreamsTest.StreamNormalizedNameReturnsStoredCasing": {
           "reason": "dokan3.sys DokanDispatchQueryInformation (sys/fileinfo.c) routes FileNormalizedNameInformation to FillNameInformation, returning caller-supplied stream casing instead of canonical stored casing",
           "gap": "GAP-13"
+        },
+        "StreamsTest.StreamPosixDeleteWhileOpenStaysDeletePending": {
+          "reason": "dokan3.sys DokanPrepareDispositionDispatch (sys/fileinfo.c) rejects FILE_DISPOSITION_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED until POSIX disposition is implemented",
+          "gap": "GAP-21"
         },
         "TimestampsAttrsTest.HardLinkCreationUpdatesChangeTimeNotLastWriteTime": {
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",

@@ -557,6 +557,17 @@ typedef struct _DokanDiskControlBlock {
   // the lifetime of the mount.
   BOOLEAN LockDebugEnabled;
   BOOLEAN LogOplocks;
+  // Mount-immutable opt-in for FILE_RENAME_POSIX_SEMANTICS, snapshotted from
+  // EVENT_START.Flags (DOKAN_EVENT_POSIX_UNLINK_RENAME) before
+  // DO_DEVICE_INITIALIZING is cleared.
+  BOOLEAN PosixUnlinkRename;
+  // Mount-immutable resolved volume geometry from EVENT_START (defaulted in
+  // DokanCreateDiskDevice, finalized in DokanEventStart before
+  // DO_DEVICE_INITIALIZING is cleared). SectorSize is a power of two in
+  // [DOKAN_MIN_SECTOR_SIZE, DOKAN_MAX_SECTOR_SIZE]; AllocationUnitSize is a
+  // power of two in [SectorSize, DOKAN_MAX_ALLOCATION_UNIT_SIZE].
+  USHORT SectorSize;
+  ULONG AllocationUnitSize;
 
   // How often to garbage-collect FCBs. If this is 0, we use the historical
   // default behavior of freeing them on the spot and in the current context
@@ -770,6 +781,22 @@ typedef struct _DokanVolumeControlBlock {
 
 static __inline BOOLEAN DokanHasEventWait(__in const DokanVCB *Vcb) {
   return ReadAcquire8((CHAR const volatile *)&Vcb->HasEventWait) != FALSE;
+}
+
+// Sets DEVICE_OBJECT::SectorSize on a Dokan-owned disk or volume device while
+// DO_DEVICE_INITIALIZING is still set. AlignmentRequirement intentionally stays
+// at FILE_BYTE_ALIGNMENT (0): it constrains DMA buffer-address alignment rather
+// than logical sector size, and Dokan is a software virtual device.
+static __inline VOID DokanSetDeviceSectorSize(
+    _Inout_ PDEVICE_OBJECT DeviceObject, _In_ USHORT SectorSize) {
+  ASSERT(FlagOn(DeviceObject->Flags, DO_DEVICE_INITIALIZING));
+  ASSERT(SectorSize >= DOKAN_MIN_SECTOR_SIZE &&
+         SectorSize <= DOKAN_MAX_SECTOR_SIZE &&
+         (SectorSize & (SectorSize - 1u)) == 0u);
+  // Virtual disk and volume devices must set DEVICE_OBJECT::SectorSize before
+  // clearing DO_DEVICE_INITIALIZING, and the WDK provides no setter API.
+#pragma warning(suppress : 28175)
+  DeviceObject->SectorSize = SectorSize;
 }
 
 // Captures information about how oplocks have been used with an FCB for the

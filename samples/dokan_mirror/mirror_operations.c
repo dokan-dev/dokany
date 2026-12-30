@@ -179,8 +179,10 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
                  ACCESS_MASK DesiredAccess, ULONG FileAttributes,
                  ULONG ShareAccess, ULONG CreateDisposition,
                  ULONG CreateOptions, PDOKAN_FILE_INFO DokanFileInfo) {
+  // Defensive-only: dokan3.sys rejects FILE_OPEN_BY_FILE_ID with
+  // STATUS_NOT_IMPLEMENTED before dispatching IRP_MJ_CREATE to user mode.
   if ((CreateOptions & FILE_OPEN_BY_FILE_ID) != 0) {
-    return STATUS_NOT_SUPPORTED;
+    return STATUS_NOT_IMPLEMENTED;
   }
 
   MIRROR_NT_PATH ntPath;

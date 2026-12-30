@@ -184,6 +184,40 @@ DOKAN_CORE_EVENT_START_STATUS DokanCoreValidateEventStartHeader(
   return DokanCoreEventStartOk;
 }
 
+static bool IsPowerOfTwoInRangeU32(uint32_t value, uint32_t min_value,
+                                   uint32_t max_value) {
+  return value >= min_value && value <= max_value &&
+         (value & (value - 1u)) == 0u;
+}
+
+bool DokanCoreResolveMountGeometry(uint32_t in_sector, uint32_t in_alloc,
+                                   uint32_t *out_sector, uint32_t *out_alloc) {
+  if (out_sector != NULL) {
+    *out_sector = 0u;
+  }
+  if (out_alloc != NULL) {
+    *out_alloc = 0u;
+  }
+  if (out_sector == NULL || out_alloc == NULL) {
+    return false;
+  }
+  const uint32_t sector =
+      (in_sector == 0u) ? DOKAN_CORE_MIN_SECTOR_SIZE : in_sector;
+  if (!IsPowerOfTwoInRangeU32(sector, DOKAN_CORE_MIN_SECTOR_SIZE,
+                              DOKAN_CORE_MAX_SECTOR_SIZE)) {
+    return false;
+  }
+  const uint32_t alloc = (in_alloc == 0u) ? sector : in_alloc;
+  if (!IsPowerOfTwoInRangeU32(alloc, DOKAN_CORE_MIN_ALLOCATION_UNIT_SIZE,
+                              DOKAN_CORE_MAX_ALLOCATION_UNIT_SIZE) ||
+      alloc < sector) {
+    return false;
+  }
+  *out_sector = sector;
+  *out_alloc = alloc;
+  return true;
+}
+
 bool DokanCoreCalcEventInfoLength(uint32_t min_struct_size,
                                   uint32_t buffer_offset, uint32_t buffer_size,
                                   uint32_t *out_length) {

@@ -174,6 +174,16 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #define DOKAN_DEFAULT_SECTOR_SIZE 512
 #define DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE 512
+// Valid per-mount geometry bounds for EVENT_START.SectorSize and
+// EVENT_START.AllocationUnitSize (0 selects the default). SectorSize is capped
+// at 32768 so every valid power of two fits in USHORT
+// DEVICE_OBJECT::SectorSize without overflowing to 0. AllocationUnitSize allows
+// powers of two up to 32 MiB (matching exFAT; NTFS supports up to 2 MiB) and
+// must be >= the resolved SectorSize.
+#define DOKAN_MIN_SECTOR_SIZE 512u
+#define DOKAN_MAX_SECTOR_SIZE 32768u
+#define DOKAN_MIN_ALLOCATION_UNIT_SIZE 512u
+#define DOKAN_MAX_ALLOCATION_UNIT_SIZE (32u * 1024u * 1024u)
 #define DOKAN_DEFAULT_DISK_SIZE (1024ULL * 1024ULL * 1024ULL)
 
 // Driver debug log bitmask accepted by FSCTL_SET_DEBUG_MODE. Bits outside
@@ -538,7 +548,15 @@ typedef struct _EVENT_INFORMATION {
 // Per-mount debug flags; require an elevated caller (DokanIsCallerPrivileged).
 #define DOKAN_EVENT_DEBUG_LOCK (1ULL << 11)
 #define DOKAN_EVENT_DEBUG_OPLOCKS (1ULL << 12)
-// Mask of all standard DOKAN_EVENT_* bits currently defined (bits 0..12).
+// Opts the mount into FILE_RENAME_POSIX_SEMANTICS on FileRenameInformationEx
+// (bit reserved 1:1 for future SDK DOKAN_OPTION_POSIX_UNLINK_RENAME, #1659).
+// When unset, the driver rejects FILE_RENAME_POSIX_SEMANTICS with
+// STATUS_NOT_SUPPORTED without forwarding to user mode.
+// FILE_DISPOSITION_POSIX_SEMANTICS remains rejected with STATUS_NOT_SUPPORTED
+// (and FILE_SUPPORTS_POSIX_UNLINK_RENAME must not be advertised) until POSIX
+// disposition support is implemented.
+#define DOKAN_EVENT_POSIX_UNLINK_RENAME (1ULL << 13)
+// Mask of all standard DOKAN_EVENT_* bits currently defined (bits 0..13).
 // Standard bits outside this mask (after masking off DOKAN_EVENT_PRIVATE_MASK)
 // are rejected in FSCTL_EVENT_START with DOKAN_START_FAILED and
 // DetailStatus == STATUS_NOT_SUPPORTED.
@@ -549,13 +567,12 @@ typedef struct _EVENT_INFORMATION {
    DOKAN_EVENT_CASE_SENSITIVE | DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT |   \
    DOKAN_EVENT_DISPATCH_DRIVER_LOGS | DOKAN_EVENT_ALLOW_IPC_BATCHING | \
    DOKAN_EVENT_DRIVE_LETTER_IN_USE | DOKAN_EVENT_DEBUG_LOCK |          \
-   DOKAN_EVENT_DEBUG_OPLOCKS)
+   DOKAN_EVENT_DEBUG_OPLOCKS | DOKAN_EVENT_POSIX_UNLINK_RENAME)
 // Bits 0..12 are translated explicitly between wire DOKAN_EVENT_* and SDK
 // DOKAN_OPTION_* (never cast directly); DOKAN_EVENT_* bits 10..12 are
 // wire-only.
 // Bits 13..55 use 1:1 bit numbering between DOKAN_EVENT_* and DOKAN_OPTION_*.
 // Reserved bits below are comment-only and inactive until implemented:
-//   bit 13: DOKAN_EVENT_POSIX_UNLINK_RENAME (#1659)
 //   bit 14: DOKAN_EVENT_SAME_USER_SESSIONS (#1328)
 //   bit 15: DOKAN_EVENT_TARGET_SESSION (#1196)
 //   bit 16: DOKAN_EVENT_NO_INITIAL_MOUNT (#136)
@@ -654,8 +671,13 @@ typedef struct _EVENT_DRIVER_INFO {
 // - MinorVersion is informational and never used to reject a mount.
 // - Empty MountPoint is rejected for both disk and network mounts until
 //   DRIVELESS_UNC (feature bit 14, #879) is implemented.
-// - SectorSize and AllocationUnitSize are currently reserved-zero slots and
-//   must be 0 until per-mount geometry validation and propagation land (#1638).
+// - SectorSize and AllocationUnitSize configure per-mount volume geometry.
+//   SectorSize == 0 selects DOKAN_DEFAULT_SECTOR_SIZE (512); non-zero values
+//   must be a power of two in [DOKAN_MIN_SECTOR_SIZE, DOKAN_MAX_SECTOR_SIZE]
+//   ([512, 32768]). AllocationUnitSize == 0 selects the resolved SectorSize;
+//   non-zero values must be a power of two in [DOKAN_MIN_ALLOCATION_UNIT_SIZE,
+//   DOKAN_MAX_ALLOCATION_UNIT_SIZE] ([512, 32 MiB]) and >= the resolved
+//   SectorSize.
 // - Private-mask rule: bits 56..63 (0xFF00000000000000ULL,
 //   DOKAN_EVENT_PRIVATE_MASK / DOKAN_FEATURE_PRIVATE_MASK) are masked off
 //   before standard Flags, RequestedFeatures, and RequiredFeatures checks and
@@ -688,7 +710,7 @@ typedef struct _EVENT_DRIVER_INFO {
 //   (STATUS_INVALID_PARAMETER), unknown standard Flags (STATUS_NOT_SUPPORTED),
 //   RequiredFeatures not a subset of RequestedFeatures
 //   (STATUS_INVALID_PARAMETER), unmet RequiredFeatures (STATUS_NOT_SUPPORTED),
-//   non-zero SectorSize/AllocationUnitSize (STATUS_INVALID_PARAMETER), invalid
+//   invalid SectorSize/AllocationUnitSize (STATUS_INVALID_PARAMETER), invalid
 //   or empty MountPoint (STATUS_INVALID_PARAMETER), DOKAN_NETWORK_FILE_SYSTEM
 //   or DOKAN_EVENT_CURRENT_SESSION combined with DOKAN_EVENT_MOUNT_MANAGER
 //   (STATUS_INVALID_PARAMETER), non-empty UNCName on a non-network mount

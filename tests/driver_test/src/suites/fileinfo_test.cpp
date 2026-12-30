@@ -1447,6 +1447,186 @@ void VerifyNoBufferingPositionAlignment(std::wstring_view path,
   ASSERT_NO_FATAL_FAILURE(ExpectFilePositionEq(h.value->get(), 4096));
 }
 
+struct PositionedIoRequest {
+  bool is_write = false;
+  bool is_overlapped = false;
+  void *buf = nullptr;
+  DWORD len = 0;
+  LONGLONG offset = 0;
+};
+
+DWORD RunOverlappedPositionedIo(HANDLE h, const PositionedIoRequest &req,
+                                DWORD timeout_ms, DWORD *transferred_out) {
+  const auto uoff = static_cast<uint64_t>(req.offset);
+  AsyncRequestGuard guard;
+  guard.handle = h;
+  guard.req = std::make_unique<AsyncRequest>(req.len, uoff);
+  if (!guard.req->valid()) {
+    const DWORD alloc_err = ::GetLastError();
+    return (alloc_err != ERROR_SUCCESS) ? alloc_err : ERROR_OUTOFMEMORY;
+  }
+  if (req.is_write) {
+    std::memcpy(guard.req->bytes(), req.buf, req.len);
+  } else {
+    std::memset(guard.req->bytes(), 0, req.len);
+  }
+
+  ::SetLastError(ERROR_SUCCESS);
+  BOOL ok = FALSE;
+  if (req.is_write) {
+    ok = ::WriteFile(h, guard.req->bytes(), req.len, nullptr, &guard.req->ov);
+  } else {
+    ok = ::ReadFile(h, guard.req->bytes(), req.len, nullptr, &guard.req->ov);
+  }
+
+  DWORD done_err = ERROR_SUCCESS;
+  if (ok != FALSE) {
+    ::SetLastError(ERROR_SUCCESS);
+    if (::GetOverlappedResult(h, &guard.req->ov, transferred_out,
+                              /*bWait=*/FALSE) == FALSE) {
+      return ::GetLastError();
+    }
+  } else {
+    const DWORD start_err = ::GetLastError();
+    if (start_err != ERROR_IO_PENDING) {
+      return start_err;
+    }
+    guard.req->pending = true;
+    const auto waited = WaitOverlappedError(h, guard.req.get(), timeout_ms,
+                                            &done_err, transferred_out);
+    if (!waited) {
+      ADD_FAILURE() << waited.message();
+      return WAIT_TIMEOUT;
+    }
+  }
+
+  if (done_err == ERROR_SUCCESS && !req.is_write && *transferred_out > 0u) {
+    std::memcpy(req.buf, guard.req->bytes(),
+                (std::min)(*transferred_out, req.len));
+  }
+  return done_err;
+}
+
+DWORD RunPositionedWin32Io(HANDLE h, const PositionedIoRequest &req,
+                           DWORD timeout_ms, DWORD *transferred_out) {
+  *transferred_out = 0;
+  if (req.is_overlapped) {
+    return RunOverlappedPositionedIo(h, req, timeout_ms, transferred_out);
+  }
+  OVERLAPPED ov{};
+  const auto uoff = static_cast<ULONGLONG>(req.offset);
+  ov.Offset = static_cast<DWORD>(uoff & 0xFFFFFFFFu);
+  ov.OffsetHigh = static_cast<DWORD>((uoff >> 32u) & 0xFFFFFFFFu);
+  ::SetLastError(ERROR_SUCCESS);
+  BOOL ok = FALSE;
+  if (req.is_write) {
+    ok = ::WriteFile(h, req.buf, req.len, transferred_out, &ov);
+  } else {
+    ok = ::ReadFile(h, req.buf, req.len, transferred_out, &ov);
+  }
+  return (ok != FALSE) ? ERROR_SUCCESS : ::GetLastError();
+}
+
+void VerifyVolumeSizeGeometry(std::wstring_view path, ULONG expected_sector,
+                              ULONG expected_alloc) {
+  auto h = CreateWin32File(path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(h.ok()) << FormatWin32Error(h.error);
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
+
+  const ULONG expected_spau = expected_alloc / expected_sector;
+  fstest::nt::IoStatusBlock iosb{};
+  alignas(fstest::nt::kInfoBufferAlignment)
+      fstest::nt::FileFsSizeInfo size_info{};
+  NTSTATUS st = ntdll.NtQueryVolumeInformationFile(
+      h.value->get(), &iosb, &size_info, static_cast<ULONG>(sizeof(size_info)),
+      fstest::nt::FsInfoClass::FileFsSizeInformation);
+  ASSERT_EQ(st, STATUS_SUCCESS) << FormatNtStatus(st);
+  EXPECT_EQ(size_info.bytes_per_sector, expected_sector);
+  EXPECT_EQ(size_info.sectors_per_allocation_unit, expected_spau);
+
+  iosb = {};
+  alignas(fstest::nt::kInfoBufferAlignment)
+      fstest::nt::FileFsFullSizeInfo full_info{};
+  st = ntdll.NtQueryVolumeInformationFile(
+      h.value->get(), &iosb, &full_info, static_cast<ULONG>(sizeof(full_info)),
+      fstest::nt::FsInfoClass::FileFsFullSizeInformation);
+  ASSERT_EQ(st, STATUS_SUCCESS) << FormatNtStatus(st);
+  EXPECT_EQ(full_info.bytes_per_sector, expected_sector);
+  EXPECT_EQ(full_info.sectors_per_allocation_unit, expected_spau);
+}
+
+void VerifyNoBufferingSectorAlignment(std::wstring_view path, DWORD extra_flags,
+                                      ULONG sector_size, uint8_t fill_byte,
+                                      DWORD timeout_ms) {
+  ASSERT_GT(sector_size, 512u);
+  const bool is_overlapped = (extra_flags & FILE_FLAG_OVERLAPPED) != 0u;
+  const LONGLONG sector = static_cast<LONGLONG>(sector_size);
+  auto h = CreateWin32File(path, GENERIC_READ | GENERIC_WRITE, kShareAll,
+                           OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | extra_flags);
+  ASSERT_TRUE(h.ok()) << FormatWin32Error(h.error);
+
+  ASSERT_EQ(SetFilePositionNt(h.value->get(), sector), STATUS_SUCCESS);
+  ASSERT_NO_FATAL_FAILURE(ExpectFilePositionEq(h.value->get(), sector));
+
+  const std::array<LONGLONG, 5> bad_offsets = {1, 512, sector - 1, sector + 1,
+                                               -sector};
+  for (const LONGLONG bad : bad_offsets) {
+    SCOPED_TRACE(bad);
+    const NTSTATUS status = SetFilePositionNt(h.value->get(), bad);
+    EXPECT_EQ(status, STATUS_INVALID_PARAMETER) << FormatNtStatus(status);
+    ASSERT_NO_FATAL_FAILURE(ExpectFilePositionEq(h.value->get(), sector));
+  }
+  EXPECT_EQ(SetFilePositionNt(h.value->get(), 0), STATUS_SUCCESS);
+  ASSERT_NO_FATAL_FAILURE(ExpectFilePositionEq(h.value->get(), 0));
+  EXPECT_EQ(SetFilePositionNt(h.value->get(), sector * 2), STATUS_SUCCESS);
+  ASSERT_NO_FATAL_FAILURE(ExpectFilePositionEq(h.value->get(), sector * 2));
+
+  VirtualBuffer write_buf(sector_size);
+  VirtualBuffer read_buf(sector_size);
+  ASSERT_NE(write_buf.ptr, nullptr);
+  ASSERT_NE(read_buf.ptr, nullptr);
+  std::memset(write_buf.ptr, fill_byte, sector_size);
+  std::memset(read_buf.ptr, 0x00, sector_size);
+
+  DWORD transferred = 0;
+  // Unaligned 512-byte lengths and offsets must fail against the larger sector.
+  ASSERT_EQ(RunPositionedWin32Io(h.value->get(),
+                                 {false, is_overlapped, read_buf.ptr, 512u, 0},
+                                 timeout_ms, &transferred),
+            static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+  ASSERT_EQ(RunPositionedWin32Io(h.value->get(),
+                                 {true, is_overlapped, write_buf.ptr, 512u, 0},
+                                 timeout_ms, &transferred),
+            static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+  ASSERT_EQ(RunPositionedWin32Io(
+                h.value->get(),
+                {false, is_overlapped, read_buf.ptr, sector_size, 512},
+                timeout_ms, &transferred),
+            static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+  ASSERT_EQ(RunPositionedWin32Io(
+                h.value->get(),
+                {true, is_overlapped, write_buf.ptr, sector_size, 512},
+                timeout_ms, &transferred),
+            static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+
+  // Sector-aligned write and read at offset == sector_size succeed.
+  ASSERT_EQ(RunPositionedWin32Io(
+                h.value->get(),
+                {true, is_overlapped, write_buf.ptr, sector_size, sector},
+                timeout_ms, &transferred),
+            static_cast<DWORD>(ERROR_SUCCESS));
+  EXPECT_EQ(transferred, sector_size);
+  ASSERT_EQ(RunPositionedWin32Io(
+                h.value->get(),
+                {false, is_overlapped, read_buf.ptr, sector_size, sector},
+                timeout_ms, &transferred),
+            static_cast<DWORD>(ERROR_SUCCESS));
+  EXPECT_EQ(transferred, sector_size);
+  EXPECT_EQ(std::memcmp(read_buf.ptr, write_buf.ptr, sector_size), 0);
+}
+
 template <typename Body>
 void RunWithRawQuerySession(Body &&body) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
@@ -2067,15 +2247,200 @@ TEST(FileInfoSuite, SetPositionRejectsNegativeAndUnalignedNoBufferingOffsets) {
           VerifyNoBufferingPositionAlignment(unc_path, FILE_FLAG_OVERLAPPED));
     }
     {
-      // On synchronous (FO_SYNCHRONOUS_IO) network/UNC handles targeting
-      // Dokan's FILE_DEVICE_NETWORK_FILE_SYSTEM volume device (SectorSize
-      // unset), NtSetInformationFile handles FilePositionInformation above
-      // dokan3.sys and accepts unaligned positive offsets (observed on Windows
-      // 11 build 26300; tracked as fstest GAP-08 on mirror_unc), while still
-      // rejecting negative offsets.
+      // DokanMountVolume propagates DEVICE_OBJECT::SectorSize onto the
+      // FILE_DEVICE_NETWORK_FILE_SYSTEM volume device, so the I/O manager's
+      // synchronous (FO_SYNCHRONOUS_IO) FilePositionInformation fast path also
+      // rejects unaligned positive offsets on FILE_FLAG_NO_BUFFERING handles.
       SCOPED_TRACE("unc_sync");
       EXPECT_NO_FATAL_FAILURE(VerifyNegativePositionRejected(unc_path, 0));
+      EXPECT_NO_FATAL_FAILURE(VerifyNoBufferingPositionAlignment(unc_path, 0));
     }
+  }
+}
+
+TEST(FileInfoSuite, PerMountGeometryEnforcesNoBufferingAlignmentAndDefaults) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+
+  struct DiskGeomCase {
+    const char *label;
+    ULONG in_sector;
+    ULONG in_alloc;
+    ULONG want_sector;
+    ULONG want_alloc;
+  };
+  const std::array<DiskGeomCase, 3> disk_cases = {{
+      {"disk_4096_default_alloc", 4096u, 0u, 4096u, 4096u},
+      {"disk_default_sector_4096_alloc", 0u, 4096u, 512u, 4096u},
+      {"disk_32768_32mib", 32768u, 32u * 1024u * 1024u, 32768u,
+       32u * 1024u * 1024u},
+  }};
+  for (const DiskGeomCase &tc : disk_cases) {
+    SCOPED_TRACE(tc.label);
+    auto fs = ControllableFs::Create(L"GeomDisk");
+    const size_t seed_bytes =
+        (std::max)(size_t{16384u}, static_cast<size_t>(tc.want_sector) * 2u);
+    fs->SeedFile(L"\\geom.bin", std::vector<uint8_t>(seed_bytes, 0u));
+    MountConfig cfg;
+    cfg.kind = MountKind::kDriveLetter;
+    cfg.sector_size = tc.in_sector;
+    cfg.allocation_unit_size = tc.in_alloc;
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    const std::wstring path = mount.Path(L"geom.bin");
+    ASSERT_NO_FATAL_FAILURE(
+        VerifyVolumeSizeGeometry(path, tc.want_sector, tc.want_alloc));
+    for (const DWORD extra : {DWORD{FILE_FLAG_OVERLAPPED}, DWORD{0}}) {
+      SCOPED_TRACE(extra != 0u ? "overlapped" : "sync");
+      if (tc.want_sector == 512u) {
+        EXPECT_NO_FATAL_FAILURE(
+            VerifyNoBufferingPositionAlignment(path, extra));
+      } else {
+        const uint8_t fill = (extra != 0u) ? 0x5Au : 0xA5u;
+        EXPECT_NO_FATAL_FAILURE(VerifyNoBufferingSectorAlignment(
+            path, extra, tc.want_sector, fill, timeout_ms));
+      }
+    }
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+
+  {
+    SCOPED_TRACE("network_4096_8192");
+    auto fs = ControllableFs::Create(L"GeomNet");
+    fs->SeedFile(L"\\geom4k.bin", std::vector<uint8_t>(16384u, 0u));
+    const std::wstring unc_name = MakeUniqueUncShare(L"geom4k");
+    MountConfig cfg;
+    cfg.kind = MountKind::kDriveLetter;
+    cfg.extra_options = DOKAN_OPTION_NETWORK;
+    cfg.unc_name = unc_name;
+    cfg.sector_size = 4096u;
+    cfg.allocation_unit_size = 8192u;
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    const std::wstring drive_path = mount.Path(L"geom4k.bin");
+    const std::wstring unc_path = L"\\" + unc_name + L"\\geom4k.bin";
+    ASSERT_NO_FATAL_FAILURE(VerifyVolumeSizeGeometry(drive_path, 4096u, 8192u));
+    ASSERT_NO_FATAL_FAILURE(VerifyVolumeSizeGeometry(unc_path, 4096u, 8192u));
+    for (const DWORD extra : {DWORD{FILE_FLAG_OVERLAPPED}, DWORD{0}}) {
+      SCOPED_TRACE(extra != 0u ? "overlapped" : "sync");
+      const uint8_t drive_fill = (extra != 0u) ? 0x3Cu : 0xC3u;
+      const uint8_t unc_fill = (extra != 0u) ? 0x69u : 0x96u;
+      EXPECT_NO_FATAL_FAILURE(VerifyNoBufferingSectorAlignment(
+          drive_path, extra, 4096u, drive_fill, timeout_ms));
+      EXPECT_NO_FATAL_FAILURE(VerifyNoBufferingSectorAlignment(
+          unc_path, extra, 4096u, unc_fill, timeout_ms));
+    }
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+}
+
+TEST(FileInfoSuite, CreateFileSystemRejectsInvalidGeometryWithoutMutating) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  struct BadGeomCase {
+    const char *label;
+    ULONG sector;
+    ULONG alloc;
+  };
+  const std::array<BadGeomCase, 12> cases = {{
+      {"sector_256", 256u, 0u},
+      {"sector_511", 511u, 0u},
+      {"sector_1000", 1000u, 0u},
+      {"sector_1000_alloc_4096", 1000u, 4096u},
+      {"sector_65536", 65536u, 0u},
+      {"sector_65536_alloc_65536", 65536u, 65536u},
+      {"sector_max", 0xFFFFFFFFu, 0u},
+      {"alloc_256", 0u, 256u},
+      {"alloc_3000", 512u, 3000u},
+      {"alloc_64mib", 0u, 64u * 1024u * 1024u},
+      {"alloc_lt_sector_4096_512", 4096u, 512u},
+      {"alloc_lt_sector_32768_16384", 32768u, 16384u},
+  }};
+
+  struct PinnedState {
+    std::shared_ptr<ControllableFs> fs;
+    DOKAN_OPERATIONS ops{};
+    DOKAN_OPTIONS opts{};
+    std::wstring mp;
+  };
+  const auto &api = GetDokanApi();
+  bool any_unexpected_mount = false;
+  for (const BadGeomCase &tc : cases) {
+    SCOPED_TRACE(tc.label);
+    auto state = std::make_unique<PinnedState>();
+    state->fs = ControllableFs::Create(L"BadGeom");
+    state->ops = state->fs->BuildOperations();
+    state->mp = slot.mount_point();
+    state->opts.Version = DOKAN_VERSION;
+    state->opts.Options = DOKAN_OPTION_CURRENT_SESSION;
+    state->opts.GlobalContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&state->fs));
+    state->opts.MountPoint = state->mp.c_str();
+    state->opts.SectorSize = tc.sector;
+    state->opts.AllocationUnitSize = tc.alloc;
+
+    DOKAN_HANDLE handle = nullptr;
+    ::SetLastError(ERROR_SUCCESS);
+    const int rc = api.CreateFileSystem(&state->opts, &state->ops, &handle);
+    const DWORD last_error = ::GetLastError();
+    if (rc == DOKAN_SUCCESS && handle != nullptr) {
+      any_unexpected_mount = true;
+      static_cast<void>(api.RemoveMountPoint(state->mp.c_str()));
+      if (api.WaitForFileSystemClosed(handle, timeout_ms) == WAIT_OBJECT_0) {
+        api.CloseHandle(handle);
+      } else {
+        MarkMountAbandoned();
+        static_cast<void>(state.release());
+      }
+      ADD_FAILURE() << "DokanCreateFileSystem unexpectedly succeeded";
+      continue;
+    }
+    EXPECT_EQ(rc, DOKAN_ERROR);
+    EXPECT_EQ(handle, nullptr);
+    EXPECT_EQ(last_error, static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+    EXPECT_EQ(state->opts.SectorSize, tc.sector);
+    EXPECT_EQ(state->opts.AllocationUnitSize, tc.alloc);
+    EXPECT_EQ(state->opts.Options, DOKAN_OPTION_CURRENT_SESSION);
+  }
+  // Valid default-using geometry must also remain unmutated when a later
+  // DokanCreateFileSystem validation step fails (invalid drive letter "1:").
+  {
+    auto state = std::make_unique<PinnedState>();
+    state->fs = ControllableFs::Create(L"LateFailGeom");
+    state->ops = state->fs->BuildOperations();
+    state->mp = L"1:";
+    state->opts.Version = DOKAN_VERSION;
+    // Omit DOKAN_OPTION_CURRENT_SESSION so "1:" passes early
+    // ValidateCreateFileSystemMountOptions and fails after
+    // CheckAllocationUnitSectorSize runs.
+    state->opts.Options = 0ULL;
+    state->opts.GlobalContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&state->fs));
+    state->opts.MountPoint = state->mp.c_str();
+    state->opts.SectorSize = 4096u;
+    state->opts.AllocationUnitSize = 0u;
+    DOKAN_HANDLE handle = nullptr;
+    ::SetLastError(ERROR_SUCCESS);
+    const int rc = api.CreateFileSystem(&state->opts, &state->ops, &handle);
+    const DWORD last_error = ::GetLastError();
+    EXPECT_EQ(rc, DOKAN_MOUNT_POINT_ERROR);
+    EXPECT_EQ(handle, nullptr);
+    EXPECT_EQ(last_error, static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+    EXPECT_EQ(state->opts.SectorSize, 4096u);
+    EXPECT_EQ(state->opts.AllocationUnitSize, 0u);
+  }
+
+  if (!any_unexpected_mount) {
+    slot_guard.Disarm();
   }
 }
 

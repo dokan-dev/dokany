@@ -8473,9 +8473,9 @@ void RunLockedLivePosixTargetRenameCase(const RawFcbMountHarness &env,
 TEST(PagingAndFcbLockSuite, PosixRenameDoesNotBlockOnLockedLiveTarget) {
   const DWORD timeout_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
   RawFcbMountHarness env;
-  ASSERT_NO_FATAL_FAILURE(env.Start(DOKAN_EVENT_ALLOW_IPC_BATCHING,
-                                    /*gc_interval_ms=*/0,
-                                    L"lock_posix_tgt_probe.bin", timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(env.Start(
+      DOKAN_EVENT_ALLOW_IPC_BATCHING | DOKAN_EVENT_POSIX_UNLINK_RENAME,
+      /*gc_interval_ms=*/0, L"lock_posix_tgt_probe.bin", timeout_ms));
 
   ASSERT_NO_FATAL_FAILURE(RunLockedLivePosixTargetRenameCase(
       env, L"plock_a.txt", L"plock_b.txt", /*batched_reply=*/false));
@@ -8688,9 +8688,9 @@ TEST(PagingAndFcbLockSuite,
      CanceledPosixRenameLateCommitReplacesGcQueuedTargetFcb) {
   const DWORD timeout_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
   RawFcbMountHarness env;
-  ASSERT_NO_FATAL_FAILURE(env.Start(DOKAN_EVENT_ALTERNATIVE_STREAM_ON,
-                                    /*gc_interval_ms=*/5000, L"pgc_probe.bin",
-                                    timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(env.Start(
+      DOKAN_EVENT_ALTERNATIVE_STREAM_ON | DOKAN_EVENT_POSIX_UNLINK_RENAME,
+      /*gc_interval_ms=*/5000, L"pgc_probe.bin", timeout_ms));
   auto reply_disk =
       OpenNtObject(env.disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                    FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);

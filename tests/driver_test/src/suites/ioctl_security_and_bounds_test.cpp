@@ -9638,8 +9638,8 @@ TEST(IoctlSecurityAndBoundsSuite,
        [](RawEventStartParams *p) { p->device_type = 2u; }},
       {"device_type_max", STATUS_INVALID_PARAMETER,
        [](RawEventStartParams *p) { p->device_type = 0xFFFFFFFFu; }},
-      {"unknown_flag_13", STATUS_NOT_SUPPORTED,
-       [](RawEventStartParams *p) { p->flags |= (1ULL << 13u); }},
+      {"unknown_flag_14", STATUS_NOT_SUPPORTED,
+       [](RawEventStartParams *p) { p->flags |= (1ULL << 14u); }},
       {"unknown_flag_20", STATUS_NOT_SUPPORTED,
        [](RawEventStartParams *p) { p->flags |= (1ULL << 20u); }},
       {"unknown_flag_55", STATUS_NOT_SUPPORTED,
@@ -9665,10 +9665,32 @@ TEST(IoctlSecurityAndBoundsSuite,
          p->requested_features = 1ULL << 55u;
          p->required_features = 1ULL << 55u;
        }},
-      {"sector_size_nonzero", STATUS_INVALID_PARAMETER,
-       [](RawEventStartParams *p) { p->sector_size = 512u; }},
-      {"alloc_unit_nonzero", STATUS_INVALID_PARAMETER,
-       [](RawEventStartParams *p) { p->allocation_unit_size = 4096u; }},
+      {"sector_size_256", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) { p->sector_size = 256u; }},
+      {"sector_size_1000", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) { p->sector_size = 1000u; }},
+      {"sector_size_65536", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) { p->sector_size = 65536u; }},
+      {"sector_size_max", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) { p->sector_size = 0xFFFFFFFFu; }},
+      {"alloc_unit_256", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) { p->allocation_unit_size = 256u; }},
+      {"alloc_unit_1000", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) { p->allocation_unit_size = 1000u; }},
+      {"alloc_unit_64mib", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) {
+         p->allocation_unit_size = 64u * 1024u * 1024u;
+       }},
+      {"alloc_unit_lt_sector_4096_512", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) {
+         p->sector_size = 4096u;
+         p->allocation_unit_size = 512u;
+       }},
+      {"alloc_unit_lt_sector_32768_16384", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) {
+         p->sector_size = 32768u;
+         p->allocation_unit_size = 16384u;
+       }},
       {"empty_mp_disk_global", STATUS_INVALID_PARAMETER,
        [](RawEventStartParams *p) {
          p->flags = 0ULL;
@@ -18119,6 +18141,389 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
   guard_b.Disarm();
   guard_a.Disarm();
+}
+
+struct RawDriverInfoReleaseGuard {
+  EVENT_DRIVER_INFO info{};
+  DWORD timeout_ms = 0;
+  bool active = false;
+  ~RawDriverInfoReleaseGuard() {
+    if (active) {
+      ReleaseDeviceByDriverInfo(info, timeout_ms);
+    }
+  }
+  RawDriverInfoReleaseGuard() = default;
+  RawDriverInfoReleaseGuard(const RawDriverInfoReleaseGuard &) = delete;
+  RawDriverInfoReleaseGuard &operator=(const RawDriverInfoReleaseGuard &) =
+      delete;
+};
+
+void VerifyRawDiskAndPreStartGeometry(const std::wstring &dev_nt,
+                                      ULONG want_sector, ULONG want_alloc,
+                                      DWORD timeout_ms) {
+  auto disk = OpenNtObject(dev_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+
+  const LONGLONG want_cylinders =
+      static_cast<LONGLONG>(DOKAN_DEFAULT_DISK_SIZE / want_sector / 32u / 2u);
+  DISK_GEOMETRY geom{};
+  FsctlOutcome out =
+      SendNtDeviceIoctlBounded(disk.value->get(), IOCTL_DISK_GET_DRIVE_GEOMETRY,
+                               nullptr, 0, &geom, sizeof(geom), timeout_ms);
+  ASSERT_EQ(out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(out.status);
+  EXPECT_EQ(out.information, sizeof(geom));
+  EXPECT_EQ(geom.BytesPerSector, static_cast<DWORD>(want_sector));
+  EXPECT_EQ(geom.Cylinders.QuadPart, want_cylinders);
+
+  GET_MEDIA_TYPES mt{};
+  out = SendNtDeviceIoctlBounded(disk.value->get(),
+                                 IOCTL_STORAGE_GET_MEDIA_TYPES_EX, nullptr, 0,
+                                 &mt, sizeof(mt), timeout_ms);
+  ASSERT_EQ(out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(out.status);
+  EXPECT_EQ(out.information, sizeof(mt));
+  EXPECT_EQ(mt.MediaInfo[0].DeviceSpecific.DiskInfo.BytesPerSector,
+            static_cast<DWORD>(want_sector));
+  EXPECT_EQ(mt.MediaInfo[0].DeviceSpecific.DiskInfo.Cylinders.QuadPart,
+            want_cylinders);
+
+  fstest::core::UniqueHandle root_h;
+  std::string error;
+  ASSERT_TRUE(OpenPreStartVolumeRoot(dev_nt, &root_h, &error)) << error;
+
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
+  const LONGLONG want_total =
+      (1024LL * 1024LL * 1024LL) / static_cast<LONGLONG>(want_alloc);
+  const LONGLONG want_free =
+      (512LL * 1024LL * 1024LL) / static_cast<LONGLONG>(want_alloc);
+  const ULONG want_spau = want_alloc / want_sector;
+
+  fstest::nt::IoStatusBlock iosb{};
+  alignas(fstest::nt::kInfoBufferAlignment)
+      fstest::nt::FileFsSizeInfo size_info{};
+  NTSTATUS st = ntdll.NtQueryVolumeInformationFile(
+      root_h.get(), &iosb, &size_info, static_cast<ULONG>(sizeof(size_info)),
+      fstest::nt::FsInfoClass::FileFsSizeInformation);
+  ASSERT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
+  EXPECT_EQ(size_info.total_allocation_units.QuadPart, want_total);
+  EXPECT_EQ(size_info.available_allocation_units.QuadPart, want_free);
+  EXPECT_EQ(size_info.sectors_per_allocation_unit, want_spau);
+  EXPECT_EQ(size_info.bytes_per_sector, want_sector);
+
+  iosb = {};
+  alignas(fstest::nt::kInfoBufferAlignment)
+      fstest::nt::FileFsFullSizeInfo full_info{};
+  st = ntdll.NtQueryVolumeInformationFile(
+      root_h.get(), &iosb, &full_info, static_cast<ULONG>(sizeof(full_info)),
+      fstest::nt::FsInfoClass::FileFsFullSizeInformation);
+  ASSERT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
+  EXPECT_EQ(full_info.total_allocation_units.QuadPart, want_total);
+  EXPECT_EQ(full_info.caller_available_allocation_units.QuadPart, want_free);
+  EXPECT_EQ(full_info.actual_available_allocation_units.QuadPart, want_free);
+  EXPECT_EQ(full_info.sectors_per_allocation_unit, want_spau);
+  EXPECT_EQ(full_info.bytes_per_sector, want_sector);
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     EventStartPropagatesPerMountGeometryAndPosixFlag) {
+  static_assert(DOKAN_EVENT_POSIX_UNLINK_RENAME == (1ULL << 13u));
+  static_assert(DOKAN_MIN_SECTOR_SIZE == 512u);
+  static_assert(DOKAN_MAX_SECTOR_SIZE == 32768u);
+  static_assert(DOKAN_MIN_ALLOCATION_UNIT_SIZE == 512u);
+  static_assert(DOKAN_MAX_ALLOCATION_UNIT_SIZE == (32u * 1024u * 1024u));
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  struct GeomCase {
+    const char *label;
+    ULONG in_sector;
+    ULONG in_alloc;
+    ULONG want_sector;
+    ULONG want_alloc;
+    bool set_posix;
+  };
+  const std::array<GeomCase, 4> cases = {{
+      {"default_0_0", 0u, 0u, 512u, 512u, false},
+      {"sector_4096_alloc_0", 4096u, 0u, 4096u, 4096u, true},
+      {"sector_0_alloc_4096", 0u, 4096u, 512u, 4096u, true},
+      {"sector_32768_alloc_32mib", 32768u, 32u * 1024u * 1024u, 32768u,
+       32u * 1024u * 1024u, true},
+  }};
+
+  for (const GeomCase &tc : cases) {
+    SCOPED_TRACE(tc.label);
+    MountSlot slot;
+    std::string error;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    SlotAbandonGuard slot_guard(&slot);
+
+    RawEventStartParams params;
+    params.flags = DOKAN_EVENT_CURRENT_SESSION |
+                   (tc.set_posix ? DOKAN_EVENT_POSIX_UNLINK_RENAME : 0ULL);
+    params.mount_point = slot.mount_point();
+    params.sector_size = tc.in_sector;
+    params.allocation_unit_size = tc.in_alloc;
+
+    RawDriverInfoReleaseGuard release_guard;
+    release_guard.timeout_ms = timeout_ms;
+    const FsctlOutcome start_out =
+        SendPackedEventStart(global.value->get(), PackEventStart(params),
+                             &release_guard.info, timeout_ms);
+    if (start_out.ok() &&
+        release_guard.info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+      release_guard.active = true;
+    }
+    ASSERT_FALSE(start_out.timed_out);
+    ASSERT_EQ(start_out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(start_out.status);
+    ExpectEventDriverInfoHeader(release_guard.info,
+                                static_cast<ULONG>(DOKAN_MOUNTED));
+    ASSERT_EQ(release_guard.info.Status, static_cast<ULONG>(DOKAN_MOUNTED));
+    EXPECT_EQ(release_guard.info.DetailStatus, STATUS_SUCCESS);
+
+    const std::wstring expected_mp =
+        std::wstring(L"\\DosDevices\\") +
+        static_cast<wchar_t>(::towupper(slot.mount_point()[0])) + L":";
+    EVENT_MOUNT_POINT_INFO wire_entry{};
+    ASSERT_TRUE(FindRawMountPointEntry(global.value->get(), expected_mp,
+                                       timeout_ms, &wire_entry))
+        << fstest::core::WideToUtf8(expected_mp);
+    const ULONG64 want_posix =
+        tc.set_posix ? DOKAN_EVENT_POSIX_UNLINK_RENAME : 0ULL;
+    EXPECT_EQ(wire_entry.MountOptions & DOKAN_EVENT_POSIX_UNLINK_RENAME,
+              want_posix);
+
+    const std::wstring dev_nt =
+        KernelDeviceToNtPath(ExtractDriverDeviceName(release_guard.info));
+    EXPECT_NO_FATAL_FAILURE(VerifyRawDiskAndPreStartGeometry(
+        dev_nt, tc.want_sector, tc.want_alloc, timeout_ms));
+
+    ReleaseDeviceByDriverInfo(release_guard.info, timeout_ms);
+    release_guard.active = false;
+    ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+    slot_guard.Disarm();
+  }
+}
+
+NTSTATUS TryOpenByFileId(HANDLE root_dir, const void *id_bytes, USHORT id_len) {
+  const auto &ntdll = fstest::core::Ntdll();
+  if (ntdll.NtCreateFile == nullptr) {
+    return STATUS_UNSUCCESSFUL;
+  }
+  alignas(uint64_t) uint8_t buf[32] = {};
+  if (id_len > sizeof(buf)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (id_len > 0u) {
+    std::memcpy(buf, id_bytes, id_len);
+  }
+  fstest::nt::UnicodeString us{};
+  us.length = id_len;
+  us.maximum_length = id_len;
+  us.buffer = (id_len > 0u) ? reinterpret_cast<PWSTR>(buf) : nullptr;
+  fstest::nt::ObjectAttributes oa = fstest::nt::MakeObjectAttributes(
+      &us, fstest::nt::kObjCaseInsensitive, root_dir);
+  fstest::nt::IoStatusBlock iosb{};
+  HANDLE raw = nullptr;
+  const NTSTATUS st = ntdll.NtCreateFile(
+      &raw, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &iosb, nullptr, 0,
+      kShareAll, fstest::nt::kFileOpen,
+      fstest::nt::kFileOpenByFileId | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+  if (fstest::nt::NtSuccess(st)) {
+    ::CloseHandle(raw);
+  }
+  return st;
+}
+
+void VerifyOpenByFileIdBounded(const SharedHandle &root_dir,
+                               const void *id_bytes, USHORT id_len,
+                               DWORD timeout_ms) {
+  std::vector<uint8_t> copy(static_cast<const uint8_t *>(id_bytes),
+                            static_cast<const uint8_t *>(id_bytes) + id_len);
+  auto status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  ScopedWorker worker(timeout_ms);
+  ASSERT_TRUE(worker.Start([root_dir, copy, id_len, status] {
+    status->store(TryOpenByFileId(root_dir->get(), copy.data(), id_len),
+                  std::memory_order_release);
+  })) << fstest::core::FormatWin32Error(worker.last_error());
+  ASSERT_TRUE(worker.Join(timeout_ms))
+      << "FILE_OPEN_BY_FILE_ID blocked instead of failing immediately";
+  const NTSTATUS st = status->load(std::memory_order_acquire);
+  EXPECT_EQ(st, STATUS_NOT_IMPLEMENTED) << fstest::core::FormatNtStatus(st);
+}
+
+// Verifies DokanDispatchCreate rejects FILE_OPEN_BY_FILE_ID with
+// STATUS_NOT_IMPLEMENTED immediately after the fileObject == NULL guard, before
+// %wZ path logging, pre-start create handling, or dispatching binary 8/16-byte
+// IDs to user mode.
+TEST(IoctlSecurityAndBoundsSuite,
+     OpenByFileIdRejectedWithoutDispatchOrPathLogging) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  constexpr uint8_t kZero8[8] = {};
+  constexpr uint8_t kDummy8[8] = {0x08, 0x07, 0x06, 0x05,
+                                  0x04, 0x03, 0x02, 0x01};
+  constexpr uint8_t kSlashNul8[8] = {0x5C, 0x00, 0x5C, 0x00,
+                                     0x41, 0x00, 0x00, 0x00};
+  constexpr wchar_t kMarker1[8] = {L'F', L'I', L'D', L'M',
+                                   L'A', L'R', L'K', L'1'};
+  constexpr wchar_t kMarker2[8] = {L'F', L'I', L'D', L'M',
+                                   L'A', L'R', L'K', L'2'};
+  constexpr uint8_t kSlashBin16[16] = {0x5C, 0x00, 0x5C, 0x00, 0x00, 0x00,
+                                       0xFF, 0xFE, 0x11, 0x22, 0x33, 0x44,
+                                       0x55, 0x66, 0x77, 0x88};
+  struct IdCase {
+    const char *label;
+    const void *bytes;
+    USHORT len;
+  };
+  const std::array<IdCase, 5> id_cases = {{
+      {"zero_8", kZero8, sizeof(kZero8)},
+      {"dummy_8", kDummy8, sizeof(kDummy8)},
+      {"slash_nul_8", kSlashNul8, sizeof(kSlashNul8)},
+      {"marker_16", kMarker1, sizeof(kMarker1)},
+      {"slash_bin_16", kSlashBin16, sizeof(kSlashBin16)},
+  }};
+
+  // Part A: live mounted filesystem must see zero FILE_OPEN_BY_FILE_ID creates.
+  {
+    auto fs = ControllableFs::Create(L"OpenById");
+    fs->SeedFile(L"\\probe.bin", {1u, 2u, 3u});
+    MountConfig cfg;
+    cfg.kind = MountKind::kDriveLetter;
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    const std::wstring vol_nt =
+        L"\\??\\" + std::wstring(1, mount.mount_point()[0]) + L":";
+    auto root_h = OpenNtObject(
+        vol_nt + L"\\", FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    ASSERT_TRUE(root_h.ok()) << fstest::core::FormatNtStatus(root_h.status);
+    auto vol_h = OpenNtObject(vol_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                              kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+    ASSERT_TRUE(vol_h.ok()) << fstest::core::FormatNtStatus(vol_h.status);
+
+    const DWORD self_pid = ::GetCurrentProcessId();
+    auto self_creates = std::make_shared<std::atomic<size_t>>(0u);
+    auto by_id_creates = std::make_shared<std::atomic<size_t>>(0u);
+    fs->SetHook(FsOp::kCreate, [self_pid, self_creates, by_id_creates](
+                                   const OpContext &ctx, NTSTATUS *) {
+      if ((ctx.create_options & fstest::nt::kFileOpenByFileId) != 0u) {
+        by_id_creates->fetch_add(1u, std::memory_order_acq_rel);
+      }
+      if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid) {
+        self_creates->fetch_add(1u, std::memory_order_acq_rel);
+      }
+      return false;
+    });
+
+    for (const IdCase &tc : id_cases) {
+      SCOPED_TRACE(tc.label);
+      const NTSTATUS root_st =
+          TryOpenByFileId(root_h.value->get(), tc.bytes, tc.len);
+      EXPECT_EQ(root_st, STATUS_NOT_IMPLEMENTED)
+          << fstest::core::FormatNtStatus(root_st);
+      const NTSTATUS vol_st =
+          TryOpenByFileId(vol_h.value->get(), tc.bytes, tc.len);
+      EXPECT_EQ(vol_st, STATUS_NOT_IMPLEMENTED)
+          << fstest::core::FormatNtStatus(vol_st);
+    }
+    EXPECT_EQ(by_id_creates->load(std::memory_order_acquire), 0u);
+    EXPECT_EQ(self_creates->load(std::memory_order_acquire), 0u);
+
+    // Confirm the hook is live for ordinary path opens.
+    auto normal = fstest::core::CreateWin32File(
+        mount.Path(L"probe.bin"), FILE_READ_ATTRIBUTES, kShareAll,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    ASSERT_TRUE(normal.ok()) << fstest::core::FormatWin32Error(normal.error);
+    EXPECT_GE(self_creates->load(std::memory_order_acquire), 1u);
+    normal.value->reset();
+    vol_h.value->reset();
+    root_h.value->reset();
+    fs->ClearHooks();
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+
+  // Part B: pre-start raw mount and non-volume control device reject without
+  // blocking, and driver-log dispatch never formats the binary ID with %wZ.
+  {
+    ASSERT_NE(fstest::core::Ntdll().NtFsControlFile, nullptr);
+    std::string error;
+    MountSlot slot;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    SlotAbandonGuard slot_guard(&slot);
+
+    auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+    ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+    const NTSTATUS global_st =
+        TryOpenByFileId(global.value->get(), kDummy8, sizeof(kDummy8));
+    EXPECT_EQ(global_st, STATUS_NOT_IMPLEMENTED)
+        << fstest::core::FormatNtStatus(global_st);
+
+    RawDriverSession vol;
+    ASSERT_TRUE(vol.Start(slot.mount_point(), DOKAN_EVENT_DISPATCH_DRIVER_LOGS,
+                          /*gc_interval_ms=*/0u, timeout_ms, &error))
+        << error;
+    ASSERT_TRUE(vol.OpenDiskDevice(&error)) << error;
+    const std::wstring dev_nt = KernelDeviceToNtPath(vol.info().device_name);
+
+    SharedHandle root_h = std::make_shared<fstest::core::UniqueHandle>();
+    ASSERT_TRUE(OpenPreStartVolumeRoot(dev_nt, root_h.get(), &error)) << error;
+
+    // Pre-start (no pull thread armed): must fail immediately.
+    ASSERT_NO_FATAL_FAILURE(
+        VerifyOpenByFileIdBounded(root_h, kZero8, sizeof(kZero8), timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(VerifyOpenByFileIdBounded(
+        root_h, kMarker1, sizeof(kMarker1), timeout_ms));
+
+    const FsctlOutcome arm = ArmRawSession(vol.disk_handle(), timeout_ms);
+    ASSERT_TRUE(arm.succeeded_strict())
+        << fstest::core::FormatNtStatus(arm.status);
+
+    // Drain pre-start and post-arm windows separately and assert log_count is
+    // below the 1,024-entry cap so neither marker's absence can be caused by
+    // FIFO eviction or queue-cap drops.
+    DrainedRawEvents pre_logs;
+    ASSERT_TRUE(FlushAndDrainRawVolumeLogs(vol.disk_handle(), root_h->get(),
+                                           timeout_ms, &pre_logs, &error))
+        << error;
+    EXPECT_EQ(pre_logs.malformed_logs, 0u);
+    EXPECT_LT(pre_logs.log_count, kExpectedMaxQueuedLogEvents);
+    EXPECT_TRUE(AnyLogContainsBoth(
+        pre_logs.log_messages, "Rejecting FILE_OPEN_BY_FILE_ID", "Length=8 "));
+    EXPECT_TRUE(AnyLogContainsBoth(
+        pre_logs.log_messages, "Rejecting FILE_OPEN_BY_FILE_ID", "Length=16 "));
+    EXPECT_FALSE(AnyLogContains(pre_logs.log_messages, "FIDMARK1"));
+
+    ASSERT_NO_FATAL_FAILURE(VerifyOpenByFileIdBounded(
+        root_h, kMarker2, sizeof(kMarker2), timeout_ms));
+
+    DrainedRawEvents post_logs;
+    ASSERT_TRUE(FlushAndDrainRawVolumeLogs(vol.disk_handle(), root_h->get(),
+                                           timeout_ms, &post_logs, &error))
+        << error;
+    EXPECT_EQ(post_logs.malformed_logs, 0u);
+    EXPECT_LT(post_logs.log_count, kExpectedMaxQueuedLogEvents);
+    EXPECT_TRUE(AnyLogContainsBoth(post_logs.log_messages,
+                                   "Rejecting FILE_OPEN_BY_FILE_ID",
+                                   "Length=16 "));
+    EXPECT_FALSE(AnyLogContains(post_logs.log_messages, "FIDMARK1"));
+    EXPECT_FALSE(AnyLogContains(post_logs.log_messages, "FIDMARK2"));
+
+    root_h.reset();
+    ASSERT_TRUE(ReleaseAndWaitForDiskDeletion(&vol, slot.mount_point(), dev_nt,
+                                              global.value->get(), timeout_ms,
+                                              &error))
+        << error;
+    slot_guard.Disarm();
+  }
 }
 
 }  // namespace

@@ -309,9 +309,15 @@ static BOOL QueryBackingVolumeGeometry(_Out_ PULONG OutAllocationUnitSize,
   return FALSE;
 }
 
+static BOOL IsPowerOfTwoInRange(_In_ ULONG Value, _In_ ULONG MinValue,
+                                _In_ ULONG MaxValue) {
+  return Value >= MinValue && Value <= MaxValue && (Value & (Value - 1u)) == 0u;
+}
+
 // Populates omitted /a and /k options from the backing root volume while
 // preserving explicit CLI overrides independently and falling back cleanly to 0
-// (Dokan defaults) if the backing volume cannot be queried.
+// (Dokan defaults) if the backing volume cannot be queried or reports a value
+// outside Dokan's accepted power-of-two bounds.
 static void ApplyDefaultVolumeGeometry(_Inout_ PDOKAN_OPTIONS DokanOptions,
                                        _In_ BOOL ExplicitAllocationUnit,
                                        _In_ BOOL ExplicitSectorSize) {
@@ -325,15 +331,22 @@ static void ApplyDefaultVolumeGeometry(_Inout_ PDOKAN_OPTIONS DokanOptions,
     return;
   }
 
-  // Do not auto-fill a partner value that would make Dokan's
-  // AllocationUnitSize >= SectorSize clamp override an explicit /a or /k.
-  if (!ExplicitSectorSize &&
+  // Dokan rejects non-zero geometry that is not a power of two in [512, 32768]
+  // (SectorSize) or [512, 32 MiB] (AllocationUnitSize), or where
+  // AllocationUnitSize < SectorSize. Adopt only valid backing values and do not
+  // auto-fill a partner value that would conflict with an explicit /a or /k.
+  const BOOL sectorValid = IsPowerOfTwoInRange(backingSectorSize, 512u, 32768u);
+  const BOOL allocValid =
+      IsPowerOfTwoInRange(backingAllocUnit, 512u, 32u * 1024u * 1024u);
+  if (!ExplicitSectorSize && sectorValid &&
       (!ExplicitAllocationUnit ||
        backingSectorSize <= DokanOptions->AllocationUnitSize)) {
     DokanOptions->SectorSize = backingSectorSize;
   }
-  if (!ExplicitAllocationUnit &&
-      (!ExplicitSectorSize || backingAllocUnit >= DokanOptions->SectorSize)) {
+  const ULONG effectiveSector =
+      (DokanOptions->SectorSize != 0u) ? DokanOptions->SectorSize : 512u;
+  if (!ExplicitAllocationUnit && allocValid &&
+      backingAllocUnit >= effectiveSector) {
     DokanOptions->AllocationUnitSize = backingAllocUnit;
   }
 

@@ -1263,6 +1263,21 @@ Return Value:
       __leave;
     }
 
+    // Reject open-by-ID before logging FileName with %wZ, non-volume handling,
+    // reparse-point fixup, pre-start create handling, or leading-backslash
+    // stripping so binary 8/16-byte IDs are never treated as UTF-16 paths.
+    if (FlagOn(RequestContext->IrpSp->Parameters.Create.Options,
+               FILE_OPEN_BY_FILE_ID)) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Rejecting FILE_OPEN_BY_FILE_ID (FileObject=%p "
+                         "Length=%u Options=%lx)",
+                         fileObject, (unsigned)fileObject->FileName.Length,
+                         RequestContext->IrpSp->Parameters.Create.Options);
+      RequestContext->Irp->IoStatus.Information = 0;
+      status = STATUS_NOT_IMPLEMENTED;
+      __leave;
+    }
+
     relatedFileObject = fileObject->RelatedFileObject;
 
     DOKAN_LOG_FINE_IRP(

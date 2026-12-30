@@ -85,6 +85,9 @@ uint32_t DokanCoreValidateRenameExFlags(uint32_t flags);
 // (`is_ex == true`) per [MS-FSA] 2.1.5.15.3 / 2.1.5.15.4 and NTFS semantics:
 // - Rejects undefined FileDispositionInformationEx bits with
 //   DOKAN_CORE_STATUS_NOT_SUPPORTED before checking current FCB/CCB state.
+//   Note: DOKAN_CORE_FILE_DISPOSITION_POSIX_SEMANTICS is accepted here as a
+//   defined NTFS bit; DokanPrepareDispositionDispatch (sys/fileinfo.c) rejects
+//   it with DOKAN_CORE_STATUS_NOT_SUPPORTED until POSIX disposition is added.
 // - For FILE_DISPOSITION_ON_CLOSE (which operates solely on the handle's
 //   FILE_DELETE_ON_CLOSE state, never on FCB delete-pending):
 //   - With FILE_DISPOSITION_DELETE: rejects with

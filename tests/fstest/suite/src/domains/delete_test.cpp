@@ -453,9 +453,10 @@ void ExpectImageMappedDeleteRejected(const std::wstring &deletefilew_path,
   }
 }
 
-void ExpectForceImageSectionCheckRejected(const std::wstring &img_path) {
-  constexpr ULONG kForcedDelete =
-      nt::kFileDispositionDelete | nt::kFileDispositionForceImageSectionCheck;
+void ExpectForceImageSectionCheckRejected(const std::wstring &img_path,
+                                          ULONG extra_flags) {
+  const ULONG flags = nt::kFileDispositionDelete |
+                      nt::kFileDispositionForceImageSectionCheck | extra_flags;
   ASSERT_WIN32_OK(CopyCurrentExecutableTo(img_path));
   MappedFileGuard mapped;
   ASSERT_TRUE(CreateMappedView(img_path, GENERIC_READ | GENERIC_EXECUTE,
@@ -463,12 +464,24 @@ void ExpectForceImageSectionCheckRejected(const std::wstring &img_path) {
                                &mapped));
   auto h_img = OpenForDelete(img_path, DELETE | FILE_READ_ATTRIBUTES);
   ASSERT_WIN32_OK(h_img);
-  auto disp = core::SetDispositionEx(h_img.value->get(), kForcedDelete);
+  auto disp = core::SetDispositionEx(h_img.value->get(), flags);
   EXPECT_NT_STATUS(disp.status, STATUS_CANNOT_DELETE);
-  auto posix_disp = core::SetDispositionEx(
-      h_img.value->get(), kForcedDelete | nt::kFileDispositionPosixSemantics);
-  EXPECT_NT_STATUS(posix_disp.status, STATUS_CANNOT_DELETE);
   EXPECT_TRUE(CheckDeletePending(h_img.value->get(), false));
+}
+
+void ExpectImageFileSurvives(const std::wstring &img_path) {
+  auto info = core::QueryInfoByPath(img_path);
+  ASSERT_WIN32_OK(info);
+  EXPECT_GT(core::FileSizeOf(*info.value), 0u);
+  auto h_read = core::CreateWin32File(img_path, GENERIC_READ, core::kShareAll,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h_read);
+  char mz[2]{};
+  DWORD bytes_read = 0;
+  ASSERT_WIN32_TRUE(
+      ::ReadFile(h_read.value->get(), mz, sizeof(mz), &bytes_read, nullptr));
+  EXPECT_EQ(bytes_read, 2u);
+  EXPECT_EQ(std::string_view(mz, 2), "MZ");
 }
 
 ::testing::AssertionResult CheckReadOnlyNtDeleteRejected(
@@ -1784,6 +1797,7 @@ TEST_F(DeleteTest, DeleteOnCloseThroughHardLinkRemovesOnlyThatLink) {
 // the request fails STATUS_CANNOT_DELETE and the file survives the close.
 TEST_F(DeleteTest, DispositionInfoExPosixOnReadOnlyFailsCannotDelete) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1709);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
 
   const std::wstring path = TestPath(L"posix_ro_del.dat");
   ASSERT_WIN32_OK(core::WriteFileContents(path, "posix_ro_data"));
@@ -1811,13 +1825,30 @@ TEST_F(DeleteTest, DispositionInfoExPosixOnReadOnlyFailsCannotDelete) {
 
 // Spec: [MS-FSCC] 2.4.12 (Win10 1809+) --
 // FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK immediately returns
-// STATUS_CANNOT_DELETE (with or without FILE_DISPOSITION_POSIX_SEMANTICS) while
-// the file backs an active SEC_IMAGE section and leaves DeletePending FALSE.
+// STATUS_CANNOT_DELETE while the file backs an active SEC_IMAGE section and
+// leaves DeletePending FALSE.
 TEST_F(DeleteTest, DispositionInfoExForceImageSectionCheckReturnsCannotDelete) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
 
   ASSERT_NO_FATAL_FAILURE(ExpectForceImageSectionCheckRejected(
-      TestPath(L"force_img_check_status.exe")));
+      TestPath(L"force_img_check_status.exe"), /*extra_flags=*/0));
+}
+
+// Spec: [MS-FSCC] 2.4.12 (Win10 1809+) --
+// FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK combined with
+// FILE_DISPOSITION_POSIX_SEMANTICS immediately returns STATUS_CANNOT_DELETE
+// while the file backs an active SEC_IMAGE section, leaves DeletePending FALSE,
+// and keeps the file present after the deleting handle closes and the mapping
+// unmaps.
+TEST_F(DeleteTest,
+       DispositionInfoExForceImageSectionCheckPosixReturnsCannotDelete) {
+  REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
+  REQUIRE_FS_CAPABILITY(FsCapability::kPosixUnlinkRename);
+
+  const std::wstring img_path = TestPath(L"force_img_check_posix_status.exe");
+  ASSERT_NO_FATAL_FAILURE(ExpectForceImageSectionCheckRejected(
+      img_path, nt::kFileDispositionPosixSemantics));
+  ASSERT_NO_FATAL_FAILURE(ExpectImageFileSurvives(img_path));
 }
 
 // Spec: [MS-FSCC] 2.4.12 (Win10 1809+) -- a SEC_IMAGE file whose deletion was
@@ -1827,19 +1858,9 @@ TEST_F(DeleteTest, DispositionInfoExForceImageSectionCheck) {
   REQUIRE_MIN_OS_BUILD(core::kBuildWin10_1809);
 
   const std::wstring img_path = TestPath(L"force_img_check.exe");
-  ASSERT_NO_FATAL_FAILURE(ExpectForceImageSectionCheckRejected(img_path));
-  auto info = core::QueryInfoByPath(img_path);
-  ASSERT_WIN32_OK(info);
-  EXPECT_GT(core::FileSizeOf(*info.value), 0u);
-  auto h_read = core::CreateWin32File(img_path, GENERIC_READ, core::kShareAll,
-                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
-  ASSERT_WIN32_OK(h_read);
-  char mz[2]{};
-  DWORD bytes_read = 0;
-  ASSERT_WIN32_TRUE(
-      ::ReadFile(h_read.value->get(), mz, sizeof(mz), &bytes_read, nullptr));
-  EXPECT_EQ(bytes_read, 2u);
-  EXPECT_EQ(std::string_view(mz, 2), "MZ");
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectForceImageSectionCheckRejected(img_path, /*extra_flags=*/0));
+  ASSERT_NO_FATAL_FAILURE(ExpectImageFileSurvives(img_path));
 }
 
 // Spec: [MS-FSCC] 2.4.12 (Win10 1809+) --
