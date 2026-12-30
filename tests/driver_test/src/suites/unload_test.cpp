@@ -1991,9 +1991,10 @@ void RunScopedCloseAndUnloadRound(const ScopedDriverReloadGuard &reload_guard,
       WaitStoppedAndReload(reload_guard, timeout_ms, /*check_objects=*/false));
 }
 
-// Raw DOKAN_NETWORK_FILE_SYSTEM mount with empty MountPoint and UNCName (no
-// drive-letter symlink, no MUP registration, no WM_DEVICECHANGE broadcast):
-// closing the final handle deletes the VCB/DCB synchronously inside
+// Raw DOKAN_NETWORK_FILE_SYSTEM mount with a reserved per-session drive letter
+// and empty UNCName (no MUP registration, no WM_DEVICECHANGE broadcast):
+// FSCTL_EVENT_RELEASE removes the per-session symlink in the caller's context,
+// and closing the final handle deletes the VCB/DCB synchronously inside
 // DokanReleaseVcbOpenRef before IRP_MJ_CLOSE completes. The volume still mounts
 // through FLTMGR.SYS and ActiveControlHandles is shared with dokannp3.dll/MPR
 // and the filesystem CDOs, so a transient STATUS_DEVICE_BUSY on the first
@@ -2002,12 +2003,18 @@ void RunRawNetworkImmediateUnloadRound(
     const ScopedDriverReloadGuard &reload_guard, int round, DWORD timeout_ms,
     bool check_objects, int *first_try_busy_count) {
   SCOPED_TRACE("raw_network round=" + std::to_string(round));
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
   auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
   ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
 
   RawEventStartParams params;
   params.device_type = DOKAN_NETWORK_FILE_SYSTEM;
-  params.mount_point = L"";
+  params.flags = DOKAN_EVENT_CURRENT_SESSION;
+  params.mount_point = slot.mount_point();
   const std::vector<uint8_t> start_in = PackEventStart(params);
   EVENT_DRIVER_INFO reply{};
   const FsctlOutcome start_out = SendFsctlBounded(
@@ -2016,7 +2023,7 @@ void RunRawNetworkImmediateUnloadRound(
   // Arm before asserting on status/size (matching RawDriverSession::Start) so
   // a mounted volume reporting an unexpected byte count is still released.
   RawMountReleaseGuard release_guard{
-      reply, L"", timeout_ms,
+      reply, slot.mount_point(), timeout_ms,
       /*armed=*/start_out.ok() &&
           reply.Status == static_cast<ULONG>(DOKAN_MOUNTED)};
   ASSERT_TRUE(start_out.succeeded_strict())
@@ -2115,6 +2122,8 @@ void RunRawNetworkImmediateUnloadRound(
   global.value->reset();
   ASSERT_NO_FATAL_FAILURE(
       WaitStoppedAndReload(reload_guard, timeout_ms, check_objects));
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
 }
 
 TEST(UnloadSuite, CloseAndFailedCreateImmediatelyAllowUnload) {
@@ -3100,6 +3109,150 @@ class ScopedSessionDosLink {
   bool armed_ = false;
 };
 
+constexpr std::wstring_view kRedirectorLeafPrefix =
+    L"DokanRedirector" DOKAN_MAJOR_API_VERSION L"{";
+constexpr size_t kBracedGuidChars = 38u;  // "{8-4-4-4-12}"
+constexpr uint8_t kReplyPoisonByte = 0xA5u;
+
+bool IsWideHexDigit(wchar_t ch) noexcept {
+  return (ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'f') ||
+         (ch >= L'A' && ch <= L'F');
+}
+
+bool IsBracedGuidString(std::wstring_view s) noexcept {
+  if (s.size() != kBracedGuidChars || s.front() != L'{' || s.back() != L'}') {
+    return false;
+  }
+  for (size_t i = 1u; i + 1u < s.size(); ++i) {
+    const bool is_dash = (i == 9u || i == 14u || i == 19u || i == 24u);
+    if (is_dash ? (s[i] != L'-') : !IsWideHexDigit(s[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool StartsWithRedirectorPrefix(std::wstring_view leaf) noexcept {
+  return leaf.size() >= kRedirectorLeafPrefix.size() &&
+         fstest::core::EqualsIgnoreCase(
+             leaf.substr(0u, kRedirectorLeafPrefix.size()),
+             kRedirectorLeafPrefix);
+}
+
+bool ContainsWideIgnoreCase(const std::vector<std::wstring> &items,
+                            std::wstring_view needle) noexcept {
+  return std::any_of(items.begin(), items.end(), [&](const std::wstring &item) {
+    return fstest::core::EqualsIgnoreCase(item, needle);
+  });
+}
+
+bool IsNewRedirectorDeviceTarget(
+    std::wstring_view target,
+    const std::vector<std::wstring> &before_devices) noexcept {
+  constexpr std::wstring_view kDevicePrefix = L"\\Device\\";
+  if (target.size() <= kDevicePrefix.size() ||
+      !fstest::core::EqualsIgnoreCase(target.substr(0u, kDevicePrefix.size()),
+                                      kDevicePrefix)) {
+    return false;
+  }
+  const std::wstring_view leaf = target.substr(kDevicePrefix.size());
+  const size_t guid_off = kRedirectorLeafPrefix.size() - 1u;
+  return StartsWithRedirectorPrefix(leaf) &&
+         IsBracedGuidString(leaf.substr(guid_off)) &&
+         !ContainsWideIgnoreCase(before_devices, leaf);
+}
+
+bool CollectRedirectorLeaves(std::wstring_view dir,
+                             std::vector<std::wstring> *leaves_out,
+                             std::string *error_out) {
+  leaves_out->clear();
+  std::vector<std::wstring> entries;
+  if (!ListNtObjectDirectory(dir, &entries, error_out)) {
+    return false;
+  }
+  constexpr std::wstring_view kArrow = L" -> ";
+  for (const std::wstring &entry : entries) {
+    const size_t arrow = entry.find(kArrow);
+    const std::wstring_view entry_name =
+        (arrow == std::wstring::npos)
+            ? std::wstring_view(entry)
+            : std::wstring_view(entry).substr(0u, arrow);
+    if (StartsWithRedirectorPrefix(entry_name)) {
+      leaves_out->emplace_back(entry_name);
+    }
+  }
+  return true;
+}
+
+std::wstring FindFirstNewLeaf(const std::vector<std::wstring> &before,
+                              const std::vector<std::wstring> &after) {
+  for (const std::wstring &leaf : after) {
+    if (!ContainsWideIgnoreCase(before, leaf)) {
+      return leaf;
+    }
+  }
+  return {};
+}
+
+struct RedirectorSnapshot {
+  std::vector<std::wstring> devices;
+  std::vector<std::wstring> global_links;
+  ULONG mount_count = 0u;
+};
+
+bool SnapshotRedirectorObjects(DWORD timeout_ms, RedirectorSnapshot *out,
+                               std::string *error_out) {
+  return CollectRedirectorLeaves(L"\\Device", &out->devices, error_out) &&
+         CollectRedirectorLeaves(L"\\GLOBAL??", &out->global_links,
+                                 error_out) &&
+         QueryActiveMountCountWithOomRetry(timeout_ms, &out->mount_count,
+                                           error_out);
+}
+
+void ExpectNoNewRedirectorObjects(const RedirectorSnapshot &before,
+                                  DWORD timeout_ms) {
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  std::string error;
+  std::wstring new_dev;
+  std::wstring new_link;
+  ULONG active_mounts = 0u;
+  for (;;) {
+    std::vector<std::wstring> devices;
+    std::vector<std::wstring> links;
+    ASSERT_TRUE(CollectRedirectorLeaves(L"\\Device", &devices, &error))
+        << error;
+    ASSERT_TRUE(CollectRedirectorLeaves(L"\\GLOBAL??", &links, &error))
+        << error;
+    new_dev = FindFirstNewLeaf(before.devices, devices);
+    new_link = FindFirstNewLeaf(before.global_links, links);
+    const ULONGLONG now = ::GetTickCount64();
+    const DWORD rem_ms =
+        (now < deadline) ? static_cast<DWORD>(deadline - now) : 0u;
+    // Keep a bounded retry floor near the deadline so a single transient LRS
+    // OOM on the final poll does not mask lingering device/link diagnostics.
+    const DWORD query_ms =
+        (std::max)(rem_ms, (std::min)(timeout_ms, DWORD{1000u}));
+    ASSERT_TRUE(
+        QueryActiveMountCountWithOomRetry(query_ms, &active_mounts, &error))
+        << error << " new_dev=" << fstest::core::WideToUtf8(new_dev)
+        << " new_link=" << fstest::core::WideToUtf8(new_link);
+    if (new_dev.empty() && new_link.empty() &&
+        active_mounts <= before.mount_count) {
+      return;
+    }
+    if (::GetTickCount64() >= deadline) {
+      break;
+    }
+    ::Sleep(25u);
+  }
+  EXPECT_TRUE(new_dev.empty())
+      << "Lingering \\Device\\" << fstest::core::WideToUtf8(new_dev);
+  EXPECT_TRUE(new_link.empty())
+      << "Lingering \\GLOBAL??\\" << fstest::core::WideToUtf8(new_link);
+  EXPECT_LE(active_mounts, before.mount_count);
+  FAIL() << "Redirector objects or mount entries lingered after unwind";
+}
+
 void ExpectStartFailedHeader(const EVENT_DRIVER_INFO &reply) {
   EXPECT_EQ(reply.StructSize, sizeof(EVENT_DRIVER_INFO));
   EXPECT_EQ(reply.DriverVersion, static_cast<ULONG>(DOKAN_DRIVER_VERSION));
@@ -3109,6 +3262,16 @@ void ExpectStartFailedHeader(const EVENT_DRIVER_INFO &reply) {
   EXPECT_EQ(reply.Status, static_cast<ULONG>(DOKAN_START_FAILED));
   EXPECT_EQ(reply.DeviceNumber, 0u);
   EXPECT_EQ(reply.MountId, 0u);
+  EXPECT_EQ(reply.ActualDriveLetter, L'\0');
+  EXPECT_EQ(reply.Reserved0, 0u);
+  EXPECT_EQ(reply.ActiveFeatures, 0ULL);
+  EXPECT_EQ(reply.Reserved1, 0u);
+  EXPECT_FALSE(fstest::nt::NtSuccess(reply.DetailStatus))
+      << fstest::core::FormatNtStatus(reply.DetailStatus);
+  const bool device_name_zero =
+      std::all_of(std::begin(reply.DeviceName), std::end(reply.DeviceName),
+                  [](WCHAR ch) noexcept { return ch == L'\0'; });
+  EXPECT_TRUE(device_name_zero);
 }
 
 // Deterministically exercises DokanEventStart's post-mount DOKAN_START_FAILED
@@ -3141,19 +3304,27 @@ TEST(UnloadSuite, NetworkMountUncSymlinkCollisionUnwindsAndAllowsRemount) {
     auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
     ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
 
+    RedirectorSnapshot before;
+    ASSERT_TRUE(SnapshotRedirectorObjects(timeout_ms, &before, &error))
+        << error;
+
     RawEventStartParams params;
     params.device_type = DOKAN_NETWORK_FILE_SYSTEM;
     params.flags = DOKAN_EVENT_CURRENT_SESSION;
+    params.requested_features =
+        DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS;
     params.mount_point = slot.mount_point();
     params.unc_name = MakeUniqueTestUncName(L"mupcol", 0);
     const std::vector<uint8_t> start_in = PackEventStart(params);
     EVENT_DRIVER_INFO reply{};
+    std::memset(&reply, kReplyPoisonByte, sizeof(reply));
     const FsctlOutcome out = SendFsctlBounded(
         global.value->get(), FSCTL_EVENT_START, start_in.data(),
         static_cast<ULONG>(start_in.size()), &reply, sizeof(reply), timeout_ms);
     RawMountReleaseGuard release_guard{
         reply, slot.mount_point(), timeout_ms,
         /*armed=*/out.ok() &&
+            out.information >= DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE &&
             reply.Status == static_cast<ULONG>(DOKAN_MOUNTED)};
     ASSERT_TRUE(out.succeeded_strict())
         << fstest::core::FormatNtStatus(out.status);
@@ -3161,11 +3332,9 @@ TEST(UnloadSuite, NetworkMountUncSymlinkCollisionUnwindsAndAllowsRemount) {
     ExpectStartFailedHeader(reply);
     ASSERT_EQ(reply.Status, static_cast<ULONG>(DOKAN_START_FAILED));
     EXPECT_NE(reply.Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED, 0u);
-    const std::wstring raw_name = ExtractDeviceNameFromDriverInfo(reply);
-    ASSERT_FALSE(raw_name.empty());
+    EXPECT_EQ(reply.Flags & DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED, 0u);
     ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
-    ASSERT_NO_FATAL_FAILURE(
-        ExpectRedirectorDeviceAndLinkGone(raw_name, timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoNewRedirectorObjects(before, timeout_ms));
 
     std::wstring after_target;
     DWORD after_err = ERROR_SUCCESS;
@@ -3417,10 +3586,10 @@ LrsReleaseStep ReleaseRawNetworkMountUnderLrs(const std::wstring &device_nt,
   }
 }
 
-void CleanupAndCheckDriveSymlinkUnderLrs(const std::wstring &dos_name,
-                                         const std::wstring &expected_target,
-                                         bool is_mup_fail, DWORD timeout_ms,
-                                         MupLrsStats *stats) {
+void CleanupAndCheckDriveSymlinkUnderLrs(
+    const std::wstring &dos_name, const std::wstring &expected_target,
+    const std::vector<std::wstring> &before_devices, bool is_mup_fail,
+    DWORD timeout_ms, MupLrsStats *stats) {
   if (dos_name.empty()) {
     return;
   }
@@ -3437,17 +3606,25 @@ void CleanupAndCheckDriveSymlinkUnderLrs(const std::wstring &dos_name,
     }
     return;
   }
-  ASSERT_TRUE(fstest::core::EqualsIgnoreCase(target, expected_target))
+  // On DOKAN_START_FAILED, EVENT_DRIVER_INFO.DeviceName is zeroed, so verify
+  // the leftover target is a newly created \Device\DokanRedirector3{GUID}.
+  const bool matches_expected =
+      expected_target.empty()
+          ? IsNewRedirectorDeviceTarget(target, before_devices)
+          : fstest::core::EqualsIgnoreCase(target, expected_target);
+  ASSERT_TRUE(matches_expected)
       << "Refusing to remove unexpected DOS symlink "
       << fstest::core::WideToUtf8(dos_name) << " -> "
       << fstest::core::WideToUtf8(target) << " (expected "
-      << fstest::core::WideToUtf8(expected_target) << ")";
+      << (expected_target.empty() ? "new \\Device\\DokanRedirector3{GUID}"
+                                  : fstest::core::WideToUtf8(expected_target))
+      << ")";
   // Pre-existing DokanDeleteMountPoint (sys/init.c) allocates a snapshot copy
   // of Dcb->MountPoint before deleting a legacy drive-letter symlink; if LRS
   // fails that copy, remove the per-session link so it cannot linger in the
   // DOS device map or collide with later rounds, and record the count.
   ++stats->leftover_drive_symlinks;
-  RemoveSessionDosLink(dos_name, expected_target);
+  RemoveSessionDosLink(dos_name, target);
   std::wstring remaining;
   DWORD remaining_err = ERROR_SUCCESS;
   ASSERT_EQ(QueryDosDeviceWithOomRetry(dos_name, timeout_ms, &remaining,
@@ -3465,9 +3642,14 @@ void HandleMountedMupLrsRound(const EVENT_DRIVER_INFO &reply,
                               DWORD timeout_ms, MupLrsStats *stats) {
   EXPECT_NE(reply.DeviceNumber, 0u);
   EXPECT_NE(reply.MountId, 0u);
-  // Keep deferred release in Phase 1 (empty MountPoint): for per-session
-  // drive-letter mounts, DokanDeferredReleaseWorkItem runs in
-  // PsInitialSystemProcess and cannot delete a caller's per-LUID DOS link.
+  EXPECT_EQ(reply.ActiveFeatures,
+            DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS);
+  EXPECT_EQ(reply.DetailStatus, STATUS_SUCCESS);
+  EXPECT_EQ(reply.Reserved0, 0u);
+  EXPECT_EQ(reply.Reserved1, 0u);
+  // Keep deferred release in Phase 1 (raw directory MountPoint without a DOS
+  // symlink): for per-session drive-letter mounts, DokanDeferredReleaseWorkItem
+  // runs in PsInitialSystemProcess and cannot delete a caller's per-LUID link.
   const bool prefer_deferred = dos_name.empty() && (stats->mounted % 2) == 1;
   ++stats->mounted;
   const std::wstring device_nt = KernelDeviceToNtPath(raw_name);
@@ -3496,67 +3678,97 @@ void HandleMountedMupLrsRound(const EVENT_DRIVER_INFO &reply,
   ASSERT_NO_FATAL_FAILURE(
       ExpectRedirectorDeviceAndLinkGone(raw_name, timeout_ms));
   ASSERT_NO_FATAL_FAILURE(CleanupAndCheckDriveSymlinkUnderLrs(
-      dos_name, device_nt, /*is_mup_fail=*/false, timeout_ms, stats));
+      dos_name, device_nt, /*before_devices=*/{}, /*is_mup_fail=*/false,
+      timeout_ms, stats));
 }
 
-void RunSingleMupLrsRound(HANDLE global_handle, const std::wstring &mount_point,
-                          const std::wstring &dos_name, ULONG64 flags,
-                          std::wstring_view tag, int round, DWORD timeout_ms,
-                          MupLrsStats *stats) {
+struct MupLrsPhase {
+  std::wstring mount_point;
+  std::wstring dos_name;
+  ULONG64 flags = 0ULL;
+  std::wstring_view tag;
+  const RedirectorSnapshot *before = nullptr;
+};
+
+void RunSingleMupLrsRound(HANDLE global_handle, const MupLrsPhase &phase,
+                          int round, DWORD timeout_ms, MupLrsStats *stats) {
   ++stats->rounds;
   RawEventStartParams params;
   params.device_type = DOKAN_NETWORK_FILE_SYSTEM;
-  params.flags = flags;
-  params.mount_point = mount_point;
-  params.unc_name = MakeUniqueTestUncName(tag, round);
+  params.flags = phase.flags;
+  params.requested_features =
+      DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS;
+  params.mount_point = phase.mount_point;
+  params.unc_name = MakeUniqueTestUncName(phase.tag, round);
   const std::vector<uint8_t> start_in = PackEventStart(params);
   EVENT_DRIVER_INFO reply{};
+  std::memset(&reply, kReplyPoisonByte, sizeof(reply));
   const FsctlOutcome out = SendFsctlBounded(
       global_handle, FSCTL_EVENT_START, start_in.data(),
       static_cast<ULONG>(start_in.size()), &reply, sizeof(reply), timeout_ms);
   RawMountReleaseGuard release_guard{
-      reply, mount_point, timeout_ms,
-      /*armed=*/out.ok() && reply.Status == static_cast<ULONG>(DOKAN_MOUNTED)};
+      reply, phase.mount_point, timeout_ms,
+      /*armed=*/out.ok() &&
+          out.information >= DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE &&
+          reply.Status == static_cast<ULONG>(DOKAN_MOUNTED)};
   ASSERT_FALSE(out.timed_out) << "round=" << round;
   if (IsLrsOomStatus(out.status)) {
+    EXPECT_EQ(out.information, 0u) << "round=" << round;
+    const auto *reply_bytes = reinterpret_cast<const uint8_t *>(&reply);
+    const bool reply_untouched =
+        std::all_of(reply_bytes, reply_bytes + sizeof(reply),
+                    [](uint8_t b) noexcept { return b == kReplyPoisonByte; });
+    EXPECT_TRUE(reply_untouched) << "round=" << round;
     ++stats->oom_ioctl_failed;
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectNoNewRedirectorObjects(*phase.before, timeout_ms));
     return;
   }
   ASSERT_EQ(out.status, STATUS_SUCCESS)
       << "round=" << round << " " << fstest::core::FormatNtStatus(out.status);
   ASSERT_EQ(out.information, sizeof(reply)) << "round=" << round;
 
-  const std::wstring raw_name = ExtractDeviceNameFromDriverInfo(reply);
   if (reply.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+    const std::wstring raw_name = ExtractDeviceNameFromDriverInfo(reply);
     ASSERT_FALSE(raw_name.empty()) << "round=" << round;
     release_guard.armed = false;
-    ASSERT_NO_FATAL_FAILURE(HandleMountedMupLrsRound(reply, raw_name, dos_name,
-                                                     round, timeout_ms, stats));
+    ASSERT_NO_FATAL_FAILURE(HandleMountedMupLrsRound(
+        reply, raw_name, phase.dos_name, round, timeout_ms, stats));
     return;
   }
 
   ASSERT_EQ(reply.Status, static_cast<ULONG>(DOKAN_START_FAILED))
       << "round=" << round;
   ExpectStartFailedHeader(reply);
-  if (raw_name.empty()) {
-    // DokanMountVolume failed before publishing the VCB
-    // (FillEventDriverInfoHeader zeroes DeviceName).
-    ++stats->pre_publish_start_failed;
-    return;
-  }
+  EXPECT_NE(reply.DetailStatus, STATUS_OBJECT_NAME_COLLISION)
+      << "round=" << round;
   const bool no_mp =
       (reply.Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED) != 0u;
-  if (no_mp) {
+  const bool unc_fail =
+      (reply.Flags & DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED) != 0u;
+  const bool is_mup_only_fail = unc_fail && !no_mp;
+  if (!no_mp && !unc_fail) {
+    // Pre-publication OOM/device-creation failures must return Tier 1 IRP
+    // errors (counted in oom_ioctl_failed above), not Tier 2
+    // DOKAN_START_FAILED.
+    ++stats->pre_publish_start_failed;
+    std::printf(
+        "[mup-lrs] round=%d unexpected pre-publish DOKAN_START_FAILED "
+        "flags=0x%lX detail=%s\n",
+        round, reply.Flags,
+        fstest::core::FormatNtStatus(reply.DetailStatus).c_str());
+  } else if (no_mp) {
     ++stats->no_mp_start_failed;
   } else {
-    // Published network VCB failed solely due to Dcb->MupRegisterStatus
-    // (without setting DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED).
+    // Published network VCB failed solely due to Dcb->MupRegisterStatus,
+    // flagged via DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED (64u).
     ++stats->mup_start_failed;
   }
   ASSERT_NO_FATAL_FAILURE(
-      ExpectRedirectorDeviceAndLinkGone(raw_name, timeout_ms));
+      ExpectNoNewRedirectorObjects(*phase.before, timeout_ms));
   ASSERT_NO_FATAL_FAILURE(CleanupAndCheckDriveSymlinkUnderLrs(
-      dos_name, KernelDeviceToNtPath(raw_name), !no_mp, timeout_ms, stats));
+      phase.dos_name, /*expected_target=*/L"", phase.before->devices,
+      is_mup_only_fail, timeout_ms, stats));
 }
 
 void RecordMupLrsStats(const char *prefix, const MupLrsStats &stats) {
@@ -3598,9 +3810,11 @@ void RecordMupLrsStats(const char *prefix, const MupLrsStats &stats) {
 }
 
 // Exercises UNC registration failure propagation (MupDeregisterWorkItem
-// pre-allocation failure -> DOKAN_START_FAILED without
-// DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED, DeviceNumber == 0, MountId == 0,
-// full DokanEventRelease unwind, and subsequent remount) plus allocation-free
+// pre-allocation failure -> DOKAN_START_FAILED with
+// DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED (64u), non-success DetailStatus,
+// without DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED, zeroed DeviceNumber /
+// MountId / ActualDriveLetter / ActiveFeatures / DeviceName, full
+// DokanEventRelease unwind, and subsequent remount) plus allocation-free
 // MUP deregistration under Driver Verifier Low Resources Simulation (0x4).
 // FsRtlRegisterUncProvider receives only the unique kernel-created
 // Dcb->DiskDeviceName (not UNCName), so user mode cannot force a registration
@@ -3622,49 +3836,70 @@ TEST(UnloadSuite, NetworkMountUncFailureUnwindsAndAllowsRemount) {
   auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
   ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
 
-  // Phase 1: empty MountPoint isolates MUP lifecycle from legacy drive-letter
-  // symlink snapshot allocation in DokanDeleteMountPoint.
-  MupLrsStats empty_stats;
+  // Phase 1: raw non-MountManager directory MountPoint isolates MUP lifecycle
+  // from legacy drive-letter symlink creation and snapshot allocation in
+  // DokanDeleteMountPoint (empty MountPoint is rejected by FSCTL_EVENT_START).
+  std::string error;
+  MountSlot dir_slot;
+  ASSERT_TRUE(MountSlot::ReserveJunctionDir(&dir_slot, &error)) << error;
+  SlotAbandonGuard dir_guard(&dir_slot);
+  RedirectorSnapshot dir_before;
+  ASSERT_TRUE(SnapshotRedirectorObjects(timeout_ms, &dir_before, &error))
+      << error;
+  const MupLrsPhase dir_phase{dir_slot.mount_point(), /*dos_name=*/L"",
+                              /*flags=*/0ULL, L"muplrs", &dir_before};
+  MupLrsStats dir_stats;
   for (int round = 0; round < max_rounds; ++round) {
     ASSERT_NO_FATAL_FAILURE(RunSingleMupLrsRound(
-        global.value->get(), /*mount_point=*/L"", /*dos_name=*/L"",
-        /*flags=*/0ULL, L"muplrs", round, timeout_ms, &empty_stats));
-    if (round + 1 >= 60 && empty_stats.mup_start_failed >= 3 &&
-        empty_stats.mounted_after_mup_fail >= 2 &&
-        empty_stats.explicit_released >= 5 &&
-        empty_stats.deferred_released >= 5) {
+        global.value->get(), dir_phase, round, timeout_ms, &dir_stats));
+    if (round + 1 >= 60 && dir_stats.mup_start_failed >= 3 &&
+        dir_stats.mounted_after_mup_fail >= 2 &&
+        dir_stats.explicit_released >= 5 && dir_stats.deferred_released >= 5 &&
+        dir_stats.oom_ioctl_failed >= 1) {
       break;
     }
   }
-  RecordMupLrsStats("empty_mp", empty_stats);
-  EXPECT_EQ(empty_stats.no_mp_start_failed, 0);
-  EXPECT_GT(empty_stats.mup_start_failed, 0)
+  RecordMupLrsStats("dir_mp", dir_stats);
+  ASSERT_NO_FATAL_FAILURE(ExpectNoNewRedirectorObjects(dir_before, timeout_ms));
+  EXPECT_EQ(dir_stats.pre_publish_start_failed, 0);
+  EXPECT_GT(dir_stats.oom_ioctl_failed, 0);
+  EXPECT_EQ(dir_stats.no_mp_start_failed, 0);
+  EXPECT_GT(dir_stats.mup_start_failed, 0)
       << "No MUP pre-allocation/registration DOKAN_START_FAILED observed; "
          "confirm DV LRS boot delay has elapsed and increase --iterations.";
-  EXPECT_GT(empty_stats.mounted_after_mup_fail, 0);
-  EXPECT_GT(empty_stats.explicit_released, 0);
-  EXPECT_GT(empty_stats.deferred_released, 0);
+  EXPECT_GT(dir_stats.mounted_after_mup_fail, 0);
+  EXPECT_GT(dir_stats.explicit_released, 0);
+  EXPECT_GT(dir_stats.deferred_released, 0);
+  if (WaitUntilMountAbsent(dir_slot.mount_point(), timeout_ms)) {
+    dir_guard.Disarm();
+  }
 
   // Phase 2: per-session drive-letter mount confirms DokanEventRelease also
   // deletes the published drive-letter symlink on a MUP-only DOKAN_START_FAILED
   // and allows a subsequent remount on the same drive letter.
   MountSlot slot;
-  std::string error;
   ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
   SlotAbandonGuard slot_guard(&slot);
+  RedirectorSnapshot drive_before;
+  ASSERT_TRUE(SnapshotRedirectorObjects(timeout_ms, &drive_before, &error))
+      << error;
   const std::wstring dos_name = std::wstring(1u, slot.drive_letter()) + L":";
+  const MupLrsPhase drive_phase{slot.mount_point(), dos_name,
+                                DOKAN_EVENT_CURRENT_SESSION, L"muplrsd",
+                                &drive_before};
   MupLrsStats drive_stats;
   for (int round = 0; round < max_rounds; ++round) {
-    ASSERT_NO_FATAL_FAILURE(
-        RunSingleMupLrsRound(global.value->get(), slot.mount_point(), dos_name,
-                             DOKAN_EVENT_CURRENT_SESSION, L"muplrsd", round,
-                             timeout_ms, &drive_stats));
+    ASSERT_NO_FATAL_FAILURE(RunSingleMupLrsRound(
+        global.value->get(), drive_phase, round, timeout_ms, &drive_stats));
     if (drive_stats.mup_start_failed_symlink_clean >= 1 &&
         drive_stats.mounted_after_mup_fail >= 1) {
       break;
     }
   }
   RecordMupLrsStats("drive_mp", drive_stats);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectNoNewRedirectorObjects(drive_before, timeout_ms));
+  EXPECT_EQ(drive_stats.pre_publish_start_failed, 0);
   EXPECT_GT(drive_stats.mup_start_failed_symlink_clean, 0);
   EXPECT_GT(drive_stats.mounted_after_mup_fail, 0);
   if (WaitUntilMountAbsent(slot.mount_point(), timeout_ms)) {

@@ -444,6 +444,9 @@ std::vector<uint8_t> PackEventStart(const RawEventStartParams &params) {
   hdr->IrpTimeout = params.irp_timeout;
   hdr->FcbGarbageCollectionIntervalMs = params.gc_interval_ms;
   hdr->BaseVolumeGuid = params.base_volume_guid;
+  hdr->SectorSize = params.sector_size;
+  hdr->AllocationUnitSize = params.allocation_unit_size;
+  hdr->RequiredFeatures = params.required_features;
   if (mp_bytes > 0) {
     hdr->MountPointOffset = static_cast<ULONG>(mp_offset);
     hdr->MountPointLength = static_cast<ULONG>(mp_bytes);
@@ -531,6 +534,14 @@ bool RawDriverSession::Start(std::wstring_view mount_point, ULONG64 event_flags,
     RecordFatalSetupFailure();
     return false;
   }
+  if (driver_info.StructSize != sizeof(driver_info)) {
+    cleanup_if_mounted();
+    *error_out = "FSCTL_EVENT_START returned unexpected StructSize " +
+                 std::to_string(driver_info.StructSize) + " (expected " +
+                 std::to_string(sizeof(driver_info)) + ")";
+    RecordFatalSetupFailure();
+    return false;
+  }
   if (driver_info.DriverVersion != static_cast<ULONG>(DOKAN_DRIVER_VERSION)) {
     cleanup_if_mounted();
     *error_out = "FSCTL_EVENT_START returned unexpected DriverVersion " +
@@ -542,7 +553,8 @@ bool RawDriverSession::Start(std::wstring_view mount_point, ULONG64 event_flags,
   if (driver_info.Status != DOKAN_MOUNTED) {
     *error_out = "FSCTL_EVENT_START returned driver status " +
                  std::to_string(driver_info.Status) +
-                 " (flags=" + std::to_string(driver_info.Flags) + ")";
+                 " (flags=" + std::to_string(driver_info.Flags) + ", detail=" +
+                 fstest::core::FormatNtStatus(driver_info.DetailStatus) + ")";
     RecordFatalSetupFailure();
     return false;
   }
@@ -560,6 +572,8 @@ bool RawDriverSession::Start(std::wstring_view mount_point, ULONG64 event_flags,
   info_.device_number = driver_info.DeviceNumber;
   info_.mount_id = driver_info.MountId;
   info_.supported_features = driver_info.SupportedFeatures;
+  info_.active_features = driver_info.ActiveFeatures;
+  info_.detail_status = driver_info.DetailStatus;
   info_.device_name = extracted_name;
   info_.actual_drive_letter = driver_info.ActualDriveLetter;
   active_ = true;

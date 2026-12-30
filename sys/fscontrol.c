@@ -1663,6 +1663,12 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
       }
     }
     if (claimedMount) {
+      if (!vcbPublished) {
+        const NTSTATUS failStatus =
+            NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
+        WriteRelease((LONG volatile *)&dcb->MountAttemptStatus,
+                     (LONG)failStatus);
+      }
       InterlockedExchange(&dcb->MountState,
                           vcbPublished ? DcbMountMounted : DcbMountFailed);
       KeSetEvent(&dcb->MountAttemptDoneEvent, 0, FALSE);

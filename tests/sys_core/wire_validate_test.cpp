@@ -22,6 +22,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -1224,6 +1225,271 @@ TEST(WireValidateTest,
     EXPECT_FALSE(DokanCoreValidateDirEntryChain(p, kChainBytes, kNameLenOff,
                                                 kNameOff, 8u, false));
   }
+}
+
+TEST(WireValidateTest, SlicesOverlapBoundariesAndOverflow) {
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+
+  // Empty slices never overlap, including at identical or extreme offsets.
+  EXPECT_FALSE(DokanCoreSlicesOverlap(0u, 0u, 0u, 0u));
+  EXPECT_FALSE(DokanCoreSlicesOverlap(96u, 0u, 96u, 16u));
+  EXPECT_FALSE(DokanCoreSlicesOverlap(96u, 16u, 100u, 0u));
+  EXPECT_FALSE(DokanCoreSlicesOverlap(kMaxU32, 0u, kMaxU32, 1u));
+
+  // Adjacent and disjoint half-open slices do not overlap (both orders).
+  EXPECT_FALSE(DokanCoreSlicesOverlap(96u, 8u, 104u, 8u));
+  EXPECT_FALSE(DokanCoreSlicesOverlap(104u, 8u, 96u, 8u));
+  EXPECT_FALSE(DokanCoreSlicesOverlap(96u, 4u, 120u, 4u));
+  EXPECT_FALSE(DokanCoreSlicesOverlap(120u, 4u, 96u, 4u));
+
+  // Identical, single-byte, partial, and nested overlaps (both orders).
+  EXPECT_TRUE(DokanCoreSlicesOverlap(96u, 8u, 96u, 8u));
+  EXPECT_TRUE(DokanCoreSlicesOverlap(96u, 8u, 103u, 8u));
+  EXPECT_TRUE(DokanCoreSlicesOverlap(103u, 8u, 96u, 8u));
+  EXPECT_TRUE(DokanCoreSlicesOverlap(96u, 32u, 104u, 4u));
+  EXPECT_TRUE(DokanCoreSlicesOverlap(104u, 4u, 96u, 32u));
+
+  // Overflow-free arithmetic near UINT32_MAX (no offset + length wraparound).
+  EXPECT_FALSE(DokanCoreSlicesOverlap(kMaxU32 - 8u, 4u, kMaxU32 - 4u, 4u));
+  EXPECT_TRUE(DokanCoreSlicesOverlap(kMaxU32 - 8u, 5u, kMaxU32 - 4u, 4u));
+  EXPECT_TRUE(DokanCoreSlicesOverlap(kMaxU32 - 4u, 4u, kMaxU32 - 8u, 5u));
+  EXPECT_TRUE(DokanCoreSlicesOverlap(kMaxU32 - 2u, 16u, kMaxU32, 1u));
+  EXPECT_TRUE(DokanCoreSlicesOverlap(kMaxU32, 1u, kMaxU32 - 2u, 16u));
+  EXPECT_FALSE(DokanCoreSlicesOverlap(0u, 4u, kMaxU32 - 2u, 16u));
+  EXPECT_FALSE(DokanCoreSlicesOverlap(kMaxU32 - 2u, 16u, 0u, 4u));
+}
+
+DOKAN_CORE_EVENT_START_PARAMS MakeDefaultEventStartParams() {
+  DOKAN_CORE_EVENT_START_PARAMS params{};
+  params.struct_size = 96u;
+  params.v3_0_size = 96u;
+  params.known_size = 96u;
+  params.valid_std_flags = (1ULL << 13u) - 1ULL;  // bits 0..12
+  params.supported_features = 0x3ULL;
+  return params;
+}
+
+TEST(WireValidateTest, ValidateEventStartHeaderFramingTailAndAlignment) {
+  std::vector<uint8_t> raw(128u, 0u);
+  const DOKAN_CORE_EVENT_START_PARAMS base = MakeDefaultEventStartParams();
+  DOKAN_CORE_EVENT_START_CHECK check{};
+
+  // NULL arguments fail closed and zero non-NULL out.
+  check.copy_size = 77u;
+  check.active_features = 0x3ULL;
+  EXPECT_EQ(DokanCoreValidateEventStartHeader(nullptr, 128u, &base, &check),
+            DokanCoreEventStartInvalidArg);
+  EXPECT_EQ(check.copy_size, 0u);
+  EXPECT_EQ(check.active_features, 0ULL);
+  check.copy_size = 77u;
+  EXPECT_EQ(
+      DokanCoreValidateEventStartHeader(raw.data(), 128u, nullptr, &check),
+      DokanCoreEventStartInvalidArg);
+  EXPECT_EQ(check.copy_size, 0u);
+  EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 128u, &base, nullptr),
+            DokanCoreEventStartInvalidArg);
+
+  // Invalid v3_0_size / known_size geometry.
+  struct BadGeom {
+    uint32_t v3_0_size;
+    uint32_t known_size;
+  };
+  for (const BadGeom &g : {BadGeom{0u, 96u}, BadGeom{92u, 96u},
+                           BadGeom{96u, 88u}, BadGeom{96u, 100u}}) {
+    DOKAN_CORE_EVENT_START_PARAMS p = base;
+    p.v3_0_size = g.v3_0_size;
+    p.known_size = g.known_size;
+    EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 128u, &p, &check),
+              DokanCoreEventStartInvalidArg);
+    EXPECT_EQ(check.copy_size, 0u);
+  }
+
+  // in_len < v3_0_size, struct_size < v3_0_size, struct_size > in_len, and
+  // unaligned struct_size values 97..103.
+  EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 95u, &base, &check),
+            DokanCoreEventStartInvalidStructSize);
+  for (uint32_t bad_size : {0u, 80u, 88u, 95u, 97u, 98u, 99u, 100u, 101u, 102u,
+                            103u, 136u, std::numeric_limits<uint32_t>::max()}) {
+    SCOPED_TRACE(bad_size);
+    DOKAN_CORE_EVENT_START_PARAMS p = base;
+    p.struct_size = bad_size;
+    check.copy_size = 55u;
+    EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 128u, &p, &check),
+              DokanCoreEventStartInvalidStructSize);
+    EXPECT_EQ(check.copy_size, 0u);
+  }
+
+  // Exact 96-byte header succeeds and ignores non-zero gap bytes in [96, 128).
+  std::fill(raw.begin() + 96, raw.end(), static_cast<uint8_t>(0xEEu));
+  EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 128u, &base, &check),
+            DokanCoreEventStartOk);
+  EXPECT_EQ(check.copy_size, 96u);
+  EXPECT_FALSE(check.has_nonzero_tail);
+
+  // Future driver (known_size = 112) accepting an older 96-byte 3.0 caller
+  // copies only 96 bytes and does not scan [96, 112) as an unknown tail.
+  {
+    DOKAN_CORE_EVENT_START_PARAMS p = base;
+    p.known_size = 112u;
+    p.struct_size = 96u;
+    EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 128u, &p, &check),
+              DokanCoreEventStartOk);
+    EXPECT_EQ(check.copy_size, 96u);
+    EXPECT_FALSE(check.has_nonzero_tail);
+  }
+
+  // Extended 104-byte header: all-zero [96, 104) succeeds with non-zero gap in
+  // [104, 128); any non-zero byte in [96, 104) reports NonZeroTail.
+  std::fill(raw.begin() + 96, raw.begin() + 104, static_cast<uint8_t>(0u));
+  DOKAN_CORE_EVENT_START_PARAMS ext = base;
+  ext.struct_size = 104u;
+  ext.requested_features = 0x3ULL;
+  EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 128u, &ext, &check),
+            DokanCoreEventStartOk);
+  EXPECT_EQ(check.copy_size, 96u);
+  EXPECT_FALSE(check.has_nonzero_tail);
+  EXPECT_EQ(check.active_features, 0x3ULL);
+
+  for (size_t idx : {size_t{96u}, size_t{100u}, size_t{103u}}) {
+    SCOPED_TRACE(idx);
+    raw[idx] = 0x01u;
+    EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 128u, &ext, &check),
+              DokanCoreEventStartNonZeroTail);
+    EXPECT_EQ(check.copy_size, 96u);
+    EXPECT_TRUE(check.has_nonzero_tail);
+    EXPECT_EQ(check.active_features, 0ULL);
+    raw[idx] = 0u;
+  }
+}
+
+TEST(WireValidateTest, ValidateEventStartHeaderFlagsFeaturesAndPrivateMask) {
+  std::vector<uint8_t> raw(104u, 0u);
+  const DOKAN_CORE_EVENT_START_PARAMS base = MakeDefaultEventStartParams();
+  DOKAN_CORE_EVENT_START_CHECK check{};
+
+  // All standard flag bits 0..12 are accepted; bits 13, 20, and 55 fail.
+  {
+    DOKAN_CORE_EVENT_START_PARAMS p = base;
+    p.flags = (1ULL << 13u) - 1ULL;
+    EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 104u, &p, &check),
+              DokanCoreEventStartOk);
+    EXPECT_EQ(check.std_flags, p.flags);
+    EXPECT_FALSE(check.has_unknown_flags);
+  }
+  for (uint32_t bit : {13u, 20u, 55u}) {
+    SCOPED_TRACE(bit);
+    DOKAN_CORE_EVENT_START_PARAMS p = base;
+    p.flags = 1ULL << bit;
+    p.requested_features = 0x1ULL;
+    EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 104u, &p, &check),
+              DokanCoreEventStartUnknownFlags);
+    EXPECT_TRUE(check.has_unknown_flags);
+    EXPECT_EQ(check.active_features, 0ULL);
+  }
+
+  // RequiredFeatures must be a subset of RequestedFeatures and of supported.
+  {
+    DOKAN_CORE_EVENT_START_PARAMS p = base;
+    p.requested_features = 0x1ULL;
+    p.required_features = 0x3ULL;
+    EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 104u, &p, &check),
+              DokanCoreEventStartRequiredNotRequested);
+    EXPECT_TRUE(check.required_not_requested);
+    EXPECT_FALSE(check.has_unsupported_feature);
+    EXPECT_EQ(check.active_features, 0ULL);
+  }
+  {
+    DOKAN_CORE_EVENT_START_PARAMS p = base;
+    p.requested_features = 0x1ULL | (1ULL << 2u);
+    p.required_features = 1ULL << 2u;
+    EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 104u, &p, &check),
+              DokanCoreEventStartUnsupportedFeature);
+    EXPECT_FALSE(check.required_not_requested);
+    EXPECT_TRUE(check.has_unsupported_feature);
+    EXPECT_EQ(check.active_features, 0ULL);
+  }
+
+  // Optional unsupported RequestedFeatures are ignored on {1,1} and {0,0}.
+  {
+    DOKAN_CORE_EVENT_START_PARAMS p = base;
+    p.requested_features = 0x3ULL | (1ULL << 2u) | (1ULL << 55u);
+    p.required_features = 0x1ULL;
+    EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 104u, &p, &check),
+              DokanCoreEventStartOk);
+    EXPECT_EQ(check.active_features, 0x3ULL);
+
+    p.supported_features = 0ULL;
+    p.required_features = 0ULL;
+    EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 104u, &p, &check),
+              DokanCoreEventStartOk);
+    EXPECT_EQ(check.active_features, 0ULL);
+
+    p.required_features = 0x1ULL;
+    EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 104u, &p, &check),
+              DokanCoreEventStartUnsupportedFeature);
+    EXPECT_TRUE(check.has_unsupported_feature);
+    EXPECT_EQ(check.active_features, 0ULL);
+  }
+
+  // Private bits 56..63 are masked off before every check (including
+  // required = 1ULL << 63 with requested = 0) and never leak into std_* or
+  // active_features even if set in valid_std_flags or supported_features.
+  for (uint32_t bit = 56u; bit <= 63u; ++bit) {
+    SCOPED_TRACE(bit);
+    const uint64_t priv = 1ULL << bit;
+    DOKAN_CORE_EVENT_START_PARAMS p = base;
+    p.flags = 0x1ULL | priv;
+    p.valid_std_flags |= DOKAN_CORE_PRIVATE_MASK;
+    p.requested_features = 0x2ULL | priv;
+    p.required_features = 0x2ULL | priv;
+    p.supported_features = 0x3ULL | DOKAN_CORE_PRIVATE_MASK;
+    EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 104u, &p, &check),
+              DokanCoreEventStartOk);
+    EXPECT_EQ(check.std_flags, 0x1ULL);
+    EXPECT_EQ(check.std_requested_features, 0x2ULL);
+    EXPECT_EQ(check.std_required_features, 0x2ULL);
+    EXPECT_EQ(check.active_features, 0x2ULL);
+  }
+  {
+    DOKAN_CORE_EVENT_START_PARAMS p = base;
+    p.flags = DOKAN_CORE_PRIVATE_MASK;
+    p.requested_features = 0ULL;
+    p.required_features = 1ULL << 63u;
+    EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 104u, &p, &check),
+              DokanCoreEventStartOk);
+    EXPECT_EQ(check.std_flags, 0ULL);
+    EXPECT_EQ(check.std_requested_features, 0ULL);
+    EXPECT_EQ(check.std_required_features, 0ULL);
+    EXPECT_EQ(check.active_features, 0ULL);
+  }
+
+  // Multi-error precedence: all mismatch booleans are populated while the
+  // return value follows NonZeroTail -> UnknownFlags -> RequiredNotRequested
+  // -> UnsupportedFeature.
+  raw[96] = 0xFFu;
+  DOKAN_CORE_EVENT_START_PARAMS multi = base;
+  multi.struct_size = 104u;
+  multi.flags = 1ULL << 20u;
+  multi.requested_features = 0x1ULL;
+  multi.required_features = 1ULL << 4u;
+  EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 104u, &multi, &check),
+            DokanCoreEventStartNonZeroTail);
+  EXPECT_TRUE(check.has_nonzero_tail);
+  EXPECT_TRUE(check.has_unknown_flags);
+  EXPECT_TRUE(check.required_not_requested);
+  EXPECT_TRUE(check.has_unsupported_feature);
+  EXPECT_EQ(check.active_features, 0ULL);
+
+  raw[96] = 0u;
+  EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 104u, &multi, &check),
+            DokanCoreEventStartUnknownFlags);
+  multi.flags = 0ULL;
+  EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 104u, &multi, &check),
+            DokanCoreEventStartRequiredNotRequested);
+  multi.requested_features |= (1ULL << 4u);
+  EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 104u, &multi, &check),
+            DokanCoreEventStartUnsupportedFeature);
+  EXPECT_EQ(check.active_features, 0ULL);
 }
 
 }  // namespace

@@ -2146,20 +2146,20 @@ TEST(IoctlSecurityAndBoundsSuite,
     NTSTATUS expected_status;
     ULONG_PTR expected_info;
   };
-  // FSCTL_EVENT_START accepts output buffers >= sizeof(EVENT_DRIVER_INFO) for
-  // forward-compatible struct growth, so only undersized inputs/outputs fail
-  // (with STATUS_INSUFFICIENT_RESOURCES in DokanEventStart).
+  // FSCTL_EVENT_START accepts output buffers >=
+  // DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE for forward-compatible struct growth, so
+  // only undersized inputs/outputs fail (with STATUS_BUFFER_TOO_SMALL in
+  // DokanEventStart).
   const std::array<GlobalCase, 11> global_cases = {{
-      {"EVENT_START_0", FSCTL_EVENT_START, 0, 0, STATUS_INSUFFICIENT_RESOURCES,
-       0u},
+      {"EVENT_START_0", FSCTL_EVENT_START, 0, 0, STATUS_BUFFER_TOO_SMALL, 0u},
       {"EVENT_START_short", FSCTL_EVENT_START,
        static_cast<ULONG>(sizeof(EVENT_START) - 1),
-       static_cast<ULONG>(sizeof(EVENT_DRIVER_INFO)),
-       STATUS_INSUFFICIENT_RESOURCES, 0u},
+       static_cast<ULONG>(sizeof(EVENT_DRIVER_INFO)), STATUS_BUFFER_TOO_SMALL,
+       0u},
       {"EVENT_START_short_out", FSCTL_EVENT_START,
        static_cast<ULONG>(sizeof(EVENT_START)),
        static_cast<ULONG>(sizeof(EVENT_DRIVER_INFO) - 1),
-       STATUS_INSUFFICIENT_RESOURCES, 0u},
+       STATUS_BUFFER_TOO_SMALL, 0u},
       {"EVENT_RELEASE_0", FSCTL_EVENT_RELEASE, 0, 0, STATUS_BUFFER_TOO_SMALL,
        0u},
       {"EVENT_RELEASE_short", FSCTL_EVENT_RELEASE,
@@ -6091,6 +6091,11 @@ TEST(IoctlSecurityAndBoundsSuite,
       DOKAN_EVENT_ALLOW_IPC_BATCHING, /*extra_trailing_bytes=*/4));
 }
 
+bool IsDeviceNameAllZero(const EVENT_DRIVER_INFO &info) noexcept {
+  return std::all_of(std::begin(info.DeviceName), std::end(info.DeviceName),
+                     [](WCHAR ch) noexcept { return ch == L'\0'; });
+}
+
 TEST(IoctlSecurityAndBoundsSuite, EventStartRejectsInvalidMetadata) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
@@ -6104,6 +6109,7 @@ TEST(IoctlSecurityAndBoundsSuite, EventStartRejectsInvalidMetadata) {
         mutate(&params);
         const std::vector<uint8_t> start_buf = PackEventStart(params);
         EVENT_DRIVER_INFO info{};
+        std::memset(&info, kRejectPoisonByte, sizeof(info));
         const FsctlOutcome out = SendFsctlBounded(
             global.value->get(), FSCTL_EVENT_START, start_buf.data(),
             static_cast<ULONG>(start_buf.size()), &info, sizeof(info),
@@ -6112,18 +6118,34 @@ TEST(IoctlSecurityAndBoundsSuite, EventStartRejectsInvalidMetadata) {
         EXPECT_EQ(out.status, STATUS_SUCCESS)
             << fstest::core::FormatNtStatus(out.status);
         EXPECT_EQ(out.information, sizeof(EVENT_DRIVER_INFO));
+        EXPECT_EQ(info.StructSize, DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE);
         EXPECT_EQ(info.DriverVersion, static_cast<ULONG>(DOKAN_DRIVER_VERSION));
         EXPECT_EQ(info.Status, static_cast<ULONG>(DOKAN_START_FAILED));
-        if (info.Status == DOKAN_MOUNTED) {
+        EXPECT_EQ(info.DetailStatus, STATUS_REVISION_MISMATCH)
+            << fstest::core::FormatNtStatus(info.DetailStatus);
+        EXPECT_EQ(info.ActiveFeatures, 0ULL);
+        EXPECT_EQ(info.Reserved0, 0u);
+        EXPECT_EQ(info.Reserved1, 0u);
+        EXPECT_EQ(info.ActualDriveLetter, L'\0');
+        EXPECT_EQ(info.DeviceNumber, 0u);
+        EXPECT_EQ(info.MountId, 0u);
+        EXPECT_TRUE(IsDeviceNameAllZero(info));
+        if (out.ok() && out.information >= DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE &&
+            info.Status == DOKAN_MOUNTED) {
           CleanupUnexpectedStartMount(L"", info, timeout_ms);
         }
       };
 
   // MountPoint and UNCName are length-delimited slices (embedded NUL and slice
   // bounds are checked in EventStartValidatesFramingAndMasksPrivateBits).
-  run_case("mismatched_user_version", [](RawEventStartParams *s) {
+  run_case("mismatched_user_version_plus_1", [](RawEventStartParams *s) {
     s->user_version = DOKAN_DRIVER_VERSION + 1u;
   });
+  run_case("mismatched_user_version_minus_1", [](RawEventStartParams *s) {
+    s->user_version = DOKAN_DRIVER_VERSION - 1u;
+  });
+  run_case("mismatched_user_version_bit31",
+           [](RawEventStartParams *s) { s->user_version = 0x80000001u; });
 }
 
 void RunEventStartBadSecurityDescriptorCase(
@@ -8513,8 +8535,17 @@ void ExpectEventDriverInfoHeader(const EVENT_DRIVER_INFO &info,
   EXPECT_EQ(info.DriverVersion, static_cast<ULONG>(DOKAN_DRIVER_VERSION));
   EXPECT_EQ(info.MinorVersion, DOKAN_DRIVER_MINOR_VERSION);
   EXPECT_EQ(info.Status, expected_status);
+  EXPECT_EQ(info.Reserved0, 0u);
+  EXPECT_EQ(info.Reserved1, 0u);
   EXPECT_EQ(info.SupportedFeatures,
             DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS);
+  if (expected_status == static_cast<ULONG>(DOKAN_START_FAILED)) {
+    EXPECT_EQ(info.DeviceNumber, 0u);
+    EXPECT_EQ(info.MountId, 0u);
+    EXPECT_EQ(info.ActualDriveLetter, L'\0');
+    EXPECT_EQ(info.ActiveFeatures, 0ULL);
+    EXPECT_TRUE(IsDeviceNameAllZero(info));
+  }
 }
 
 FsctlOutcome SendPackedEventStart(HANDLE global,
@@ -8539,21 +8570,31 @@ void ExpectEventStartStatus(const char *label, HANDLE global,
   EXPECT_FALSE(out.timed_out);
   EXPECT_EQ(out.status, expected_status)
       << fstest::core::FormatNtStatus(out.status);
+  if (!fstest::nt::NtSuccess(expected_status)) {
+    EXPECT_EQ(out.information, 0u);
+  }
 }
 
 void ExpectEventStartFailedInfo(const char *label, HANDLE global,
                                 const std::vector<uint8_t> &buf,
-                                DWORD timeout_ms) {
+                                NTSTATUS expected_detail, DWORD timeout_ms) {
   SCOPED_TRACE(label);
   EVENT_DRIVER_INFO info{};
-  const FsctlOutcome out = SendPackedEventStart(global, buf, &info, timeout_ms);
-  if (out.ok() && info.Status == DOKAN_MOUNTED) {
+  std::memset(&info, kRejectPoisonByte, sizeof(info));
+  const FsctlOutcome out = SendFsctlBounded(
+      global, FSCTL_EVENT_START, buf.data(), static_cast<ULONG>(buf.size()),
+      &info, sizeof(info), timeout_ms);
+  if (out.ok() && out.information >= DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE &&
+      info.Status == DOKAN_MOUNTED) {
     ReleaseDeviceByDriverInfo(info, timeout_ms);
   }
   EXPECT_FALSE(out.timed_out);
   ASSERT_EQ(out.status, STATUS_SUCCESS)
       << fstest::core::FormatNtStatus(out.status);
+  ASSERT_EQ(out.information, DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE);
   ExpectEventDriverInfoHeader(info, static_cast<ULONG>(DOKAN_START_FAILED));
+  EXPECT_EQ(info.DetailStatus, expected_detail)
+      << fstest::core::FormatNtStatus(info.DetailStatus);
 }
 
 EVENT_INFORMATION MakeSimpleReply(ULONG serial, NTSTATUS status,
@@ -8877,7 +8918,8 @@ void VerifyDriveNormalizationVariant(HANDLE global, const MountSlot &slot,
     RawEventStartParams params;
     params.mount_point = std::wstring(dup);
     ExpectEventStartFailedInfo("duplicate_drive_spelling", global,
-                               PackEventStart(params), timeout_ms);
+                               PackEventStart(params),
+                               STATUS_OBJECT_NAME_COLLISION, timeout_ms);
   }
   ASSERT_TRUE(session.Release(timeout_ms));
   ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
@@ -8924,6 +8966,32 @@ void RunFcbIdPump(const std::shared_ptr<FcbIdPumpState> &st) {
   }
 }
 
+std::vector<uint8_t> MakeRawRelativeSd(SECURITY_DESCRIPTOR_CONTROL control) {
+  SECURITY_DESCRIPTOR_RELATIVE rel{};
+  rel.Revision = SECURITY_DESCRIPTOR_REVISION;
+  rel.Control = control;
+  std::vector<uint8_t> bytes(sizeof(rel), 0u);
+  std::memcpy(bytes.data(), &rel, sizeof(rel));
+  return bytes;
+}
+
+bool SddlToBytes(const wchar_t *sddl, std::vector<uint8_t> *bytes_out,
+                 std::string *error_out) {
+  auto sd = fstest::core::SddlToSecurityDescriptor(sddl);
+  if (!sd.ok()) {
+    *error_out = fstest::core::FormatWin32Error(sd.error);
+    return false;
+  }
+  const DWORD sd_len = ::GetSecurityDescriptorLength(sd.value->get());
+  if (sd_len == 0u) {
+    *error_out = "GetSecurityDescriptorLength returned 0";
+    return false;
+  }
+  bytes_out->resize(sd_len);
+  std::memcpy(bytes_out->data(), sd.value->get(), sd_len);
+  return true;
+}
+
 TEST(IoctlSecurityAndBoundsSuite,
      EventStartRejectsInvalidVolumeSecurityDescriptors) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
@@ -8933,6 +9001,7 @@ TEST(IoctlSecurityAndBoundsSuite,
   MountSlot slot;
   std::string error;
   ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
 
   SECURITY_DESCRIPTOR abs_sd{};
   ASSERT_NE(
@@ -8947,7 +9016,14 @@ TEST(IoctlSecurityAndBoundsSuite,
   std::vector<uint8_t> abs_bytes(sizeof(abs_sd), 0);
   std::memcpy(abs_bytes.data(), &abs_sd, sizeof(abs_sd));
 
-  const std::array<std::pair<const char *, std::vector<uint8_t>>, 5> cases = {{
+  std::vector<uint8_t> owner_only_bytes;
+  ASSERT_TRUE(SddlToBytes(L"O:BA", &owner_only_bytes, &error)) << error;
+  ASSERT_GE(owner_only_bytes.size(), sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+  SECURITY_DESCRIPTOR_RELATIVE owner_only_hdr{};
+  std::memcpy(&owner_only_hdr, owner_only_bytes.data(), sizeof(owner_only_hdr));
+  ASSERT_EQ(owner_only_hdr.Control & SE_DACL_PRESENT, 0u);
+
+  const std::array<std::pair<const char *, std::vector<uint8_t>>, 8> cases = {{
       {"too_short_1", std::vector<uint8_t>(1u, 0)},
       {"too_short_rel_minus_1",
        std::vector<uint8_t>(sizeof(SECURITY_DESCRIPTOR_RELATIVE) - 1u, 0)},
@@ -8956,14 +9032,60 @@ TEST(IoctlSecurityAndBoundsSuite,
       {"absolute_sd", abs_bytes},
       {"oversized_sd",
        std::vector<uint8_t>(VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE + 8u, 0)},
+      {"dacl_not_present", MakeRawRelativeSd(SE_SELF_RELATIVE)},
+      {"dacl_present_zero_offset",
+       MakeRawRelativeSd(SE_SELF_RELATIVE | SE_DACL_PRESENT)},
+      {"owner_only_no_dacl", owner_only_bytes},
   }};
-  for (const auto &[name, sd_bytes] : cases) {
-    RawEventStartParams params;
-    params.mount_point = slot.mount_point();
-    params.volume_security_descriptor = sd_bytes;
-    ExpectEventStartStatus(name, global.value->get(), PackEventStart(params),
-                           STATUS_INVALID_SECURITY_DESCR, timeout_ms);
+  for (const ULONG dev_type : {static_cast<ULONG>(DOKAN_DISK_FILE_SYSTEM),
+                               static_cast<ULONG>(DOKAN_NETWORK_FILE_SYSTEM)}) {
+    SCOPED_TRACE(dev_type);
+    for (const auto &[name, sd_bytes] : cases) {
+      RawEventStartParams params;
+      params.device_type = dev_type;
+      params.flags = DOKAN_EVENT_CURRENT_SESSION;
+      params.mount_point = slot.mount_point();
+      params.volume_security_descriptor = sd_bytes;
+      ExpectEventStartStatus(name, global.value->get(), PackEventStart(params),
+                             STATUS_INVALID_SECURITY_DESCR, timeout_ms);
+    }
   }
+
+  // Explicit permissive non-NULL DACL and SDs carrying Owner/Group/SACL
+  // (accepted and ignored; DACL-only apply) mount and release cleanly.
+  const std::array<const wchar_t *, 2> valid_sddls = {{
+      L"D:(A;;GA;;;WD)",
+      L"O:BAG:SYD:(A;;GA;;;WD)S:(AU;SAFA;GA;;;WD)",
+  }};
+  for (const ULONG dev_type : {static_cast<ULONG>(DOKAN_DISK_FILE_SYSTEM),
+                               static_cast<ULONG>(DOKAN_NETWORK_FILE_SYSTEM)}) {
+    SCOPED_TRACE(dev_type);
+    for (const wchar_t *sddl : valid_sddls) {
+      SCOPED_TRACE(fstest::core::WideToUtf8(sddl));
+      std::vector<uint8_t> sd_bytes;
+      ASSERT_TRUE(SddlToBytes(sddl, &sd_bytes, &error)) << error;
+      RawEventStartParams params;
+      params.device_type = dev_type;
+      params.flags = DOKAN_EVENT_CURRENT_SESSION;
+      params.mount_point = slot.mount_point();
+      params.volume_security_descriptor = std::move(sd_bytes);
+      EVENT_DRIVER_INFO info{};
+      const FsctlOutcome out = SendPackedEventStart(
+          global.value->get(), PackEventStart(params), &info, timeout_ms);
+      const bool mounted =
+          out.ok() && info.Status == static_cast<ULONG>(DOKAN_MOUNTED);
+      if (mounted) {
+        ReleaseDeviceByDriverInfo(info, timeout_ms);
+      }
+      ASSERT_FALSE(out.timed_out);
+      ASSERT_EQ(out.status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(out.status);
+      ExpectEventDriverInfoHeader(info, static_cast<ULONG>(DOKAN_MOUNTED));
+      EXPECT_EQ(info.DetailStatus, STATUS_SUCCESS);
+      ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+    }
+  }
+  slot_guard.Disarm();
 }
 
 TEST(IoctlSecurityAndBoundsSuite,
@@ -8977,22 +9099,28 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
   SlotAbandonGuard slot_guard(&slot);
 
-  auto make_raw = [](size_t extra_bytes,
-                     const std::function<void(PEVENT_START)> &mutate) {
+  auto make_raw_filled = [](size_t extra_bytes, uint8_t fill,
+                            const std::function<void(PEVENT_START)> &mutate) {
     RawEventStartParams base;
     std::vector<uint8_t> buf = PackEventStart(base);
-    buf.resize(sizeof(EVENT_START) + extra_bytes, 0);
+    buf.resize(sizeof(EVENT_START) + extra_bytes, fill);
     mutate(reinterpret_cast<PEVENT_START>(buf.data()));
     return buf;
   };
+  auto make_raw = [&](size_t extra_bytes,
+                      const std::function<void(PEVENT_START)> &mutate) {
+    return make_raw_filled(extra_bytes, 0u, mutate);
+  };
   constexpr ULONG kHdr = static_cast<ULONG>(sizeof(EVENT_START));
-  const std::array<std::pair<const char *, std::vector<uint8_t>>, 12> bad = {{
+  const std::array<std::pair<const char *, std::vector<uint8_t>>, 17> bad = {{
       {"struct_size_zero",
        make_raw(0, [](PEVENT_START h) { h->StructSize = 0; })},
       {"struct_size_short",
        make_raw(0, [](PEVENT_START h) { h->StructSize = kHdr - 1u; })},
       {"struct_size_large",
        make_raw(0, [](PEVENT_START h) { h->StructSize = kHdr + 8u; })},
+      {"struct_size_unaligned_100",
+       make_raw(8, [](PEVENT_START h) { h->StructSize = kHdr + 4u; })},
       {"mp_empty_nonzero_offset",
        make_raw(8, [](PEVENT_START h) { h->MountPointOffset = kHdr; })},
       {"unc_empty_nonzero_offset",
@@ -9007,6 +9135,40 @@ TEST(IoctlSecurityAndBoundsSuite,
                                         h->MountPointOffset = kHdr - 2u;
                                         h->MountPointLength = 2u;
                                       })},
+      // Fill trailing bytes with 0x41 (non-NUL UTF-16LE U+4141) so overlap
+      // cases cannot pass by tripping embedded-NUL or SD-content checks.
+      {"mp_overlaps_extended_header",
+       make_raw_filled(16, 0x41u,
+                       [](PEVENT_START h) {
+                         h->StructSize = kHdr + 8u;
+                         h->MountPointOffset = kHdr + 4u;
+                         h->MountPointLength = 4u;
+                       })},
+      {"mp_overlaps_unc", make_raw_filled(32, 0x41u,
+                                          [](PEVENT_START h) {
+                                            h->MountPointOffset = kHdr;
+                                            h->MountPointLength = 8u;
+                                            h->UNCNameOffset = kHdr + 6u;
+                                            h->UNCNameLength = 8u;
+                                          })},
+      {"mp_overlaps_sd", make_raw_filled(64, 0x41u,
+                                         [](PEVENT_START h) {
+                                           h->MountPointOffset = kHdr;
+                                           h->MountPointLength = 12u;
+                                           h->VolumeSecurityDescriptorOffset =
+                                               kHdr + 8u;
+                                           h->VolumeSecurityDescriptorLength =
+                                               24u;
+                                         })},
+      {"unc_overlaps_sd", make_raw_filled(64, 0x41u,
+                                          [](PEVENT_START h) {
+                                            h->UNCNameOffset = kHdr + 2u;
+                                            h->UNCNameLength = 10u;
+                                            h->VolumeSecurityDescriptorOffset =
+                                                kHdr + 8u;
+                                            h->VolumeSecurityDescriptorLength =
+                                                24u;
+                                          })},
       {"mp_past_end", make_raw(8,
                                [](PEVENT_START h) {
                                  h->MountPointOffset = kHdr;
@@ -9051,26 +9213,57 @@ TEST(IoctlSecurityAndBoundsSuite,
                          PackEventStart(nul_unc), STATUS_INVALID_PARAMETER,
                          timeout_ms);
 
+  RawEventStartParams long_nul_mp;
+  long_nul_mp.mount_point.assign(300, L'a');
+  long_nul_mp.mount_point[100] = L'\0';
+  ExpectEventStartStatus("mp_over_capacity_embedded_nul", global.value->get(),
+                         PackEventStart(long_nul_mp), STATUS_INVALID_PARAMETER,
+                         timeout_ms);
+
   RawEventStartParams long_mp;
   long_mp.mount_point.assign(300, L'a');
   ExpectEventStartFailedInfo("mp_over_capacity", global.value->get(),
-                             PackEventStart(long_mp), timeout_ms);
+                             PackEventStart(long_mp), STATUS_NAME_TOO_LONG,
+                             timeout_ms);
+  // 244..255-WCHAR directory paths exceed the 256-WCHAR normalized buffer once
+  // the 12-WCHAR "\DosDevices\" prefix and NUL are added (243 is the max).
+  for (const size_t total_chars : {size_t{244u}, size_t{255u}}) {
+    RawEventStartParams prefix_long_mp;
+    prefix_long_mp.mount_point = L"C:\\" + std::wstring(total_chars - 3u, L'a');
+    ExpectEventStartFailedInfo(
+        total_chars == 244u ? "mp_over_capacity_244" : "mp_over_capacity_255",
+        global.value->get(), PackEventStart(prefix_long_mp),
+        STATUS_NAME_TOO_LONG, timeout_ms);
+  }
+  RawEventStartParams max_mp;
+  max_mp.mount_point = L"C:\\" + std::wstring(240u, L'a');
+  max_mp.flags = DOKAN_EVENT_CURRENT_SESSION | DOKAN_EVENT_MOUNT_MANAGER;
+  ExpectEventStartFailedInfo("mp_at_capacity_243_not_too_long",
+                             global.value->get(), PackEventStart(max_mp),
+                             STATUS_INVALID_PARAMETER, timeout_ms);
   RawEventStartParams long_unc;
   long_unc.mount_point = slot.mount_point();
   long_unc.unc_name = L"\\" + std::wstring(80, L'u');
   ExpectEventStartFailedInfo("unc_over_capacity", global.value->get(),
-                             PackEventStart(long_unc), timeout_ms);
+                             PackEventStart(long_unc), STATUS_NAME_TOO_LONG,
+                             timeout_ms);
+  long_unc.device_type = DOKAN_NETWORK_FILE_SYSTEM;
+  ExpectEventStartFailedInfo("unc_over_capacity_network", global.value->get(),
+                             PackEventStart(long_unc), STATUS_NAME_TOO_LONG,
+                             timeout_ms);
   for (const wchar_t *malformed : {L"1:", L"ab", L"Z/", L"Z:a"}) {
     RawEventStartParams short_bad;
     short_bad.mount_point = malformed;
     ExpectEventStartFailedInfo("malformed_short_mp", global.value->get(),
-                               PackEventStart(short_bad), timeout_ms);
+                               PackEventStart(short_bad),
+                               STATUS_INVALID_PARAMETER, timeout_ms);
   }
 
   RawEventStartParams priv;
   priv.mount_point = slot.mount_point();
   priv.flags = DOKAN_EVENT_PRIVATE_MASK;
   priv.requested_features = DOKAN_FEATURE_PRIVATE_MASK;
+  priv.required_features = DOKAN_FEATURE_PRIVATE_MASK;
   EVENT_DRIVER_INFO info{};
   const FsctlOutcome ok = SendPackedEventStart(
       global.value->get(), PackEventStart(priv), &info, timeout_ms);
@@ -9079,6 +9272,8 @@ TEST(IoctlSecurityAndBoundsSuite,
       << fstest::core::FormatNtStatus(ok.status);
   ExpectEventDriverInfoHeader(info, static_cast<ULONG>(DOKAN_MOUNTED));
   EXPECT_EQ(info.SupportedFeatures & DOKAN_FEATURE_PRIVATE_MASK, 0ULL);
+  EXPECT_EQ(info.ActiveFeatures, 0ULL);
+  EXPECT_EQ(info.DetailStatus, STATUS_SUCCESS);
   const auto &api = GetDokanApi();
   if (api.loaded() && api.GetMountPointList != nullptr &&
       api.ReleaseMountPointList != nullptr) {
@@ -9177,6 +9372,13 @@ TEST(IoctlSecurityAndBoundsSuite, EventStartReportsSupportedFeaturesForBuild) {
   EXPECT_EQ(mismatch_info.Status, static_cast<ULONG>(DOKAN_START_FAILED));
   EXPECT_EQ(mismatch_info.DriverVersion,
             static_cast<ULONG>(DOKAN_DRIVER_VERSION));
+  EXPECT_EQ(mismatch_info.DetailStatus, STATUS_REVISION_MISMATCH)
+      << fstest::core::FormatNtStatus(mismatch_info.DetailStatus);
+  EXPECT_EQ(mismatch_info.ActiveFeatures, 0ULL);
+  EXPECT_EQ(mismatch_info.Reserved0, 0u);
+  EXPECT_EQ(mismatch_info.Reserved1, 0u);
+  EXPECT_EQ(mismatch_info.ActualDriveLetter, L'\0');
+  EXPECT_TRUE(IsDeviceNameAllZero(mismatch_info));
 
   RawEventStartParams net_params;
   net_params.device_type = DOKAN_NETWORK_FILE_SYSTEM;
@@ -9195,15 +9397,46 @@ TEST(IoctlSecurityAndBoundsSuite, EventStartReportsSupportedFeaturesForBuild) {
       << fstest::core::FormatNtStatus(net_out.status);
   ASSERT_EQ(net_out.information, sizeof(net_info));
   if (has_network) {
+    EXPECT_EQ(net_info.DetailStatus, STATUS_SUCCESS);
+    EXPECT_EQ(net_info.ActiveFeatures, 0ULL);
     ASSERT_TRUE(
         WaitForRawMountGone(slot.mount_point(), has_optional, timeout_ms));
   } else {
     EXPECT_EQ(net_info.Status, static_cast<ULONG>(DOKAN_START_FAILED));
+    EXPECT_EQ(net_info.DetailStatus, STATUS_NOT_SUPPORTED)
+        << fstest::core::FormatNtStatus(net_info.DetailStatus);
+    EXPECT_EQ(net_info.ActiveFeatures, 0ULL);
+    EXPECT_TRUE(IsDeviceNameAllZero(net_info));
+
+    RawEventStartParams req_net;
+    req_net.device_type = DOKAN_DISK_FILE_SYSTEM;
+    req_net.flags = DOKAN_EVENT_CURRENT_SESSION;
+    req_net.mount_point = slot.mount_point();
+    req_net.requested_features = DOKAN_FEATURE_NETWORK_FS;
+    req_net.required_features = DOKAN_FEATURE_NETWORK_FS;
+    EVENT_DRIVER_INFO req_net_info{};
+    const FsctlOutcome req_net_out =
+        SendPackedEventStart(global.value->get(), PackEventStart(req_net),
+                             &req_net_info, timeout_ms);
+    if (req_net_out.ok() &&
+        req_net_info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+      ReleaseDeviceByDriverInfo(req_net_info, timeout_ms);
+    }
+    ASSERT_FALSE(req_net_out.timed_out);
+    ASSERT_EQ(req_net_out.status, STATUS_SUCCESS);
+    ASSERT_EQ(req_net_out.information, sizeof(req_net_info));
+    EXPECT_EQ(req_net_info.Status, static_cast<ULONG>(DOKAN_START_FAILED));
+    EXPECT_EQ(req_net_info.DetailStatus, STATUS_NOT_SUPPORTED)
+        << fstest::core::FormatNtStatus(req_net_info.DetailStatus);
+    EXPECT_EQ(req_net_info.ActiveFeatures, 0ULL);
+    EXPECT_TRUE(IsDeviceNameAllZero(req_net_info));
   }
 
   RawEventStartParams disk_params;
   disk_params.device_type = DOKAN_DISK_FILE_SYSTEM;
   disk_params.flags = DOKAN_EVENT_CURRENT_SESSION;
+  disk_params.requested_features =
+      DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS | (1ULL << 2u);
   disk_params.mount_point = slot.mount_point();
   EVENT_DRIVER_INFO disk_info{};
   const FsctlOutcome disk_out = SendPackedEventStart(
@@ -9235,6 +9468,281 @@ TEST(IoctlSecurityAndBoundsSuite, EventStartReportsSupportedFeaturesForBuild) {
   EXPECT_EQ(net_info.SupportedFeatures, expected_features);
   EXPECT_EQ(disk_info.SupportedFeatures, expected_features);
   EXPECT_EQ(disk_info.SupportedFeatures & DOKAN_FEATURE_PRIVATE_MASK, 0ULL);
+  EXPECT_EQ(disk_info.ActiveFeatures, expected_features);
+  EXPECT_EQ(disk_info.DetailStatus, STATUS_SUCCESS);
+}
+
+std::vector<uint8_t> BuildExtendedEventStart(const RawEventStartParams &params,
+                                             ULONG struct_size,
+                                             size_t leading_gap,
+                                             size_t trailing_gap,
+                                             uint8_t gap_byte) {
+  const size_t mp_bytes = params.mount_point.size() * sizeof(WCHAR);
+  const size_t mp_offset = struct_size + leading_gap;
+  const size_t total = mp_offset + mp_bytes + trailing_gap;
+  std::vector<uint8_t> buf(total, 0u);
+  const std::vector<uint8_t> base = PackEventStart(params);
+  std::memcpy(buf.data(), base.data(), sizeof(EVENT_START));
+  auto *hdr = reinterpret_cast<PEVENT_START>(buf.data());
+  hdr->StructSize = struct_size;
+  if (leading_gap > 0u) {
+    std::memset(buf.data() + struct_size, gap_byte, leading_gap);
+  }
+  if (mp_bytes > 0u) {
+    hdr->MountPointOffset = static_cast<ULONG>(mp_offset);
+    hdr->MountPointLength = static_cast<ULONG>(mp_bytes);
+    std::memcpy(buf.data() + mp_offset, params.mount_point.data(), mp_bytes);
+  } else {
+    hdr->MountPointOffset = 0u;
+    hdr->MountPointLength = 0u;
+  }
+  if (trailing_gap > 0u) {
+    std::memset(buf.data() + mp_offset + mp_bytes, gap_byte, trailing_gap);
+  }
+  return buf;
+}
+
+void VerifyExtendedEventStartTailAndOutputPrefix(HANDLE global,
+                                                 const std::wstring &drive_mp,
+                                                 DWORD timeout_ms) {
+  constexpr ULONG kOutLen = 256u;
+  constexpr ULONG kV30Out = DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE;
+
+  // StructSize = 104 with all-zero [96, 104), non-zero MinorVersion, and
+  // unreferenced 0xEE gap bytes in [104, 120) plus a 12-byte trailing gap.
+  RawEventStartParams ext;
+  ext.minor_version = 0x12345678u;
+  ext.flags = DOKAN_EVENT_CURRENT_SESSION | (1ULL << 56u);
+  ext.requested_features =
+      DOKAN_FEATURE_OPTIONAL_FSCTLS | (1ULL << 2u) | (1ULL << 56u);
+  ext.required_features = DOKAN_FEATURE_OPTIONAL_FSCTLS | (1ULL << 63u);
+  ext.mount_point = drive_mp;
+  std::vector<uint8_t> in_buf =
+      BuildExtendedEventStart(ext, /*struct_size=*/104u, /*leading_gap=*/16u,
+                              /*trailing_gap=*/12u, /*gap_byte=*/0xEEu);
+  std::vector<uint8_t> out_buf(kOutLen, kRejectPoisonByte);
+  const FsctlOutcome ok = SendFsctlBounded(
+      global, FSCTL_EVENT_START, in_buf.data(),
+      static_cast<ULONG>(in_buf.size()), out_buf.data(), kOutLen, timeout_ms);
+  EVENT_DRIVER_INFO info{};
+  std::memcpy(&info, out_buf.data(), sizeof(info));
+  if (ok.ok() && ok.information >= kV30Out &&
+      info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+    ReleaseDeviceByDriverInfo(info, timeout_ms);
+  }
+  ASSERT_FALSE(ok.timed_out);
+  ASSERT_EQ(ok.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(ok.status);
+  ASSERT_EQ(ok.information, kV30Out);
+  EXPECT_TRUE(
+      AllBytesEqual(out_buf.data(), kV30Out, kOutLen, kRejectPoisonByte));
+  ExpectEventDriverInfoHeader(info, static_cast<ULONG>(DOKAN_MOUNTED));
+  EXPECT_EQ(info.ActiveFeatures, DOKAN_FEATURE_OPTIONAL_FSCTLS);
+  EXPECT_EQ(info.DetailStatus, STATUS_SUCCESS);
+  ASSERT_TRUE(WaitUntilMountAbsent(drive_mp, timeout_ms));
+
+  // Private flag bit 63 and disjoint private feature bits are also accepted.
+  RawEventStartParams priv63;
+  priv63.flags = DOKAN_EVENT_CURRENT_SESSION | (1ULL << 63u);
+  priv63.requested_features = 1ULL << 56u;
+  priv63.required_features = 1ULL << 63u;
+  priv63.mount_point = drive_mp;
+  EVENT_DRIVER_INFO priv63_info{};
+  const FsctlOutcome priv63_out = SendPackedEventStart(
+      global, PackEventStart(priv63), &priv63_info, timeout_ms);
+  if (priv63_out.ok() &&
+      priv63_info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+    ReleaseDeviceByDriverInfo(priv63_info, timeout_ms);
+  }
+  ASSERT_FALSE(priv63_out.timed_out);
+  ASSERT_EQ(priv63_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(priv63_out.status);
+  ExpectEventDriverInfoHeader(priv63_info, static_cast<ULONG>(DOKAN_MOUNTED));
+  EXPECT_EQ(priv63_info.ActiveFeatures, 0ULL);
+  EXPECT_EQ(priv63_info.DetailStatus, STATUS_SUCCESS);
+  ASSERT_TRUE(WaitUntilMountAbsent(drive_mp, timeout_ms));
+
+  // Non-zero unknown tail byte at offsets 96 and 103 fails via Tier 2 with
+  // STATUS_NOT_SUPPORTED while leaving out_buf[184..256) untouched.
+  for (const size_t tail_off : {size_t{96u}, size_t{103u}}) {
+    SCOPED_TRACE(tail_off);
+    std::vector<uint8_t> bad_tail = in_buf;
+    bad_tail[tail_off] = (tail_off == 96u) ? 0x01u : 0x80u;
+    std::fill(out_buf.begin(), out_buf.end(), kRejectPoisonByte);
+    const FsctlOutcome fail =
+        SendFsctlBounded(global, FSCTL_EVENT_START, bad_tail.data(),
+                         static_cast<ULONG>(bad_tail.size()), out_buf.data(),
+                         kOutLen, timeout_ms);
+    EVENT_DRIVER_INFO fail_info{};
+    std::memcpy(&fail_info, out_buf.data(), sizeof(fail_info));
+    if (fail.ok() && fail.information >= kV30Out &&
+        fail_info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+      ReleaseDeviceByDriverInfo(fail_info, timeout_ms);
+    }
+    ASSERT_FALSE(fail.timed_out);
+    ASSERT_EQ(fail.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(fail.status);
+    ASSERT_EQ(fail.information, kV30Out);
+    EXPECT_TRUE(
+        AllBytesEqual(out_buf.data(), kV30Out, kOutLen, kRejectPoisonByte));
+    ExpectEventDriverInfoHeader(fail_info,
+                                static_cast<ULONG>(DOKAN_START_FAILED));
+    EXPECT_EQ(fail_info.DetailStatus, STATUS_NOT_SUPPORTED)
+        << fstest::core::FormatNtStatus(fail_info.DetailStatus);
+  }
+
+  // Misaligned StructSize = 100 fails the IRP directly in Tier 1.
+  const std::vector<uint8_t> unaligned =
+      BuildExtendedEventStart(ext, /*struct_size=*/100u, /*leading_gap=*/0u,
+                              /*trailing_gap=*/0u, /*gap_byte=*/0u);
+  ExpectEventStartStatus("struct_size_100", global, unaligned,
+                         STATUS_INVALID_PARAMETER, timeout_ms);
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     EventStartNegotiationTailFlagsAndOutputPrefix) {
+  static_assert(sizeof(EVENT_START) == 96u);
+  static_assert(alignof(EVENT_START) == 8u);
+  static_assert(DOKAN_EVENT_START_V3_0_SIZE == 96u);
+  static_assert(sizeof(EVENT_DRIVER_INFO) == 184u);
+  static_assert(alignof(EVENT_DRIVER_INFO) == 8u);
+  static_assert(DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE == 184u);
+  static_assert(DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED == 64u);
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  std::string error;
+  MountSlot drive_slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&drive_slot, &error)) << error;
+  SlotAbandonGuard drive_guard(&drive_slot);
+  MountSlot dir_slot;
+  ASSERT_TRUE(MountSlot::ReserveJunctionDir(&dir_slot, &error)) << error;
+  SlotAbandonGuard dir_guard(&dir_slot);
+
+  ASSERT_NO_FATAL_FAILURE(VerifyExtendedEventStartTailAndOutputPrefix(
+      global.value->get(), drive_slot.mount_point(), timeout_ms));
+
+  struct FailCase {
+    const char *label;
+    NTSTATUS expected_detail;
+    std::function<void(RawEventStartParams *)> mutate;
+  };
+  const std::wstring drive_mp = drive_slot.mount_point();
+  const std::wstring dir_mp = dir_slot.mount_point();
+  const std::vector<FailCase> cases = {
+      {"user_version_bit31", STATUS_REVISION_MISMATCH,
+       [](RawEventStartParams *p) { p->user_version = 0x80000001u; }},
+      {"device_type_2", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) { p->device_type = 2u; }},
+      {"device_type_max", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) { p->device_type = 0xFFFFFFFFu; }},
+      {"unknown_flag_13", STATUS_NOT_SUPPORTED,
+       [](RawEventStartParams *p) { p->flags |= (1ULL << 13u); }},
+      {"unknown_flag_20", STATUS_NOT_SUPPORTED,
+       [](RawEventStartParams *p) { p->flags |= (1ULL << 20u); }},
+      {"unknown_flag_55", STATUS_NOT_SUPPORTED,
+       [](RawEventStartParams *p) { p->flags |= (1ULL << 55u); }},
+      {"required_not_subset_empty", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) {
+         p->requested_features = 0ULL;
+         p->required_features = DOKAN_FEATURE_OPTIONAL_FSCTLS;
+       }},
+      {"required_not_subset_partial", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) {
+         p->requested_features = DOKAN_FEATURE_NETWORK_FS;
+         p->required_features =
+             DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS;
+       }},
+      {"required_unmet_bit2", STATUS_NOT_SUPPORTED,
+       [](RawEventStartParams *p) {
+         p->requested_features = 1ULL << 2u;
+         p->required_features = 1ULL << 2u;
+       }},
+      {"required_unmet_bit55", STATUS_NOT_SUPPORTED,
+       [](RawEventStartParams *p) {
+         p->requested_features = 1ULL << 55u;
+         p->required_features = 1ULL << 55u;
+       }},
+      {"sector_size_nonzero", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) { p->sector_size = 512u; }},
+      {"alloc_unit_nonzero", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) { p->allocation_unit_size = 4096u; }},
+      {"empty_mp_disk_global", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) {
+         p->flags = 0ULL;
+         p->mount_point.clear();
+       }},
+      {"empty_mp_disk_current_session", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) {
+         p->flags = DOKAN_EVENT_CURRENT_SESSION;
+         p->mount_point.clear();
+       }},
+      {"empty_mp_disk_mount_manager", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) {
+         p->flags = DOKAN_EVENT_MOUNT_MANAGER;
+         p->mount_point.clear();
+       }},
+      {"empty_mp_net_global", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) {
+         p->device_type = DOKAN_NETWORK_FILE_SYSTEM;
+         p->flags = 0ULL;
+         p->mount_point.clear();
+       }},
+      {"empty_mp_net_global_unc", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) {
+         p->device_type = DOKAN_NETWORK_FILE_SYSTEM;
+         p->flags = 0ULL;
+         p->mount_point.clear();
+         p->unc_name = L"\\dokantest\\share";
+       }},
+      {"empty_mp_net_current_session", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) {
+         p->device_type = DOKAN_NETWORK_FILE_SYSTEM;
+         p->flags = DOKAN_EVENT_CURRENT_SESSION;
+         p->mount_point.clear();
+       }},
+      {"empty_mp_net_current_session_unc", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) {
+         p->device_type = DOKAN_NETWORK_FILE_SYSTEM;
+         p->flags = DOKAN_EVENT_CURRENT_SESSION;
+         p->mount_point.clear();
+         p->unc_name = L"\\dokantest\\share";
+       }},
+      {"cs_and_mm_drive", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) {
+         p->flags = DOKAN_EVENT_CURRENT_SESSION | DOKAN_EVENT_MOUNT_MANAGER;
+       }},
+      {"cs_and_mm_dir", STATUS_INVALID_PARAMETER,
+       [&dir_mp](RawEventStartParams *p) {
+         p->flags = DOKAN_EVENT_CURRENT_SESSION | DOKAN_EVENT_MOUNT_MANAGER;
+         p->mount_point = dir_mp;
+       }},
+      {"disk_with_unc_drive", STATUS_INVALID_PARAMETER,
+       [](RawEventStartParams *p) { p->unc_name = L"\\dokantest\\share"; }},
+      {"disk_with_unc_dir", STATUS_INVALID_PARAMETER,
+       [&dir_mp](RawEventStartParams *p) {
+         p->flags = 0ULL;
+         p->mount_point = dir_mp;
+         p->unc_name = L"\\dokantest\\share";
+       }},
+  };
+  for (const FailCase &tc : cases) {
+    RawEventStartParams params;
+    params.flags = DOKAN_EVENT_CURRENT_SESSION;
+    params.requested_features = DOKAN_FEATURE_OPTIONAL_FSCTLS;
+    params.mount_point = drive_mp;
+    tc.mutate(&params);
+    ExpectEventStartFailedInfo(tc.label, global.value->get(),
+                               PackEventStart(params), tc.expected_detail,
+                               timeout_ms);
+  }
+
+  ASSERT_TRUE(WaitUntilMountAbsent(drive_mp, timeout_ms));
+  ASSERT_TRUE(WaitUntilMountAbsent(dir_mp, timeout_ms));
+  drive_guard.Disarm();
+  dir_guard.Disarm();
 }
 
 bool QueryRawMountPointList(HANDLE global, DWORD timeout_ms,
@@ -9764,7 +10272,8 @@ TEST(IoctlSecurityAndBoundsSuite,
     ExpectEventDriverInfoHeader(dir_info, static_cast<ULONG>(DOKAN_MOUNTED));
     EXPECT_EQ(dir_info.ActualDriveLetter, L'\0');
     ExpectEventStartFailedInfo("duplicate_dir_mount", global.value->get(),
-                               PackEventStart(dir_params), timeout_ms);
+                               PackEventStart(dir_params),
+                               STATUS_OBJECT_NAME_COLLISION, timeout_ms);
     ReleaseDeviceByDriverInfo(dir_info, timeout_ms);
     ASSERT_TRUE(WaitUntilMountAbsent(dir_slot.mount_point(), timeout_ms));
     dir_guard.Disarm();
@@ -11211,6 +11720,7 @@ TEST(IoctlSecurityAndBoundsSuite,
   RawEventStartParams params;
   params.mount_point = junction_slot.mount_point();
   params.flags = DOKAN_EVENT_MOUNT_MANAGER;
+  params.requested_features = DOKAN_FEATURE_OPTIONAL_FSCTLS;
   EVENT_DRIVER_INFO info{};
   const FsctlOutcome out = SendPackedEventStart(
       global.value->get(), PackEventStart(params), &info, timeout_ms);
@@ -11224,6 +11734,8 @@ TEST(IoctlSecurityAndBoundsSuite,
   ExpectEventDriverInfoHeader(info, static_cast<ULONG>(DOKAN_START_FAILED));
   EXPECT_NE(info.Flags & DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED, 0u);
   EXPECT_NE(info.Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED, 0u);
+  EXPECT_FALSE(fstest::nt::NtSuccess(info.DetailStatus))
+      << fstest::core::FormatNtStatus(info.DetailStatus);
 
   // Pre-existing junction must remain intact with its original target.
   const DWORD attrs = ::GetFileAttributesW(junction_slot.mount_point().c_str());
@@ -11321,7 +11833,7 @@ TEST(IoctlSecurityAndBoundsSuite,
 }
 
 TEST(IoctlSecurityAndBoundsSuite,
-     DirectoryReparseMountPreservesAutoMountAndPathlessMountSucceeds) {
+     DirectoryReparseMountPreservesAutoMountAndRejectsEmptyMountPoint) {
   // Temporarily toggles machine-wide Mount Manager AutoMount (disposable VM
   // recommended) to guard the happy-path save/restore across directory mounts.
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
@@ -11389,9 +11901,9 @@ TEST(IoctlSecurityAndBoundsSuite,
     dir_guard.Disarm();
   }
 
-  // Restore AutoMount immediately after the directory subtest, then verify
-  // again after the pathless control (which also traverses Mount Manager)
-  // before disarming the fallback restore guard.
+  // Restore AutoMount immediately after the directory subtest, then verify an
+  // empty MountPoint with DOKAN_EVENT_MOUNT_MANAGER is rejected without
+  // altering AutoMount before disarming the fallback restore guard.
   ASSERT_TRUE(
       SetMountMgrAutoMount(mgr_handle.get(), initial_auto_mount, &error))
       << error;
@@ -11401,13 +11913,11 @@ TEST(IoctlSecurityAndBoundsSuite,
       << error;
   ASSERT_EQ(verified_restored, initial_auto_mount);
 
-  // Positive control: pathless mount with DOKAN_EVENT_MOUNT_MANAGER still
-  // succeeds without triggering directory reparse setup.
-  RawDriverSession pathless_session;
-  ASSERT_TRUE(pathless_session.Start(L"", DOKAN_EVENT_MOUNT_MANAGER,
-                                     /*gc_interval_ms=*/0, timeout_ms, &error))
-      << error;
-  EXPECT_TRUE(pathless_session.Release(timeout_ms));
+  RawEventStartParams empty_params;
+  empty_params.flags = DOKAN_EVENT_MOUNT_MANAGER;
+  ExpectEventStartFailedInfo("empty_mp_mount_manager", global.value->get(),
+                             PackEventStart(empty_params),
+                             STATUS_INVALID_PARAMETER, timeout_ms);
 
   bool verified_final = !initial_auto_mount;
   ASSERT_TRUE(QueryMountMgrAutoMount(mgr_handle.get(), &verified_final, &error))
@@ -11971,14 +12481,17 @@ TEST(IoctlSecurityAndBoundsSuite,
     RawEventStartParams params;
     params.mount_point = slot.mount_point();
     params.flags = 0ULL;
+    params.requested_features = DOKAN_FEATURE_OPTIONAL_FSCTLS;
     EVENT_DRIVER_INFO info{};
     const FsctlOutcome out = SendPackedEventStart(
         global.value->get(), PackEventStart(params), &info, timeout_ms);
     ASSERT_FALSE(out.timed_out);
     ASSERT_EQ(out.status, STATUS_SUCCESS)
         << fstest::core::FormatNtStatus(out.status);
-    EXPECT_EQ(info.Status, static_cast<ULONG>(DOKAN_START_FAILED));
+    ExpectEventDriverInfoHeader(info, static_cast<ULONG>(DOKAN_START_FAILED));
     EXPECT_NE(info.Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED, 0u);
+    EXPECT_FALSE(fstest::nt::NtSuccess(info.DetailStatus))
+        << fstest::core::FormatNtStatus(info.DetailStatus);
     if (info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
       ReleaseDeviceByDriverInfo(info, timeout_ms);
     }
@@ -14575,6 +15088,55 @@ bool CheckRawEventStartRejected(HANDLE global_handle,
   return true;
 }
 
+bool CheckRawEventStartFailedInfo(HANDLE global_handle,
+                                  const RawEventStartParams &params,
+                                  NTSTATUS expected_detail, DWORD timeout_ms,
+                                  std::wstring *unexpected_device_out,
+                                  std::string *detail_out) {
+  const std::vector<uint8_t> packed = PackEventStart(params);
+  EVENT_DRIVER_INFO info{};
+  std::memset(&info, kRejectPoisonByte, sizeof(info));
+  const FsctlOutcome out = SendFsctlBounded(
+      global_handle, FSCTL_EVENT_START, packed.data(),
+      static_cast<ULONG>(packed.size()), &info, sizeof(info), timeout_ms);
+  if (out.ok() && out.information >= DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE &&
+      info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+    const std::wstring dev = ExtractDriverDeviceName(info);
+    if (!dev.empty()) {
+      *unexpected_device_out = KernelDeviceToNtPath(dev);
+    }
+    ReleaseDeviceByDriverInfo(info, timeout_ms);
+  }
+  const ULONG64 expected_features =
+      DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS;
+  const bool header_ok =
+      !out.timed_out && out.status == STATUS_SUCCESS &&
+      out.information == DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE &&
+      info.StructSize == DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE &&
+      info.DriverVersion == static_cast<ULONG>(DOKAN_DRIVER_VERSION) &&
+      info.MinorVersion == DOKAN_DRIVER_MINOR_VERSION &&
+      info.Status == static_cast<ULONG>(DOKAN_START_FAILED) &&
+      info.SupportedFeatures == expected_features &&
+      info.DetailStatus == expected_detail && info.DeviceNumber == 0u &&
+      info.MountId == 0u && info.ActualDriveLetter == L'\0' &&
+      info.Reserved0 == 0u && info.ActiveFeatures == 0ULL &&
+      info.Reserved1 == 0u && IsDeviceNameAllZero(info);
+  if (!header_ok) {
+    *detail_out =
+        "FSCTL_EVENT_START expected DOKAN_START_FAILED detail=" +
+        fstest::core::FormatNtStatus(expected_detail) +
+        ", got timed_out=" + std::to_string(out.timed_out ? 1 : 0) +
+        " status=" + fstest::core::FormatNtStatus(out.status) +
+        " info=" + std::to_string(out.information) +
+        " driver_status=" + std::to_string(info.Status) +
+        " detail=" + fstest::core::FormatNtStatus(info.DetailStatus) +
+        " active_features=" + std::to_string(info.ActiveFeatures) +
+        " dev_zero=" + std::to_string(IsDeviceNameAllZero(info) ? 1 : 0);
+    return false;
+  }
+  return true;
+}
+
 void ExpectNoNewMountEntries(const std::vector<std::wstring> &before_devices) {
   std::vector<MountEntrySnapshot> after;
   std::string error;
@@ -14610,9 +15172,9 @@ void EnsureMountDeviceReleased(const std::wstring &device_nt_path,
 }
 
 // Releases a single newly created mount whose UNCName uniquely matches
-// expected_unc (preserved by dokan3.dll and DokanCreateDiskDevice even on disk
-// mounts). Never sweeps unrelated mounts when the match is missing or
-// ambiguous, leaving the caller to abandon the handle instead.
+// expected_unc (if a rejected mount unexpectedly succeeded). Never sweeps
+// unrelated mounts when the match is missing or ambiguous, leaving the caller
+// to abandon the handle instead.
 bool ReleaseSingleNewDeviceByUnc(
     const std::vector<std::wstring> &before_devices,
     const std::wstring &expected_unc, DWORD timeout_ms, std::string *note_out) {
@@ -14668,7 +15230,8 @@ bool ReleaseUnexpectedDllMount(
 bool CheckCreateFileSystemRejected(const wchar_t *mount_point,
                                    const wchar_t *unc_name, ULONG64 options,
                                    int expected_rc, DWORD timeout_ms,
-                                   std::string *detail_out) {
+                                   std::string *detail_out,
+                                   DWORD *last_error_out = nullptr) {
   struct PinnedState {
     std::shared_ptr<ControllableFs> fs;
     DOKAN_OPERATIONS ops{};
@@ -14705,7 +15268,12 @@ bool CheckCreateFileSystemRejected(const wchar_t *mount_point,
 
   const auto &api = GetDokanApi();
   DOKAN_HANDLE handle = nullptr;
+  ::SetLastError(ERROR_SUCCESS);
   const int rc = api.CreateFileSystem(&state->opts, &state->ops, &handle);
+  const DWORD last_error = ::GetLastError();
+  if (last_error_out != nullptr) {
+    *last_error_out = last_error;
+  }
   if (rc == DOKAN_SUCCESS && handle != nullptr) {
     std::string cleanup_note;
     if (!ReleaseUnexpectedDllMount(
@@ -14749,10 +15317,29 @@ void RunImpersonatedStartRejection(
   EnsureMountDeviceReleased(*unexpected_dev, timeout_ms);
 }
 
+void RunImpersonatedStartFailedInfo(
+    const std::string &label, HANDLE token,
+    const std::shared_ptr<fstest::core::UniqueHandle> &preopen,
+    const RawEventStartParams &params, NTSTATUS expected_detail,
+    DWORD timeout_ms) {
+  auto unexpected_dev = std::make_shared<std::wstring>();
+  ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+      label.c_str(), token, /*is_primary=*/true,
+      ImpersonatedStartJoinTimeoutMs(timeout_ms),
+      [preopen, params, expected_detail, timeout_ms,
+       unexpected_dev](std::string *detail_out) {
+        return CheckRawEventStartFailedInfo(preopen->get(), params,
+                                            expected_detail, timeout_ms,
+                                            unexpected_dev.get(), detail_out);
+      }));
+  EnsureMountDeviceReleased(*unexpected_dev, timeout_ms);
+}
+
 // Verifies DOKAN_NETWORK_FILE_SYSTEM combined with DOKAN_EVENT_MOUNT_MANAGER is
-// rejected with STATUS_INVALID_PARAMETER for empty, drive-letter, and directory
-// mount points (both elevated and unsandboxed non-privileged callers) without
-// creating a mount entry or changing Mount Manager AutoMount, and that
+// rejected via Tier 2 DOKAN_START_FAILED + DetailStatus
+// STATUS_INVALID_PARAMETER for empty, drive-letter, and directory mount points
+// (both elevated and unsandboxed non-privileged callers) without creating a
+// mount entry or changing Mount Manager AutoMount, and that
 // DokanCreateFileSystem rejects DOKAN_OPTION_NETWORK |
 // DOKAN_OPTION_MOUNT_MANAGER with DOKAN_MOUNT_POINT_ERROR without mutating
 // caller options.
@@ -14824,9 +15411,9 @@ TEST(IoctlSecurityAndBoundsSuite,
 
     std::wstring unexpected_dev;
     std::string detail;
-    EXPECT_TRUE(CheckRawEventStartRejected(preopen->get(), params,
-                                           STATUS_INVALID_PARAMETER, timeout_ms,
-                                           &unexpected_dev, &detail))
+    EXPECT_TRUE(CheckRawEventStartFailedInfo(
+        preopen->get(), params, STATUS_INVALID_PARAMETER, timeout_ms,
+        &unexpected_dev, &detail))
         << "elevated: " << detail;
     EnsureMountDeviceReleased(unexpected_dev, timeout_ms);
     ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
@@ -14835,7 +15422,7 @@ TEST(IoctlSecurityAndBoundsSuite,
 
     for (const auto &caller : callers) {
       const std::string label = std::string(caller.label) + "/" + tc.label;
-      ASSERT_NO_FATAL_FAILURE(RunImpersonatedStartRejection(
+      ASSERT_NO_FATAL_FAILURE(RunImpersonatedStartFailedInfo(
           label, caller.token.get(), preopen, params, STATUS_INVALID_PARAMETER,
           timeout_ms));
       ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
@@ -14884,14 +15471,22 @@ TEST(IoctlSecurityAndBoundsSuite,
   }
 }
 
-// Positive control: pathless DOKAN_DISK_FILE_SYSTEM mounts with
-// DOKAN_EVENT_MOUNT_MANAGER still succeed (including when combined with
-// DOKAN_EVENT_CURRENT_SESSION, which remains globally scoped) and release
-// cleanly without leaving a mount entry or changing AutoMount.
-TEST(IoctlSecurityAndBoundsSuite, PathlessDiskMountWithMountManagerStillWorks) {
+// Verifies DOKAN_DISK_FILE_SYSTEM with DOKAN_EVENT_MOUNT_MANAGER rejects empty
+// MountPoint and DOKAN_EVENT_CURRENT_SESSION combinations via Tier 2
+// DOKAN_START_FAILED + STATUS_INVALID_PARAMETER (elevated and medium-IL
+// filtered admin), while a drive-letter DOKAN_EVENT_MOUNT_MANAGER mount still
+// succeeds globally for both callers without leaving a mount entry or changing
+// AutoMount.
+TEST(IoctlSecurityAndBoundsSuite,
+     DiskMountWithMountManagerRejectsEmptyAndCurrentSession) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   constexpr ULONG kGlobalSessionId = static_cast<ULONG>(-1);
   std::string error;
+
+  MountSlot drive_slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&drive_slot, &error)) << error;
+  SlotAbandonGuard drive_guard(&drive_slot);
+  const std::wstring mp = drive_slot.mount_point();
 
   fstest::core::UniqueHandle mgr_handle(
       ::CreateFileW(L"\\\\.\\MountPointManager", GENERIC_READ,
@@ -14908,15 +15503,52 @@ TEST(IoctlSecurityAndBoundsSuite, PathlessDiskMountWithMountManagerStillWorks) {
   ASSERT_TRUE(SnapshotActiveMountEntries(&before, &error)) << error;
   const std::vector<std::wstring> before_devices = ExtractDeviceNames(before);
 
-  const std::array<ULONG64, 2> flag_sets = {{
-      DOKAN_EVENT_MOUNT_MANAGER,
-      DOKAN_EVENT_MOUNT_MANAGER | DOKAN_EVENT_CURRENT_SESSION,
+  fstest::core::UniqueHandle filtered;
+  ASSERT_TRUE(CreateFilteredAdminTokenWithIl(L"S-1-16-8192", &filtered, &error))
+      << error;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto preopen =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+
+  struct RejectCase {
+    const char *label;
+    std::wstring mount_point;
+    ULONG64 flags;
+  };
+  const std::array<RejectCase, 3> reject_cases = {{
+      {"empty_mp_mm", L"", DOKAN_EVENT_MOUNT_MANAGER},
+      {"empty_mp_mm_cs", L"",
+       DOKAN_EVENT_MOUNT_MANAGER | DOKAN_EVENT_CURRENT_SESSION},
+      {"drive_mp_mm_cs", mp,
+       DOKAN_EVENT_MOUNT_MANAGER | DOKAN_EVENT_CURRENT_SESSION},
   }};
-  for (const ULONG64 flags : flag_sets) {
-    SCOPED_TRACE(flags);
+  for (const RejectCase &tc : reject_cases) {
+    SCOPED_TRACE(tc.label);
+    RawEventStartParams params;
+    params.device_type = DOKAN_DISK_FILE_SYSTEM;
+    params.mount_point = tc.mount_point;
+    params.flags = tc.flags;
+    std::wstring unexpected_dev;
+    std::string detail;
+    EXPECT_TRUE(CheckRawEventStartFailedInfo(
+        preopen->get(), params, STATUS_INVALID_PARAMETER, timeout_ms,
+        &unexpected_dev, &detail))
+        << "elevated: " << detail;
+    EnsureMountDeviceReleased(unexpected_dev, timeout_ms);
+    ASSERT_NO_FATAL_FAILURE(RunImpersonatedStartFailedInfo(
+        std::string("filtered_admin_medium_il/") + tc.label, filtered.get(),
+        preopen, params, STATUS_INVALID_PARAMETER, timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectMountMgrAutoMountUnchanged(mgr_handle.get(), initial_auto_mount));
+  }
+
+  // Elevated positive control: drive-letter Mount Manager mount is global.
+  {
     RawDriverSession session;
-    ASSERT_TRUE(
-        session.Start(L"", flags, /*gc_interval_ms=*/0, timeout_ms, &error))
+    ASSERT_TRUE(session.Start(mp, DOKAN_EVENT_MOUNT_MANAGER,
+                              /*gc_interval_ms=*/0, timeout_ms, &error))
         << error;
     const std::wstring dev_nt =
         KernelDeviceToNtPath(session.info().device_name);
@@ -14928,27 +15560,22 @@ TEST(IoctlSecurityAndBoundsSuite, PathlessDiskMountWithMountManagerStillWorks) {
 
     EXPECT_TRUE(session.Release(timeout_ms));
     EXPECT_TRUE(WaitUntilMountDeviceAbsent(dev_nt, timeout_ms));
+    ASSERT_TRUE(WaitUntilMountAbsent(mp, timeout_ms));
     ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
     ASSERT_NO_FATAL_FAILURE(
         ExpectMountMgrAutoMountUnchanged(mgr_handle.get(), initial_auto_mount));
   }
 
-  // Unsandboxed non-privileged callers can still start a pathless disk Mount
-  // Manager mount.
-  fstest::core::UniqueHandle filtered;
-  ASSERT_TRUE(CreateFilteredAdminTokenWithIl(L"S-1-16-8192", &filtered, &error))
-      << error;
-  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
-  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
-  auto preopen =
-      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+  // Unsandboxed non-privileged callers can still start a drive-letter disk
+  // Mount Manager mount (globally scoped).
   auto mounted_dev = std::make_shared<std::wstring>();
   ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
-      "filtered_admin_medium_il_pathless_disk_mm", filtered.get(),
+      "filtered_admin_medium_il_drive_disk_mm", filtered.get(),
       /*is_primary=*/true, ImpersonatedStartJoinTimeoutMs(timeout_ms),
-      [preopen, timeout_ms, mounted_dev](std::string *detail_out) {
+      [preopen, mp, timeout_ms, mounted_dev](std::string *detail_out) {
         RawEventStartParams params;
         params.device_type = DOKAN_DISK_FILE_SYSTEM;
+        params.mount_point = mp;
         params.flags = DOKAN_EVENT_MOUNT_MANAGER;
         EVENT_DRIVER_INFO info{};
         const FsctlOutcome out = SendPackedEventStart(
@@ -14958,15 +15585,33 @@ TEST(IoctlSecurityAndBoundsSuite, PathlessDiskMountWithMountManagerStillWorks) {
           *detail_out = "Expected DOKAN_MOUNTED, got timed_out=" +
                         std::to_string(out.timed_out ? 1 : 0) +
                         " nt=" + fstest::core::FormatNtStatus(out.status) +
-                        " status=" + std::to_string(info.Status);
+                        " status=" + std::to_string(info.Status) + " detail=" +
+                        fstest::core::FormatNtStatus(info.DetailStatus);
           return false;
         }
         const std::wstring dev = ExtractDriverDeviceName(info);
         if (!dev.empty()) {
           *mounted_dev = KernelDeviceToNtPath(dev);
         }
+        std::vector<MountEntrySnapshot> active;
+        std::string snap_err;
+        bool scope_ok = false;
+        if (mounted_dev->empty()) {
+          *detail_out = "Mounted EVENT_DRIVER_INFO returned empty DeviceName";
+        } else if (!SnapshotActiveMountEntries(&active, &snap_err)) {
+          *detail_out = "SnapshotActiveMountEntries failed: " + snap_err;
+        } else if (const MountEntrySnapshot *entry =
+                       FindMountEntryByDevice(active, *mounted_dev);
+                   entry == nullptr || entry->session_id != kGlobalSessionId) {
+          *detail_out = entry == nullptr
+                            ? "Mounted device missing from mount list"
+                            : "Expected global session_id, got " +
+                                  std::to_string(entry->session_id);
+        } else {
+          scope_ok = true;
+        }
         ReleaseDeviceByDriverInfo(info, timeout_ms);
-        return true;
+        return scope_ok;
       }));
   if (!mounted_dev->empty()) {
     EXPECT_TRUE(WaitUntilMountDeviceAbsent(*mounted_dev, timeout_ms));
@@ -14975,6 +15620,113 @@ TEST(IoctlSecurityAndBoundsSuite, PathlessDiskMountWithMountManagerStillWorks) {
   ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
   ASSERT_NO_FATAL_FAILURE(
       ExpectMountMgrAutoMountUnchanged(mgr_handle.get(), initial_auto_mount));
+  if (WaitUntilMountAbsent(mp, timeout_ms)) {
+    drive_guard.Disarm();
+  }
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     CreateFileSystemRejectsInvalidMountOptionsAndPropagatesLastError) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::string error;
+
+  MountSlot drive_slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&drive_slot, &error)) << error;
+  SlotAbandonGuard drive_guard(&drive_slot);
+  MountSlot dir_slot;
+  ASSERT_TRUE(MountSlot::ReserveJunctionDir(&dir_slot, &error)) << error;
+  SlotAbandonGuard dir_guard(&dir_slot);
+
+  std::vector<MountEntrySnapshot> before;
+  ASSERT_TRUE(SnapshotActiveMountEntries(&before, &error)) << error;
+  const std::vector<std::wstring> before_devices = ExtractDeviceNames(before);
+
+  const std::wstring unc = MakeUniqueUncName(L"dllopt");
+  const wchar_t *drive_mp = drive_slot.mount_point().c_str();
+  const wchar_t *dir_mp = dir_slot.mount_point().c_str();
+  struct DllRejectCase {
+    const char *label;
+    const wchar_t *mount_point;
+    const wchar_t *unc_name;
+    ULONG64 options;
+  };
+  const std::array<DllRejectCase, 14> cases = {{
+      {"null_mp_disk", nullptr, nullptr, 0ULL},
+      {"empty_mp_disk", L"", nullptr, 0ULL},
+      {"empty_mp_mount_manager", L"", nullptr, DOKAN_OPTION_MOUNT_MANAGER},
+      {"empty_mp_network", L"", unc.c_str(), DOKAN_OPTION_NETWORK},
+      {"invalid_drive_disk", L"1:", nullptr, 0ULL},
+      {"invalid_drive_network", L"1:", unc.c_str(), DOKAN_OPTION_NETWORK},
+      {"short_mp_disk", L"ab", nullptr, 0ULL},
+      {"network_dir_with_unc", dir_mp, unc.c_str(), DOKAN_OPTION_NETWORK},
+      {"network_dir_empty_unc", dir_mp, L"", DOKAN_OPTION_NETWORK},
+      {"network_drive_null_unc", drive_mp, nullptr, DOKAN_OPTION_NETWORK},
+      {"cs_and_mm_drive", drive_mp, nullptr,
+       DOKAN_OPTION_CURRENT_SESSION | DOKAN_OPTION_MOUNT_MANAGER},
+      {"cs_and_mm_dir", dir_mp, nullptr,
+       DOKAN_OPTION_CURRENT_SESSION | DOKAN_OPTION_MOUNT_MANAGER},
+      {"disk_drive_with_unc", drive_mp, unc.c_str(),
+       DOKAN_OPTION_CURRENT_SESSION},
+      {"disk_dir_with_unc", dir_mp, unc.c_str(), DOKAN_OPTION_MOUNT_MANAGER},
+  }};
+  for (const DllRejectCase &tc : cases) {
+    SCOPED_TRACE(tc.label);
+    std::string detail;
+    DWORD last_error = ERROR_SUCCESS;
+    EXPECT_TRUE(CheckCreateFileSystemRejected(
+        tc.mount_point, tc.unc_name, tc.options, DOKAN_MOUNT_POINT_ERROR,
+        timeout_ms, &detail, &last_error))
+        << detail;
+    EXPECT_EQ(last_error, static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+  }
+
+  // Verify DokanCreateFileSystem preserves RtlNtStatusToDosError(DetailStatus)
+  // in GetLastError() across DeleteDokanInstance on a Tier 2 DOKAN_START_FAILED
+  // (missing directory mount point with DOKAN_OPTION_MOUNT_MANAGER).
+  const std::wstring missing_dir =
+      dir_slot.mount_point() + L"\\missing_mount_dir";
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  RawEventStartParams raw_params;
+  raw_params.mount_point = missing_dir;
+  raw_params.flags = DOKAN_EVENT_MOUNT_MANAGER;
+  EVENT_DRIVER_INFO raw_info{};
+  const FsctlOutcome raw_out = SendPackedEventStart(
+      global.value->get(), PackEventStart(raw_params), &raw_info, timeout_ms);
+  if (raw_out.ok() && raw_info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+    ReleaseDeviceByDriverInfo(raw_info, timeout_ms);
+  }
+  ASSERT_FALSE(raw_out.timed_out);
+  ASSERT_EQ(raw_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(raw_out.status);
+  ExpectEventDriverInfoHeader(raw_info, static_cast<ULONG>(DOKAN_START_FAILED));
+  EXPECT_NE(raw_info.Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED, 0u);
+  ASSERT_FALSE(fstest::nt::NtSuccess(raw_info.DetailStatus))
+      << fstest::core::FormatNtStatus(raw_info.DetailStatus);
+  ASSERT_TRUE(WaitUntilMountAbsent(missing_dir, timeout_ms));
+
+  std::string detail;
+  DWORD dll_last_error = ERROR_SUCCESS;
+  EXPECT_TRUE(CheckCreateFileSystemRejected(
+      missing_dir.c_str(), /*unc_name=*/nullptr, DOKAN_OPTION_MOUNT_MANAGER,
+      DOKAN_MOUNT_ERROR, timeout_ms, &detail, &dll_last_error))
+      << detail;
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.RtlNtStatusToDosError, nullptr);
+  const DWORD expected_dos_error =
+      static_cast<DWORD>(ntdll.RtlNtStatusToDosError(raw_info.DetailStatus));
+  EXPECT_NE(expected_dos_error, static_cast<DWORD>(ERROR_SUCCESS));
+  EXPECT_EQ(dll_last_error, expected_dos_error)
+      << "detail=" << fstest::core::FormatNtStatus(raw_info.DetailStatus);
+  ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+
+  if (WaitUntilMountAbsent(drive_slot.mount_point(), timeout_ms)) {
+    drive_guard.Disarm();
+  }
+  if (WaitUntilMountAbsent(dir_slot.mount_point(), timeout_ms)) {
+    dir_guard.Disarm();
+  }
 }
 
 bool CheckCurrentSessionMountAllowedWithoutDriverLogs(
@@ -15066,10 +15818,22 @@ TEST(IoctlSecurityAndBoundsSuite, DispatchDriverLogsRequiresPrivilegedCaller) {
         dll_label.c_str(), caller.token.get(), /*is_primary=*/true,
         ImpersonatedStartJoinTimeoutMs(timeout_ms),
         [mp, timeout_ms](std::string *detail_out) {
-          return CheckCreateFileSystemRejected(
-              mp.c_str(), /*unc_name=*/nullptr,
-              DOKAN_OPTION_CURRENT_SESSION | DOKAN_OPTION_DISPATCH_DRIVER_LOGS,
-              DOKAN_START_ERROR, timeout_ms, detail_out);
+          DWORD last_error = ERROR_SUCCESS;
+          if (!CheckCreateFileSystemRejected(
+                  mp.c_str(), /*unc_name=*/nullptr,
+                  DOKAN_OPTION_CURRENT_SESSION |
+                      DOKAN_OPTION_DISPATCH_DRIVER_LOGS,
+                  DOKAN_START_ERROR, timeout_ms, detail_out, &last_error)) {
+            return false;
+          }
+          if (last_error != ERROR_ACCESS_DENIED) {
+            *detail_out =
+                "Expected GetLastError() == ERROR_ACCESS_DENIED, "
+                "got " +
+                fstest::core::FormatWin32Error(last_error);
+            return false;
+          }
+          return true;
         }));
     ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
 

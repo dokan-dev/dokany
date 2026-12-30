@@ -112,6 +112,78 @@ bool DokanCoreValidateTrailingSlice(uint32_t header_size, uint32_t total_bytes,
          offset <= total_bytes && length <= total_bytes - offset;
 }
 
+bool DokanCoreSlicesOverlap(uint32_t offset_a, uint32_t length_a,
+                            uint32_t offset_b, uint32_t length_b) {
+  if (length_a == 0u || length_b == 0u) {
+    return false;
+  }
+  if (offset_a <= offset_b) {
+    return (offset_b - offset_a) < length_a;
+  }
+  return (offset_a - offset_b) < length_b;
+}
+
+DOKAN_CORE_EVENT_START_STATUS DokanCoreValidateEventStartHeader(
+    const uint8_t *raw, uint32_t in_len,
+    const DOKAN_CORE_EVENT_START_PARAMS *params,
+    DOKAN_CORE_EVENT_START_CHECK *out) {
+  if (out != NULL) {
+    static const DOKAN_CORE_EVENT_START_CHECK kZeroCheck = {0};
+    *out = kZeroCheck;
+  }
+  if (raw == NULL || params == NULL || out == NULL) {
+    return DokanCoreEventStartInvalidArg;
+  }
+  if (params->v3_0_size == 0u || (params->v3_0_size & 7u) != 0u ||
+      params->known_size < params->v3_0_size ||
+      (params->known_size & 7u) != 0u) {
+    return DokanCoreEventStartInvalidArg;
+  }
+  if (in_len < params->v3_0_size || params->struct_size < params->v3_0_size ||
+      params->struct_size > in_len || (params->struct_size & 7u) != 0u) {
+    return DokanCoreEventStartInvalidStructSize;
+  }
+
+  out->copy_size = params->struct_size > params->known_size
+                       ? params->known_size
+                       : params->struct_size;
+  for (uint32_t i = params->known_size; i < params->struct_size; ++i) {
+    if (raw[i] != 0u) {
+      out->has_nonzero_tail = true;
+      break;
+    }
+  }
+
+  const uint64_t std_mask = ~DOKAN_CORE_PRIVATE_MASK;
+  const uint64_t std_flags = params->flags & std_mask;
+  const uint64_t valid_std_flags = params->valid_std_flags & std_mask;
+  const uint64_t std_req = params->requested_features & std_mask;
+  const uint64_t std_need = params->required_features & std_mask;
+  const uint64_t std_supported = params->supported_features & std_mask;
+
+  out->std_flags = std_flags;
+  out->std_requested_features = std_req;
+  out->std_required_features = std_need;
+  out->has_unknown_flags = (std_flags & ~valid_std_flags) != 0ULL;
+  out->required_not_requested = (std_need & ~std_req) != 0ULL;
+  out->has_unsupported_feature = (std_need & ~std_supported) != 0ULL;
+
+  if (out->has_nonzero_tail) {
+    return DokanCoreEventStartNonZeroTail;
+  }
+  if (out->has_unknown_flags) {
+    return DokanCoreEventStartUnknownFlags;
+  }
+  if (out->required_not_requested) {
+    return DokanCoreEventStartRequiredNotRequested;
+  }
+  if (out->has_unsupported_feature) {
+    return DokanCoreEventStartUnsupportedFeature;
+  }
+  out->active_features = std_req & std_supported;
+  return DokanCoreEventStartOk;
+}
+
 bool DokanCoreCalcEventInfoLength(uint32_t min_struct_size,
                                   uint32_t buffer_offset, uint32_t buffer_size,
                                   uint32_t *out_length) {

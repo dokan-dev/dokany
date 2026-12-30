@@ -685,24 +685,99 @@ TEST(UncRoutingSuite, RelativeOpenMatchingUncPrefixIsNotDoubleStripped) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
-// Verifies non-network disk and directory mounts carrying unused UNCName text
-// (including directory mounts where dokan3.dll clears DOKAN_OPTION_NETWORK
-// without clearing UNCName) never strip UNCName from create paths and reject
+void ExpectCreateFileSystemRejectsUncCase(MountKind kind, ULONG64 options,
+                                          const std::wstring &unc_name,
+                                          DWORD timeout_ms) {
+  MountSlot slot;
+  std::string error;
+  if (kind == MountKind::kDriveLetter) {
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  } else {
+    ASSERT_TRUE(MountSlot::ReserveJunctionDir(&slot, &error)) << error;
+  }
+  SlotAbandonGuard slot_guard(&slot);
+
+  struct PinnedState {
+    std::shared_ptr<ControllableFs> fs;
+    DOKAN_OPERATIONS ops{};
+    DOKAN_OPTIONS opts{};
+    std::wstring mp;
+    std::wstring unc;
+  };
+  auto state = std::make_unique<PinnedState>();
+  state->fs = ControllableFs::Create(L"RejectUnusedUnc");
+  state->ops = state->fs->BuildOperations();
+  state->mp = slot.mount_point();
+  state->unc = unc_name;
+  state->opts.Version = DOKAN_VERSION;
+  state->opts.Options = options;
+  state->opts.GlobalContext =
+      static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&state->fs));
+  state->opts.MountPoint = state->mp.c_str();
+  state->opts.UNCName = state->unc.c_str();
+  state->opts.AllocationUnitSize = 4096;
+  state->opts.SectorSize = 512;
+
+  const auto &api = GetDokanApi();
+  DOKAN_HANDLE handle = nullptr;
+  ::SetLastError(ERROR_SUCCESS);
+  const int rc = api.CreateFileSystem(&state->opts, &state->ops, &handle);
+  const DWORD last_err = ::GetLastError();
+  if (rc == DOKAN_SUCCESS && handle != nullptr) {
+    const bool removed = api.RemoveMountPoint(state->mp.c_str()) != FALSE;
+    const DWORD wait_ms = removed ? timeout_ms : 0u;
+    if (api.WaitForFileSystemClosed(handle, wait_ms) == WAIT_OBJECT_0) {
+      api.CloseHandle(handle);
+    } else {
+      MarkMountAbandoned();
+      static_cast<void>(state.release());
+    }
+    FAIL() << "DokanCreateFileSystem unexpectedly succeeded";
+  }
+  EXPECT_EQ(rc, DOKAN_MOUNT_POINT_ERROR);
+  EXPECT_EQ(handle, nullptr);
+  EXPECT_EQ(state->opts.Options, options);
+  EXPECT_EQ(last_err, static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+  if (WaitUntilMountAbsent(slot.mount_point(), timeout_ms)) {
+    slot_guard.Disarm();
+  }
+}
+
+// Verifies DokanCreateFileSystem rejects non-network disk and directory mounts
+// carrying a non-empty UNCName as well as directory mounts requesting
+// DOKAN_OPTION_NETWORK (without mutating caller Options), and that valid local
+// disk and directory mounts never strip UNC-shaped create paths and reject
 // user-mode IOCTL_REDIR_QUERY_PATH(_EX).
-TEST(UncRoutingSuite, LocalAndDirectoryMountWithUnusedUncNameDoesNotStrip) {
-  struct MountCase {
+TEST(UncRoutingSuite, LocalAndDirectoryMountRejectsUncNameAndDoesNotStrip) {
+  struct RejectCase {
     const char *label;
     MountKind kind;
-    ULONG64 extra_options;
+    ULONG64 options;
   };
-  constexpr MountCase kCases[] = {
-      {"disk_drive", MountKind::kDriveLetter, 0u},
-      {"junction_dir", MountKind::kJunction, 0u},
-      {"junction_dir_network_cleared", MountKind::kJunction,
+  constexpr RejectCase kRejectCases[] = {
+      {"disk_drive_with_unc", MountKind::kDriveLetter, 0u},
+      {"junction_dir_with_unc", MountKind::kJunction, 0u},
+      {"junction_dir_network_with_unc", MountKind::kJunction,
        DOKAN_OPTION_NETWORK},
   };
 
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  for (const RejectCase &tc : kRejectCases) {
+    SCOPED_TRACE(tc.label);
+    const std::wstring unc_name = MakeUniqueUncServer(L"r") + L"\\sh";
+    ASSERT_NO_FATAL_FAILURE(ExpectCreateFileSystemRejectsUncCase(
+        tc.kind, tc.options, unc_name, timeout_ms));
+  }
+
+  struct MountCase {
+    const char *label;
+    MountKind kind;
+  };
+  constexpr MountCase kCases[] = {
+      {"disk_drive", MountKind::kDriveLetter},
+      {"junction_dir", MountKind::kJunction},
+  };
+
   for (const MountCase &tc : kCases) {
     SCOPED_TRACE(tc.label);
     const std::wstring srv = MakeUniqueUncServer(L"n");
@@ -710,7 +785,7 @@ TEST(UncRoutingSuite, LocalAndDirectoryMountWithUnusedUncNameDoesNotStrip) {
     const std::wstring rel_srv = srv.substr(1);
     const std::wstring nested_backend = unc_name + L"\\foo.txt";
 
-    auto fs = ControllableFs::Create(L"LocalUnusedUnc");
+    auto fs = ControllableFs::Create(L"LocalNoUnc");
     fs->SeedDirectory(srv);
     fs->SeedDirectory(unc_name);
     fs->SeedFile(nested_backend, ToBytes("nested-local"));
@@ -718,16 +793,12 @@ TEST(UncRoutingSuite, LocalAndDirectoryMountWithUnusedUncNameDoesNotStrip) {
 
     MountConfig cfg;
     cfg.kind = tc.kind;
-    cfg.extra_options = tc.extra_options;
-    cfg.unc_name = unc_name;
 
     ScopedMount mount;
     std::string error;
     ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
     ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
-    // Confirm the kernel stored UNCName on a non-network disk volume so the
-    // non-stripping assertions below are not vacuous.
     std::wstring device_name;
     ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &device_name, &error))
         << error;
@@ -735,7 +806,7 @@ TEST(UncRoutingSuite, LocalAndDirectoryMountWithUnusedUncNameDoesNotStrip) {
     ASSERT_TRUE(FindMountPointInfoByDevice(device_name, &info))
         << "device=" << WideToUtf8(device_name);
     EXPECT_EQ(info.Type, static_cast<ULONG>(DOKAN_DISK_FILE_SYSTEM));
-    EXPECT_TRUE(EqualsIgnoreCase(info.UNCName, unc_name))
+    EXPECT_EQ(info.UNCName[0], L'\0')
         << "stored_unc=" << WideToUtf8(info.UNCName);
 
     auto rec = std::make_shared<PathRecorder>();
