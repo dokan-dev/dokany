@@ -1264,7 +1264,7 @@ DOKAN_CORE_EVENT_START_PARAMS MakeDefaultEventStartParams() {
   params.struct_size = 96u;
   params.v3_0_size = 96u;
   params.known_size = 96u;
-  params.valid_std_flags = (1ULL << 13u) - 1ULL;  // bits 0..12
+  params.valid_std_flags = (1ULL << 14u) - 1ULL;  // bits 0..13
   params.supported_features = 0x3ULL;
   return params;
 }
@@ -1367,16 +1367,16 @@ TEST(WireValidateTest, ValidateEventStartHeaderFlagsFeaturesAndPrivateMask) {
   const DOKAN_CORE_EVENT_START_PARAMS base = MakeDefaultEventStartParams();
   DOKAN_CORE_EVENT_START_CHECK check{};
 
-  // All standard flag bits 0..12 are accepted; bits 13, 20, and 55 fail.
+  // All standard flag bits 0..13 are accepted; bits 14, 20, and 55 fail.
   {
     DOKAN_CORE_EVENT_START_PARAMS p = base;
-    p.flags = (1ULL << 13u) - 1ULL;
+    p.flags = (1ULL << 14u) - 1ULL;
     EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 104u, &p, &check),
               DokanCoreEventStartOk);
     EXPECT_EQ(check.std_flags, p.flags);
     EXPECT_FALSE(check.has_unknown_flags);
   }
-  for (uint32_t bit : {13u, 20u, 55u}) {
+  for (uint32_t bit : {14u, 20u, 55u}) {
     SCOPED_TRACE(bit);
     DOKAN_CORE_EVENT_START_PARAMS p = base;
     p.flags = 1ULL << bit;
@@ -1490,6 +1490,107 @@ TEST(WireValidateTest, ValidateEventStartHeaderFlagsFeaturesAndPrivateMask) {
   EXPECT_EQ(DokanCoreValidateEventStartHeader(raw.data(), 104u, &multi, &check),
             DokanCoreEventStartUnsupportedFeature);
   EXPECT_EQ(check.active_features, 0ULL);
+}
+
+TEST(WireValidateTest, ResolveMountGeometryDefaultsBoundsAndErrors) {
+  constexpr uint32_t kMaxAlloc = 32u * 1024u * 1024u;
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  uint32_t out_sector = 99u;
+  uint32_t out_alloc = 77u;
+
+  // NULL outputs fail closed and zero any non-NULL sibling output.
+  EXPECT_FALSE(DokanCoreResolveMountGeometry(0u, 0u, nullptr, nullptr));
+  EXPECT_FALSE(DokanCoreResolveMountGeometry(0u, 0u, nullptr, &out_alloc));
+  EXPECT_EQ(out_alloc, 0u);
+  EXPECT_FALSE(DokanCoreResolveMountGeometry(0u, 0u, &out_sector, nullptr));
+  EXPECT_EQ(out_sector, 0u);
+
+  // Explicit default-resolution and boundary pairs.
+  struct ValidCase {
+    uint32_t in_sector;
+    uint32_t in_alloc;
+    uint32_t want_sector;
+    uint32_t want_alloc;
+  };
+  const ValidCase valid_cases[] = {
+      {0u, 0u, 512u, 512u},
+      {4096u, 0u, 4096u, 4096u},
+      {0u, 4096u, 512u, 4096u},
+      {0u, kMaxAlloc, 512u, kMaxAlloc},
+      {512u, 512u, 512u, 512u},
+      {32768u, 0u, 32768u, 32768u},
+      {32768u, 32768u, 32768u, 32768u},
+      {32768u, kMaxAlloc, 32768u, kMaxAlloc},
+  };
+  for (const ValidCase &tc : valid_cases) {
+    SCOPED_TRACE(tc.in_sector);
+    SCOPED_TRACE(tc.in_alloc);
+    out_sector = 0u;
+    out_alloc = 0u;
+    EXPECT_TRUE(DokanCoreResolveMountGeometry(tc.in_sector, tc.in_alloc,
+                                              &out_sector, &out_alloc));
+    EXPECT_EQ(out_sector, tc.want_sector);
+    EXPECT_EQ(out_alloc, tc.want_alloc);
+  }
+
+  // Every valid power-of-two sector and allocation-unit combination with
+  // alloc >= sector succeeds.
+  for (uint32_t sector = DOKAN_CORE_MIN_SECTOR_SIZE;
+       sector <= DOKAN_CORE_MAX_SECTOR_SIZE; sector <<= 1u) {
+    for (uint32_t alloc = sector; alloc <= DOKAN_CORE_MAX_ALLOCATION_UNIT_SIZE;
+         alloc <<= 1u) {
+      EXPECT_TRUE(DokanCoreResolveMountGeometry(sector, alloc, &out_sector,
+                                                &out_alloc));
+      EXPECT_EQ(out_sector, sector);
+      EXPECT_EQ(out_alloc, alloc);
+    }
+  }
+
+  // Invalid sector sizes, invalid allocation-unit sizes, and alloc < sector
+  // fail closed and zero both outputs.
+  struct InvalidCase {
+    uint32_t in_sector;
+    uint32_t in_alloc;
+  };
+  const InvalidCase invalid_cases[] = {
+      {1u, 0u},
+      {256u, 0u},
+      {256u, 512u},
+      {511u, 0u},
+      {513u, 0u},
+      {1000u, 0u},
+      {1000u, 4096u},
+      {32767u, 0u},
+      {32769u, 0u},
+      {65536u, 0u},
+      {65536u, 65536u},
+      {kMaxU32, 0u},
+      {0u, 1u},
+      {0u, 256u},
+      {512u, 256u},
+      {0u, 511u},
+      {0u, 513u},
+      {0u, 1000u},
+      {512u, 3000u},
+      {0u, kMaxAlloc + 1u},
+      {0u, kMaxAlloc * 2u},
+      {32768u, kMaxAlloc * 2u},
+      {0u, kMaxU32},
+      {1024u, 512u},
+      {4096u, 512u},
+      {4096u, 2048u},
+      {32768u, 16384u},
+  };
+  for (const InvalidCase &tc : invalid_cases) {
+    SCOPED_TRACE(tc.in_sector);
+    SCOPED_TRACE(tc.in_alloc);
+    out_sector = 512u;
+    out_alloc = 4096u;
+    EXPECT_FALSE(DokanCoreResolveMountGeometry(tc.in_sector, tc.in_alloc,
+                                               &out_sector, &out_alloc));
+    EXPECT_EQ(out_sector, 0u);
+    EXPECT_EQ(out_alloc, 0u);
+  }
 }
 
 }  // namespace

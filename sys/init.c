@@ -1926,6 +1926,9 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
     dcb->DeviceType = FILE_DEVICE_DISK;
     dcb->DeviceCharacteristics = DeviceCharacteristics;
     dcb->SessionId = SessionId;
+    dcb->SectorSize = (USHORT)DOKAN_DEFAULT_SECTOR_SIZE;
+    dcb->AllocationUnitSize = DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE;
+    DokanSetDeviceSectorSize(diskDeviceObject, dcb->SectorSize);
     dcb->MupRegisterStatus = STATUS_SUCCESS;
     dcb->MountAttemptStatus = STATUS_SUCCESS;
     KeInitializeEvent(&dcb->KillEvent, NotificationEvent, FALSE);

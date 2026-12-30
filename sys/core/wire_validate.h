@@ -151,6 +151,24 @@ DOKAN_CORE_EVENT_START_STATUS DokanCoreValidateEventStartHeader(
     const DOKAN_CORE_EVENT_START_PARAMS *params,
     DOKAN_CORE_EVENT_START_CHECK *out);
 
+// Per-mount geometry bounds pinned to
+// DOKAN_{MIN,MAX}_{SECTOR,ALLOCATION_UNIT}_SIZE in sys/abi_static_asserts.c.
+#define DOKAN_CORE_MIN_SECTOR_SIZE 512u
+#define DOKAN_CORE_MAX_SECTOR_SIZE 32768u
+#define DOKAN_CORE_MIN_ALLOCATION_UNIT_SIZE 512u
+#define DOKAN_CORE_MAX_ALLOCATION_UNIT_SIZE (32u * 1024u * 1024u)
+
+// Validates and resolves per-mount `in_sector` and `in_alloc` byte sizes.
+// - Zeroes non-NULL outputs on entry (and leaves them 0 on failure).
+// - Rejects NULL `out_sector` or `out_alloc`.
+// - `in_sector == 0` resolves to `DOKAN_CORE_MIN_SECTOR_SIZE` (512); non-zero
+//   `in_sector` must be a power of two in `[512, 32768]`.
+// - `in_alloc == 0` resolves to the resolved sector size; non-zero `in_alloc`
+//   must be a power of two in `[512, 32 MiB]` and `>=` the resolved sector
+//   size.
+bool DokanCoreResolveMountGeometry(uint32_t in_sector, uint32_t in_alloc,
+                                   uint32_t *out_sector, uint32_t *out_alloc);
+
 // Computes the total EVENT_INFORMATION byte length for a payload of
 // `buffer_size` bytes starting at `buffer_offset`, clamped up to
 // `min_struct_size`. On failure (`out_length == NULL`,

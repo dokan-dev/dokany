@@ -146,6 +146,23 @@ static NTSTATUS DokanQueryPreStartAttributeInformation(
   return status;
 }
 
+static VOID DokanGetPreStartGeometry(_In_ const DokanDCB *Dcb,
+                                     _Out_ PULONG OutSectorSize,
+                                     _Out_ PULONG OutAllocationUnitSize) {
+  ASSERT(Dcb != NULL && Dcb->SectorSize >= DOKAN_MIN_SECTOR_SIZE &&
+         Dcb->AllocationUnitSize >= Dcb->SectorSize);
+  ULONG sectorSize = (ULONG)DOKAN_DEFAULT_SECTOR_SIZE;
+  if (Dcb != NULL && Dcb->SectorSize != 0u) {
+    sectorSize = (ULONG)Dcb->SectorSize;
+  }
+  ULONG allocUnitSize = sectorSize;
+  if (Dcb != NULL && Dcb->AllocationUnitSize >= sectorSize) {
+    allocUnitSize = Dcb->AllocationUnitSize;
+  }
+  *OutSectorSize = sectorSize;
+  *OutAllocationUnitSize = allocUnitSize;
+}
+
 NTSTATUS
 DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
   NTSTATUS status = STATUS_INVALID_PARAMETER;
@@ -193,13 +210,16 @@ DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
         return STATUS_BUFFER_OVERFLOW;
       }
 
+      ULONG sectorSize = 0;
+      ULONG allocUnitSize = 0;
+      DokanGetPreStartGeometry(RequestContext->Dcb, &sectorSize,
+                               &allocUnitSize);
       sizeInfo->TotalAllocationUnits.QuadPart =
-          totalBytes / DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE;
+          (LONGLONG)(totalBytes / allocUnitSize);
       sizeInfo->AvailableAllocationUnits.QuadPart =
-          freeBytesAvailable / DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE;
-      sizeInfo->SectorsPerAllocationUnit =
-          DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE / DOKAN_DEFAULT_SECTOR_SIZE;
-      sizeInfo->BytesPerSector = DOKAN_DEFAULT_SECTOR_SIZE;
+          (LONGLONG)(freeBytesAvailable / allocUnitSize);
+      sizeInfo->SectorsPerAllocationUnit = allocUnitSize / sectorSize;
+      sizeInfo->BytesPerSector = sectorSize;
       return STATUS_SUCCESS;
     }
 
@@ -243,15 +263,18 @@ DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
         return STATUS_BUFFER_OVERFLOW;
       }
 
+      ULONG sectorSize = 0;
+      ULONG allocUnitSize = 0;
+      DokanGetPreStartGeometry(RequestContext->Dcb, &sectorSize,
+                               &allocUnitSize);
       sizeInfo->TotalAllocationUnits.QuadPart =
-          totalBytes / DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE;
+          (LONGLONG)(totalBytes / allocUnitSize);
       sizeInfo->CallerAvailableAllocationUnits.QuadPart =
-          freeBytesAvailable / DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE;
+          (LONGLONG)(freeBytesAvailable / allocUnitSize);
       sizeInfo->ActualAvailableAllocationUnits =
           sizeInfo->CallerAvailableAllocationUnits;
-      sizeInfo->SectorsPerAllocationUnit =
-          DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE / DOKAN_DEFAULT_SECTOR_SIZE;
-      sizeInfo->BytesPerSector = DOKAN_DEFAULT_SECTOR_SIZE;
+      sizeInfo->SectorsPerAllocationUnit = allocUnitSize / sectorSize;
+      sizeInfo->BytesPerSector = sectorSize;
       return STATUS_SUCCESS;
     }
   }

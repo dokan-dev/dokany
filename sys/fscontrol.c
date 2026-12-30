@@ -1469,6 +1469,13 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
       __leave;
     }
 
+    // Propagate the resolved per-mount sector size to both disk and network
+    // (FILE_DEVICE_NETWORK_FILE_SYSTEM, Vpb == NULL) volume devices while
+    // DO_DEVICE_INITIALIZING is still set so the I/O manager's
+    // FO_NO_INTERMEDIATE_BUFFERING alignment checks and attaching filters see
+    // it immediately.
+    DokanSetDeviceSectorSize(volDeviceObject, dcb->SectorSize);
+
     if (isNetworkFileSystem && dcb->VolumeSecurityDescriptor != NULL) {
       status = DokanSetVolumeSecurity(volDeviceObject,
                                       dcb->VolumeSecurityDescriptor);

@@ -297,45 +297,33 @@ BOOL CheckDriveLetterAvailability(WCHAR DriveLetter) {
   return TRUE;
 }
 
-#define DOKAN_MIN_SECTOR_SIZE 512U
-#define DOKAN_MAX_SECTOR_SIZE 65536U
-#define DOKAN_MIN_ALLOCATION_UNIT_SIZE 512U
-// Windows NTFS supports cluster sizes up to 2 MiB (Windows 10 1709+) and exFAT
-// up to 32 MiB; accept valid power-of-two Windows allocation unit sizes.
-#define DOKAN_MAX_ALLOCATION_UNIT_SIZE (32U * 1024U * 1024U)
-
-static BOOL IsValidPowerOfTwoInRange(ULONG Value, ULONG MinValue,
-                                     ULONG MaxValue) {
-  return Value >= MinValue && Value <= MaxValue && (Value & (Value - 1)) == 0;
-}
-
-VOID CheckAllocationUnitSectorSize(PDOKAN_OPTIONS DokanOptions) {
-  ULONG allocationUnitSize = DokanOptions->AllocationUnitSize;
-  ULONG sectorSize = DokanOptions->SectorSize;
-
-  BOOL sectorValid = IsValidPowerOfTwoInRange(sectorSize, DOKAN_MIN_SECTOR_SIZE,
-                                              DOKAN_MAX_SECTOR_SIZE);
-  BOOL allocValid = IsValidPowerOfTwoInRange(allocationUnitSize,
-                                             DOKAN_MIN_ALLOCATION_UNIT_SIZE,
-                                             DOKAN_MAX_ALLOCATION_UNIT_SIZE);
-
-  if (!sectorValid) {
-    sectorSize = DOKAN_DEFAULT_SECTOR_SIZE;
-  }
-  if (!allocValid) {
-    allocationUnitSize = DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE;
-  }
-  if (allocationUnitSize < sectorSize) {
-    // A cluster must contain at least one sector so SectorsPerAllocationUnit
-    // (= AllocationUnitSize / SectorSize) in FileFsSizeInformation is >= 1.
-    allocationUnitSize = sectorSize;
+static BOOL CheckAllocationUnitSectorSize(const DOKAN_OPTIONS *DokanOptions,
+                                          PULONG OutSectorSize,
+                                          PULONG OutAllocationUnitSize) {
+  uint32_t sectorSize = 0u;
+  uint32_t allocationUnitSize = 0u;
+  *OutSectorSize = 0;
+  *OutAllocationUnitSize = 0;
+  if (!DokanCoreResolveMountGeometry((uint32_t)DokanOptions->SectorSize,
+                                     (uint32_t)DokanOptions->AllocationUnitSize,
+                                     &sectorSize, &allocationUnitSize)) {
+    DokanDbgPrintW(
+        L"Dokan Error: Invalid mount geometry (SectorSize: %lu, "
+        L"AllocationUnitSize: %lu). SectorSize must be 0 or a power of two in "
+        L"[%u, %u]; AllocationUnitSize must be 0 or a power of two in [%u, %u] "
+        L"and >= SectorSize.\n",
+        DokanOptions->SectorSize, DokanOptions->AllocationUnitSize,
+        DOKAN_MIN_SECTOR_SIZE, DOKAN_MAX_SECTOR_SIZE,
+        DOKAN_MIN_ALLOCATION_UNIT_SIZE, DOKAN_MAX_ALLOCATION_UNIT_SIZE);
+    return FALSE;
   }
 
-  DokanOptions->SectorSize = sectorSize;
-  DokanOptions->AllocationUnitSize = allocationUnitSize;
+  *OutSectorSize = (ULONG)sectorSize;
+  *OutAllocationUnitSize = (ULONG)allocationUnitSize;
 
   DbgPrintW(L"AllocationUnitSize: %lu SectorSize: %lu\n",
-            DokanOptions->AllocationUnitSize, DokanOptions->SectorSize);
+            *OutAllocationUnitSize, *OutSectorSize);
+  return TRUE;
 }
 
 // Resolves the main pull-thread count from process affinity and determines
@@ -935,7 +923,15 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
     DbgPrintW(L"Dokan Info: Single thread mode enabled.\n");
   }
 
-  CheckAllocationUnitSectorSize(DokanOptions);
+  const ULONG callerSectorSize = DokanOptions->SectorSize;
+  const ULONG callerAllocationUnitSize = DokanOptions->AllocationUnitSize;
+  ULONG resolvedSectorSize = 0;
+  ULONG resolvedAllocationUnitSize = 0;
+  if (!CheckAllocationUnitSectorSize(DokanOptions, &resolvedSectorSize,
+                                     &resolvedAllocationUnitSize)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return DOKAN_ERROR;
+  }
   dokanInstance = NewDokanInstance(
       (DokanOptions->Options & DOKAN_OPTION_CASE_SENSITIVE) != 0,
       (DokanOptions->Options & DOKAN_OPTION_ALT_STREAM) != 0);
@@ -1042,6 +1038,13 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
     return DOKAN_DRIVER_INSTALL_ERROR;
   }
 
+  // Commit resolved geometry defaults only after DokanStart and opening the raw
+  // device succeed, and before pull threads read FileInfo->DokanOptions.
+  // Restore caller values after DeleteDokanInstance joins the thread pool on
+  // any remaining failure path below.
+  DokanOptions->SectorSize = resolvedSectorSize;
+  DokanOptions->AllocationUnitSize = resolvedAllocationUnitSize;
+
   PTP_WORK_CALLBACK ioCallback = &DispatchDedicatedIoCallback;
   if (dokanInstance->AllowIpcBatching) {
     ioCallback = &DispatchBatchIoCallback;
@@ -1057,12 +1060,16 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
       (void)InterlockedAdd(&dokanInstance->UnmountedCalled, 1);
       SendReleaseIRP(dokanInstance->DeviceName);
       DeleteDokanInstance(dokanInstance);
+      DokanOptions->SectorSize = callerSectorSize;
+      DokanOptions->AllocationUnitSize = callerAllocationUnitSize;
       return DOKAN_MOUNT_ERROR;
     }
     ioEvent->DokanInstance = dokanInstance;
     if (!QueueIoEvent(ioEvent, ioCallback)) {
       PushIoEventBuffer(ioEvent);
       DeleteDokanInstance(dokanInstance);
+      DokanOptions->SectorSize = callerSectorSize;
+      DokanOptions->AllocationUnitSize = callerAllocationUnitSize;
       return DOKAN_MOUNT_ERROR;
     }
   }
@@ -1072,6 +1079,8 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
     DokanDbgPrintW(L"Dokan Error: Failed to mount volume at \"%s\".\n",
                    dokanInstance->MountPoint);
     DeleteDokanInstance(dokanInstance);
+    DokanOptions->SectorSize = callerSectorSize;
+    DokanOptions->AllocationUnitSize = callerAllocationUnitSize;
     return DOKAN_MOUNT_ERROR;
   }
 
@@ -1125,6 +1134,8 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
         dokanInstance->MountPoint, GetLastError());
     SendReleaseIRP(dokanInstance->DeviceName);
     DeleteDokanInstance(dokanInstance);
+    DokanOptions->SectorSize = callerSectorSize;
+    DokanOptions->AllocationUnitSize = callerAllocationUnitSize;
     return DOKAN_MOUNT_ERROR;
   }
 
@@ -1564,6 +1575,10 @@ int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance) {
       !CheckDriveLetterAvailability(DokanInstance->MountPoint[0])) {
     eventStart->Flags |= DOKAN_EVENT_DRIVE_LETTER_IN_USE;
   }
+  // Interim 3.0 bridge (#1659): opt dokan3.dll mounts into POSIX rename until
+  // DOKAN_OPTION_POSIX_UNLINK_RENAME is added to dokan/dokan.h in a follow-up
+  // change, at which point this becomes conditional on that option bit.
+  eventStart->Flags |= DOKAN_EVENT_POSIX_UNLINK_RENAME;
 
   PUCHAR rawStart = (PUCHAR)eventStart;
   if (mpBytes > 0) {
@@ -1585,6 +1600,9 @@ int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance) {
 
   eventStart->IrpTimeout = DokanInstance->DokanOptions->Timeout;
   eventStart->FcbGarbageCollectionIntervalMs = 2000;
+  eventStart->SectorSize = DokanInstance->DokanOptions->SectorSize;
+  eventStart->AllocationUnitSize =
+      DokanInstance->DokanOptions->AllocationUnitSize;
 
   DWORD lastError = ERROR_SUCCESS;
   BOOL hasLastError = FALSE;

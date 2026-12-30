@@ -164,12 +164,20 @@
           "reason": "MirrorSetFileDisposition (samples/dokan_mirror/mirror_operations.c) sets FileDispositionInformationEx/FileDispositionInformation on the backing NTFS handle before DokanCompleteSetInformation (sys/fileinfo.c) returns STATUS_CANNOT_DELETE without rolling back user-mode disposition, deleting the SEC_IMAGE file on unmap",
           "gap": "GAP-05"
         },
+        "DeleteTest.DispositionInfoExForceImageSectionCheckPosixReturnsCannotDelete": {
+          "reason": "dokan3.sys DokanPrepareDispositionDispatch (sys/fileinfo.c) rejects FILE_DISPOSITION_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED before image-section checks until POSIX disposition is implemented",
+          "gap": "GAP-21"
+        },
         "DeleteTest.DispositionInfoExPosixOnEmptyDirectory": {
-          "reason": "Dokan does not unlink directory immediately under FILE_DISPOSITION_POSIX_SEMANTICS",
+          "reason": "dokan3.sys rejects FILE_DISPOSITION_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED until POSIX disposition is implemented",
+          "gap": "GAP-21"
+        },
+        "DeleteTest.DispositionInfoExPosixOnReadOnlyFailsCannotDelete": {
+          "reason": "dokan3.sys DokanPrepareDispositionDispatch (sys/fileinfo.c) rejects FILE_DISPOSITION_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED before read-only checks until POSIX disposition is implemented",
           "gap": "GAP-21"
         },
         "DeleteTest.DispositionInfoExPosixUnlinkAndReuseName": {
-          "reason": "Dokan does not unlink file immediately under FILE_DISPOSITION_POSIX_SEMANTICS",
+          "reason": "dokan3.sys rejects FILE_DISPOSITION_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED until POSIX disposition is implemented",
           "gap": "GAP-21"
         },
         "DeleteTest.HardLinkLegacyDeletePreservesOtherLink": {
@@ -613,7 +621,7 @@
           "gap": "GAP-37"
         },
         "StreamsTest.PosixDeleteFileWhileStreamHandleOpenUnlinksName": {
-          "reason": "Dokan does not unlink file immediately under POSIX FileDispositionInformationEx while a named stream handle is open",
+          "reason": "dokan3.sys rejects FILE_DISPOSITION_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED until POSIX disposition is implemented",
           "gap": "GAP-21"
         },
         "StreamsTest.SparseNamedStreamZeroDataAndAllocatedRanges": {
@@ -627,6 +635,10 @@
         "StreamsTest.StreamNormalizedNameReturnsStoredCasing": {
           "reason": "dokan3.sys DokanDispatchQueryInformation (sys/fileinfo.c) routes FileNormalizedNameInformation to FillNameInformation, returning caller-supplied stream casing instead of canonical stored casing",
           "gap": "GAP-13"
+        },
+        "StreamsTest.StreamPosixDeleteWhileOpenStaysDeletePending": {
+          "reason": "dokan3.sys DokanPrepareDispositionDispatch (sys/fileinfo.c) rejects FILE_DISPOSITION_POSIX_SEMANTICS with STATUS_NOT_SUPPORTED until POSIX disposition is implemented",
+          "gap": "GAP-21"
         },
         "TimestampsAttrsTest.HardLinkCreationUpdatesChangeTimeNotLastWriteTime": {
           "reason": "Dokan does not support hard links (CreateHardLinkW fails ERROR_INVALID_PARAMETER)",
@@ -680,10 +692,6 @@
       "extends": "mirror_base",
       "description": "mirror.exe mounted as a network UNC share (/l M /n \\myfs\\dokan /p)",
       "xfails": {
-        "DataIoTest.NoBufferingUnalignedSeekOffsetRejected": {
-          "reason": "On network/UNC mounts (FILE_DEVICE_NETWORK_FILE_SYSTEM, SectorSize unset), synchronous SetFilePointerEx (FO_SYNCHRONOUS_IO) accepts unaligned positive offsets on FILE_FLAG_NO_BUFFERING handles before reaching dokan3.sys (overlapped FilePositionInformation IRPs are rejected by DokanSetPositionInformation)",
-          "gap": "GAP-08"
-        },
         "InfoQueriesTest.NtQueryFileNormalizedNameInfo": {
           "reason": "dokan3.sys FileNormalizedNameInformation returns caller casing instead of canonical on-disk casing (queried on UNC starting build 17763)",
           "gap": "GAP-13",

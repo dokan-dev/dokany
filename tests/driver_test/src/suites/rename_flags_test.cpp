@@ -83,6 +83,10 @@ constexpr ULONG kFileRenameInfoClass =
     static_cast<ULONG>(fstest::nt::FileInfoClass::FileRenameInformation);
 constexpr ULONG kFileRenameInfoExClass =
     static_cast<ULONG>(fstest::nt::FileInfoClass::FileRenameInformationEx);
+constexpr ULONG kFileDispositionInfoClass =
+    static_cast<ULONG>(fstest::nt::FileInfoClass::FileDispositionInformation);
+constexpr ULONG kFileDispositionInfoExClass =
+    static_cast<ULONG>(fstest::nt::FileInfoClass::FileDispositionInformationEx);
 constexpr ULONG kFileFsAttributeInfoClass =
     static_cast<ULONG>(fstest::nt::FsInfoClass::FileFsAttributeInformation);
 
@@ -121,6 +125,7 @@ struct RawRenamePumpState {
   std::atomic<NTSTATUS> trailing_status{STATUS_SUCCESS};
   std::atomic<bool> trailing_timed_out{false};
   std::atomic<size_t> unexpected_rename_events{0};
+  std::atomic<size_t> disposition_events{0};
   std::mutex mu;
   std::vector<CapturedWireRename> captures;
   std::vector<std::string> unhandled_trace;
@@ -389,6 +394,15 @@ bool IsSelfRenameEvent(const EVENT_CONTEXT *ev, DWORD self_pid) noexcept {
          info_class == kFileRenameInfoExClass;
 }
 
+bool IsSelfDispositionEvent(const EVENT_CONTEXT *ev, DWORD self_pid) noexcept {
+  if (ev->MajorFunction != kIrpMjSetInformation || ev->ProcessId != self_pid) {
+    return false;
+  }
+  const ULONG info_class = ev->Operation.SetFile.FileInformationClass;
+  return info_class == kFileDispositionInfoClass ||
+         info_class == kFileDispositionInfoExClass;
+}
+
 void HandleRawEvent(RawRenamePumpState *st, const uint8_t *buf,
                     ULONG_PTR bytes_received, const EVENT_CONTEXT *ev,
                     RawReplyBuffer *reply_buf) {
@@ -432,6 +446,13 @@ void HandleRawEvent(RawRenamePumpState *st, const uint8_t *buf,
     st->unexpected_rename_events.fetch_add(1u, std::memory_order_acq_rel);
     reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
         STATUS_UNSUCCESSFUL;
+    return;
+  }
+  if (IsSelfDispositionEvent(ev, st->self_pid)) {
+    st->disposition_events.fetch_add(1u, std::memory_order_acq_rel);
+    EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, ev->Context);
+    reply->Status = STATUS_SUCCESS;
+    reply->Operation.Delete.DeletePending = TRUE;
     return;
   }
   if (ev->MajorFunction == kIrpMjSetInformation &&
@@ -615,19 +636,10 @@ void ExerciseRawLargeAndRootRename(HANDLE file_handle,
       << "; unhandled=" << FormatUnhandledTrace(st);
 }
 
-// Verifies on the raw FSCTL_EVENT_PROCESS_N_PULL wire payload that
-// dokan3.sys forwards all defined FileRenameInformationEx flags (including
-// bits >= 8), rejects undefined flag bits at dispatch with
-// STATUS_NOT_SUPPORTED before reaching user mode, copies only byte-0
-// ReplaceIfExists (leaving upper bytes zero even when input padding is
-// non-zero) for legacy FileRenameInformation, sizes rename frames in a single
-// pass without double-counting SetFile.Length, and rejects volume-root renames
-// with STATUS_ACCESS_DENIED before emitting a wire event.
-// Each valid rename completes with STATUS_SUCCESS to a fresh target name
-// because on observed builds (Windows 10 build 19045 and Windows 11 build
-// 26200), Windows retries failing rename IRPs when
-// FILE_RENAME_REPLACE_IF_EXISTS is set.
-TEST(RenameFlagsSuite, RawWirePreservesExFlagsAndZeroesLegacyUpperBytes) {
+template <typename Body>
+void RunWithRawRenameSession(ULONG64 event_flags,
+                             std::shared_ptr<RawRenamePumpState> *state_out,
+                             Body &&body) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   MountSlot slot;
   std::string error;
@@ -635,7 +647,7 @@ TEST(RenameFlagsSuite, RawWirePreservesExFlagsAndZeroesLegacyUpperBytes) {
   SlotAbandonGuard slot_guard(&slot);
 
   RawDriverSession session;
-  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+  ASSERT_TRUE(session.Start(slot.mount_point(), event_flags,
                             /*gc_interval_ms=*/2000, timeout_ms, &error))
       << error;
   auto opened_disk = OpenNtObject(
@@ -665,14 +677,7 @@ TEST(RenameFlagsSuite, RawWirePreservesExFlagsAndZeroesLegacyUpperBytes) {
       L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\";
   ASSERT_NO_FATAL_FAILURE(WaitForRawDispatch(st, nt_prefix, timeout_ms));
 
-  auto handle =
-      OpenNtObject(nt_prefix + MakeStepName(0), DELETE | SYNCHRONIZE, kShareAll,
-                   FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
-  ASSERT_TRUE(handle.ok()) << fstest::core::FormatNtStatus(handle.status);
-
-  ExerciseRenameFlagCases(handle.value->get(), st.get());
-  ExerciseRawLargeAndRootRename(handle.value->get(), nt_prefix, st.get());
-  handle.value->reset();
+  body(st.get(), nt_prefix);
 
   release_guard.ReleaseNow();
   ASSERT_TRUE(pump.Join(timeout_ms))
@@ -690,6 +695,84 @@ TEST(RenameFlagsSuite, RawWirePreservesExFlagsAndZeroesLegacyUpperBytes) {
       << fstest::core::FormatNtStatus(trailing_st);
   ASSERT_TRUE(release_guard.released);
   slot_guard.Disarm();
+  *state_out = std::move(st);
+}
+
+void VerifyPosixDispositionRejectedOnRawMount(HANDLE file_handle,
+                                              RawRenamePumpState *st) {
+  const DWORD build = fstest::core::GetOsInfo().build;
+  if (build < fstest::core::kBuildWin10_1709) {
+    return;
+  }
+  const size_t before = st->disposition_events.load(std::memory_order_acquire);
+  std::vector<ULONG> posix_flags = {
+      fstest::nt::kFileDispositionPosixSemantics,
+      fstest::nt::kFileDispositionDelete |
+          fstest::nt::kFileDispositionPosixSemantics,
+  };
+  if (build >= fstest::core::kBuildWin10_1809) {
+    posix_flags.push_back(fstest::nt::kFileDispositionOnClose |
+                          fstest::nt::kFileDispositionPosixSemantics);
+    posix_flags.push_back(fstest::nt::kFileDispositionDelete |
+                          fstest::nt::kFileDispositionOnClose |
+                          fstest::nt::kFileDispositionPosixSemantics);
+    posix_flags.push_back(fstest::nt::kFileDispositionDelete |
+                          fstest::nt::kFileDispositionForceImageSectionCheck |
+                          fstest::nt::kFileDispositionPosixSemantics);
+  }
+  for (const ULONG flags : posix_flags) {
+    SCOPED_TRACE(testing::Message()
+                 << "posix disposition flags=0x" << std::hex << flags);
+    const auto res = fstest::core::SetDispositionEx(file_handle, flags);
+    EXPECT_EQ(res.status, STATUS_NOT_SUPPORTED)
+        << fstest::core::FormatNtStatus(res.status);
+  }
+  EXPECT_EQ(st->disposition_events.load(std::memory_order_acquire), before)
+      << "FILE_DISPOSITION_POSIX_SEMANTICS reached raw user-mode pump";
+
+  // Confirm non-POSIX FILE_DISPOSITION_DELETE still reaches the pump, then
+  // verify FILE_DISPOSITION_POSIX_SEMANTICS stays rejected while DeletePending.
+  const auto del_res = fstest::core::SetDispositionEx(
+      file_handle, fstest::nt::kFileDispositionDelete);
+  EXPECT_EQ(del_res.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(del_res.status);
+  EXPECT_EQ(st->disposition_events.load(std::memory_order_acquire),
+            before + 1u);
+
+  const auto after_del = fstest::core::SetDispositionEx(
+      file_handle, fstest::nt::kFileDispositionDelete |
+                       fstest::nt::kFileDispositionPosixSemantics);
+  EXPECT_EQ(after_del.status, STATUS_NOT_SUPPORTED)
+      << fstest::core::FormatNtStatus(after_del.status);
+  EXPECT_EQ(st->disposition_events.load(std::memory_order_acquire),
+            before + 1u);
+}
+
+// Verifies on the raw FSCTL_EVENT_PROCESS_N_PULL wire payload that, with
+// DOKAN_EVENT_POSIX_UNLINK_RENAME set, dokan3.sys forwards all defined
+// FileRenameInformationEx flags (including bits >= 8), rejects undefined flag
+// bits at dispatch with STATUS_NOT_SUPPORTED before reaching user mode, copies
+// only byte-0 ReplaceIfExists (leaving upper bytes zero even when input padding
+// is non-zero) for legacy FileRenameInformation, sizes rename frames in a
+// single pass without double-counting SetFile.Length, and rejects volume-root
+// renames with STATUS_ACCESS_DENIED before emitting a wire event.
+// Each valid rename completes with STATUS_SUCCESS to a fresh target name
+// because on observed builds (Windows 10 build 19045 and Windows 11 build
+// 26200), Windows retries failing rename IRPs when
+// FILE_RENAME_REPLACE_IF_EXISTS is set.
+TEST(RenameFlagsSuite, RawWirePreservesExFlagsAndZeroesLegacyUpperBytes) {
+  std::shared_ptr<RawRenamePumpState> st;
+  ASSERT_NO_FATAL_FAILURE(RunWithRawRenameSession(
+      DOKAN_EVENT_POSIX_UNLINK_RENAME, &st,
+      [](RawRenamePumpState *pump_st, const std::wstring &nt_prefix) {
+        auto handle = OpenNtObject(
+            nt_prefix + MakeStepName(0), DELETE | SYNCHRONIZE, kShareAll,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+        ASSERT_TRUE(handle.ok()) << fstest::core::FormatNtStatus(handle.status);
+
+        ExerciseRenameFlagCases(handle.value->get(), pump_st);
+        ExerciseRawLargeAndRootRename(handle.value->get(), nt_prefix, pump_st);
+      }));
 
   std::vector<CapturedWireRename> captures;
   {
@@ -726,6 +809,117 @@ TEST(RenameFlagsSuite, RawWirePreservesExFlagsAndZeroesLegacyUpperBytes) {
   EXPECT_EQ(large_cap.info_class, kFileRenameInfoClass);
   EXPECT_EQ(large_cap.file_name_length, kExpectedLargeNameBytes);
   EXPECT_EQ(large_cap.buffer_length, kExpectedLargeBufBytes);
+}
+
+// Verifies DOKAN_EVENT_POSIX_UNLINK_RENAME (bit 13) gates
+// FILE_RENAME_POSIX_SEMANTICS in dokan3.sys before root checks and before
+// emitting any wire event, while FILE_DISPOSITION_POSIX_SEMANTICS is rejected
+// with STATUS_NOT_SUPPORTED without forwarding regardless of bit 13.
+TEST(RenameFlagsSuite, RawWireGatesPosixRenameAndRejectsPosixDisposition) {
+  constexpr std::array<ULONG, 3> kPosixRenameFlags = {
+      fstest::nt::kFileRenamePosixSemantics,
+      fstest::nt::kFileRenameReplaceIfExists |
+          fstest::nt::kFileRenamePosixSemantics,
+      0x000001FFUL,
+  };
+  constexpr std::array<ULONG, 3> kNonPosixRenameFlags = {
+      0x00000000UL,
+      fstest::nt::kFileRenameReplaceIfExists,
+      fstest::nt::kFileRenameIgnoreReadonlyAttribute,
+  };
+
+  {
+    SCOPED_TRACE("without_posix_flag");
+    std::shared_ptr<RawRenamePumpState> st;
+    ASSERT_NO_FATAL_FAILURE(RunWithRawRenameSession(
+        /*event_flags=*/0ULL, &st,
+        [&](RawRenamePumpState *pump_st, const std::wstring &nt_prefix) {
+          auto handle = OpenNtObject(
+              nt_prefix + L"gate_src.bin",
+              DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+              FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+          ASSERT_TRUE(handle.ok())
+              << fstest::core::FormatNtStatus(handle.status);
+
+          size_t step = 0;
+          for (const ULONG flags : kPosixRenameFlags) {
+            SCOPED_TRACE(testing::Message()
+                         << "posix rename flags=0x" << std::hex << flags);
+            const auto res = fstest::core::SetRenameInfoEx(
+                handle.value->get(), MakeStepName(++step), nullptr, flags);
+            EXPECT_EQ(res.status, STATUS_NOT_SUPPORTED)
+                << fstest::core::FormatNtStatus(res.status);
+          }
+
+          // Rejected in DokanValidateRenameInput before the volume-root
+          // STATUS_ACCESS_DENIED check.
+          auto root =
+              OpenNtObject(nt_prefix, DELETE | SYNCHRONIZE, kShareAll,
+                           FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+          ASSERT_TRUE(root.ok()) << fstest::core::FormatNtStatus(root.status);
+          const auto root_res = fstest::core::SetRenameInfoEx(
+              root.value->get(), L"not_root", nullptr,
+              fstest::nt::kFileRenamePosixSemantics);
+          EXPECT_EQ(root_res.status, STATUS_NOT_SUPPORTED)
+              << fstest::core::FormatNtStatus(root_res.status);
+
+          for (const ULONG flags : kNonPosixRenameFlags) {
+            SCOPED_TRACE(testing::Message()
+                         << "non-posix rename flags=0x" << std::hex << flags);
+            const auto res = fstest::core::SetRenameInfoEx(
+                handle.value->get(), MakeStepName(++step), nullptr, flags);
+            EXPECT_EQ(res.status, STATUS_SUCCESS)
+                << fstest::core::FormatNtStatus(res.status);
+          }
+
+          VerifyPosixDispositionRejectedOnRawMount(handle.value->get(),
+                                                   pump_st);
+        }));
+
+    EXPECT_EQ(st->unexpected_rename_events.load(std::memory_order_acquire), 0u);
+    std::lock_guard<std::mutex> lock(st->mu);
+    ASSERT_EQ(st->captures.size(), kNonPosixRenameFlags.size());
+    for (size_t i = 0; i < kNonPosixRenameFlags.size(); ++i) {
+      EXPECT_EQ(st->captures[i].info_class, kFileRenameInfoExClass);
+      EXPECT_EQ(st->captures[i].flags, kNonPosixRenameFlags[i]);
+    }
+  }
+
+  {
+    SCOPED_TRACE("with_posix_flag");
+    std::shared_ptr<RawRenamePumpState> st;
+    ASSERT_NO_FATAL_FAILURE(RunWithRawRenameSession(
+        DOKAN_EVENT_POSIX_UNLINK_RENAME, &st,
+        [&](RawRenamePumpState *pump_st, const std::wstring &nt_prefix) {
+          auto handle = OpenNtObject(
+              nt_prefix + L"gate_on.bin",
+              DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+              FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+          ASSERT_TRUE(handle.ok())
+              << fstest::core::FormatNtStatus(handle.status);
+
+          size_t step = 0;
+          for (const ULONG flags : kPosixRenameFlags) {
+            SCOPED_TRACE(testing::Message()
+                         << "posix rename flags=0x" << std::hex << flags);
+            const auto res = fstest::core::SetRenameInfoEx(
+                handle.value->get(), MakeStepName(++step), nullptr, flags);
+            EXPECT_EQ(res.status, STATUS_SUCCESS)
+                << fstest::core::FormatNtStatus(res.status);
+          }
+
+          VerifyPosixDispositionRejectedOnRawMount(handle.value->get(),
+                                                   pump_st);
+        }));
+
+    EXPECT_EQ(st->unexpected_rename_events.load(std::memory_order_acquire), 0u);
+    std::lock_guard<std::mutex> lock(st->mu);
+    ASSERT_EQ(st->captures.size(), kPosixRenameFlags.size());
+    for (size_t i = 0; i < kPosixRenameFlags.size(); ++i) {
+      EXPECT_EQ(st->captures[i].info_class, kFileRenameInfoExClass);
+      EXPECT_EQ(st->captures[i].flags, kPosixRenameFlags[i]);
+    }
+  }
 }
 
 // Verifies end-to-end delivery through dokan3.sys and dokan3.dll into

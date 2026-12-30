@@ -830,6 +830,14 @@ static NTSTATUS DokanValidateRenameInput(__in PREQUEST_CONTEXT RequestContext,
                          flags);
       return flagStatus;
     }
+    if (!RequestContext->Dcb->PosixUnlinkRename &&
+        (flags & DOKAN_CORE_FILE_RENAME_POSIX_SEMANTICS) != 0u) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Rejecting FILE_RENAME_POSIX_SEMANTICS without "
+                         "DOKAN_EVENT_POSIX_UNLINK_RENAME (Flags=0x%lx)",
+                         flags);
+      return STATUS_NOT_SUPPORTED;
+    }
   }
 
   return STATUS_SUCCESS;
@@ -1663,6 +1671,9 @@ static NTSTATUS DokanPrepareDispositionDispatch(
   const BOOLEAN hasUndefinedExFlags =
       (BOOLEAN)(isEx &&
                 (rawFlags & ~DOKAN_CORE_VALID_FILE_DISPOSITION_EX_FLAGS) != 0u);
+  const BOOLEAN hasPosixExFlag =
+      (BOOLEAN)(isEx &&
+                (rawFlags & DOKAN_CORE_FILE_DISPOSITION_POSIX_SEMANTICS) != 0u);
   PFILE_OBJECT fileObject = RequestContext->IrpSp->FileObject;
 
   DOKAN_CORE_DISPOSITION_DECISION decision = {0};
@@ -1679,6 +1690,12 @@ static NTSTATUS DokanPrepareDispositionDispatch(
     // STATUS_FILE_DELETED, while undefined Ex flags still fail
     // STATUS_NOT_SUPPORTED below.
     status = STATUS_FILE_DELETED;
+  } else if (!hasUndefinedExFlags && hasPosixExFlag) {
+    // FILE_DISPOSITION_POSIX_SEMANTICS is not yet implemented; reject rather
+    // than silently degrading to legacy delete-on-last-close semantics.
+    // Checked after DokanFCBIsPosixUnlinked so handles displaced by a POSIX
+    // rename still return STATUS_FILE_DELETED without forwarding.
+    status = STATUS_NOT_SUPPORTED;
   } else {
     const BOOLEAN ccbDeleteOnClose =
         (BOOLEAN)(DokanCCBFlagsIsSet(Ccb, DOKAN_DELETE_ON_CLOSE) != 0);
@@ -1718,12 +1735,10 @@ static NTSTATUS DokanSetPositionInformation(
     return STATUS_INFO_LENGTH_MISMATCH;
   }
 
-  // EVENT_START does not pass a per-mount sector size, and dokan3.sys owns the
-  // virtual FILE_DEVICE_DISK object (reporting DOKAN_DEFAULT_SECTOR_SIZE in
-  // DokanPopulateDiskGeometry and never writing DEVICE_OBJECT::SectorSize).
-  // Use DOKAN_DEFAULT_SECTOR_SIZE directly to match disk/volume geometry and
-  // avoid reading the PREfast-restricted DEVICE_OBJECT::SectorSize (C28175).
-  const ULONG sectorSize = DOKAN_DEFAULT_SECTOR_SIZE;
+  // Read the mount-immutable resolved sector size from Dcb (matching
+  // DEVICE_OBJECT::SectorSize and DokanPopulateDiskGeometry) to avoid reading
+  // the PREfast-restricted DEVICE_OBJECT::SectorSize field (C28175).
+  const ULONG sectorSize = RequestContext->Dcb->SectorSize;
 
   const BOOLEAN noIntermediateBuffering =
       BooleanFlagOn(FileObject->Flags, FO_NO_INTERMEDIATE_BUFFERING);

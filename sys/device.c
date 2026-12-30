@@ -39,13 +39,19 @@ GlobalDeviceControl(__in PREQUEST_CONTEXT RequestContext) {
   return status;
 }
 
-VOID DokanPopulateDiskGeometry(__out PDISK_GEOMETRY DiskGeometry) {
+static VOID DokanPopulateDiskGeometry(_Out_ PDISK_GEOMETRY DiskGeometry,
+                                      _In_ USHORT SectorSize) {
+  ASSERT(SectorSize >= DOKAN_MIN_SECTOR_SIZE &&
+         SectorSize <= DOKAN_MAX_SECTOR_SIZE &&
+         (SectorSize & (SectorSize - 1u)) == 0u);
+  const ULONG bytesPerSector =
+      (SectorSize != 0u) ? (ULONG)SectorSize : (ULONG)DOKAN_DEFAULT_SECTOR_SIZE;
   DiskGeometry->Cylinders.QuadPart =
-      DOKAN_DEFAULT_DISK_SIZE / DOKAN_DEFAULT_SECTOR_SIZE / 32 / 2;
+      (LONGLONG)(DOKAN_DEFAULT_DISK_SIZE / bytesPerSector / 32u / 2u);
   DiskGeometry->MediaType = FixedMedia;
   DiskGeometry->TracksPerCylinder = 2;
   DiskGeometry->SectorsPerTrack = 32;
-  DiskGeometry->BytesPerSector = DOKAN_DEFAULT_SECTOR_SIZE;
+  DiskGeometry->BytesPerSector = bytesPerSector;
 }
 
 VOID DokanPopulatePartitionInfo(__out PPARTITION_INFORMATION Info) {
@@ -398,7 +404,7 @@ DiskDeviceControl(__in PREQUEST_CONTEXT RequestContext,
         status = STATUS_BUFFER_TOO_SMALL;
         break;
       }
-      DokanPopulateDiskGeometry(diskGeometry);
+      DokanPopulateDiskGeometry(diskGeometry, dcb->SectorSize);
       status = STATUS_SUCCESS;
     } break;
 
@@ -631,7 +637,7 @@ DiskDeviceControl(__in PREQUEST_CONTEXT RequestContext,
         status = STATUS_INSUFFICIENT_RESOURCES;
         break;
       }
-      DokanPopulateDiskGeometry(diskGeometry);
+      DokanPopulateDiskGeometry(diskGeometry, dcb->SectorSize);
       mediaInfo->DeviceSpecific.DiskInfo.MediaType =
           (STORAGE_MEDIA_TYPE)diskGeometry->MediaType;
       mediaInfo->DeviceSpecific.DiskInfo.NumberMediaSides = 1;

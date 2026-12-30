@@ -2766,6 +2766,8 @@ typedef struct _PARSED_EVENT_START {
   PWCHAR UNCName;
   PWCHAR NormalizedMountPoint;
   PSECURITY_DESCRIPTOR VolumeSecurityDescriptor;
+  ULONG ResolvedAllocationUnitSize;
+  USHORT ResolvedSectorSize;
   BOOLEAN CapacityExceeded;
 } PARSED_EVENT_START, *PPARSED_EVENT_START;
 
@@ -3184,8 +3186,8 @@ static NTSTATUS ResolvePrePublishMountFailureStatus(
 }
 
 // Validates Tier 2 EVENT_START version, unknown header tail, string capacity,
-// device type, standard flag/feature negotiation, reserved geometry fields, and
-// mount-point normalization before capturing caller authorization context.
+// device type, standard flag/feature negotiation, per-mount geometry fields,
+// and mount-point normalization before capturing caller authorization context.
 static NTSTATUS ValidateEventStartNegotiation(
     _Inout_ PPARSED_EVENT_START Parsed, _Out_ DEVICE_TYPE *OutDeviceType,
     _Out_ PULONG OutDeviceCharacteristics, _In_ PDOKAN_LOGGER Logger) {
@@ -3239,15 +3241,20 @@ static NTSTATUS ValidateEventStartNegotiation(
                  L"EVENT_START.RequiredFeatures requests unsupported feature.");
     return STATUS_NOT_SUPPORTED;
   }
-  // Per-mount geometry validation and propagation is tracked by #1638; reject
-  // non-zero values until then rather than silently ignoring them.
-  if (Parsed->Header.SectorSize != 0u ||
-      Parsed->Header.AllocationUnitSize != 0u) {
+  uint32_t resolvedSectorSize = 0u;
+  uint32_t resolvedAllocUnitSize = 0u;
+  if (!DokanCoreResolveMountGeometry(
+          (uint32_t)Parsed->Header.SectorSize,
+          (uint32_t)Parsed->Header.AllocationUnitSize, &resolvedSectorSize,
+          &resolvedAllocUnitSize)) {
     DokanLogInfo(Logger,
-                 L"Non-zero EVENT_START SectorSize or AllocationUnitSize is "
-                 L"not yet supported.");
+                 L"Invalid EVENT_START geometry: SectorSize=%lu "
+                 L"AllocationUnitSize=%lu.",
+                 Parsed->Header.SectorSize, Parsed->Header.AllocationUnitSize);
     return STATUS_INVALID_PARAMETER;
   }
+  Parsed->ResolvedSectorSize = (USHORT)resolvedSectorSize;
+  Parsed->ResolvedAllocationUnitSize = (ULONG)resolvedAllocUnitSize;
   if (!DokanNormalizeMountPoint(Parsed->MountPoint,
                                 Parsed->NormalizedMountPoint,
                                 MAXIMUM_FILENAME_LENGTH)) {
@@ -3669,6 +3676,11 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   }
   dokanControl->MountOptions = parsed.Header.Flags;
   dcb->MountOptions = parsed.Header.Flags;
+  dcb->SectorSize = parsed.ResolvedSectorSize;
+  dcb->AllocationUnitSize = parsed.ResolvedAllocationUnitSize;
+  DokanSetDeviceSectorSize(dcb->DeviceObject, dcb->SectorSize);
+  dcb->PosixUnlinkRename =
+      (parsed.Header.Flags & DOKAN_EVENT_POSIX_UNLINK_RENAME) != 0;
   dcb->DispatchDriverLogs =
       (parsed.Header.Flags & DOKAN_EVENT_DISPATCH_DRIVER_LOGS) != 0;
   dcb->AllowIpcBatching =

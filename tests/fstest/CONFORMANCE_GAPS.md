@@ -46,9 +46,10 @@ image-delete invariants:
 ## Executive Summary
 
 Some tests are tracked only on specific targets (for example,
-`DataIoTest.NoBufferingUnalignedSeekOffsetRejected` fails only on `mirror_unc`,
-under `GAP-08`). Exact per-target counts and modifiers live in the JSON
-manifests under `baselines/`.
+`DeleteTest.DispositionInfoExForceImageSectionCheck` fails only on `mirror`,
+under `GAP-05`, and `InfoQueriesTest.NtQueryFileNormalizedNameInfo` carries a
+`mirror_unc`-specific `os_min_build` override under `GAP-13`). Exact per-target
+counts and modifiers live in the JSON manifests under `baselines/`.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -57,7 +58,7 @@ manifests under `baselines/`.
 | [GAP-04](#gap-04-path-keyed-fcb-aliasing-on-mapped-rename) | Path-Keyed FCB Aliasing on Mapped Rename | `mirror` | Semantic Bug |
 | [GAP-05](#gap-05-deleting-image-mapped-and-user-mapped-files) | Deleting Image-Mapped and User-Mapped Files | `memfs`, `mirror` | Semantic Bug |
 | [GAP-06](#gap-06-maximum-allowed-granted-access-not-narrowed) | `MAXIMUM_ALLOWED` Granted Access Not Narrowed | `memfs`, `mirror` | Semantic Bug |
-| [GAP-08](#gap-08-mapped-view-coherence-and-no-buffering-alignment) | Mapped-View Coherence and `NO_BUFFERING` Alignment | `memfs`, `mirror`, `mirror_unc` | Semantic Bug |
+| [GAP-08](#gap-08-mapped-view-coherence-and-no-buffering-alignment) | Mapped-View Coherence and `NO_BUFFERING` Alignment | `memfs`, `mirror` | Semantic Bug |
 | [GAP-09](#gap-09-initial-allocationsize-and-directory-read-write-status) | Initial `AllocationSize` and Directory Read-Write Status | `memfs`, `mirror` | Semantic Bug |
 | [GAP-11](#gap-11-oplock-breaks-batch-ordering-and-allocationsize) | Oplock Breaks, Batch Ordering, and `AllocationSize` | `memfs`, `mirror` | Semantic Bug |
 | [GAP-12](#gap-12-directory-enumeration-classes-wildcards-and-ex-flags) | Directory Enumeration Classes, Wildcards, and Ex Flags | `memfs`, `mirror` | Semantic Bug |
@@ -285,7 +286,7 @@ rules previously tracked here are now enforced in user mode by both `memfs` and
 ### GAP-08: Mapped-View Coherence and No-Buffering Alignment
 
 - **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`, `mirror`, `mirror_unc`
+- **Affected Targets:** `memfs`, `mirror`
 
 **NTFS Specification (Microsoft proof):**
 Per [Reading and Writing From a File View][win32-file-view], regular
@@ -318,23 +319,24 @@ forwarding unaligned IPC buffers to a `FILE_NO_INTERMEDIATE_BUFFERING` backing
 handle, and `DokanSetPositionInformation` (`sys/fileinfo.c`, via
 `DokanCoreValidatePositionInfo`) now rejects negative and unaligned
 `FilePositionInformation` IRPs on `FO_NO_INTERMEDIATE_BUFFERING` handles
-(including overlapped UNC handles) with `STATUS_INVALID_PARAMETER`; however, on
-`mirror_unc`, synchronous `FilePositionInformation` (`SetFilePointerEx` /
-`NtSetInformationFile`, `FO_SYNCHRONOUS_IO`) still accepts unaligned positive
-offsets (observed on Windows 11 build 26300): `DokanRegisterUncProvider`
-(`sys/network.c`) uses legacy `FsRtlRegisterUncProvider` so handles target the
-`FILE_DEVICE_NETWORK_FILE_SYSTEM` volume device object (`Vpb == NULL`), where
-`DokanMountVolume` (`sys/fscontrol.c`) leaves `DEVICE_OBJECT::SectorSize` unset,
-and the I/O manager's inline `FO_SYNCHRONOUS_IO` path completes
-`FilePositionInformation` without dispatching `IRP_MJ_SET_INFORMATION` to
-`dokan3.sys`.
+(including overlapped UNC handles) with `STATUS_INVALID_PARAMETER` against the
+per-mount `Dcb->SectorSize`. `ValidateEventStartNegotiation` (`sys/event.c`)
+validates `EVENT_START` geometry via `DokanCoreResolveMountGeometry`
+(`sys/core/wire_validate.c`, `SectorSize` power of two in `[512, 32768]`,
+`AllocationUnitSize` power of two in `[SectorSize, 32 MiB]`), and
+`DokanEventStart` (`sys/event.c`) and `DokanMountVolume` (`sys/fscontrol.c`)
+propagate `DEVICE_OBJECT::SectorSize` to both disk and
+`FILE_DEVICE_NETWORK_FILE_SYSTEM` volume devices, so the I/O manager's inline
+`FO_SYNCHRONOUS_IO` `FilePositionInformation` path also rejects unaligned
+offsets on `mirror_unc` (resolving
+`DataIoTest.NoBufferingUnalignedSeekOffsetRejected`,
+[#1638](https://github.com/dokan-dev/dokany/issues/1638)).
 
 **Covered Tests:**
 
 - `DataIoTest.MemoryMappedUnflushedViewWriteVisibleToReadFile`
   (`memfs`, `mirror`)
 - `DataIoTest.MemoryMappedWriteFileVisibleInView` (`memfs`, `mirror`)
-- `DataIoTest.NoBufferingUnalignedSeekOffsetRejected` (`mirror_unc`)
 
 ### GAP-09: Initial `AllocationSize` and Directory Read-Write Status
 
@@ -721,8 +723,13 @@ targets on Windows 10 1809+) and `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`.
 `DokanSetDispositionInformation` in `dokan/setfile.c`) and enforce
 `FILE_DISPOSITION_ON_CLOSE` against per-handle `DOKAN_DELETE_ON_CLOSE` state
 (with `dokan_mirror` forwarding `FILE_DISPOSITION_ON_CLOSE` without legacy
-fallback and `dokan_memfs` clearing per-handle `opened_delete_on_close`). Both
-kernel and DLL still ignore `FILE_DISPOSITION_POSIX_SEMANTICS`. Both
+fallback and `dokan_memfs` clearing per-handle `opened_delete_on_close`).
+`DokanPrepareDispositionDispatch` now rejects
+`FILE_DISPOSITION_POSIX_SEMANTICS` with `STATUS_NOT_SUPPORTED` without
+forwarding to user mode (after the post-cleanup `FILE_DISPOSITION_ON_CLOSE`
+`STATUS_FILE_CLOSED` check and returning `STATUS_FILE_DELETED` on handles
+already displaced by a POSIX rename) until POSIX disposition is implemented,
+rather than silently degrading to legacy delete-on-last-close semantics. Both
 `DokanSetDispositionInformation` and `MirrorSetFileDisposition`
 (`samples/dokan_mirror/mirror_operations.c`, via
 `FileDispositionInformationEx`) now honor
@@ -734,7 +741,14 @@ Likewise, `DokanValidateRenameInput` (`sys/fileinfo.c`, via
 `DokanCoreValidateRenameExFlags`) and `DokanSetRenameInformation`
 (`dokan/setfile.c`, via `DOKAN_VALID_FILE_RENAME_EX_FLAGS`) reject undefined
 `FileRenameInformationEx` flag bits outside `0x000001FF` with
-`STATUS_NOT_SUPPORTED`, and `PopulateRenameEventInformations` copies the
+`STATUS_NOT_SUPPORTED`, `DokanValidateRenameInput` gates
+`FILE_RENAME_POSIX_SEMANTICS` behind the per-mount
+`DOKAN_EVENT_POSIX_UNLINK_RENAME` wire flag (`1ULL << 13`, returning
+`STATUS_NOT_SUPPORTED` without forwarding when unset; `DokanStart` in
+`dokan/dokan.c` temporarily sets it until `DOKAN_OPTION_POSIX_UNLINK_RENAME` is
+added to `dokan/dokan.h`,
+[#1659](https://github.com/dokan-dev/dokany/issues/1659)), and
+`PopulateRenameEventInformations` copies the
 validated 32-bit `Flags` to `DOKAN_OPERATIONS::MoveFile`. `MirrorMoveFile`
 (`samples/dokan_mirror/mirror_operations.c`) forwards
 `FileRenameInformationEx` (class 65) for `FILE_RENAME_REPLACE_IF_EXISTS`,
@@ -770,10 +784,15 @@ keep `FILE_SUPPORTS_POSIX_UNLINK_RENAME` off until
 - `DeleteTest.DeleteFileWOnMappedFilePosixUnlinksOnWin11_24H2`
   (`memfs`, `mirror`)
 - `DeleteTest.DeleteFileWhileOpenPosix` (`memfs`, `mirror`)
+- `DeleteTest.DispositionInfoExForceImageSectionCheckPosixReturnsCannotDelete`
+  (`memfs`, `mirror`)
 - `DeleteTest.DispositionInfoExPosixOnEmptyDirectory` (`memfs`, `mirror`)
+- `DeleteTest.DispositionInfoExPosixOnReadOnlyFailsCannotDelete`
+  (`memfs`, `mirror`)
 - `DeleteTest.DispositionInfoExPosixUnlinkAndReuseName` (`memfs`, `mirror`)
 - `StreamsTest.PosixDeleteFileWhileStreamHandleOpenUnlinksName`
   (`memfs`, `mirror`)
+- `StreamsTest.StreamPosixDeleteWhileOpenStaysDeletePending` (`memfs`, `mirror`)
 
 ### GAP-22: Reparse Points, Symbolic Links, and Junctions
 
@@ -1042,8 +1061,10 @@ and managing per-file GUID Object IDs via Object ID FSCTLs (reporting
 `SupportsObjects = TRUE` in `FileFsVolumeInformation` when supported).
 
 **Observed Dokan Behavior:**
-`DokanDispatchCreate` (`sys/create.c`) treats `fileObject->FileName` strictly
-as a Unicode path string and never checks `FILE_OPEN_BY_FILE_ID`, while
+`DokanDispatchCreate` (`sys/create.c`) rejects `FILE_OPEN_BY_FILE_ID` with
+`STATUS_NOT_IMPLEMENTED` immediately after the `fileObject == NULL` check
+(before `%wZ` logging, reparse-point fixup, pre-start handling, or forwarding
+binary 8/16-byte IDs to user mode), while
 `DokanVolumeUserFsRequest` (`sys/fscontrol.c`) returns
 `STATUS_INVALID_DEVICE_REQUEST` (`ERROR_INVALID_FUNCTION`) for all Object ID
 FSCTLs, and both `DokanFsVolumeInformation` (`dokan/volume.c:177`) and

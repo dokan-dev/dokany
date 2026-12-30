@@ -86,8 +86,9 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   Geometry:**
   When `/a` (`AllocationUnitSize`) or `/k` (`SectorSize`) is omitted, `mirror.c`
   queries the backing root volume's cluster and sector sizes via
-  `GetDiskFreeSpaceW` (falling back to Dokan's 512-byte defaults if querying
-  fails) so `FileFsSizeInformation` and `FileFsFullSizeInformation` match the
+  `GetDiskFreeSpaceW` (falling back to Dokan's defaults if querying fails or
+  returns a value outside Dokan's accepted power-of-two bounds) so
+  `FileFsSizeInformation` and `FileFsFullSizeInformation` match the
   backing filesystem's allocation granularity. `GetFileInformation`,
   `FindFiles`, and `FindStreams` report NTFS's real `AllocationSize`, encoding
   `AllocationSize == 0` with `EndOfFile > 0` (resident or sparse files) as
