@@ -205,6 +205,31 @@ _Static_assert(sizeof(DOKAN_NET_SYMBOLIC_LINK_NAME) >
 // same handle never collide).
 #define DOKAN_PENDING_TRUNCATE_COUNTED 0x2
 
+// Kernel-internal CCB->Flags and FCB->Flags bits. Never transmitted in
+// EVENT_CONTEXT.FileFlags; kept mutually disjoint from each other and from
+// DOKAN_EVENT_FILE_FLAGS_MASK because CCB->Flags shares one ULONG with
+// DOKAN_DELETE_ON_CLOSE.
+#define DOKAN_FILE_DIRECTORY 1u
+#define DOKAN_FILE_OPENED 4u
+#define DOKAN_DIR_MATCH_ALL 8u
+#define DOKAN_RETRY_CREATE 512u
+#define DOKAN_EVER_USED_IN_NOTIFY_LIST 1024u
+#define DOKAN_FILE_CHANGE_LAST_WRITE 2048u
+#define DOKAN_FCB_STATE_DELETE_PENDING 4096u
+#define DOKAN_INTERNAL_FILE_FLAGS_MASK                              \
+  (DOKAN_FILE_DIRECTORY | DOKAN_FILE_OPENED | DOKAN_DIR_MATCH_ALL | \
+   DOKAN_RETRY_CREATE | DOKAN_EVER_USED_IN_NOTIFY_LIST |            \
+   DOKAN_FILE_CHANGE_LAST_WRITE | DOKAN_FCB_STATE_DELETE_PENDING)
+_Static_assert((DOKAN_FILE_DIRECTORY + DOKAN_FILE_OPENED + DOKAN_DIR_MATCH_ALL +
+                DOKAN_RETRY_CREATE + DOKAN_EVER_USED_IN_NOTIFY_LIST +
+                DOKAN_FILE_CHANGE_LAST_WRITE +
+                DOKAN_FCB_STATE_DELETE_PENDING) ==
+                   DOKAN_INTERNAL_FILE_FLAGS_MASK,
+               "Internal CCB/FCB flag bits overlap");
+_Static_assert((DOKAN_INTERNAL_FILE_FLAGS_MASK & DOKAN_EVENT_FILE_FLAGS_MASK) ==
+                   0u,
+               "Internal CCB/FCB flags overlap DOKAN_EVENT_FILE_FLAGS_MASK");
+
 // Per-IRP node linked into DokanFCB.PendingTruncateList (guarded by leaf
 // DokanFCB.OverwriteEventLock) while a non-paging FileEndOfFileInformation or
 // FileAllocationInformation request is pending in user mode. Tracks the highest
@@ -1357,6 +1382,17 @@ typedef struct _DokanContextControlBlock {
   // DokanFinalizeSuccessfulCreate and clears on create failure unwind or
   // DokanExecuteCleanup. Placed here to reuse tail padding before ProcessId.
   BOOLEAN AttributeOnlyCounted;
+
+  // Locking: written under DokanFCBLockRW(Fcb) in DokanBuildCreateEventContext
+  // (reset on every attempt, including oplock-break retries) before
+  // DokanRegisterPendingIrp; immutable while the create IRP is pending and read
+  // by DokanClassifyCreateSizeEffect and DokanCompleteCreate. TRUE when
+  // SeAssignSecurity failed on FILE_OPEN_IF, FILE_OVERWRITE_IF, or
+  // FILE_SUPERSEDE, in which case SdAssignStatus holds the failing NTSTATUS
+  // used to reject a FILE_CREATED reply. Fills the remaining 5 bytes of padding
+  // before ProcessId on 64-bit targets.
+  BOOLEAN SdAssignFailed;
+  NTSTATUS SdAssignStatus;
 
   // The process that created the CCB, for debugging purposes.
   HANDLE ProcessId;

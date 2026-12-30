@@ -25,6 +25,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <assert.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 BOOL DokanValidateEventContextFrame(_In_reads_bytes_opt_(RemainingBytes)
                                         const EVENT_CONTEXT *Context,
@@ -58,6 +59,256 @@ BOOL DokanValidateEventContextFrame(_In_reads_bytes_opt_(RemainingBytes)
   }
   *OutAdvance = advance;
   return TRUE;
+}
+
+BOOL DokanResolveEventContextSlice(
+    _In_opt_ const EVENT_CONTEXT *Context, _In_ ULONG Offset, _In_ ULONG Length,
+    _In_ ULONG Alignment, _Outptr_result_maybenull_ const VOID **OutPtr) {
+  *OutPtr = NULL;
+  if (Context == NULL || Alignment == 0u ||
+      (Alignment & (Alignment - 1u)) != 0u) {
+    return FALSE;
+  }
+  const ULONG headerSize = (ULONG)Context->HeaderSize;
+  const ULONG totalBytes = Context->Length;
+  if (headerSize < DOKAN_EVENT_CONTEXT_V3_0_SIZE ||
+      !DokanCoreValidateTrailingSlice(headerSize, totalBytes, Offset, Length,
+                                      totalBytes)) {
+    return FALSE;
+  }
+  if (Length == 0u) {
+    return TRUE;
+  }
+  const ULONG alignMask = Alignment - 1u;
+  if ((Offset & alignMask) != 0u ||
+      ((uintptr_t)Context & (uintptr_t)alignMask) != 0u) {
+    return FALSE;
+  }
+  *OutPtr = (const UCHAR *)Context + Offset;
+  return TRUE;
+}
+
+typedef struct _DOKAN_BYTE_SLICE {
+  ULONG Offset;
+  ULONG Length;
+} DOKAN_BYTE_SLICE;
+
+static BOOL HasOverlappingSlices(const DOKAN_BYTE_SLICE *Slices, size_t Count) {
+  for (size_t i = 0; i < Count; ++i) {
+    for (size_t j = i + 1; j < Count; ++j) {
+      if (DokanCoreSlicesOverlap(Slices[i].Offset, Slices[i].Length,
+                                 Slices[j].Offset, Slices[j].Length)) {
+        return TRUE;
+      }
+    }
+  }
+  return FALSE;
+}
+
+static BOOL DecodeEventContextUnicodeString(
+    _Inout_ PEVENT_CONTEXT EventContext, _In_ ULONG Offset,
+    _Out_ DOKAN_UNICODE_STRING *OutString, _Out_ ULONG *OutSpan) {
+  OutString->Length = 0;
+  OutString->MaximumLength = 0;
+  OutString->Buffer = NULL;
+  *OutSpan = 0;
+  if (Offset == 0u) {
+    return TRUE;
+  }
+  const ULONG hdrSize =
+      (ULONG)FIELD_OFFSET(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer);
+  const VOID *hdrRaw = NULL;
+  if (!DokanResolveEventContextSlice(EventContext, Offset, hdrSize,
+                                     (ULONG)sizeof(WCHAR), &hdrRaw) ||
+      hdrRaw == NULL) {
+    return FALSE;
+  }
+  USHORT strLen = 0;
+  USHORT maxLen = 0;
+  RtlCopyMemory(&strLen,
+                (const UCHAR *)hdrRaw +
+                    offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, Length),
+                sizeof(strLen));
+  RtlCopyMemory(&maxLen,
+                (const UCHAR *)hdrRaw +
+                    offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, MaximumLength),
+                sizeof(maxLen));
+  const ULONG avail = EventContext->Length - Offset - hdrSize;
+  if (strLen == 0u || (strLen & 1u) != 0u || (maxLen & 1u) != 0u ||
+      strLen > maxLen || (ULONG)maxLen > avail) {
+    return FALSE;
+  }
+  OutString->Length = strLen;
+  OutString->MaximumLength = maxLen;
+  OutString->Buffer = (PWSTR)((PCHAR)EventContext + Offset + hdrSize);
+  *OutSpan = hdrSize + (ULONG)maxLen;
+  return TRUE;
+}
+
+static BOOL DecodeCreateSecurityDescriptor(
+    _Inout_ PEVENT_CONTEXT EventContext, _In_ ULONG Offset, _In_ ULONG Length,
+    _Outptr_result_maybenull_ PSECURITY_DESCRIPTOR *OutSd) {
+  *OutSd = NULL;
+  const VOID *sdRaw = NULL;
+  if (!DokanResolveEventContextSlice(EventContext, Offset, Length,
+                                     (ULONG)sizeof(ULONG), &sdRaw)) {
+    return FALSE;
+  }
+  if (Length == 0u) {
+    return TRUE;
+  }
+  if (sdRaw == NULL || Length < (ULONG)sizeof(SECURITY_DESCRIPTOR_RELATIVE)) {
+    return FALSE;
+  }
+  SECURITY_DESCRIPTOR_RELATIVE sdHeader;
+  RtlCopyMemory(&sdHeader, sdRaw, sizeof(sdHeader));
+  if ((sdHeader.Control & SE_SELF_RELATIVE) == 0) {
+    return FALSE;
+  }
+  *OutSd = (PSECURITY_DESCRIPTOR)((PCHAR)EventContext + Offset);
+  return TRUE;
+}
+
+BOOL DokanDecodeCreateEventPayload(
+    _Inout_opt_ PEVENT_CONTEXT EventContext,
+    _Out_ PDOKAN_IO_SECURITY_CONTEXT OutSecurityContext,
+    _Outptr_result_maybenull_ PWCHAR *OutFileName) {
+  ZeroMemory(OutSecurityContext, sizeof(*OutSecurityContext));
+  *OutFileName = NULL;
+  if (EventContext == NULL) {
+    return FALSE;
+  }
+
+  const CREATE_CONTEXT *createCtx = &EventContext->Operation.Create;
+  const DOKAN_ACCESS_STATE_INTERMEDIATE *srcAccess =
+      &createCtx->SecurityContext.AccessState;
+
+  const ULONG sdOff = srcAccess->SecurityDescriptorOffset;
+  const ULONG sdLen = createCtx->SecurityDescriptorLength;
+  if ((createCtx->CreateFlags & DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED) != 0u &&
+      (NT_SUCCESS(createCtx->SdAssignStatus) || sdLen != 0u)) {
+    return FALSE;
+  }
+  PSECURITY_DESCRIPTOR sdPtr = NULL;
+  if (!DecodeCreateSecurityDescriptor(EventContext, sdOff, sdLen, &sdPtr)) {
+    return FALSE;
+  }
+
+  const ULONG objNameOff = srcAccess->UnicodeStringObjectNameOffset;
+  DOKAN_UNICODE_STRING objName;
+  ULONG objNameSpan = 0u;
+  if (!DecodeEventContextUnicodeString(EventContext, objNameOff, &objName,
+                                       &objNameSpan)) {
+    return FALSE;
+  }
+
+  const ULONG objTypeOff = srcAccess->UnicodeStringObjectTypeOffset;
+  DOKAN_UNICODE_STRING objType;
+  ULONG objTypeSpan = 0u;
+  if (!DecodeEventContextUnicodeString(EventContext, objTypeOff, &objType,
+                                       &objTypeSpan)) {
+    return FALSE;
+  }
+
+  const ULONG fileNameOff = createCtx->FileNameOffset;
+  const ULONG fileNameLen = createCtx->FileNameLength;
+  if (fileNameLen == 0u || (fileNameLen & 1u) != 0u ||
+      fileNameLen > (ULONG)(UINT32_MAX - sizeof(WCHAR))) {
+    return FALSE;
+  }
+  const ULONG fileNameSpan = fileNameLen + (ULONG)sizeof(WCHAR);
+  const VOID *fileNameRaw = NULL;
+  if (!DokanResolveEventContextSlice(EventContext, fileNameOff, fileNameSpan,
+                                     (ULONG)sizeof(WCHAR), &fileNameRaw) ||
+      fileNameRaw == NULL) {
+    return FALSE;
+  }
+  PWCHAR fileName = (PWCHAR)((PCHAR)EventContext + fileNameOff);
+  if (fileName[fileNameLen / sizeof(WCHAR)] != L'\0') {
+    return FALSE;
+  }
+
+  const DOKAN_BYTE_SLICE slices[4] = {
+      {sdOff, sdLen},
+      {objNameOff, objNameSpan},
+      {objTypeOff, objTypeSpan},
+      {fileNameOff, fileNameSpan},
+  };
+  if (HasOverlappingSlices(slices, 4u)) {
+    return FALSE;
+  }
+
+  OutSecurityContext->AccessState.SecurityEvaluated =
+      srcAccess->SecurityEvaluated;
+  OutSecurityContext->AccessState.GenerateAudit = srcAccess->GenerateAudit;
+  OutSecurityContext->AccessState.GenerateOnClose = srcAccess->GenerateOnClose;
+  OutSecurityContext->AccessState.AuditPrivileges = srcAccess->AuditPrivileges;
+  OutSecurityContext->AccessState.Flags = srcAccess->Flags;
+  OutSecurityContext->AccessState.RemainingDesiredAccess =
+      srcAccess->RemainingDesiredAccess;
+  OutSecurityContext->AccessState.PreviouslyGrantedAccess =
+      srcAccess->PreviouslyGrantedAccess;
+  OutSecurityContext->AccessState.OriginalDesiredAccess =
+      srcAccess->OriginalDesiredAccess;
+  OutSecurityContext->AccessState.SecurityDescriptor = sdPtr;
+  OutSecurityContext->AccessState.ObjectName = objName;
+  OutSecurityContext->AccessState.ObjectType = objType;
+  OutSecurityContext->DesiredAccess = createCtx->SecurityContext.DesiredAccess;
+  *OutFileName = fileName;
+  return TRUE;
+}
+
+NTSTATUS DokanCopyDirectorySearchPattern(
+    _In_opt_ const EVENT_CONTEXT *EventContext,
+    _Out_writes_opt_(StackCapacityChars) PWCHAR StackBuffer,
+    _In_ size_t StackCapacityChars,
+    _Outptr_result_maybenull_ LPCWSTR *OutPattern,
+    _Outptr_result_maybenull_ PWCHAR *OutHeapPattern) {
+  if (StackBuffer != NULL && StackCapacityChars > 0u) {
+    StackBuffer[0] = L'\0';
+  }
+  *OutPattern = NULL;
+  *OutHeapPattern = NULL;
+  if (EventContext == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  const ULONG patLen = EventContext->Operation.Directory.SearchPatternLength;
+  const ULONG patOff = EventContext->Operation.Directory.SearchPatternOffset;
+  if ((patLen & 1u) != 0u) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  const VOID *patRaw = NULL;
+  if (!DokanResolveEventContextSlice(EventContext, patOff, patLen,
+                                     (ULONG)sizeof(WCHAR), &patRaw)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (patLen == 0u) {
+    return STATUS_SUCCESS;
+  }
+  if (patRaw == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  const size_t patChars = (size_t)(patLen / sizeof(WCHAR));
+  if (patChars > SIZE_MAX / sizeof(WCHAR) - 1u) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  const size_t neededChars = patChars + 1u;
+  PWCHAR dst = NULL;
+  if (StackBuffer != NULL && neededChars <= StackCapacityChars) {
+    dst = StackBuffer;
+  } else {
+    dst = (PWCHAR)malloc(neededChars * sizeof(WCHAR));
+    if (dst == NULL) {
+      return STATUS_NO_MEMORY;
+    }
+    *OutHeapPattern = dst;
+  }
+  RtlCopyMemory(dst, patRaw, patLen);
+  dst[patChars] = L'\0';
+  *OutPattern = dst;
+  return STATUS_SUCCESS;
 }
 
 BOOL DokanTryGetEventInformationLength(ULONG BufferSize,

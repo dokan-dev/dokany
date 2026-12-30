@@ -24,7 +24,8 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "dokan_pool.h"
 
 #include <assert.h>
-
+#include <malloc.h>
+#include <stdint.h>
 
 DWORD SendWriteRequest(PDOKAN_IO_EVENT IoEvent, ULONG WriteEventContextLength,
                        PDOKAN_IO_BATCH *WriteIoBatch) {
@@ -36,8 +37,16 @@ DWORD SendWriteRequest(PDOKAN_IO_EVENT IoEvent, ULONG WriteEventContextLength,
       return ERROR_NO_SYSTEM_RESOURCES;
     }
   } else {
-    buffer = malloc((SIZE_T)FIELD_OFFSET(DOKAN_IO_BATCH, EventContext) +
-                    WriteEventContextLength);
+    const SIZE_T headerBytes =
+        (SIZE_T)FIELD_OFFSET(DOKAN_IO_BATCH, EventContext);
+    if ((SIZE_T)WriteEventContextLength > SIZE_MAX - headerBytes) {
+      DokanDbgPrintW(L"Dokan Error: IO event buffer size overflow (%lu).\n",
+                     WriteEventContextLength);
+      return ERROR_INVALID_PARAMETER;
+    }
+    buffer = (PDOKAN_IO_BATCH)_aligned_malloc(
+        headerBytes + (SIZE_T)WriteEventContextLength,
+        DOKAN_IO_BATCH_ALIGNMENT);
     if (!buffer) {
       DokanDbgPrintW(L"Dokan Error: Failed to allocate IO event buffer.\n");
       return ERROR_NO_SYSTEM_RESOURCES;
@@ -45,6 +54,8 @@ DWORD SendWriteRequest(PDOKAN_IO_EVENT IoEvent, ULONG WriteEventContextLength,
     buffer->PoolAllocated = FALSE;
     buffer->OverlappedEvent = NULL;
   }
+  assert(((uintptr_t)&buffer->EventContext[0] % DOKAN_IO_BATCH_ALIGNMENT) ==
+         0u);
   *WriteIoBatch = buffer;
 
   assert(IoEvent->EventResult != NULL &&
@@ -114,6 +125,13 @@ VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
   // Since driver requested bigger memory,
   // allocate enough memory and send it to driver
   if (IoEvent->EventContext->Operation.Write.RequestLength > 0) {
+    if (IoEvent->EventContext->Operation.Write.BufferOffset != 0u) {
+      IoEvent->EventResult->Status = STATUS_INVALID_PARAMETER;
+      IoEvent->EventResult->BufferLength = 0;
+      DokanFilenameStringRelease(fileName);
+      EventCompletion(IoEvent);
+      return;
+    }
     DWORD error = SendWriteRequest(
         IoEvent, IoEvent->EventContext->Operation.Write.RequestLength,
         &writeIoBatch);
@@ -138,12 +156,31 @@ VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
     writeEventContext = writeIoBatch->EventContext;
   }
 
+  const VOID *writeBuffer = NULL;
+  if (writeEventContext->Operation.Write.RequestLength != 0u ||
+      !DokanResolveEventContextSlice(
+          writeEventContext, writeEventContext->Operation.Write.BufferOffset,
+          writeEventContext->Operation.Write.BufferLength, /*Alignment=*/1u,
+          &writeBuffer) ||
+      (writeEventContext->Operation.Write.BufferLength > 0u &&
+       writeBuffer == NULL)) {
+    IoEvent->EventResult->Status = STATUS_INVALID_PARAMETER;
+    IoEvent->EventResult->BufferLength = 0;
+    ReleaseExtraWriteIoBatch(writeIoBatch, IoEvent->IoBatch);
+    DokanFilenameStringRelease(fileName);
+    EventCompletion(IoEvent);
+    return;
+  }
+
   // for the case SendWriteRequest success
   if (IoEvent->DokanInstance->DokanOperations->WriteFile) {
+    // Preserve WriteFile's non-optional _In_ Buffer contract if a future 3.x
+    // driver forwards a zero-length write frame (BufferOffset == 0).
+    static const UCHAR kEmptyWriteByte = 0;
+    const VOID *callbackBuffer =
+        (writeBuffer != NULL) ? writeBuffer : &kEmptyWriteByte;
     status = IoEvent->DokanInstance->DokanOperations->WriteFile(
-        fileName->Buffer,
-        (PCHAR)writeEventContext +
-            writeEventContext->Operation.Write.BufferOffset,
+        fileName->Buffer, callbackBuffer,
         writeEventContext->Operation.Write.BufferLength, &writtenLength,
         writeEventContext->Operation.Write.ByteOffset.QuadPart,
         &IoEvent->DokanFileInfo);

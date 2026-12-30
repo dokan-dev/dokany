@@ -2015,10 +2015,19 @@ static ULONG DokanClassifyCreateSizeEffect(
   if (EventInfo->Status != STATUS_SUCCESS) {
     return releaseFlag;
   }
+  // DokanCompleteCreate rejects FILE_CREATED replies when SeAssignSecurity
+  // failed at dispatch (Ccb->SdAssignFailed is written before
+  // DokanRegisterPendingIrp and stays immutable while the IRP is pending).
+  // Return releaseFlag before checking setsDir/wasDir so no spurious MARK_DIR
+  // or BARRIER is emitted.
+  if (Ccb->SdAssignFailed &&
+      EventInfo->Operation.Create.Information == FILE_CREATED) {
+    return releaseFlag;
+  }
   const ULONG options = IrpSp->Parameters.Create.Options;
   const BOOLEAN setsDir = (BOOLEAN)((options & FILE_DIRECTORY_FILE) != 0 ||
                                     (EventInfo->Operation.Create.Flags &
-                                     DOKAN_FILE_DIRECTORY) != 0);
+                                     DOKAN_CREATE_REPLY_DIRECTORY) != 0);
   const BOOLEAN wasDir =
       (BOOLEAN)(AlreadyMarkedDir ||
                 DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY) != 0);

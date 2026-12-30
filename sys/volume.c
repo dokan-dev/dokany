@@ -304,7 +304,8 @@ DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
 
     if (ccb) {
       eventContext->Context = ccb->UserContext;
-      eventContext->FileFlags = DokanCCBFlagsGet(ccb);
+      eventContext->FileFlags =
+          DokanCCBFlagsGet(ccb) & DOKAN_EVENT_FILE_FLAGS_MASK;
     }
 
     eventContext->Operation.Volume.FsInformationClass =

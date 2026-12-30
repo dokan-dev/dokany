@@ -219,17 +219,29 @@ VOID DispatchSetSecurity(PDOKAN_IO_EVENT IoEvent) {
       IoEvent->DokanOpenInfo != NULL ? IoEvent->DokanOpenInfo->EventId : -1,
       IoEvent);
 
-  securityDescriptor =
-      (PCHAR)IoEvent->EventContext +
+  const ULONG sdOffset =
       IoEvent->EventContext->Operation.SetSecurity.BufferOffset;
-
-  if (IoEvent->DokanInstance->DokanOperations->SetFileSecurity) {
-    status = IoEvent->DokanInstance->DokanOperations->SetFileSecurity(
-        fileName->Buffer,
-        &IoEvent->EventContext->Operation.SetSecurity.SecurityInformation,
-        securityDescriptor,
-        IoEvent->EventContext->Operation.SetSecurity.BufferLength,
-        &IoEvent->DokanFileInfo);
+  const ULONG sdLength =
+      IoEvent->EventContext->Operation.SetSecurity.BufferLength;
+  const VOID *sdRaw = NULL;
+  if (sdLength < (ULONG)sizeof(SECURITY_DESCRIPTOR_RELATIVE) ||
+      !DokanResolveEventContextSlice(IoEvent->EventContext, sdOffset, sdLength,
+                                     (ULONG)sizeof(ULONG), &sdRaw) ||
+      sdRaw == NULL) {
+    status = STATUS_INVALID_PARAMETER;
+  } else {
+    SECURITY_DESCRIPTOR_RELATIVE sdHeader;
+    RtlCopyMemory(&sdHeader, sdRaw, sizeof(sdHeader));
+    if ((sdHeader.Control & SE_SELF_RELATIVE) == 0) {
+      status = STATUS_INVALID_PARAMETER;
+    } else if (IoEvent->DokanInstance->DokanOperations->SetFileSecurity) {
+      securityDescriptor =
+          (PSECURITY_DESCRIPTOR)((PCHAR)IoEvent->EventContext + sdOffset);
+      status = IoEvent->DokanInstance->DokanOperations->SetFileSecurity(
+          fileName->Buffer,
+          &IoEvent->EventContext->Operation.SetSecurity.SecurityInformation,
+          securityDescriptor, sdLength, &IoEvent->DokanFileInfo);
+    }
   }
 
   IoEvent->EventResult->Status = status;

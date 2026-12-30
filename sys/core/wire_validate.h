@@ -274,24 +274,28 @@ typedef struct _DOKAN_CORE_CREATE_EVENT_LAYOUT {
 // Plans the variable-length tail of an outbound IRP_MJ_CREATE EVENT_CONTEXT
 // frame (optional SecurityDescriptor, ObjectName and ObjectTypeName
 // DOKAN_UNICODE_STRING_INTERMEDIATE slots, and NUL-terminated FileName).
-// - Preserves exact pointer_align (4 or 8) slot spacing and relative offsets
-//   (sd_offset/obj_name_offset/obj_type_offset relative to access_state_offset;
-//   file_name_offset relative to create_op_offset; sd_offset == 0 when
-//   sd_len == 0).
-// - Sets obj_name_max_len = obj_name_slot_size - intermediate_header_size and
-//   obj_type_max_len = obj_type_slot_size - intermediate_header_size so
-//   MaximumLength reflects actual Buffer[] capacity without overlapping the
-//   adjacent slot header.
-// - Rejects NULL out_layout, invalid pointer_align/header geometry, odd UTF-16
+// - Uses slot_align (4 or 8; pass 8u for the 3.0 wire format) for slot spacing.
+//   Every returned offset (sd_offset, obj_name_offset, obj_type_offset,
+//   file_name_offset) is relative to the beginning of EVENT_CONTEXT:
+//   >= aligned_base_size (>= base_event_size) when the corresponding length is
+//   non-zero, and 0 (with zero slot size and zero max_len) iff that length is
+//   0. Non-zero file_name_len reserves 2 extra bytes for the trailing UTF-16
+//   NUL terminator.
+// - For non-empty ObjectName/ObjectTypeName, sets
+//   obj_*_max_len = obj_*_slot_size - intermediate_header_size so MaximumLength
+//   reflects actual Buffer[] capacity without overlapping the adjacent slot
+//   header.
+// - Rejects NULL out_layout, invalid slot_align/header geometry, odd UTF-16
 //   string byte lengths, 16-bit MaximumLength overflow, 32-bit sum overflow, or
 //   8-byte-aligned total length exceeding max_frame_size (zeroing *out_layout
 //   on failure).
-bool DokanCorePlanCreateEvent(
-    uint32_t base_event_size, uint32_t access_state_offset,
-    uint32_t create_op_offset, uint32_t intermediate_header_size,
-    uint32_t intermediate_struct_size, uint32_t pointer_align, uint32_t sd_len,
-    uint32_t obj_name_len, uint32_t obj_type_len, uint32_t file_name_len,
-    uint32_t max_frame_size, DOKAN_CORE_CREATE_EVENT_LAYOUT *out_layout);
+bool DokanCorePlanCreateEvent(uint32_t base_event_size,
+                              uint32_t intermediate_header_size,
+                              uint32_t intermediate_struct_size,
+                              uint32_t slot_align, uint32_t sd_len,
+                              uint32_t obj_name_len, uint32_t obj_type_len,
+                              uint32_t file_name_len, uint32_t max_frame_size,
+                              DOKAN_CORE_CREATE_EVENT_LAYOUT *out_layout);
 
 // Validates a non-empty chain of FILE_*_DIR_INFORMATION-style entries stored in
 // `buf[0, buf_bytes)` without assuming `buf` alignment (little-endian reads).

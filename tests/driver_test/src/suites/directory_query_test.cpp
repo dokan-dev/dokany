@@ -334,17 +334,22 @@ bool CreateEventMatchesSuffix(const EVENT_CONTEXT *ev, ULONG ev_len,
   if (ev->MajorFunction != kIrpMjCreate) {
     return false;
   }
+  const ULONG hdr_size = ev->HeaderSize;
   const ULONG name_len = ev->Operation.Create.FileNameLength;
-  const ULONG rel_offset = ev->Operation.Create.FileNameOffset;
-  const size_t create_offset = offsetof(EVENT_CONTEXT, Operation.Create);
-  if ((name_len % sizeof(WCHAR)) != 0 || ev_len < create_offset ||
-      rel_offset > ev_len - create_offset ||
-      name_len > ev_len - create_offset - rel_offset) {
+  const ULONG name_off = ev->Operation.Create.FileNameOffset;
+  if (hdr_size < DOKAN_EVENT_CONTEXT_V3_0_SIZE || hdr_size > ev_len ||
+      (name_len % sizeof(WCHAR)) != 0) {
+    return false;
+  }
+  if (name_len == 0) {
+    return name_off == 0 && suffix.empty();
+  }
+  if (name_off < hdr_size || name_off > ev_len ||
+      name_len > ev_len - name_off) {
     return false;
   }
   std::wstring name(name_len / sizeof(WCHAR), L'\0');
-  const auto *src =
-      reinterpret_cast<const uint8_t *>(&ev->Operation.Create) + rel_offset;
+  const auto *src = reinterpret_cast<const uint8_t *>(ev) + name_off;
   std::memcpy(name.data(), src, name_len);
   return fstest::core::EndsWithIgnoreCase(name, suffix);
 }
@@ -905,7 +910,7 @@ void PumpRawDirReplies(const std::shared_ptr<RawDirPumpState> &st,
         out_buf, res.information, [&](const EVENT_CONTEXT *ev, ULONG ev_len) {
           if (CreateEventMatchesSuffix(ev, ev_len, dir_suffix)) {
             ReplySimpleCreate(st->disk.get(), ev->SerialNumber, dir_context,
-                              DOKAN_FILE_DIRECTORY, st->timeout_ms);
+                              DOKAN_CREATE_REPLY_DIRECTORY, st->timeout_ms);
             return;
           }
           if (ev->MajorFunction == kIrpMjDirectoryControl &&
@@ -1710,7 +1715,7 @@ void DispatchTimeoutDirEvent(RawTimeoutDirState *st, std::array<int, 2> *steps,
   for (size_t i = 0; i < 2u; ++i) {
     if (CreateEventMatchesSuffix(ev, ev_len, kSuffixes[i])) {
       ReplySimpleCreate(st->disk.get(), ev->SerialNumber, kContexts[i],
-                        DOKAN_FILE_DIRECTORY, st->timeout_ms);
+                        DOKAN_CREATE_REPLY_DIRECTORY, st->timeout_ms);
       return;
     }
     if (ev->MajorFunction != kIrpMjDirectoryControl ||
@@ -1918,6 +1923,273 @@ TEST(DirectoryQuerySuite, RestartScanTimeoutRewindsCursorWithKeepalive) {
     slot_guard.Disarm();
   }
   EXPECT_FALSE(slot_guard.is_armed());
+}
+
+struct CapturedDirPattern {
+  ULONG frame_len = 0;
+  USHORT header_size = 0;
+  ULONG file_flags = 0;
+  ULONG pat_off = 0;
+  ULONG pat_len = 0;
+  ULONG dir_flags = 0;
+  bool slice_in_bounds = false;
+  std::wstring pattern;
+};
+
+CapturedDirPattern CaptureDirPatternFromEvent(const EVENT_CONTEXT *ev) {
+  CapturedDirPattern cap;
+  cap.frame_len = ev->Length;
+  cap.header_size = ev->HeaderSize;
+  cap.file_flags = ev->FileFlags;
+  cap.pat_off = ev->Operation.Directory.SearchPatternOffset;
+  cap.pat_len = ev->Operation.Directory.SearchPatternLength;
+  cap.dir_flags = ev->Operation.Directory.Flags;
+  if (cap.pat_len == 0u) {
+    cap.slice_in_bounds = (cap.pat_off == 0u);
+    return cap;
+  }
+  if ((cap.pat_len % sizeof(WCHAR)) == 0u && cap.pat_off >= cap.header_size &&
+      cap.pat_off <= cap.frame_len &&
+      cap.pat_len <= cap.frame_len - cap.pat_off) {
+    cap.slice_in_bounds = true;
+    cap.pattern.assign(cap.pat_len / sizeof(WCHAR), L'\0');
+    std::memcpy(cap.pattern.data(),
+                reinterpret_cast<const uint8_t *>(ev) + cap.pat_off,
+                cap.pat_len);
+  }
+  return cap;
+}
+
+void VerifyRawSearchPatternWireOffsets(DWORD timeout_ms) {
+  struct SharedCaptures {
+    std::mutex mu;
+    std::vector<CapturedDirPattern> items;
+  };
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto captures = std::make_shared<SharedCaptures>();
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/0, timeout_ms, &error))
+      << error;
+  auto opened_disk =
+      OpenNtObject(KernelDeviceToNtPath(session.info().device_name),
+                   FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(opened_disk.ok()) << FormatNtStatus(opened_disk.status);
+  ASSERT_TRUE(ArmRawSession(opened_disk.value->get(), timeout_ms).ok());
+
+  auto st = std::make_shared<RawDirPumpState>();
+  st->disk = std::move(*opened_disk.value);
+  st->timeout_ms = timeout_ms;
+  constexpr ULONG64 kPatWireDirContext = 1003u;
+
+  ScopedWorker pump(timeout_ms);
+  RawSessionStopGuard stop_guard(
+      &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms);
+  ASSERT_TRUE(pump.Start([st, captures, self_pid] {
+    PumpRawDirReplies(st, L"\\pat_wire_dir", kPatWireDirContext,
+                      [captures, self_pid](int, const EVENT_CONTEXT *ev) {
+                        if (ev->ProcessId == self_pid) {
+                          CapturedDirPattern cap =
+                              CaptureDirPatternFromEvent(ev);
+                          std::lock_guard<std::mutex> lock(captures->mu);
+                          captures->items.push_back(std::move(cap));
+                        }
+                        return BuildDirReply(
+                            ev->SerialNumber, STATUS_NO_SUCH_FILE,
+                            /*context=*/0u, /*dir_index=*/0u, nullptr, 0u, 0u);
+                      });
+  }));
+
+  const std::wstring target =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\pat_wire_dir";
+  std::vector<uint64_t> buf(kCursorBufBytes / sizeof(uint64_t), 0u);
+  auto issue_query = [&](HANDLE h, const std::wstring *pat) {
+    OverlappedDirQueryOptions opts;
+    opts.pattern = pat;
+    opts.restart_scan = TRUE;
+    opts.timeout_ms = timeout_ms;
+    return RunOverlappedQueryDirectory(
+        h, buf.data(), static_cast<ULONG>(kCursorBufBytes), opts);
+  };
+
+  // NULL pattern (initial + second query on same handle to confirm latched
+  // DOKAN_DIR_MATCH_ALL never leaks via SetCommonEventContext).
+  {
+    auto h = OpenNtObject(target, FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll,
+                          FILE_DIRECTORY_FILE);
+    ASSERT_TRUE(h.ok()) << FormatNtStatus(h.status);
+    EXPECT_EQ(issue_query(h.value->get(), nullptr).status, STATUS_NO_SUCH_FILE);
+    EXPECT_EQ(issue_query(h.value->get(), nullptr).status, STATUS_NO_SUCH_FILE);
+  }
+  const std::wstring kPatterns[] = {L"", L"abcd", L"kept.txt"};
+  for (const std::wstring &pat : kPatterns) {
+    auto h = OpenNtObject(target, FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll,
+                          FILE_DIRECTORY_FILE);
+    ASSERT_TRUE(h.ok()) << FormatNtStatus(h.status);
+    EXPECT_EQ(issue_query(h.value->get(), &pat).status, STATUS_NO_SUCH_FILE);
+  }
+
+  stop_guard.ReleaseNow();
+  ASSERT_TRUE(pump.Join(timeout_ms));
+  EXPECT_FALSE(st->pump_error.load(std::memory_order_acquire));
+
+  std::vector<CapturedDirPattern> items;
+  {
+    std::lock_guard<std::mutex> lock(captures->mu);
+    items = captures->items;
+  }
+  const std::wstring kExpected[] = {L"", L"", L"", L"abcd", L"kept.txt"};
+  ASSERT_EQ(items.size(), 5u);
+  for (size_t i = 0; i < items.size(); ++i) {
+    SCOPED_TRACE(i);
+    const CapturedDirPattern &cap = items[i];
+    const ULONG exp_len =
+        static_cast<ULONG>(kExpected[i].size() * sizeof(WCHAR));
+    EXPECT_EQ(cap.header_size, DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+    EXPECT_EQ(cap.file_flags & ~DOKAN_EVENT_FILE_FLAGS_MASK, 0u);
+    EXPECT_EQ(cap.dir_flags, 0u);
+    EXPECT_TRUE(cap.slice_in_bounds);
+    EXPECT_EQ(cap.pat_len, exp_len);
+    EXPECT_EQ(cap.pat_off,
+              exp_len > 0u ? static_cast<ULONG>(sizeof(EVENT_CONTEXT)) : 0u);
+    EXPECT_EQ(cap.frame_len,
+              static_cast<ULONG>(sizeof(EVENT_CONTEXT)) + exp_len);
+    EXPECT_EQ(cap.pattern, kExpected[i]);
+  }
+  if (stop_guard.released) {
+    slot_guard.Disarm();
+  }
+  EXPECT_FALSE(slot_guard.is_armed());
+}
+
+struct BatchedPatternRoundState {
+  explicit BatchedPatternRoundState(int threads)
+      : barrier(std::make_shared<SyncBarrier>(threads)) {}
+  std::shared_ptr<SyncBarrier> barrier;
+  std::array<UniqueHandle, kConcurrentQueryThreads> handles;
+  DWORD timeout_ms = 0;
+  std::mutex err_mu;
+  std::vector<std::string> errors;
+};
+
+void RunBatchedPatternWorker(
+    const std::shared_ptr<BatchedPatternRoundState> &rs, int tid) {
+  const std::wstring expected = (tid % 2 == 0) ? L"abcd" : L"kept.txt";
+  std::vector<uint64_t> buf(kQueryBufBytes / sizeof(uint64_t), 0u);
+  auto record_err = [&](std::string msg) {
+    std::lock_guard<std::mutex> lock(rs->err_mu);
+    rs->errors.push_back(std::move(msg));
+  };
+  if (!rs->barrier->ArriveAndWait()) {
+    record_err("barrier wait failed");
+    return;
+  }
+  OverlappedDirQueryOptions opts;
+  opts.pattern = &expected;
+  opts.restart_scan = TRUE;
+  opts.timeout_ms = rs->timeout_ms;
+  const OverlappedDirQueryResult res = RunOverlappedQueryDirectory(
+      rs->handles[static_cast<size_t>(tid)].get(), buf.data(),
+      static_cast<ULONG>(kQueryBufBytes), opts);
+  if (res.status != STATUS_SUCCESS) {
+    record_err("tid=" + std::to_string(tid) +
+               " status=" + FormatNtStatus(res.status));
+    return;
+  }
+  std::vector<std::wstring> names;
+  std::string parse_err;
+  if (!ParseBothDirNames(
+          reinterpret_cast<const uint8_t *>(buf.data()),
+          (std::min)(static_cast<size_t>(res.information), kQueryBufBytes),
+          &names, &parse_err)) {
+    record_err(std::move(parse_err));
+    return;
+  }
+  if (names.size() != 1u || names[0] != expected) {
+    record_err("tid=" + std::to_string(tid) +
+               " unexpected match count=" + std::to_string(names.size()));
+  }
+}
+
+void VerifyConcurrentBatchedEightBytePatterns(DWORD timeout_ms) {
+  auto fs = ControllableFs::Create(L"DirBatchPatVol");
+  fs->SeedDirectory(L"\\batch_dir");
+  fs->SeedFile(L"\\batch_dir\\abcd", {'1'});
+  fs->SeedFile(L"\\batch_dir\\abcd_extra", {'2'});
+  fs->SeedFile(L"\\batch_dir\\kept.txt", {'3'});
+  fs->SeedFile(L"\\batch_dir\\kept.txt.bak", {'4'});
+  fs->SeedFile(L"\\batch_dir\\other.bin", {'5'});
+
+  ScopedMount mount;
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_ALLOW_IPC_BATCHING;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring nt_dir = L"\\??\\" + mount.mount_point();
+  while (!nt_dir.empty() && nt_dir.back() == L'\\') {
+    nt_dir.pop_back();
+  }
+  nt_dir += L"\\batch_dir";
+
+  constexpr int kRounds = 8;
+  for (int round = 0; round < kRounds; ++round) {
+    auto rs =
+        std::make_shared<BatchedPatternRoundState>(kConcurrentQueryThreads);
+    rs->timeout_ms = timeout_ms;
+    std::vector<ScopedWorker> workers;
+    workers.reserve(kConcurrentQueryThreads);
+    for (int t = 0; t < kConcurrentQueryThreads; ++t) {
+      auto h = OpenNtObject(nt_dir, FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                            kShareAll, FILE_DIRECTORY_FILE);
+      ASSERT_TRUE(h.ok()) << FormatNtStatus(h.status);
+      rs->handles[static_cast<size_t>(t)] = std::move(*h.value);
+      workers.emplace_back(timeout_ms);
+    }
+    for (int t = 0; t < kConcurrentQueryThreads; ++t) {
+      ASSERT_TRUE(workers[static_cast<size_t>(t)].Start(
+          [rs, t] { RunBatchedPatternWorker(rs, t); }));
+    }
+    for (int t = 0; t < kConcurrentQueryThreads; ++t) {
+      ASSERT_TRUE(workers[static_cast<size_t>(t)].Join(timeout_ms));
+    }
+    ASSERT_TRUE(rs->errors.empty()) << rs->errors.front();
+  }
+
+  auto h_all = OpenNtObject(nt_dir, FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                            kShareAll, FILE_DIRECTORY_FILE);
+  ASSERT_TRUE(h_all.ok()) << FormatNtStatus(h_all.status);
+  std::set<std::wstring> all_names;
+  ASSERT_TRUE(EnumerateAllOverlapped(h_all.value->get(), timeout_ms, &all_names,
+                                     &error))
+      << error;
+  const std::set<std::wstring> kExpectedAll = {
+      L".",        L"..",           L"abcd",     L"abcd_extra",
+      L"kept.txt", L"kept.txt.bak", L"other.bin"};
+  EXPECT_EQ(all_names, kExpectedAll);
+  h_all.value->reset();
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies EVENT_CONTEXT-relative counted DIRECTORY_CONTEXT search patterns on
+// the raw wire (0 iff absent, sizeof(EVENT_CONTEXT) with no trailing NUL
+// headroom for exact 8-byte-multiple 4- and 8-WCHAR patterns, and no leaked
+// internal DOKAN_DIR_MATCH_ALL bit in FileFlags) and verifies concurrent
+// batched 4- and 8-WCHAR queries through dokan3.dll return exact matches.
+TEST(DirectoryQuerySuite, SearchPatternOffsetsAndEightByteMultiplePatterns) {
+  ASSERT_NE(Ntdll().NtQueryDirectoryFile, nullptr);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  ASSERT_NO_FATAL_FAILURE(VerifyRawSearchPatternWireOffsets(timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(VerifyConcurrentBatchedEightBytePatterns(timeout_ms));
 }
 
 }  // namespace

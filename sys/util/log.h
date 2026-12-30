@@ -39,6 +39,13 @@ FORCEINLINE ULONG DokanGetDebugMode(VOID) {
   return (ULONG)ReadNoFence((const volatile LONG *)&g_Debug);
 }
 
+// Internal cached driver log message payload. Outbound DOKAN_IRP_LOG_MESSAGE
+// wire frames carry raw CHAR bytes described by EVENT_CONTEXT.Operation.Log.
+typedef struct _DOKAN_LOG_MESSAGE {
+  ULONG MessageLength;
+  CHAR Message[1];
+} DOKAN_LOG_MESSAGE, *PDOKAN_LOG_MESSAGE;
+
 typedef struct _DOKAN_LOG_ENTRY {
   LIST_ENTRY ListEntry;
   PVOID Vcb;

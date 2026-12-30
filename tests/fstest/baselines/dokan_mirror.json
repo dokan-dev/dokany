@@ -19,7 +19,7 @@
           "gap": "GAP-06"
         },
         "CreateOpenTest.NtCreateFileInitialAllocationSize": {
-          "reason": "dokan3.sys CREATE_CONTEXT (sys/public.h) and DOKAN_OPERATIONS::ZwCreateFile do not forward create-time AllocationSize (#898)",
+          "reason": "dokan3.sys forwards Irp->Overlay.AllocationSize in CREATE_CONTEXT.AllocationSize (sys/public.h, sys/create.c), but dokan3.dll DispatchCreate (dokan/create.c) and DOKAN_OPERATIONS::ZwCreateFile do not yet surface it to user-mode filesystems (#898)",
           "gap": "GAP-09"
         },
         "CreateOpenTest.TrailingBackslashOnFileFailsNotADirectory": {
@@ -599,10 +599,6 @@
         "RenameMoveTest.RenameOverDataMappedTargetPreservesMappedView": {
           "reason": "dokan3.sys indexes FCBs by path name; MoveFileExW(REPLACE_EXISTING) over a data-mapped target faults replacement bytes into the old view when pages are not already resident (#1425)",
           "gap": "GAP-04"
-        },
-        "SecurityAclTest.CreateFileUnassignableOwnerWithoutRestorePrivilegeFailsInvalidOwner": {
-          "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) swallows non-STATUS_SUCCESS returns from SeAssignSecurity and resets newFileSecurityDescriptor to NULL, so dokan3.dll forwards NULL and mirror creates the file with inherited security instead of failing STATUS_INVALID_OWNER",
-          "gap": "GAP-48"
         },
         "SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights": {
           "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h) lacks a GrantedAccess field and DokanCompleteCreate (sys/create.c) never updates AccessState->PreviouslyGrantedAccess, so MAXIMUM_ALLOWED does not return DACL-permitted rights (#1424)",

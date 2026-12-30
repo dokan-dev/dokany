@@ -55,6 +55,8 @@ VOID PopDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PDokanVCB Vcb);
 #endif
 
 #define DOKAN_LOG_MAX_CHAR_COUNT 2048
+C_ASSERT(sizeof(EVENT_CONTEXT) + DOKAN_LOG_MAX_CHAR_COUNT <=
+         EVENT_CONTEXT_MAX_SIZE);
 #define DOKAN_LOG_MAX_PACKET_BYTES \
   (ERROR_LOG_MAXIMUM_SIZE - sizeof(IO_ERROR_LOG_PACKET))
 #define DOKAN_LOG_MAX_PACKET_NONNULL_CHARS \
@@ -587,8 +589,7 @@ VOID PopDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PDokanVCB Vcb) {
   PLIST_ENTRY listEntry;
   PLIST_ENTRY nextListEntry;
   PDOKAN_LOG_ENTRY logEntry;
-  PDOKAN_LOG_MESSAGE dokanLogString;
-  ULONG messageFullSize;
+  ULONG messageLength;
 
   PAGED_CODE();
 
@@ -606,18 +607,21 @@ VOID PopDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PDokanVCB Vcb) {
       continue;
     }
 
-    messageFullSize = logEntry->Log.MessageLength +
-                      FIELD_OFFSET(DOKAN_LOG_MESSAGE, Message[0]);
+    messageLength = logEntry->Log.MessageLength;
+    ASSERT(messageLength <= DOKAN_LOG_MAX_CHAR_COUNT);
     PEVENT_CONTEXT eventContext =
-        AllocateEventContextRaw(sizeof(EVENT_CONTEXT) + messageFullSize);
+        AllocateEventContextRaw(sizeof(EVENT_CONTEXT) + messageLength);
     if (!eventContext) {
       return;
     }
     eventContext->MountId = Vcb->Dcb->MountId;
     eventContext->MajorFunction = DOKAN_IRP_LOG_MESSAGE;
-    dokanLogString = (PDOKAN_LOG_MESSAGE)((PCHAR)(PCHAR)eventContext +
-                                          sizeof(EVENT_CONTEXT));
-    RtlCopyMemory(dokanLogString, &logEntry->Log, messageFullSize);
+    eventContext->Operation.Log.MessageLength = messageLength;
+    if (messageLength > 0) {
+      eventContext->Operation.Log.MessageOffset = (ULONG)sizeof(EVENT_CONTEXT);
+      RtlCopyMemory((PCHAR)eventContext + sizeof(EVENT_CONTEXT),
+                    logEntry->Log.Message, messageLength);
+    }
     DokanEventNotification(Vcb->Dcb, eventContext);
 
     nextListEntry = listEntry->Flink;

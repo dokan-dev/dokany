@@ -5098,20 +5098,27 @@ constexpr ULONG kRawFileOpened = 1u;
 bool ExtractCreateEventFileName(const EVENT_CONTEXT *ev,
                                 std::wstring *name_out) {
   const ULONG ev_len = ev->Length;
+  const ULONG hdr_size = ev->HeaderSize;
   const ULONG name_len = ev->Operation.Create.FileNameLength;
-  const ULONG rel_offset = ev->Operation.Create.FileNameOffset;
-  const size_t create_offset = offsetof(EVENT_CONTEXT, Operation.Create);
-  if ((name_len % sizeof(WCHAR)) != 0 || ev_len < create_offset ||
-      rel_offset > ev_len - create_offset ||
-      name_len > ev_len - create_offset - rel_offset) {
+  const ULONG name_off = ev->Operation.Create.FileNameOffset;
+  if (hdr_size < DOKAN_EVENT_CONTEXT_V3_0_SIZE || hdr_size > ev_len ||
+      (name_len % sizeof(WCHAR)) != 0) {
+    return false;
+  }
+  if (name_len == 0) {
+    if (name_off != 0) {
+      return false;
+    }
+    name_out->clear();
+    return true;
+  }
+  if (name_off < hdr_size || name_off > ev_len ||
+      name_len > ev_len - name_off) {
     return false;
   }
   name_out->assign(name_len / sizeof(WCHAR), L'\0');
-  if (name_len > 0) {
-    const auto *src =
-        reinterpret_cast<const uint8_t *>(&ev->Operation.Create) + rel_offset;
-    std::memcpy(name_out->data(), src, name_len);
-  }
+  const auto *src = reinterpret_cast<const uint8_t *>(ev) + name_off;
+  std::memcpy(name_out->data(), src, name_len);
   return true;
 }
 

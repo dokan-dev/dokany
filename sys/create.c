@@ -1245,14 +1245,15 @@ static NTSTATUS DokanResolveRelatedCreateFileName(
   return STATUS_SUCCESS;
 }
 
-static VOID DokanWriteIntermediateUnicodeString(__in PVOID AccessStateBase,
+static VOID DokanWriteIntermediateUnicodeString(__in PVOID EventContextBase,
                                                 __in ULONG SlotOffset,
                                                 __in_bcount_opt(Length)
                                                     const WCHAR *Buffer,
                                                 __in USHORT Length,
                                                 __in USHORT MaxLen) {
   PDOKAN_UNICODE_STRING_INTERMEDIATE dst =
-      (PDOKAN_UNICODE_STRING_INTERMEDIATE)((PCHAR)AccessStateBase + SlotOffset);
+      (PDOKAN_UNICODE_STRING_INTERMEDIATE)((PCHAR)EventContextBase +
+                                           SlotOffset);
   dst->Length = Length;
   dst->MaximumLength = MaxLen;
   if (Length > 0 && Buffer != NULL) {
@@ -1263,69 +1264,98 @@ static VOID DokanWriteIntermediateUnicodeString(__in PVOID AccessStateBase,
   }
 }
 
-static VOID DokanCaptureCreateAccessStateInputs(
-    __in const IO_STACK_LOCATION *IrpSp, __in BOOLEAN OpenTargetDirectory,
-    __out PSECURITY_DESCRIPTOR *OutAssignedSd, __out ULONG *OutSdLen,
-    __out ULONG *OutObjNameLen, __out ULONG *OutObjTypeLen) {
-  *OutAssignedSd = NULL;
-  *OutSdLen = 0;
-  *OutObjNameLen = 0;
-  *OutObjTypeLen = 0;
+typedef struct _DOKAN_CREATE_ACCESS_INPUTS {
+  PSECURITY_DESCRIPTOR AssignedSd;
+  ULONG SdLen;
+  ULONG ObjNameLen;
+  ULONG ObjTypeLen;
+  BOOLEAN SdAssignFailed;
+  NTSTATUS SdAssignStatus;
+} DOKAN_CREATE_ACCESS_INPUTS, *PDOKAN_CREATE_ACCESS_INPUTS;
+
+static NTSTATUS DokanCaptureCreateAccessStateInputs(
+    __in const IO_STACK_LOCATION *IrpSp, __in ULONG EffectiveDisposition,
+    __out PDOKAN_CREATE_ACCESS_INPUTS OutInputs) {
+  RtlZeroMemory(OutInputs, sizeof(*OutInputs));
+  OutInputs->SdAssignStatus = STATUS_SUCCESS;
 
   const PACCESS_STATE accessState =
       IrpSp->Parameters.Create.SecurityContext->AccessState;
   if (accessState == NULL) {
-    return;
+    return STATUS_SUCCESS;
   }
 
-  if (accessState->SecurityDescriptor != NULL) {
-    BOOLEAN isDirObject = (BOOLEAN)(((IrpSp->Parameters.Create.Options &
-                                      FILE_DIRECTORY_FILE) != 0) ||
-                                    OpenTargetDirectory);
-    if (SeAssignSecurity(NULL,  // Parent inheritance is handled in user mode.
-                         accessState->SecurityDescriptor, OutAssignedSd,
-                         isDirObject, &accessState->SubjectSecurityContext,
-                         IoGetFileObjectGenericMapping(),
-                         PagedPool) == STATUS_SUCCESS) {
-      *OutSdLen = RtlLengthSecurityDescriptor(*OutAssignedSd);
+  // Only dispositions that may create a new object consume an explicit create
+  // security descriptor; FILE_OPEN and FILE_OVERWRITE (including
+  // SL_OPEN_TARGET_DIRECTORY and read-only-downgraded FILE_OPEN_IF) skip
+  // SeAssignSecurity.
+  const BOOLEAN mayCreate =
+      (BOOLEAN)(EffectiveDisposition == FILE_CREATE ||
+                EffectiveDisposition == FILE_OPEN_IF ||
+                EffectiveDisposition == FILE_OVERWRITE_IF ||
+                EffectiveDisposition == FILE_SUPERSEDE);
+  if (accessState->SecurityDescriptor != NULL && mayCreate) {
+    BOOLEAN isDirObject = (BOOLEAN)((IrpSp->Parameters.Create.Options &
+                                     FILE_DIRECTORY_FILE) != 0);
+    NTSTATUS sdStatus = SeAssignSecurity(
+        NULL,  // Parent inheritance is handled in user mode.
+        accessState->SecurityDescriptor, &OutInputs->AssignedSd, isDirObject,
+        &accessState->SubjectSecurityContext, IoGetFileObjectGenericMapping(),
+        PagedPool);
+    if (NT_SUCCESS(sdStatus)) {
+      if (OutInputs->AssignedSd != NULL) {
+        OutInputs->SdLen = RtlLengthSecurityDescriptor(OutInputs->AssignedSd);
+      }
     } else {
-      *OutAssignedSd = NULL;
+      OutInputs->AssignedSd = NULL;
+      if (EffectiveDisposition == FILE_CREATE) {
+        return sdStatus;
+      }
+      OutInputs->SdAssignFailed = TRUE;
+      OutInputs->SdAssignStatus = sdStatus;
     }
   }
   if (accessState->ObjectName.Length > 0 &&
       accessState->ObjectName.Buffer != NULL) {
-    *OutObjNameLen = accessState->ObjectName.Length;
+    OutInputs->ObjNameLen = accessState->ObjectName.Length;
   }
   if (accessState->ObjectTypeName.Length > 0 &&
       accessState->ObjectTypeName.Buffer != NULL) {
-    *OutObjTypeLen = accessState->ObjectTypeName.Length;
+    OutInputs->ObjTypeLen = accessState->ObjectTypeName.Length;
   }
+  return STATUS_SUCCESS;
 }
 
 static VOID DokanPopulateCreateAccessState(
     __in const ACCESS_STATE *AccessState,
     __in const DOKAN_CORE_CREATE_EVENT_LAYOUT *Layout, __in USHORT ObjNameLen,
-    __in USHORT ObjTypeLen, __out PDOKAN_ACCESS_STATE_INTERMEDIATE DstAccess) {
-  DstAccess->SecurityEvaluated = AccessState->SecurityEvaluated;
-  DstAccess->GenerateAudit = AccessState->GenerateAudit;
-  DstAccess->GenerateOnClose = AccessState->GenerateOnClose;
-  DstAccess->AuditPrivileges = AccessState->AuditPrivileges;
-  DstAccess->Flags = AccessState->Flags;
-  DstAccess->RemainingDesiredAccess = AccessState->RemainingDesiredAccess;
-  DstAccess->PreviouslyGrantedAccess = AccessState->PreviouslyGrantedAccess;
-  DstAccess->OriginalDesiredAccess = AccessState->OriginalDesiredAccess;
+    __in USHORT ObjTypeLen, __inout PEVENT_CONTEXT EventContext) {
+  PDOKAN_ACCESS_STATE_INTERMEDIATE dstAccess =
+      &EventContext->Operation.Create.SecurityContext.AccessState;
+  dstAccess->SecurityEvaluated = AccessState->SecurityEvaluated;
+  dstAccess->GenerateAudit = AccessState->GenerateAudit;
+  dstAccess->GenerateOnClose = AccessState->GenerateOnClose;
+  dstAccess->AuditPrivileges = AccessState->AuditPrivileges;
+  dstAccess->Flags = AccessState->Flags;
+  dstAccess->RemainingDesiredAccess = AccessState->RemainingDesiredAccess;
+  dstAccess->PreviouslyGrantedAccess = AccessState->PreviouslyGrantedAccess;
+  dstAccess->OriginalDesiredAccess = AccessState->OriginalDesiredAccess;
 
-  // AccessState offsets are relative to the start address of AccessState.
-  DstAccess->SecurityDescriptorOffset = Layout->sd_offset;
-  DstAccess->UnicodeStringObjectNameOffset = Layout->obj_name_offset;
-  DstAccess->UnicodeStringObjectTypeOffset = Layout->obj_type_offset;
+  // All trailing slice offsets are relative to EVENT_CONTEXT (0 iff absent).
+  dstAccess->SecurityDescriptorOffset = Layout->sd_offset;
+  dstAccess->UnicodeStringObjectNameOffset = Layout->obj_name_offset;
+  dstAccess->UnicodeStringObjectTypeOffset = Layout->obj_type_offset;
 
-  DokanWriteIntermediateUnicodeString(DstAccess, Layout->obj_name_offset,
-                                      AccessState->ObjectName.Buffer,
-                                      ObjNameLen, Layout->obj_name_max_len);
-  DokanWriteIntermediateUnicodeString(DstAccess, Layout->obj_type_offset,
-                                      AccessState->ObjectTypeName.Buffer,
-                                      ObjTypeLen, Layout->obj_type_max_len);
+  if (Layout->obj_name_offset != 0) {
+    DokanWriteIntermediateUnicodeString(EventContext, Layout->obj_name_offset,
+                                        AccessState->ObjectName.Buffer,
+                                        ObjNameLen, Layout->obj_name_max_len);
+  }
+  if (Layout->obj_type_offset != 0) {
+    DokanWriteIntermediateUnicodeString(EventContext, Layout->obj_type_offset,
+                                        AccessState->ObjectTypeName.Buffer,
+                                        ObjTypeLen, Layout->obj_type_max_len);
+  }
 }
 
 // Plans, allocates, and populates the outbound IRP_MJ_CREATE EVENT_CONTEXT
@@ -1334,95 +1364,117 @@ static VOID DokanPopulateCreateAccessState(
 static NTSTATUS DokanBuildCreateEventContext(
     __in PREQUEST_CONTEXT RequestContext, __in PDOKAN_LOGGER Logger,
     __in PDokanFCB Fcb, __in PDokanCCB Ccb,
-    __in_bcount(EventFileNameLength) const WCHAR *EventFileName,
+    __in_bcount_opt(EventFileNameLength) const WCHAR *EventFileName,
     __in ULONG EventFileNameLength, __in BOOLEAN IsReadOnly,
     __in BOOLEAN OpenTargetDirectory, __out PEVENT_CONTEXT *OutEventContext) {
   *OutEventContext = NULL;
+  if (EventFileNameLength > 0 && EventFileName == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  // Clear unconditionally so an oplock-break retry reusing Ccb cannot retain a
+  // stale SeAssignSecurity failure from an earlier attempt.
+  Ccb->SdAssignFailed = FALSE;
+  Ccb->SdAssignStatus = STATUS_SUCCESS;
 
   const PIO_SECURITY_CONTEXT secCtx =
       RequestContext->IrpSp->Parameters.Create.SecurityContext;
   const PACCESS_STATE accessState = secCtx->AccessState;
-  PSECURITY_DESCRIPTOR newFileSecurityDescriptor = NULL;
-  ULONG sdLen = 0;
-  ULONG objNameLen = 0;
-  ULONG objTypeLen = 0;
+  const ULONG effectiveCreateOptions = DokanCoreEffectiveCreateOptions(
+      IsReadOnly != FALSE, RequestContext->IrpSp->Parameters.Create.Options,
+      OpenTargetDirectory != FALSE);
+  const ULONG effectiveDisposition =
+      OpenTargetDirectory ? FILE_OPEN
+                          : ((effectiveCreateOptions >> 24) & 0xFFu);
 
-  DokanCaptureCreateAccessStateInputs(
-      RequestContext->IrpSp, OpenTargetDirectory, &newFileSecurityDescriptor,
-      &sdLen, &objNameLen, &objTypeLen);
+  DOKAN_CREATE_ACCESS_INPUTS inputs;
+  NTSTATUS captureStatus = DokanCaptureCreateAccessStateInputs(
+      RequestContext->IrpSp, effectiveDisposition, &inputs);
+  if (!NT_SUCCESS(captureStatus)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "SeAssignSecurity failed on FILE_CREATE: 0x%08x",
+                       captureStatus);
+    return captureStatus;
+  }
 
   DOKAN_CORE_CREATE_EVENT_LAYOUT layout;
   if (!DokanCorePlanCreateEvent(
           (uint32_t)sizeof(EVENT_CONTEXT),
-          (uint32_t)FIELD_OFFSET(EVENT_CONTEXT,
-                                 Operation.Create.SecurityContext.AccessState),
-          (uint32_t)FIELD_OFFSET(EVENT_CONTEXT, Operation.Create),
           (uint32_t)FIELD_OFFSET(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer),
           (uint32_t)sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE),
-          (uint32_t)sizeof(void *), sdLen, objNameLen, objTypeLen,
+          /*slot_align=*/8u, inputs.SdLen, inputs.ObjNameLen, inputs.ObjTypeLen,
           EventFileNameLength, EVENT_CONTEXT_MAX_SIZE, &layout)) {
-    if (newFileSecurityDescriptor != NULL) {
-      SeDeassignSecurity(&newFileSecurityDescriptor);
+    if (inputs.AssignedSd != NULL) {
+      SeDeassignSecurity(&inputs.AssignedSd);
     }
     InterlockedIncrement64((LONG64 *)&RequestContext->Vcb->VolumeMetrics
                                .LargeIRPRegistrationCanceled);
     DOKAN_LOG_FINE_IRP(RequestContext,
                        "Create event frame failed bounds validation "
                        "(sd=%lu obj=%lu type=%lu name=%lu)",
-                       sdLen, objNameLen, objTypeLen, EventFileNameLength);
+                       inputs.SdLen, inputs.ObjNameLen, inputs.ObjTypeLen,
+                       EventFileNameLength);
     return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
                          L"Create event frame failed bounds validation "
                          L"(sd=%lu obj=%lu type=%lu name=%lu), canceling IRP.",
-                         sdLen, objNameLen, objTypeLen, EventFileNameLength);
+                         inputs.SdLen, inputs.ObjNameLen, inputs.ObjTypeLen,
+                         EventFileNameLength);
   }
 
   PEVENT_CONTEXT eventContext =
       AllocateEventContext(RequestContext, layout.raw_event_length, Ccb);
   if (eventContext == NULL) {
-    if (newFileSecurityDescriptor != NULL) {
-      SeDeassignSecurity(&newFileSecurityDescriptor);
+    if (inputs.AssignedSd != NULL) {
+      SeDeassignSecurity(&inputs.AssignedSd);
     }
     DOKAN_LOG_FINE_IRP(RequestContext, "Was not able to allocate eventContext");
     return STATUS_INSUFFICIENT_RESOURCES;
   }
 
   if (accessState != NULL) {
-    DokanPopulateCreateAccessState(
-        accessState, &layout, (USHORT)objNameLen, (USHORT)objTypeLen,
-        &eventContext->Operation.Create.SecurityContext.AccessState);
+    DokanPopulateCreateAccessState(accessState, &layout,
+                                   (USHORT)inputs.ObjNameLen,
+                                   (USHORT)inputs.ObjTypeLen, eventContext);
   }
 
   eventContext->Operation.Create.SecurityContext.DesiredAccess =
       secCtx->DesiredAccess;
   eventContext->Operation.Create.FileAttributes =
       RequestContext->IrpSp->Parameters.Create.FileAttributes;
-  eventContext->Operation.Create.CreateOptions =
-      DokanCoreEffectiveCreateOptions(
-          IsReadOnly != FALSE, RequestContext->IrpSp->Parameters.Create.Options,
-          OpenTargetDirectory != FALSE);
+  eventContext->Operation.Create.CreateOptions = effectiveCreateOptions;
   eventContext->Operation.Create.ShareAccess =
       RequestContext->IrpSp->Parameters.Create.ShareAccess;
   eventContext->Operation.Create.FileNameLength = EventFileNameLength;
   eventContext->Operation.Create.FileNameOffset = layout.file_name_offset;
   eventContext->Operation.Create.FcbId = Fcb->FcbId;
+  eventContext->Operation.Create.AllocationSize =
+      RequestContext->Irp->Overlay.AllocationSize;
+  eventContext->Operation.Create.SecurityDescriptorLength = inputs.SdLen;
+  eventContext->Operation.Create.CreateFlags =
+      inputs.SdAssignFailed ? DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED : 0u;
+  eventContext->Operation.Create.SdAssignStatus = inputs.SdAssignStatus;
+  eventContext->Operation.Create.Reserved0 = 0;
 
-  if (newFileSecurityDescriptor != NULL) {
-    if (sdLen > 0) {
-      RtlCopyMemory((PCHAR)eventContext + layout.aligned_base_size,
-                    newFileSecurityDescriptor, sdLen);
+  Ccb->SdAssignFailed = inputs.SdAssignFailed;
+  Ccb->SdAssignStatus = inputs.SdAssignStatus;
+
+  if (inputs.AssignedSd != NULL) {
+    if (inputs.SdLen > 0) {
+      ASSERT(layout.sd_offset >= sizeof(EVENT_CONTEXT));
+      RtlCopyMemory((PCHAR)eventContext + layout.sd_offset, inputs.AssignedSd,
+                    inputs.SdLen);
     }
-    SeDeassignSecurity(&newFileSecurityDescriptor);
+    SeDeassignSecurity(&inputs.AssignedSd);
   }
 
   eventContext->Context = 0;
-  eventContext->FileFlags |= DokanFCBFlagsGet(Fcb);
 
-  PCHAR dstFileName =
-      (PCHAR)&eventContext->Operation.Create + layout.file_name_offset;
-  if (EventFileNameLength > 0 && EventFileName != NULL) {
+  if (EventFileNameLength > 0) {
+    ASSERT(layout.file_name_offset >= sizeof(EVENT_CONTEXT));
+    PCHAR dstFileName = (PCHAR)eventContext + layout.file_name_offset;
     RtlCopyMemory(dstFileName, EventFileName, EventFileNameLength);
+    *(PWCHAR)(dstFileName + EventFileNameLength) = 0;
   }
-  *(PWCHAR)(dstFileName + EventFileNameLength) = 0;
 
   *OutEventContext = eventContext;
   return STATUS_SUCCESS;
@@ -1930,10 +1982,11 @@ static VOID DokanFinalizeSuccessfulCreate(
     __in PDokanFCB Fcb, __in PDokanCCB Ccb, __in ULONG Options,
     __in ULONG OrigDisposition, __in BOOLEAN OpenTargetDirectory) {
   if ((Options & FILE_DIRECTORY_FILE) ||
-      (EventInfo->Operation.Create.Flags & DOKAN_FILE_DIRECTORY)) {
+      (EventInfo->Operation.Create.Flags & DOKAN_CREATE_REPLY_DIRECTORY)) {
     DOKAN_LOG_FINE_IRP(RequestContext, "%s %p",
-                       (Options & FILE_DIRECTORY_FILE) ? "FILE_DIRECTORY_FILE"
-                                                       : "DOKAN_FILE_DIRECTORY",
+                       (Options & FILE_DIRECTORY_FILE)
+                           ? "FILE_DIRECTORY_FILE"
+                           : "DOKAN_CREATE_REPLY_DIRECTORY",
                        Fcb);
     DokanFCBFlagsSetBit(Fcb, DOKAN_FILE_DIRECTORY);
   }
@@ -2013,6 +2066,17 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
       &normalizedInfo);
   RequestContext->Irp->IoStatus.Status = (NTSTATUS)normalizedStatus;
   RequestContext->Irp->IoStatus.Information = (ULONG_PTR)normalizedInfo;
+
+  if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status) && ccb->SdAssignFailed &&
+      RequestContext->Irp->IoStatus.Information == FILE_CREATED) {
+    ASSERT(!NT_SUCCESS(ccb->SdAssignStatus));
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejecting FILE_CREATED reply after SeAssignSecurity failure: 0x%08x",
+        ccb->SdAssignStatus);
+    RequestContext->Irp->IoStatus.Status = ccb->SdAssignStatus;
+    RequestContext->Irp->IoStatus.Information = 0;
+  }
 
   if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status)) {
     DokanFinalizeSuccessfulCreate(RequestContext, EventInfo, fcb, ccb, options,

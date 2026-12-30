@@ -294,9 +294,11 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
     eventContext->Operation.Write.BufferLength =
         RequestContext->IrpSp->Parameters.Write.Length;
 
-    // the offset from the beginning of structure where write contents are
-    // copied
+    // the offset from the beginning of EVENT_CONTEXT where write contents are
+    // copied (zero-length writes complete earlier in-kernel)
     eventContext->Operation.Write.BufferOffset = sizeof(EVENT_CONTEXT);
+    // Reserved for 3.x USER_LOCK_EX (feature bit 9, #1571); zero in 3.0.0.
+    eventContext->Operation.Write.Key = 0;
 
     // Copy the write payload without holding Fcb->MainResource, before staging
     // eventContext in DRIVER_CONTEXT_EVENT or acquiring it for the oplock
@@ -322,9 +324,11 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
         __leave;
       }
 
-      // Copy the fixed EventContext header without the write payload.
+      // Copy the fixed EventContext header without the write payload; the stub
+      // carries no inline slice so BufferOffset must be 0.
       RtlCopyMemory(eventWriteContext, eventContext, sizeof(EVENT_CONTEXT));
       eventWriteContext->Length = eventWriteContextLength;
+      eventWriteContext->Operation.Write.BufferOffset = 0;
       // Request enough space to copy EventContext (already 8-byte aligned).
       eventWriteContext->Operation.Write.RequestLength = eventContext->Length;
       RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] =
