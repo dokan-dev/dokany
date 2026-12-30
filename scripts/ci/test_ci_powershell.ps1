@@ -1824,6 +1824,7 @@ foreach ($diagFn in @(
     'Get-EventDataMap',
     'Format-IfsTest4688Event',
     'Write-IfsTestProcessCreationEvents',
+    'Write-MatchingDiagEvents',
     'Write-DiagEvents'
 )) {
     Invoke-Expression (Import-AstFunction -FilePath $diagPath -FunctionName $diagFn)
@@ -2198,7 +2199,9 @@ $dokanOut = @(Write-DiagEvents @dokanArgs)
 if ($diagQueries.Count -ne 2 -or
     -not $diagQueries[0].Contains("Provider[@Name!='Dokan3']") -or
     -not $diagQueries[0].Contains('(Level=1 or Level=2 or Level=3)') -or
+    -not $diagQueries[0].EndsWith('|40') -or
     -not $diagQueries[1].Contains("Provider[@Name='Dokan3']") -or
+    -not $diagQueries[1].EndsWith('|40') -or
     ($nonDokanOut -join "`n") -notmatch '=== EventLog: System \(non-Dokan3\) ===' -or
     ($nonDokanOut -join "`n") -notmatch 'Provider=volmgr' -or
     ($dokanOut -join "`n") -notmatch '\(no matching events in window\)') {
@@ -2208,8 +2211,140 @@ $idXPath = Get-DiagEventXPath -StartUtc $wClamped.StartUtc -EndUtc $wClamped.End
 if ($idXPath -notlike '*(EventID=100 or EventID=102)*') {
     throw "Get-DiagEventXPath EventIds mismatch: $idXPath"
 }
-if ($diagText -notmatch "-ExcludeProvider 'Dokan3'" -or $diagText -notmatch "-IncludeProvider 'Dokan3'") {
+if ($diagText -notmatch "Write-DiagEvents -LogName 'System'[^\r\n]*-Levels @\(1, 2, 3\) -ExcludeProvider 'Dokan3'" -or
+    $diagText -notmatch "Write-DiagEvents -LogName 'System'[^\r\n]*-Levels @\(1, 2, 3\) -IncludeProvider 'Dokan3'") {
     throw 'collect_guest_diagnostics.ps1 must query System non-Dokan3 and Dokan3 separately.'
+}
+
+# Write-DiagEvents -MessagePattern & separate Level 4 Dokan3 warning/failure scan
+$dokanInfoAssign = $diagAst.Find({
+    param($n)
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+    $n.Left.VariablePath.UserPath -eq 'dokanInfoArgs'
+}, $true)
+$dokanInfoHash = if ($null -ne $dokanInfoAssign) {
+    $dokanInfoAssign.Right.Find({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $false)
+} else {
+    $null
+}
+if ($null -eq $dokanInfoHash -or $diagText -notmatch 'Write-DiagEvents @dokanInfoArgs @diagBounds') {
+    throw 'collect_guest_diagnostics.ps1 must run a separate filtered Level 4 Dokan3 Write-DiagEvents query.'
+}
+$dokanInfoKv = @{}
+foreach ($pair in $dokanInfoHash.KeyValuePairs) {
+    $dokanInfoKv[$pair.Item1.SafeGetValue()] = $pair.Item2
+}
+$dokanInfoLevels = @($dokanInfoKv['Levels'].PipelineElements[0].Expression.SafeGetValue())
+$dokanInfoPattern = [string]$dokanInfoKv['MessagePattern'].PipelineElements[0].Expression.SafeGetValue()
+$dokanInfoScanLimit = [int]$dokanInfoKv['ScanLimit'].PipelineElements[0].Expression.SafeGetValue()
+if ($dokanInfoKv['LogName'].PipelineElements[0].Expression.SafeGetValue() -ne 'System' -or
+    $dokanInfoKv['IncludeProvider'].PipelineElements[0].Expression.SafeGetValue() -ne 'Dokan3' -or
+    $dokanInfoKv['Limit'].Extent.Text.Trim() -ne '$MaxEvents' -or
+    ($dokanInfoLevels -join ',') -ne '4' -or
+    $dokanInfoScanLimit -lt 1000 -or
+    [string]::IsNullOrWhiteSpace($dokanInfoPattern)) {
+    throw "collect_guest_diagnostics.ps1 dokanInfoArgs mismatch: $($dokanInfoHash.Extent.Text)"
+}
+$makeDokanInfoEv = {
+    param([int]$Sec, [AllowNull()]$Msg)
+    [pscustomobject]@{
+        TimeCreated      = $winNow.AddSeconds($Sec)
+        Id               = 1
+        LevelDisplayName = 'Information'
+        ProviderName     = 'Dokan3'
+        Message          = $Msg
+    }
+}
+$dokanInfoSample = @(
+    (& $makeDokanInfoEv 0 'Entered event start.'),
+    $null,
+    (& $makeDokanInfoEv 1 $null),
+    (& $makeDokanInfoEv 2 'Warning: no matching IRPs found for reply.'),
+    (& $makeDokanInfoEv 3 'Oplock request for \unfailed\failed_item.dat'),
+    (& $makeDokanInfoEv 4 'Driver version check in event start failed.'),
+    (& $makeDokanInfoEv 5 'Failed to resolve caller session ID.'),
+    (& $makeDokanInfoEv 6 'Finished event start with status 1 and flags: 0')
+)
+$infoQueries = New-Object 'System.Collections.Generic.List[string]'
+$infoTestArgs = @{
+    LogName         = 'System'
+    Title           = 'EventLog: System (Dokan3, Level 4 warnings/failures)'
+    Levels          = @(4)
+    IncludeProvider = 'Dokan3'
+    MessagePattern  = $dokanInfoPattern
+    Limit           = 3
+    ScanLimit       = 20
+    StartUtc        = $wClamped.StartUtc
+    EndUtc          = $wClamped.EndUtc
+    GetLogInfo      = { param($N) [pscustomobject]@{ IsEnabled = $true } }
+    QueryEvents     = { param($N, $X, $M) $infoQueries.Add("$N|$X|$M"); return $dokanInfoSample }
+}
+$infoOut = @(Write-DiagEvents @infoTestArgs)
+$infoJoined = $infoOut -join "`n"
+if ($infoQueries.Count -ne 1 -or
+    -not $infoQueries[0].Contains("Provider[@Name='Dokan3']") -or
+    -not $infoQueries[0].Contains('(Level=4)') -or
+    -not $infoQueries[0].EndsWith('|20') -or
+    $infoJoined -notmatch 'Warning: no matching IRPs found for reply\.' -or
+    $infoJoined -notmatch 'Driver version check in event start failed\.' -or
+    $infoJoined -notmatch 'Failed to resolve caller session ID\.' -or
+    $infoJoined -match 'Entered event start|Finished event start|unfailed|failed_item' -or
+    $infoOut[-1] -ne '(scanned newest 6 events; showed 3, limit reached)') {
+    throw "Write-DiagEvents Level 4 filter mismatch: q=$($infoQueries -join '; ') out=$infoJoined"
+}
+# Exact-count scan below ScanLimit omits the truncation footer even when matched == Limit.
+$infoExactArgs = $infoTestArgs.Clone()
+$infoExactArgs['Limit'] = 2
+$infoExactArgs['ScanLimit'] = 10
+$infoExactArgs['QueryEvents'] = {
+    param($N, $X, $M)
+    return @((& $makeDokanInfoEv 0 'Entered event start.'), (& $makeDokanInfoEv 1 'Warning: one'), (& $makeDokanInfoEv 2 'Mount failed.'))
+}
+$infoExactOut = @(Write-DiagEvents @infoExactArgs)
+if ($infoExactOut.Count -ne 4 -or ($infoExactOut -join "`n") -match 'limit reached') {
+    throw "Write-DiagEvents exact-fit filter mismatch: $($infoExactOut -join ' | ')"
+}
+# ScanLimit reached with matches, zero matches at ScanLimit, and zero matches below ScanLimit.
+$infoScanCapArgs = $infoExactArgs.Clone()
+$infoScanCapArgs['Limit'] = 10
+$infoScanCapArgs['ScanLimit'] = 3
+$infoScanCapQueries = New-Object 'System.Collections.Generic.List[int]'
+$infoScanCapArgs['QueryEvents'] = {
+    param($N, $X, $M)
+    $infoScanCapQueries.Add($M)
+    return @((& $makeDokanInfoEv 0 'Entered event start.'), (& $makeDokanInfoEv 1 'Warning: one'), (& $makeDokanInfoEv 2 'Mount failed.'))
+}
+$infoMaxRaisedOut = @(Write-DiagEvents @infoScanCapArgs)
+if ($infoScanCapQueries.Count -ne 1 -or $infoScanCapQueries[0] -ne 10 -or ($infoMaxRaisedOut -join "`n") -match 'limit reached') {
+    throw "Write-DiagEvents Limit>ScanLimit mismatch: max=$($infoScanCapQueries -join ',') out=$($infoMaxRaisedOut -join ' | ')"
+}
+$infoScanCapArgs['Limit'] = 2
+$infoScanCapArgs['ScanLimit'] = 3
+$infoScanCapOut = @(Write-DiagEvents @infoScanCapArgs)
+if ($infoScanCapOut[-1] -ne '(scanned newest 3 events; showed 2, limit reached)') {
+    throw "Write-DiagEvents ScanLimit truncation mismatch: $($infoScanCapOut -join ' | ')"
+}
+$infoZeroArgs = $infoTestArgs.Clone()
+$infoZeroArgs['Limit'] = 2
+$infoZeroArgs['ScanLimit'] = 2
+$infoZeroArgs['QueryEvents'] = { param($N, $X, $M) return @((& $makeDokanInfoEv 0 'Entered event start.'), (& $makeDokanInfoEv 1 'Inserted new mount entry.')) }
+$infoZeroCapOut = @(Write-DiagEvents @infoZeroArgs)
+$infoZeroArgs['ScanLimit'] = 10
+$infoZeroFullOut = @(Write-DiagEvents @infoZeroArgs)
+$infoZeroArgs['Limit'] = 0
+$infoZeroArgs['QueryEvents'] = { param($N, $X, $M) return @((& $makeDokanInfoEv 0 'Warning: suppressed')) }
+$infoZeroLimitOut = @(Write-DiagEvents @infoZeroArgs)
+$infoZeroArgs['Limit'] = 2
+$infoZeroArgs['QueryEvents'] = $mockDiagQuery
+$infoNoneOut = @(Write-DiagEvents @infoZeroArgs)
+if ($infoZeroCapOut[-1] -ne '(no matching events among 2 scanned, limit reached)' -or
+    $infoZeroFullOut[-1] -ne '(no matching events among 2 scanned)' -or
+    $infoZeroLimitOut.Count -ne 3 -or
+    ($infoZeroLimitOut -join "`n") -match 'Warning: suppressed' -or
+    $infoZeroLimitOut[-1] -ne '(no matching events among 0 scanned, limit reached)' -or
+    $infoNoneOut[-1] -ne '(no matching events in window)') {
+    throw "Write-DiagEvents zero-match mismatch: cap=$($infoZeroCapOut[-1]) full=$($infoZeroFullOut[-1]) lim0=$($infoZeroLimitOut[-1]) none=$($infoNoneOut[-1])"
 }
 
 # Protect-IfsTestCommandLine: case-sensitive /U redaction preserving /u username
