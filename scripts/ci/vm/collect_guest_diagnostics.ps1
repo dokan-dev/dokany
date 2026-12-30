@@ -6,7 +6,8 @@
     Staged into C:\ci\ by run_vm_tests.sh and invoked over SSH only when a test shard fails
     (or produces an unexpected MEMORY.DMP). Captures OS/boot metadata, Session-1 trampoline
     file/task state, live test and maintenance processes, key service states and loaded
-    minifilters, recent Windows Event Log entries (splitting System into non-Dokan3 and Dokan3,
+    minifilters, recent Windows Event Log entries (splitting System into non-Dokan3 and Dokan3
+    plus filtered Level 4 Dokan3 warnings/failures,
     filtering TaskScheduler/Operational to lifecycle IDs, and bounding the window to
     [max(now - LookbackMinutes, SinceBootUtc), now + 5m] when -SinceBootUtc is supplied), and
     ifstest.exe Security 4688 process-creation events with /U passwords redacted, without failing
@@ -560,6 +561,34 @@ function Write-IfsTestProcessCreationEvents {
     }
 }
 
+function Write-MatchingDiagEvents {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Events,
+        [Parameter(Mandatory = $true)][string]$MessagePattern,
+        [Parameter(Mandatory = $true)][int]$Limit,
+        [Parameter(Mandatory = $true)][int]$ScanLimit
+    )
+    $matched = 0
+    $scanned = 0
+    foreach ($ev in $Events) {
+        if ($matched -ge $Limit) { break }
+        $scanned++
+        if ($null -eq $ev.Message -or ([string]$ev.Message) -notmatch $MessagePattern) {
+            continue
+        }
+        Write-FormattedDiagEvent -EventRecord $ev
+        $matched++
+    }
+    $limitReached = ($scanned -lt $Events.Count -or $Events.Count -ge $ScanLimit)
+    if ($matched -eq 0 -and $limitReached) {
+        Write-Output ('(no matching events among {0} scanned, limit reached)' -f $scanned)
+    } elseif ($matched -eq 0) {
+        Write-Output ('(no matching events among {0} scanned)' -f $scanned)
+    } elseif ($limitReached) {
+        Write-Output ('(scanned newest {0} events; showed {1}, limit reached)' -f $scanned, $matched)
+    }
+}
+
 function Write-DiagEvents {
     param(
         [Parameter(Mandatory = $true)][string]$LogName,
@@ -568,7 +597,9 @@ function Write-DiagEvents {
         [int[]]$EventIds = @(),
         [string]$IncludeProvider = '',
         [string]$ExcludeProvider = '',
+        [string]$MessagePattern = '',
         [int]$Limit = 40,
+        [int]$ScanLimit = 2000,
         [Parameter(Mandatory = $true)][DateTime]$StartUtc,
         [Parameter(Mandatory = $true)][DateTime]$EndUtc,
         [scriptblock]$GetLogInfo = { param([string]$Name) Get-WinEvent -ListLog $Name -ErrorAction SilentlyContinue },
@@ -578,6 +609,8 @@ function Write-DiagEvents {
         }
     )
     $sectionTitle = if ([string]::IsNullOrWhiteSpace($Title)) { "EventLog: $LogName" } else { $Title }
+    $hasMessagePattern = -not [string]::IsNullOrEmpty($MessagePattern)
+    $queryMax = if ($hasMessagePattern) { [Math]::Max($Limit, $ScanLimit) } else { $Limit }
     Write-DiagSection -Title $sectionTitle -Body {
         $logInfo = & $GetLogInfo $LogName
         if ($null -ne $logInfo -and -not $logInfo.IsEnabled) {
@@ -595,7 +628,7 @@ function Write-DiagEvents {
         $xpath = Get-DiagEventXPath @xpathArgs
         $events = @()
         try {
-            $events = @(& $QueryEvents $LogName $xpath $Limit | Where-Object { $null -ne $_ })
+            $events = @(& $QueryEvents $LogName $xpath $queryMax | Where-Object { $null -ne $_ })
         } catch {
             if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') {
                 Write-Output '(no matching events in window)'
@@ -606,6 +639,10 @@ function Write-DiagEvents {
         }
         if ($events.Count -eq 0) {
             Write-Output '(no matching events in window)'
+            return
+        }
+        if ($hasMessagePattern) {
+            Write-MatchingDiagEvents -Events $events -MessagePattern $MessagePattern -Limit $Limit -ScanLimit $queryMax
             return
         }
         foreach ($ev in $events) {
@@ -724,6 +761,19 @@ Write-DiagSection -Title 'Minifilters and Services' -Body {
 $diagBounds = @{ StartUtc = $diagWindow.StartUtc; EndUtc = $diagWindow.EndUtc }
 Write-DiagEvents -LogName 'System' -Title 'EventLog: System (non-Dokan3)' -Levels @(1, 2, 3) -ExcludeProvider 'Dokan3' -Limit $MaxEvents @diagBounds
 Write-DiagEvents -LogName 'System' -Title 'EventLog: System (Dokan3)' -Levels @(1, 2, 3) -IncludeProvider 'Dokan3' -Limit $MaxEvents @diagBounds
+# DokanLogInfo emits DOKANFS_INFO_MSG (Level 4) because sys/dokanfs_msg.mc
+# defines no Warning message. Scan Level 4 separately so routine info lines
+# cannot crowd out Level 1-3 errors.
+$dokanInfoArgs = @{
+    LogName         = 'System'
+    Title           = 'EventLog: System (Dokan3, Level 4 warnings/failures)'
+    Levels          = @(4)
+    IncludeProvider = 'Dokan3'
+    MessagePattern  = '(?i)(?:Warning:|\bfailed\b)'
+    Limit           = $MaxEvents
+    ScanLimit       = 2000
+}
+Write-DiagEvents @dokanInfoArgs @diagBounds
 Write-DiagEvents -LogName 'Application' -Levels @(1, 2, 3) -Limit $MaxEvents @diagBounds
 $taskLifecycleIds = @(100, 101, 102, 103, 111, 114, 200, 201, 202, 203, 322, 329, 330)
 Write-DiagEvents -LogName 'Microsoft-Windows-TaskScheduler/Operational' -EventIds $taskLifecycleIds -Limit ([Math]::Max(150, $MaxEvents + 10)) @diagBounds

@@ -3189,6 +3189,12 @@ TEST_F(LocksOplocksTest,
   harness.worker_ctx->nt_create_options =
       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
   ASSERT_TRUE(harness.StartWorker());
+  // An unacknowledged FILE_OPEN_REQUIRING_OPLOCK reservation emits no break
+  // event. Wait for the worker to start and settle so cancellation targets the
+  // oplock wait rather than a nested pre-create open.
+  ASSERT_TRUE(harness.WaitWorkerStarted(timeout_ms));
+  EXPECT_EQ(::WaitForSingleObject(harness.WorkerDoneEvent(), 150u),
+            kWaitTimeout);
 
   ASSERT_TRUE(CancelBlockedSyncWorker(harness.worker.Handle(),
                                       harness.WorkerDoneEvent(), timeout_ms));
