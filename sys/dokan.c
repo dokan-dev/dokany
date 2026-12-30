@@ -30,6 +30,10 @@ static RTL_AVL_COMPARE_ROUTINE DokanProbeFcbAvlCompare;
 static RTL_AVL_ALLOCATE_ROUTINE DokanProbeFcbAvlAllocate;
 static RTL_AVL_FREE_ROUTINE DokanProbeFcbAvlFree;
 static size_t DokanProbeFcbAvlNodeSize();
+static BOOLEAN DokanIsAtLeastWin10Build(
+    __in const RTL_OSVERSIONINFOW *OsVersion, __in ULONG MinBuild);
+static PFN_FSRTL_OPLOCK_BREAK_H2 DokanResolveFsRtlOplockBreakH2(
+    __in const RTL_OSVERSIONINFOW *OsVersion);
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
 static ULONG DokanGenerateInitialMountId(VOID);
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
@@ -40,6 +44,8 @@ static ULONG DokanGenerateInitialMountId(VOID);
 #pragma alloc_text(INIT, DokanProbeFcbAvlAllocate)
 #pragma alloc_text(INIT, DokanProbeFcbAvlFree)
 #pragma alloc_text(INIT, DokanProbeFcbAvlNodeSize)
+#pragma alloc_text(INIT, DokanIsAtLeastWin10Build)
+#pragma alloc_text(INIT, DokanResolveFsRtlOplockBreakH2)
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
 #pragma alloc_text(INIT, DokanGenerateInitialMountId)
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
@@ -52,7 +58,34 @@ LOOKASIDE_LIST_EX g_DokanFcbAvlNodeLookasideList;
 size_t g_DokanFcbAvlNodeSize = 0;
 BOOLEAN g_FixFileNameForReparseMountPoint;
 BOOLEAN g_SupportsMountMgrVolumeRemoval;
+PFN_FSRTL_OPLOCK_BREAK_H2 g_FsRtlOplockBreakH2 = NULL;
 PDEVICE_OBJECT g_DokanGlobalDeviceObject = NULL;
+
+static BOOLEAN DokanIsAtLeastWin10Build(
+    __in const RTL_OSVERSIONINFOW *OsVersion, __in ULONG MinBuild) {
+  return (BOOLEAN)(OsVersion->dwMajorVersion > 10 ||
+                   (OsVersion->dwMajorVersion == 10 &&
+                    (OsVersion->dwMinorVersion > 0 ||
+                     OsVersion->dwBuildNumber >= MinBuild)));
+}
+
+static PFN_FSRTL_OPLOCK_BREAK_H2 DokanResolveFsRtlOplockBreakH2(
+    __in const RTL_OSVERSIONINFOW *OsVersion) {
+  // WDK ntifs.h declares FsRtlOplockBreakH2 and
+  // OPLOCK_FLAG_BREAKING_FOR_SHARING_VIOLATION under NTDDI_WIN10_FE
+  // (Windows Server 2022, build 20348).
+  if (!DokanIsAtLeastWin10Build(OsVersion, 20348)) {
+    return NULL;
+  }
+  UNICODE_STRING routineName;
+  RtlInitUnicodeString(&routineName, L"FsRtlOplockBreakH2");
+#pragma warning(push)
+#pragma warning(disable : 4055)  // PVOID to function pointer
+  PFN_FSRTL_OPLOCK_BREAK_H2 routine =
+      (PFN_FSRTL_OPLOCK_BREAK_H2)MmGetSystemRoutineAddress(&routineName);
+#pragma warning(pop)
+  return routine;
+}
 
 // Strict leaf spinlock guarding DokanResourceDebugInfo fields when
 // LockDebugEnabled is TRUE, so DokanLockWarn snapshots a coherent
@@ -437,13 +470,12 @@ Return Value:
     // NTDDI_WIN10_RS5 (17763), Server 2019 (17763.3650) does not release the
     // Mount Manager record for manually registered non-PnP volumes.
     g_SupportsMountMgrVolumeRemoval =
-        (BOOLEAN)(osVersion.dwMajorVersion > 10 ||
-                  (osVersion.dwMajorVersion == 10 &&
-                   (osVersion.dwMinorVersion > 0 ||
-                    osVersion.dwBuildNumber >= 19041)));
+        DokanIsAtLeastWin10Build(&osVersion, 19041);
+    g_FsRtlOplockBreakH2 = DokanResolveFsRtlOplockBreakH2(&osVersion);
   } else {
     g_FixFileNameForReparseMountPoint = TRUE;
     g_SupportsMountMgrVolumeRemoval = FALSE;
+    g_FsRtlOplockBreakH2 = NULL;
   }
 
   status = DokanCreateGlobalDiskDevice(DriverObject, &dokanGlobal);
@@ -564,9 +596,10 @@ Return Value:
   }
 
   DOKAN_LOG_(
-      "%s FixFileNameForReparseMountPoint=%d SupportsMountMgrVolumeRemoval=%d",
+      "%s FixFileNameForReparseMountPoint=%d SupportsMountMgrVolumeRemoval=%d "
+      "HasFsRtlOplockBreakH2=%d",
       DokanGetNTSTATUSStr(status), g_FixFileNameForReparseMountPoint,
-      g_SupportsMountMgrVolumeRemoval);
+      g_SupportsMountMgrVolumeRemoval, g_FsRtlOplockBreakH2 != NULL);
 
   DokanRegisterGlobalFileSystems(dokanGlobal);
 

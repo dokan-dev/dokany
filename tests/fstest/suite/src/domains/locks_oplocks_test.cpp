@@ -8,6 +8,8 @@
 #include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
+#include "fstest/core/os_info.h"
+#include "fstest/core/security.h"
 #include "fstest/core/status.h"
 #include "fstest/suite/test_fixture.h"
 
@@ -171,6 +173,9 @@ struct OplockWorkerContext {
   DWORD share_mode = core::kShareAll;
   DWORD creation_disposition = OPEN_EXISTING;
   ULONG nt_create_options = 0;
+  bool retain_handle = false;
+  core::UniqueHandle opened_handle;
+  core::UniqueHandle started_event;
   core::UniqueHandle done_event;
   std::atomic<DWORD> err{ERROR_SUCCESS};
   std::atomic<NTSTATUS> nt_status{STATUS_UNSUCCESSFUL};
@@ -179,6 +184,9 @@ struct OplockWorkerContext {
 
   static DWORD WINAPI Run(LPVOID param) {
     auto *ctx = static_cast<OplockWorkerContext *>(param);
+    if (ctx->started_event.valid()) {
+      ::SetEvent(ctx->started_event.get());
+    }
     if (ctx->action == Action::kOpen || ctx->action == Action::kOpenRead) {
       auto h2 = core::CreateWin32File(
           ctx->path, ctx->desired_access, ctx->share_mode,
@@ -200,9 +208,12 @@ struct OplockWorkerContext {
       auto h2 = core::NtCreateFilePath(
           ctx->path, ctx->desired_access, FILE_ATTRIBUTE_NORMAL,
           ctx->share_mode, ctx->creation_disposition, ctx->nt_create_options);
+      const bool valid = h2.value.has_value() && h2.value->valid();
       ctx->nt_status.store(h2.status, std::memory_order_release);
-      ctx->succeeded.store(h2.value.has_value() && h2.value->valid(),
-                           std::memory_order_release);
+      ctx->succeeded.store(valid, std::memory_order_release);
+      if (ctx->retain_handle && valid) {
+        ctx->opened_handle = std::move(*h2.value);
+      }
     } else if (ctx->action == Action::kMove) {
       ::SetLastError(ERROR_SUCCESS);
       if (::MoveFileExW(ctx->path.c_str(), ctx->target_path.c_str(), 0) !=
@@ -313,18 +324,33 @@ struct OplockHarness {
     return worker_ctx != nullptr ? worker_ctx->done_event.get() : nullptr;
   }
 
-  // Replaces `worker_ctx` with a fresh heap context owning its own completion
-  // event. A previous worker (if still running) keeps its own context alive
-  // through `worker`, so contexts are never shared between runs.
+  ::testing::AssertionResult WaitWorkerStarted(DWORD timeout_ms) const {
+    if (worker_ctx == nullptr) {
+      return ::testing::AssertionFailure() << "No worker was started";
+    }
+    const DWORD wait_rc =
+        ::WaitForSingleObject(worker_ctx->started_event.get(), timeout_ms);
+    if (wait_rc != kWaitObject0) {
+      return ::testing::AssertionFailure()
+             << "Worker did not start in time (wait_rc=" << wait_rc << ")";
+    }
+    return ::testing::AssertionSuccess();
+  }
+
+  // Replaces `worker_ctx` with a fresh heap context owning its own start and
+  // completion events. A previous worker (if still running) keeps its own
+  // context alive through `worker`, so contexts are never shared between runs.
   ::testing::AssertionResult NewWorkerContext() {
     auto ctx = std::make_shared<OplockWorkerContext>();
-    ::SetLastError(ERROR_SUCCESS);
-    ctx->done_event.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    const DWORD err = ::GetLastError();
-    if (!ctx->done_event.valid()) {
-      return ::testing::AssertionFailure()
-             << "CreateEventW(worker done) failed: "
-             << core::FormatWin32Error(err);
+    for (core::UniqueHandle *ev : {&ctx->started_event, &ctx->done_event}) {
+      ::SetLastError(ERROR_SUCCESS);
+      ev->reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+      const DWORD err = ::GetLastError();
+      if (!ev->valid()) {
+        return ::testing::AssertionFailure()
+               << "CreateEventW(worker event) failed: "
+               << core::FormatWin32Error(err);
+      }
     }
     worker_ctx = std::move(ctx);
     return ::testing::AssertionSuccess();
@@ -378,23 +404,38 @@ struct OplockHarness {
     return ::testing::AssertionSuccess();
   }
 
-  ::testing::AssertionResult RequestModern(DWORD level) {
-    if (auto idle = CheckNoPendingRequest("RequestModern"); !idle) {
-      return idle;
-    }
-    std::memset(&out_buf, 0xCC, sizeof(out_buf));
-    ::ResetEvent(break_event.get());
-    ov = MakeOffsetOverlapped(0, break_event.get());
+  ::testing::AssertionResult RequestModernOnSlot(
+      DWORD level, HANDLE event, OVERLAPPED *slot_ov,
+      REQUEST_OPLOCK_OUTPUT_BUFFER *slot_out, PendingIoGuard *slot_guard) {
+    std::memset(slot_out, 0xCC, sizeof(*slot_out));
+    ::ResetEvent(event);
+    *slot_ov = MakeOffsetOverlapped(0, event);
     REQUEST_OPLOCK_INPUT_BUFFER in_buf =
         MakeOplockRequest(level, REQUEST_OPLOCK_INPUT_FLAG_REQUEST);
     auto res =
         StartPendingFsctl(handle.get(), nt::kFsctlRequestOplock, &in_buf,
-                          sizeof(in_buf), &out_buf, sizeof(out_buf), &ov);
+                          sizeof(in_buf), slot_out, sizeof(*slot_out), slot_ov);
     if (!res) {
       return res;
     }
-    ov_guard.Arm(handle.get(), &ov);
+    slot_guard->Arm(handle.get(), slot_ov);
     return ::testing::AssertionSuccess();
+  }
+
+  ::testing::AssertionResult RequestModern(DWORD level) {
+    if (auto idle = CheckNoPendingRequest("RequestModern"); !idle) {
+      return idle;
+    }
+    return RequestModernOnSlot(level, break_event.get(), &ov, &out_buf,
+                               &ov_guard);
+  }
+
+  ::testing::AssertionResult RequestModernUpgrade(DWORD level) {
+    if (auto idle = CheckNoPendingAck("RequestModernUpgrade"); !idle) {
+      return idle;
+    }
+    return RequestModernOnSlot(level, ack_event.get(), &ack_ov, &ack_out_buf,
+                               &ack_guard);
   }
 
   ::testing::AssertionResult RequestLegacy(DWORD ioctl_code) {
@@ -479,10 +520,11 @@ struct OplockHarness {
     return StartWorker();
   }
 
-  ::testing::AssertionResult RunNtCreateWorker(
-      const std::wstring &nt_path, ACCESS_MASK access, ULONG share, ULONG disp,
-      ULONG create_options, DWORD timeout_ms, NTSTATUS *status_out,
-      bool *handle_valid_out = nullptr) {
+  ::testing::AssertionResult StartNtCreateWorker(const std::wstring &nt_path,
+                                                 ACCESS_MASK access,
+                                                 ULONG share, ULONG disp,
+                                                 ULONG create_options,
+                                                 bool retain_handle = false) {
     if (auto fresh = NewWorkerContext(); !fresh) {
       return fresh;
     }
@@ -492,8 +534,15 @@ struct OplockHarness {
     worker_ctx->share_mode = share;
     worker_ctx->creation_disposition = disp;
     worker_ctx->nt_create_options = create_options;
-    if (auto started = StartWorker(); !started) {
-      return started;
+    worker_ctx->retain_handle = retain_handle;
+    return StartWorker();
+  }
+
+  ::testing::AssertionResult WaitNtCreateWorker(
+      DWORD timeout_ms, NTSTATUS *status_out, bool *handle_valid_out = nullptr,
+      core::UniqueHandle *handle_out = nullptr) {
+    if (worker_ctx == nullptr) {
+      return ::testing::AssertionFailure() << "No worker was started";
     }
     const DWORD wait_rc = ::WaitForSingleObject(WorkerDoneEvent(), timeout_ms);
     if (wait_rc != kWaitObject0) {
@@ -511,7 +560,25 @@ struct OplockHarness {
     if (handle_valid_out != nullptr) {
       *handle_valid_out = worker_ctx->succeeded.load(std::memory_order_acquire);
     }
+    if (handle_out != nullptr) {
+      *handle_out = std::move(worker_ctx->opened_handle);
+    }
     return ::testing::AssertionSuccess();
+  }
+
+  ::testing::AssertionResult RunNtCreateWorker(
+      const std::wstring &nt_path, ACCESS_MASK access, ULONG share, ULONG disp,
+      ULONG create_options, DWORD timeout_ms, NTSTATUS *status_out,
+      bool *handle_valid_out = nullptr,
+      core::UniqueHandle *handle_out = nullptr) {
+    if (auto started =
+            StartNtCreateWorker(nt_path, access, share, disp, create_options,
+                                /*retain_handle=*/handle_out != nullptr);
+        !started) {
+      return started;
+    }
+    return WaitNtCreateWorker(timeout_ms, status_out, handle_valid_out,
+                              handle_out);
   }
 
   ::testing::AssertionResult StartPathActionWorker(
@@ -3281,6 +3348,750 @@ TEST_F(LocksOplocksTest, PagingIoWithOplocksAndDirectoryWatcher) {
     EXPECT_TRUE(helpers::AllBytesEqual(
         std::string_view(static_cast<const char *>(disk_buf.get()), kFileSize),
         tc.fill));
+  }
+}
+
+namespace {
+
+constexpr DWORD kOplockRwLevel =
+    OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE;
+constexpr ACCESS_MASK kAttrReadSync = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+constexpr ACCESS_MASK kDataReadAttrSync =
+    FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
+core::NtResult<core::UniqueHandle> OpenAsyncNtFile(const std::wstring &nt_path,
+                                                   ACCESS_MASK access,
+                                                   ULONG share,
+                                                   ULONG extra_options = 0u) {
+  return core::NtCreateFilePath(nt_path, access, FILE_ATTRIBUTE_NORMAL, share,
+                                nt::kFileOpen,
+                                nt::kFileNonDirectoryFile | extra_options);
+}
+
+void ExpectExclusiveOplocksOnHandle(OplockHarness &probe, bool expect_modern,
+                                    bool expect_legacy) {
+  constexpr DWORD kNotGranted = static_cast<DWORD>(ERROR_OPLOCK_NOT_GRANTED);
+  for (DWORD level : {kOplockRwLevel, kOplockRwh}) {
+    SCOPED_TRACE(::testing::Message() << "modern=0x" << std::hex << level);
+    if (expect_modern) {
+      ASSERT_TRUE(probe.RequestModern(level));
+      probe.ov_guard.CancelAndDrain();
+    } else {
+      EXPECT_TRUE(probe.ExpectRequestRejected(nt::kFsctlRequestOplock,
+                                              kNotGranted, level));
+    }
+  }
+  constexpr DWORD kLegacyCodes[] = {
+      nt::kFsctlRequestOplockLevel1,
+      nt::kFsctlRequestBatchOplock,
+      nt::kFsctlRequestFilterOplock,
+  };
+  for (DWORD code : kLegacyCodes) {
+    SCOPED_TRACE(::testing::Message() << "legacy=0x" << std::hex << code);
+    if (expect_legacy) {
+      ASSERT_TRUE(probe.RequestLegacy(code));
+      probe.ov_guard.CancelAndDrain();
+    } else {
+      EXPECT_TRUE(probe.ExpectRequestRejected(code, kNotGranted));
+    }
+  }
+}
+
+void ExpectProbeExclusiveOplocks(const std::wstring &nt_path,
+                                 ACCESS_MASK probe_access, ULONG probe_share,
+                                 bool expect_modern, bool expect_legacy) {
+  OplockHarness probe;
+  ASSERT_TRUE(probe.Init());
+  auto opened = OpenAsyncNtFile(nt_path, probe_access, probe_share);
+  ASSERT_NT_STATUS(opened.status, STATUS_SUCCESS);
+  ASSERT_TRUE(opened.value.has_value());
+  probe.handle = std::move(*opened.value);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectExclusiveOplocksOnHandle(probe, expect_modern, expect_legacy));
+}
+
+void VerifyAtomicClaimBesideAttrOnlyPeer(const std::wstring &nt_path) {
+  constexpr DWORD kNotGranted = static_cast<DWORD>(ERROR_OPLOCK_NOT_GRANTED);
+  auto h1 = OpenAsyncNtFile(nt_path, kAttrReadSync, core::kShareAll);
+  ASSERT_NT_STATUS(h1.status, STATUS_SUCCESS);
+
+  // Use a fresh FILE_OPEN_REQUIRING_OPLOCK handle per level so each request
+  // exercises the initial claim against the atomic reservation.
+  for (DWORD level : {kOplockRwh, kOplockRwLevel}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "atomic_claim=0x" << std::hex << level);
+    OplockHarness h2;
+    ASSERT_TRUE(h2.Init());
+    auto opened = OpenAsyncNtFile(nt_path, GENERIC_READ, core::kShareAll,
+                                  nt::kFileOpenRequiringOplock);
+    ASSERT_NT_STATUS(opened.status, STATUS_SUCCESS);
+    h2.handle = std::move(*opened.value);
+    ASSERT_TRUE(h2.RequestModern(level));
+    h2.CloseHandle();
+  }
+  for (DWORD code :
+       {nt::kFsctlRequestOplockLevel1, nt::kFsctlRequestBatchOplock,
+        nt::kFsctlRequestFilterOplock}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "atomic_legacy=0x" << std::hex << code);
+    OplockHarness h2;
+    ASSERT_TRUE(h2.Init());
+    auto opened = OpenAsyncNtFile(nt_path, GENERIC_READ, core::kShareAll,
+                                  nt::kFileOpenRequiringOplock);
+    ASSERT_NT_STATUS(opened.status, STATUS_SUCCESS);
+    h2.handle = std::move(*opened.value);
+    EXPECT_TRUE(h2.ExpectRequestRejected(code, kNotGranted));
+    h2.CloseHandle();
+  }
+  // An attribute-only atomic open beside an attribute-only peer can also claim
+  // RWH.
+  {
+    OplockHarness h2;
+    ASSERT_TRUE(h2.Init());
+    auto opened = OpenAsyncNtFile(nt_path, kAttrReadSync, core::kShareAll,
+                                  nt::kFileOpenRequiringOplock);
+    ASSERT_NT_STATUS(opened.status, STATUS_SUCCESS);
+    h2.handle = std::move(*opened.value);
+    ASSERT_TRUE(h2.RequestModern(kOplockRwh));
+    h2.CloseHandle();
+  }
+}
+
+// Opens a peer handle on `holder`'s bounded worker so a filesystem that
+// wrongly parks the create cannot deadlock the thread owning `holder`.
+// On timeout, `holder`'s destructor closes its handle before joining.
+void OpenPeerAsyncNtFileBounded(OplockHarness &holder,
+                                const std::wstring &nt_path, ACCESS_MASK access,
+                                ULONG share, DWORD timeout_ms,
+                                core::UniqueHandle *out) {
+  NTSTATUS st = STATUS_UNSUCCESSFUL;
+  bool valid = false;
+  ASSERT_TRUE(holder.RunNtCreateWorker(nt_path, access, share, nt::kFileOpen,
+                                       nt::kFileNonDirectoryFile, timeout_ms,
+                                       &st, &valid, out));
+  ASSERT_NT_STATUS(st, STATUS_SUCCESS);
+  ASSERT_TRUE(valid);
+}
+
+void VerifyAttrOnlyPeerInteractions(const std::wstring &nt_path,
+                                    DWORD timeout_ms) {
+  constexpr DWORD kNotGranted = static_cast<DWORD>(ERROR_OPLOCK_NOT_GRANTED);
+
+  // A lone attribute-only handle can claim both modern and legacy oplocks.
+  ASSERT_NO_FATAL_FAILURE(ExpectProbeExclusiveOplocks(
+      nt_path, kAttrReadSync, core::kShareAll, /*expect_modern=*/true,
+      /*expect_legacy=*/true));
+
+  // Two attribute-only handles: modern RW/RWH allowed, legacy denied.
+  {
+    auto h1 = OpenAsyncNtFile(nt_path, kAttrReadSync, core::kShareAll);
+    ASSERT_NT_STATUS(h1.status, STATUS_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(ExpectProbeExclusiveOplocks(
+        nt_path, kAttrReadSync, core::kShareAll, /*expect_modern=*/true,
+        /*expect_legacy=*/false));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(VerifyAtomicClaimBesideAttrOnlyPeer(nt_path));
+
+  // An unclaimed atomic oplock on an attribute-only peer still blocks RW/RWH.
+  {
+    OplockHarness h1;
+    ASSERT_TRUE(h1.Init());
+    auto h1_open = OpenAsyncNtFile(nt_path, kAttrReadSync, core::kShareAll,
+                                   nt::kFileOpenRequiringOplock);
+    ASSERT_NT_STATUS(h1_open.status, STATUS_SUCCESS);
+    h1.handle = std::move(*h1_open.value);
+
+    OplockHarness probe;
+    ASSERT_TRUE(probe.Init());
+    ASSERT_NO_FATAL_FAILURE(OpenPeerAsyncNtFileBounded(
+        h1, nt_path, GENERIC_READ, /*share=*/0u, timeout_ms, &probe.handle));
+    ASSERT_NO_FATAL_FAILURE(ExpectExclusiveOplocksOnHandle(
+        probe, /*expect_modern=*/false, /*expect_legacy=*/false));
+  }
+
+  // An RWH held by an attribute-only handle denies RWH/RW/RH to a second one.
+  {
+    OplockHarness h1;
+    ASSERT_TRUE(h1.Init());
+    auto h1_open = OpenAsyncNtFile(nt_path, kAttrReadSync, core::kShareAll);
+    ASSERT_NT_STATUS(h1_open.status, STATUS_SUCCESS);
+    h1.handle = std::move(*h1_open.value);
+    ASSERT_TRUE(h1.RequestModern(kOplockRwh));
+
+    OplockHarness h2;
+    ASSERT_TRUE(h2.Init());
+    ASSERT_NO_FATAL_FAILURE(OpenPeerAsyncNtFileBounded(
+        h1, nt_path, kAttrReadSync, core::kShareAll, timeout_ms, &h2.handle));
+    for (DWORD level : {kOplockRwh, kOplockRwLevel, kOplockRh}) {
+      EXPECT_TRUE(h2.ExpectRequestRejected(nt::kFsctlRequestOplock, kNotGranted,
+                                           level));
+    }
+    EXPECT_EQ(::WaitForSingleObject(h1.break_event.get(), 0), kWaitTimeout);
+  }
+
+  // Upgrading RH -> RWH succeeds while a peer holds only attribute access.
+  {
+    auto h1 = OpenAsyncNtFile(nt_path, kAttrReadSync, core::kShareAll);
+    ASSERT_NT_STATUS(h1.status, STATUS_SUCCESS);
+    OplockHarness h2;
+    ASSERT_TRUE(h2.Init());
+    auto h2_open = OpenAsyncNtFile(nt_path, GENERIC_READ, core::kShareAll);
+    ASSERT_NT_STATUS(h2_open.status, STATUS_SUCCESS);
+    h2.handle = std::move(*h2_open.value);
+    ASSERT_TRUE(h2.RequestModern(kOplockRh));
+    ASSERT_TRUE(h2.RequestModernUpgrade(kOplockRwh));
+    EXPECT_EQ(::WaitForSingleObject(h2.ack_event.get(), 0), kWaitTimeout);
+    h2.CloseHandle();
+  }
+
+  // Two attribute-only peers still allow a single GENERIC_READ handle to claim
+  // RW/RWH while denying legacy exclusive oplocks.
+  {
+    auto h1 = OpenAsyncNtFile(nt_path, kAttrReadSync, core::kShareAll);
+    ASSERT_NT_STATUS(h1.status, STATUS_SUCCESS);
+    auto h2 = OpenAsyncNtFile(
+        nt_path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+        core::kShareAll);
+    ASSERT_NT_STATUS(h2.status, STATUS_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(ExpectProbeExclusiveOplocks(
+        nt_path, GENERIC_READ, /*probe_share=*/0u, /*expect_modern=*/true,
+        /*expect_legacy=*/false));
+  }
+
+  // Two GENERIC_READ peers block RW/RWH even for an attribute-only requester.
+  // With only one GENERIC_READ (or READ_CONTROL) peer, NTFS on builds 19045 and
+  // 26300 omits the attribute-only requester from OpenCount and grants RW/RWH
+  // (even across processes and with an exclusive byte-range lock on h1);
+  // dokan3.sys intentionally counts the requester itself, tested in
+  // driver_test.
+  {
+    auto h1 = OpenAsyncNtFile(nt_path, GENERIC_READ, core::kShareAll);
+    ASSERT_NT_STATUS(h1.status, STATUS_SUCCESS);
+    auto h2 = OpenAsyncNtFile(nt_path, GENERIC_READ, core::kShareAll);
+    ASSERT_NT_STATUS(h2.status, STATUS_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(ExpectProbeExclusiveOplocks(
+        nt_path, kAttrReadSync, core::kShareAll, /*expect_modern=*/false,
+        /*expect_legacy=*/false));
+  }
+}
+
+enum class ImageOplockKind {
+  kAtomicReq,
+  kR,
+  kRh,
+  kRw,
+  kRwh,
+  kLevel1,
+  kBatch,
+  kFilter,
+};
+
+const char *ImageOplockKindName(ImageOplockKind kind) noexcept {
+  switch (kind) {
+    case ImageOplockKind::kAtomicReq:
+      return "REQ";
+    case ImageOplockKind::kR:
+      return "R";
+    case ImageOplockKind::kRh:
+      return "RH";
+    case ImageOplockKind::kRw:
+      return "RW";
+    case ImageOplockKind::kRwh:
+      return "RWH";
+    case ImageOplockKind::kLevel1:
+      return "L1";
+    case ImageOplockKind::kBatch:
+      return "BAT";
+    case ImageOplockKind::kFilter:
+      return "FLT";
+  }
+  return "UNKNOWN";
+}
+
+void AcquireImageOplock(const std::wstring &nt_path, ACCESS_MASK access,
+                        ULONG share, ImageOplockKind kind, OplockHarness *out) {
+  ASSERT_TRUE(out->Init());
+  const ULONG extra =
+      (kind == ImageOplockKind::kAtomicReq) ? nt::kFileOpenRequiringOplock : 0u;
+  auto opened = OpenAsyncNtFile(nt_path, access, share, extra);
+  ASSERT_NT_STATUS(opened.status, STATUS_SUCCESS);
+  ASSERT_TRUE(opened.value.has_value());
+  out->handle = std::move(*opened.value);
+
+  switch (kind) {
+    case ImageOplockKind::kAtomicReq:
+      return;
+    case ImageOplockKind::kR:
+      ASSERT_TRUE(out->RequestModern(OPLOCK_LEVEL_CACHE_READ));
+      return;
+    case ImageOplockKind::kRh:
+      ASSERT_TRUE(out->RequestModern(kOplockRh));
+      return;
+    case ImageOplockKind::kRw:
+      ASSERT_TRUE(out->RequestModern(kOplockRwLevel));
+      return;
+    case ImageOplockKind::kRwh:
+      ASSERT_TRUE(out->RequestModern(kOplockRwh));
+      return;
+    case ImageOplockKind::kLevel1:
+      ASSERT_TRUE(out->RequestLegacy(nt::kFsctlRequestOplockLevel1));
+      return;
+    case ImageOplockKind::kBatch:
+      ASSERT_TRUE(out->RequestLegacy(nt::kFsctlRequestBatchOplock));
+      return;
+    case ImageOplockKind::kFilter:
+      ASSERT_TRUE(out->RequestLegacy(nt::kFsctlRequestFilterOplock));
+      return;
+  }
+}
+
+void VerifyImageOplockBreak(OplockHarness &h, ImageOplockKind kind,
+                            DWORD timeout_ms) {
+  switch (kind) {
+    case ImageOplockKind::kAtomicReq:
+      return;
+    case ImageOplockKind::kR:
+      ASSERT_TRUE(h.WaitModernBreak(timeout_ms, OPLOCK_LEVEL_CACHE_READ, 0u,
+                                    /*expect_ack_required=*/false));
+      return;
+    case ImageOplockKind::kRh:
+      ASSERT_TRUE(h.WaitModernBreak(timeout_ms, kOplockRh, 0u,
+                                    /*expect_ack_required=*/true));
+      return;
+    case ImageOplockKind::kRw:
+      ASSERT_TRUE(h.WaitModernBreak(timeout_ms, kOplockRwLevel, 0u,
+                                    /*expect_ack_required=*/true));
+      return;
+    case ImageOplockKind::kRwh:
+      ASSERT_TRUE(h.WaitModernBreak(timeout_ms, kOplockRwh, 0u,
+                                    /*expect_ack_required=*/true));
+      return;
+    case ImageOplockKind::kLevel1:
+    case ImageOplockKind::kBatch:
+    case ImageOplockKind::kFilter:
+      ASSERT_TRUE(h.WaitBreak(timeout_ms));
+      return;
+  }
+}
+
+void RunImageOverwriteMatrixRow(const std::wstring &nt_path,
+                                ACCESS_MASK h1_access, ImageOplockKind kind,
+                                bool skips_shared_write_h, DWORD timeout_ms) {
+  SCOPED_TRACE(::testing::Message() << "h1=0x" << std::hex << h1_access
+                                    << " kind=" << ImageOplockKindName(kind));
+  constexpr ULONG kSyncFile =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+  constexpr ACCESS_MASK kWriteSync = FILE_WRITE_DATA | SYNCHRONIZE;
+  const bool is_handle_or_atomic =
+      (kind == ImageOplockKind::kAtomicReq || kind == ImageOplockKind::kRh);
+  const bool req_cannot_break = kind == ImageOplockKind::kRwh ||
+                                kind == ImageOplockKind::kBatch ||
+                                kind == ImageOplockKind::kFilter ||
+                                (is_handle_or_atomic && !skips_shared_write_h);
+  const bool plain_blocks = (kind != ImageOplockKind::kR) &&
+                            !(is_handle_or_atomic && skips_shared_write_h);
+
+  // FILE_OVERWRITE_IF | FILE_OPEN_REQUIRING_OPLOCK never breaks h1.
+  {
+    OplockHarness h1;
+    ASSERT_NO_FATAL_FAILURE(
+        AcquireImageOplock(nt_path, h1_access, core::kShareAll, kind, &h1));
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    bool valid = false;
+    ASSERT_TRUE(h1.RunNtCreateWorker(
+        nt_path, kWriteSync, core::kShareAll, nt::kFileOverwriteIf,
+        kSyncFile | nt::kFileOpenRequiringOplock, timeout_ms, &st, &valid));
+    EXPECT_FALSE(valid);
+    EXPECT_NT_STATUS(st, req_cannot_break ? nt::kStatusCannotBreakOplock
+                                          : STATUS_SHARING_VIOLATION);
+    if (kind != ImageOplockKind::kAtomicReq) {
+      EXPECT_EQ(::WaitForSingleObject(h1.break_event.get(), 0), kWaitTimeout);
+    }
+  }
+
+  // FILE_OVERWRITE_IF | FILE_COMPLETE_IF_OPLOCKED breaks first, then fails
+  // immediately with STATUS_SHARING_VIOLATION.
+  {
+    OplockHarness h1;
+    ASSERT_NO_FATAL_FAILURE(
+        AcquireImageOplock(nt_path, h1_access, core::kShareAll, kind, &h1));
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    bool valid = false;
+    ASSERT_TRUE(h1.RunNtCreateWorker(
+        nt_path, kWriteSync, core::kShareAll, nt::kFileOverwriteIf,
+        kSyncFile | nt::kFileCompleteIfOplocked, timeout_ms, &st, &valid));
+    EXPECT_FALSE(valid);
+    EXPECT_NT_STATUS(st, STATUS_SHARING_VIOLATION);
+    ASSERT_NO_FATAL_FAILURE(VerifyImageOplockBreak(h1, kind, timeout_ms));
+  }
+
+  // Plain FILE_OVERWRITE_IF breaks first, then parks on active handle/write
+  // oplocks until h1 closes before returning STATUS_SHARING_VIOLATION.
+  {
+    OplockHarness h1;
+    ASSERT_NO_FATAL_FAILURE(
+        AcquireImageOplock(nt_path, h1_access, core::kShareAll, kind, &h1));
+    ASSERT_TRUE(h1.StartNtCreateWorker(nt_path, kWriteSync, core::kShareAll,
+                                       nt::kFileOverwriteIf, kSyncFile));
+    ASSERT_NO_FATAL_FAILURE(VerifyImageOplockBreak(h1, kind, timeout_ms));
+    if (plain_blocks) {
+      ASSERT_TRUE(h1.WaitWorkerStarted(timeout_ms));
+      const DWORD probe_ms = (kind == ImageOplockKind::kAtomicReq) ? 150u : 80u;
+      EXPECT_EQ(::WaitForSingleObject(h1.WorkerDoneEvent(), probe_ms),
+                kWaitTimeout);
+      h1.CloseHandle();
+    }
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    bool valid = false;
+    ASSERT_TRUE(h1.WaitNtCreateWorker(timeout_ms, &st, &valid));
+    EXPECT_FALSE(valid);
+    EXPECT_NT_STATUS(st, STATUS_SHARING_VIOLATION);
+  }
+}
+
+void VerifyImageOverwriteDispositionsAndWakeups(const std::wstring &nt_path,
+                                                bool skips_shared_write_h,
+                                                DWORD timeout_ms) {
+  constexpr ULONG kSyncFile =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+  constexpr ACCESS_MASK kWriteSync = FILE_WRITE_DATA | SYNCHRONIZE;
+  const struct {
+    const char *label;
+    ACCESS_MASK access;
+    ULONG disp;
+  } kDisps[] = {
+      {"FILE_OVERWRITE", kWriteSync, nt::kFileOverwrite},
+      {"FILE_SUPERSEDE", DELETE | kWriteSync, nt::kFileSupersede},
+  };
+  for (const auto &tc : kDisps) {
+    SCOPED_TRACE(tc.label);
+    OplockHarness h1;
+    ASSERT_NO_FATAL_FAILURE(
+        AcquireImageOplock(nt_path, kAttrReadSync, core::kShareAll,
+                           ImageOplockKind::kAtomicReq, &h1));
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    ASSERT_TRUE(h1.RunNtCreateWorker(
+        nt_path, tc.access, core::kShareAll, tc.disp,
+        kSyncFile | nt::kFileOpenRequiringOplock, timeout_ms, &st));
+    EXPECT_NT_STATUS(st, nt::kStatusCannotBreakOplock);
+
+    ASSERT_TRUE(h1.StartNtCreateWorker(nt_path, tc.access, core::kShareAll,
+                                       tc.disp, kSyncFile));
+    ASSERT_TRUE(h1.WaitWorkerStarted(timeout_ms));
+    EXPECT_EQ(::WaitForSingleObject(h1.WorkerDoneEvent(), 150u), kWaitTimeout);
+    h1.CloseHandle();
+    ASSERT_TRUE(h1.WaitNtCreateWorker(timeout_ms, &st));
+    EXPECT_NT_STATUS(st, STATUS_SHARING_VIOLATION);
+
+    OplockHarness h_data;
+    ASSERT_NO_FATAL_FAILURE(
+        AcquireImageOplock(nt_path, kDataReadAttrSync, core::kShareAll,
+                           ImageOplockKind::kAtomicReq, &h_data));
+    ASSERT_TRUE(h_data.RunNtCreateWorker(
+        nt_path, tc.access, core::kShareAll, tc.disp,
+        kSyncFile | nt::kFileOpenRequiringOplock, timeout_ms, &st));
+    EXPECT_NT_STATUS(st, skips_shared_write_h ? STATUS_SHARING_VIOLATION
+                                              : nt::kStatusCannotBreakOplock);
+  }
+
+  // Without FILE_SHARE_WRITE, h1(0x100081, REQ) conflicts on every OS build.
+  {
+    OplockHarness h1;
+    ASSERT_NO_FATAL_FAILURE(
+        AcquireImageOplock(nt_path, kDataReadAttrSync, FILE_SHARE_READ,
+                           ImageOplockKind::kAtomicReq, &h1));
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    ASSERT_TRUE(h1.RunNtCreateWorker(
+        nt_path, kWriteSync, core::kShareAll, nt::kFileOverwriteIf,
+        kSyncFile | nt::kFileOpenRequiringOplock, timeout_ms, &st));
+    EXPECT_NT_STATUS(st, nt::kStatusCannotBreakOplock);
+    ASSERT_TRUE(h1.RunNtCreateWorker(
+        nt_path, kWriteSync, core::kShareAll, nt::kFileOverwriteIf,
+        kSyncFile | nt::kFileCompleteIfOplocked, timeout_ms, &st));
+    EXPECT_NT_STATUS(st, STATUS_SHARING_VIOLATION);
+    ASSERT_TRUE(h1.StartNtCreateWorker(nt_path, kWriteSync, core::kShareAll,
+                                       nt::kFileOverwriteIf, kSyncFile));
+    ASSERT_TRUE(h1.WaitWorkerStarted(timeout_ms));
+    EXPECT_EQ(::WaitForSingleObject(h1.WorkerDoneEvent(), 150u), kWaitTimeout);
+    h1.CloseHandle();
+    ASSERT_TRUE(h1.WaitNtCreateWorker(timeout_ms, &st));
+    EXPECT_NT_STATUS(st, STATUS_SHARING_VIOLATION);
+  }
+
+  // Without FILE_SHARE_READ on the overwrite itself, h1(0x100081, kShareAll,
+  // REQ) conflicts with the incoming open on every OS build.
+  {
+    OplockHarness h1;
+    ASSERT_NO_FATAL_FAILURE(
+        AcquireImageOplock(nt_path, kDataReadAttrSync, core::kShareAll,
+                           ImageOplockKind::kAtomicReq, &h1));
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    ASSERT_TRUE(h1.RunNtCreateWorker(
+        nt_path, kWriteSync, /*share=*/0u, nt::kFileOverwriteIf,
+        kSyncFile | nt::kFileOpenRequiringOplock, timeout_ms, &st));
+    EXPECT_NT_STATUS(st, nt::kStatusCannotBreakOplock);
+    ASSERT_TRUE(h1.StartNtCreateWorker(nt_path, kWriteSync, /*share=*/0u,
+                                       nt::kFileOverwriteIf, kSyncFile));
+    ASSERT_TRUE(h1.WaitWorkerStarted(timeout_ms));
+    EXPECT_EQ(::WaitForSingleObject(h1.WorkerDoneEvent(), 150u), kWaitTimeout);
+    h1.CloseHandle();
+    ASSERT_TRUE(h1.WaitNtCreateWorker(timeout_ms, &st));
+    EXPECT_NT_STATUS(st, STATUS_SHARING_VIOLATION);
+  }
+
+  // Acknowledging RH -> None wakes a blocked plain overwrite while h1 stays
+  // open.
+  {
+    OplockHarness h1;
+    ASSERT_NO_FATAL_FAILURE(AcquireImageOplock(
+        nt_path, kAttrReadSync, core::kShareAll, ImageOplockKind::kRh, &h1));
+    ASSERT_TRUE(h1.StartNtCreateWorker(nt_path, kWriteSync, core::kShareAll,
+                                       nt::kFileOverwriteIf, kSyncFile));
+    ASSERT_TRUE(h1.WaitModernBreak(timeout_ms, kOplockRh, 0u,
+                                   /*expect_ack_required=*/true));
+    EXPECT_EQ(::WaitForSingleObject(h1.WorkerDoneEvent(), 80u), kWaitTimeout);
+    ASSERT_TRUE(h1.SendModernImmediateAck(0u, timeout_ms));
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    ASSERT_TRUE(h1.WaitNtCreateWorker(timeout_ms, &st));
+    EXPECT_NT_STATUS(st, STATUS_SHARING_VIOLATION);
+  }
+
+  // Claiming R on an atomic reservation releases the handle-level wait and
+  // wakes a blocked plain overwrite with STATUS_SHARING_VIOLATION.
+  {
+    OplockHarness h1;
+    ASSERT_NO_FATAL_FAILURE(
+        AcquireImageOplock(nt_path, kAttrReadSync, core::kShareAll,
+                           ImageOplockKind::kAtomicReq, &h1));
+    ASSERT_TRUE(h1.StartNtCreateWorker(nt_path, kWriteSync, core::kShareAll,
+                                       nt::kFileOverwriteIf, kSyncFile));
+    ASSERT_TRUE(h1.WaitWorkerStarted(timeout_ms));
+    EXPECT_EQ(::WaitForSingleObject(h1.WorkerDoneEvent(), 150u), kWaitTimeout);
+    ASSERT_TRUE(h1.RequestModern(OPLOCK_LEVEL_CACHE_READ));
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    ASSERT_TRUE(h1.WaitNtCreateWorker(timeout_ms, &st));
+    EXPECT_NT_STATUS(st, STATUS_SHARING_VIOLATION);
+  }
+}
+
+}  // namespace
+
+// Spec: NTFS FSCTL_REQUEST_OPLOCK open-count parity -- peer handles holding
+// only FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, and/or SYNCHRONIZE do not
+// block modern RW/RWH grants, while every other access bit blocks RW/RWH and
+// legacy Level 1, Batch, and Filter oplocks still count all open handles.
+TEST_F(LocksOplocksTest, AttributeOnlyOpenAllowsModernExclusiveOplock) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+
+  const std::wstring path = TestPath(L"oplock_attr_only.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "attr_only_oplock_data"));
+  const std::wstring nt_path = TestNtPath(L"oplock_attr_only.dat");
+
+  constexpr ACCESS_MASK kAttrOnlyMasks[] = {
+      FILE_READ_ATTRIBUTES,
+      FILE_WRITE_ATTRIBUTES,
+      SYNCHRONIZE,
+      FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+      FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+      FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+  };
+  for (ACCESS_MASK mask : kAttrOnlyMasks) {
+    SCOPED_TRACE(::testing::Message() << "attr_only=0x" << std::hex << mask);
+    auto h1 = OpenAsyncNtFile(nt_path, mask, /*share=*/0u);
+    ASSERT_NT_STATUS(h1.status, STATUS_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(ExpectProbeExclusiveOplocks(
+        nt_path, GENERIC_READ, /*probe_share=*/0u, /*expect_modern=*/true,
+        /*expect_legacy=*/false));
+    h1.value->reset();
+    ASSERT_NO_FATAL_FAILURE(ExpectProbeExclusiveOplocks(
+        nt_path, GENERIC_READ, /*probe_share=*/0u, /*expect_modern=*/true,
+        /*expect_legacy=*/true));
+  }
+
+  // Backup-intent and no-recall create options keep an attribute-only open
+  // excluded from modern RW/RWH open counting.
+  {
+    auto h1 =
+        OpenAsyncNtFile(nt_path, kAttrReadSync, core::kShareAll,
+                        nt::kFileOpenForBackupIntent | nt::kFileOpenNoRecall);
+    ASSERT_NT_STATUS(h1.status, STATUS_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(ExpectProbeExclusiveOplocks(
+        nt_path, GENERIC_READ, /*probe_share=*/0u, /*expect_modern=*/true,
+        /*expect_legacy=*/false));
+  }
+
+  constexpr ACCESS_MASK kBlockingMasks[] = {
+      FILE_READ_DATA,
+      FILE_WRITE_DATA,
+      FILE_APPEND_DATA,
+      FILE_READ_EA,
+      FILE_WRITE_EA,
+      FILE_EXECUTE,
+      FILE_DELETE_CHILD,
+      DELETE,
+      READ_CONTROL,
+      WRITE_DAC,
+      WRITE_OWNER,
+      MAXIMUM_ALLOWED,
+      FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+  };
+  for (ACCESS_MASK mask : kBlockingMasks) {
+    SCOPED_TRACE(::testing::Message() << "blocking=0x" << std::hex << mask);
+    auto h1 = OpenAsyncNtFile(nt_path, mask, core::kShareAll);
+    ASSERT_NT_STATUS(h1.status, STATUS_SUCCESS);
+    ASSERT_NO_FATAL_FAILURE(ExpectProbeExclusiveOplocks(
+        nt_path, GENERIC_READ, core::kShareAll, /*expect_modern=*/false,
+        /*expect_legacy=*/false));
+  }
+
+  if (Os().has_security_privilege) {
+    auto sec_token = core::CreateTokenWithPrivilege(SE_SECURITY_NAME);
+    ASSERT_WIN32_OK(sec_token);
+    // Also combine with kAttrReadSync so stripping ACCESS_SYSTEM_SECURITY from
+    // DesiredAccess leaves a non-zero attribute-only mask and is still caught.
+    constexpr ACCESS_MASK kSecurityMasks[] = {
+        ACCESS_SYSTEM_SECURITY,
+        kAttrReadSync | ACCESS_SYSTEM_SECURITY,
+    };
+    for (ACCESS_MASK mask : kSecurityMasks) {
+      SCOPED_TRACE(::testing::Message()
+                   << "blocking_sec=0x" << std::hex << mask);
+      core::UniqueHandle h1;
+      {
+        core::ScopedImpersonation imp(sec_token.value->get());
+        ASSERT_TRUE(imp.active()) << core::FormatWin32Error(imp.error());
+        auto opened = OpenAsyncNtFile(nt_path, mask, core::kShareAll);
+        ASSERT_NT_STATUS(opened.status, STATUS_SUCCESS);
+        h1 = std::move(*opened.value);
+      }
+      ASSERT_NO_FATAL_FAILURE(ExpectProbeExclusiveOplocks(
+          nt_path, GENERIC_READ, core::kShareAll, /*expect_modern=*/false,
+          /*expect_legacy=*/false));
+    }
+  }
+
+  ASSERT_NO_FATAL_FAILURE(VerifyAttrOnlyPeerInteractions(
+      nt_path, Config().timing.async_timeout_ms));
+}
+
+// Spec: NTFS IRP_MJ_CREATE ordering for destructive creates on an active
+// SEC_IMAGE mapping. FILE_OPEN_REQUIRING_OPLOCK checks the image section ahead
+// of non-batch/filter oplocks (so R, RW, and Level 1 fail with
+// STATUS_SHARING_VIOLATION without breaking, while handle/atomic oplocks invoke
+// FsRtlOplockBreakH); plain and FILE_COMPLETE_IF_OPLOCKED overwrites check
+// oplocks first, then reject or park on handle oplocks on the image section.
+TEST_F(LocksOplocksTest, ImageMappedOverwriteOplockOrdering) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+
+  const std::wstring img_path = TestPath(L"oplock_sec_image.exe");
+  const std::wstring nt_path = TestNtPath(L"oplock_sec_image.exe");
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  ASSERT_WIN32_OK(CopyCurrentExecutableTo(img_path));
+
+  LARGE_INTEGER orig_size{};
+  core::UniqueHandle img_map;
+  core::UniqueViewOfFile img_view;
+  {
+    auto h_img = core::CreateWin32File(img_path, GENERIC_READ | GENERIC_EXECUTE,
+                                       core::kShareAll, OPEN_EXISTING,
+                                       FILE_ATTRIBUTE_NORMAL);
+    ASSERT_WIN32_OK(h_img);
+    ASSERT_NE(::GetFileSizeEx(h_img.value->get(), &orig_size), FALSE)
+        << core::FormatWin32Error(::GetLastError());
+    ASSERT_GT(orig_size.QuadPart, 0);
+    img_map.reset(::CreateFileMappingW(
+        h_img.value->get(), nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr));
+    ASSERT_TRUE(img_map.valid()) << core::FormatWin32Error(::GetLastError());
+    img_view.reset(::MapViewOfFile(img_map.get(), FILE_MAP_READ, 0, 0, 0));
+    ASSERT_TRUE(img_view.valid()) << core::FormatWin32Error(::GetLastError());
+  }
+
+  constexpr ImageOplockKind kKinds[] = {
+      ImageOplockKind::kAtomicReq, ImageOplockKind::kR,
+      ImageOplockKind::kRh,        ImageOplockKind::kRw,
+      ImageOplockKind::kRwh,       ImageOplockKind::kLevel1,
+      ImageOplockKind::kBatch,     ImageOplockKind::kFilter,
+  };
+  // Starting with Windows Server 2022 (build 20348), sharing-violation handle
+  // oplock breaks skip REQ/RH handles whose FileObject shares write access.
+  const bool data_skips_h = Os().build >= core::kBuildServer2022;
+  for (ImageOplockKind kind : kKinds) {
+    ASSERT_NO_FATAL_FAILURE(
+        RunImageOverwriteMatrixRow(nt_path, kAttrReadSync, kind,
+                                   /*skips_shared_write_h=*/false, timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(RunImageOverwriteMatrixRow(
+        nt_path, kDataReadAttrSync, kind, data_skips_h, timeout_ms));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(VerifyImageOverwriteDispositionsAndWakeups(
+      nt_path, data_skips_h, timeout_ms));
+
+  img_view.reset();
+  img_map.reset();
+
+  auto check =
+      core::CreateWin32File(img_path, FILE_READ_ATTRIBUTES, core::kShareAll,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(check);
+  LARGE_INTEGER final_size{};
+  ASSERT_NE(::GetFileSizeEx(check.value->get(), &final_size), FALSE)
+      << core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(final_size.QuadPart, orig_size.QuadPart);
+}
+
+// Spec: WDK FsRtlOplockBreakH2 / NTFS -- on Windows Server 2022 (build 20348,
+// NTDDI_WIN10_FE) and later, FsRtlOplockBreakH2 with
+// OPLOCK_FLAG_BREAKING_FOR_SHARING_VIOLATION lets a sharing-violation handle
+// oplock break skip an RH handle whose FileObject already shares the requested
+// access (here h1 shares write while h2 denies it). Older builds break h1's RH
+// oplock and fail FILE_OPEN_REQUIRING_OPLOCK with STATUS_CANNOT_BREAK_OPLOCK.
+TEST_F(LocksOplocksTest, SharingViolationSkipsCompatibleHandleOplock) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+
+  const std::wstring path = TestPath(L"oplock_share_compat_rh.dat");
+  ASSERT_WIN32_OK(core::WriteFileContents(path, "share_compat_rh"));
+  const std::wstring nt_path = TestNtPath(L"oplock_share_compat_rh.dat");
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  constexpr ULONG kSyncFile =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+  constexpr ACCESS_MASK kWriteSync = FILE_WRITE_DATA | SYNCHRONIZE;
+  const bool skips_compat = Os().build >= core::kBuildServer2022;
+
+  for (ACCESS_MASK h1_access : {kDataReadAttrSync, kAttrReadSync}) {
+    SCOPED_TRACE(::testing::Message() << "h1=0x" << std::hex << h1_access);
+    const bool expect_skip = skips_compat && (h1_access == kDataReadAttrSync);
+    OplockHarness h1;
+    ASSERT_NO_FATAL_FAILURE(AcquireImageOplock(
+        nt_path, h1_access, core::kShareAll, ImageOplockKind::kRh, &h1));
+    core::UniqueHandle h2;
+    ASSERT_NO_FATAL_FAILURE(OpenPeerAsyncNtFileBounded(
+        h1, nt_path, kDataReadAttrSync, FILE_SHARE_READ, timeout_ms, &h2));
+
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    ASSERT_TRUE(h1.RunNtCreateWorker(
+        nt_path, kWriteSync, core::kShareAll, nt::kFileOverwriteIf,
+        kSyncFile | nt::kFileOpenRequiringOplock, timeout_ms, &st));
+    EXPECT_NT_STATUS(st, expect_skip ? STATUS_SHARING_VIOLATION
+                                     : nt::kStatusCannotBreakOplock);
+    EXPECT_EQ(::WaitForSingleObject(h1.break_event.get(), 0), kWaitTimeout);
+
+    ASSERT_TRUE(h1.StartNtCreateWorker(nt_path, kWriteSync, core::kShareAll,
+                                       nt::kFileOverwriteIf, kSyncFile));
+    if (expect_skip) {
+      ASSERT_TRUE(h1.WaitNtCreateWorker(timeout_ms, &st));
+      EXPECT_NT_STATUS(st, STATUS_SHARING_VIOLATION);
+      EXPECT_EQ(::WaitForSingleObject(h1.break_event.get(), 0), kWaitTimeout);
+    } else {
+      ASSERT_TRUE(h1.WaitModernBreak(timeout_ms, kOplockRh,
+                                     OPLOCK_LEVEL_CACHE_READ,
+                                     /*expect_ack_required=*/true));
+      EXPECT_EQ(::WaitForSingleObject(h1.WorkerDoneEvent(), 80u), kWaitTimeout);
+      h1.CloseHandle();
+      ASSERT_TRUE(h1.WaitNtCreateWorker(timeout_ms, &st));
+      EXPECT_NT_STATUS(st, STATUS_SHARING_VIOLATION);
+    }
   }
 }
 

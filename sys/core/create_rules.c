@@ -110,3 +110,24 @@ bool DokanCoreNormalizeCreateReply(uint32_t reply_status, uint64_t reply_info,
   *out_info = info;
   return true;
 }
+
+bool DokanCoreIsAttributeOnlyAccess(uint32_t access_mask,
+                                    bool is_destructive_create) {
+  return !is_destructive_create && access_mask != 0u &&
+         (access_mask & ~DOKAN_CORE_ATTRIBUTE_ONLY_ACCESS_MASK) == 0u;
+}
+
+uint32_t DokanCoreExclusiveOplockOpenCount(uint32_t total_open_or_pending,
+                                           uint32_t attr_only_open_or_pending,
+                                           bool requester_is_attr_only,
+                                           bool is_modern_request) {
+  if (!is_modern_request || attr_only_open_or_pending > total_open_or_pending ||
+      (requester_is_attr_only && attr_only_open_or_pending == 0u) ||
+      (!requester_is_attr_only &&
+       attr_only_open_or_pending == total_open_or_pending)) {
+    return total_open_or_pending;
+  }
+  const uint32_t other_attr_only =
+      attr_only_open_or_pending - (requester_is_attr_only ? 1u : 0u);
+  return total_open_or_pending - other_attr_only;
+}

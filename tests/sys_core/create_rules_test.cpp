@@ -329,4 +329,82 @@ TEST(CreateRulesTest, NormalizeCreateReplyNullOutputsAndTruthTable) {
   }
 }
 
+TEST(CreateRulesTest, IsAttributeOnlyAccessAllBitsAndCombinations) {
+  EXPECT_EQ(DOKAN_CORE_ATTRIBUTE_ONLY_ACCESS_MASK, 0x00100180u);
+  EXPECT_FALSE(DokanCoreIsAttributeOnlyAccess(0u, false));
+  EXPECT_FALSE(DokanCoreIsAttributeOnlyAccess(0u, true));
+
+  for (uint32_t bit = 0u; bit < 32u; ++bit) {
+    const uint32_t mask = 1u << bit;
+    const bool expected = mask == DOKAN_CORE_FILE_READ_ATTRIBUTES ||
+                          mask == DOKAN_CORE_FILE_WRITE_ATTRIBUTES ||
+                          mask == DOKAN_CORE_SYNCHRONIZE;
+    SCOPED_TRACE(::testing::Message()
+                 << "bit=" << bit << " mask=0x" << std::hex << mask);
+    EXPECT_EQ(DokanCoreIsAttributeOnlyAccess(mask, false), expected);
+    EXPECT_FALSE(DokanCoreIsAttributeOnlyAccess(mask, true));
+    EXPECT_EQ(DokanCoreIsAttributeOnlyAccess(
+                  mask | DOKAN_CORE_ATTRIBUTE_ONLY_ACCESS_MASK, false),
+              expected);
+  }
+
+  constexpr uint32_t kAllowedCombos[] = {
+      DOKAN_CORE_FILE_READ_ATTRIBUTES | DOKAN_CORE_FILE_WRITE_ATTRIBUTES,
+      DOKAN_CORE_FILE_READ_ATTRIBUTES | DOKAN_CORE_SYNCHRONIZE,
+      DOKAN_CORE_FILE_WRITE_ATTRIBUTES | DOKAN_CORE_SYNCHRONIZE,
+      DOKAN_CORE_ATTRIBUTE_ONLY_ACCESS_MASK,
+  };
+  for (uint32_t mask : kAllowedCombos) {
+    EXPECT_TRUE(DokanCoreIsAttributeOnlyAccess(mask, false));
+    EXPECT_FALSE(DokanCoreIsAttributeOnlyAccess(mask, true));
+  }
+
+  // READ_CONTROL, FILE_READ_EA, DELETE, ACCESS_SYSTEM_SECURITY,
+  // MAXIMUM_ALLOWED, and GENERIC_READ must stay excluded.
+  constexpr uint32_t kRejectedCombos[] = {
+      0x00120080u, 0x00100088u, 0x00110080u,
+      0x01100080u, 0x02100080u, 0x80000000u,
+  };
+  for (uint32_t mask : kRejectedCombos) {
+    EXPECT_FALSE(DokanCoreIsAttributeOnlyAccess(mask, false));
+  }
+}
+
+TEST(CreateRulesTest, ExclusiveOplockOpenCountTruthTable) {
+  // Single handle (data or attribute-only) sees OpenCount == 1.
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(1u, 0u, false, true), 1u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(1u, 1u, true, true), 1u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(1u, 1u, true, false), 1u);
+
+  // Data handle + attribute-only peer: data requester sees 1 on modern and 2 on
+  // legacy; attribute-only requester still counts itself and sees 2.
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(2u, 1u, false, true), 1u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(2u, 1u, false, false), 2u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(2u, 1u, true, true), 2u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(2u, 1u, true, false), 2u);
+
+  // Two attribute-only handles: modern sees 1 (peer excluded, self counted),
+  // legacy sees 2.
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(2u, 2u, true, true), 1u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(2u, 2u, true, false), 2u);
+
+  // Multiple peers: 1 data + 2 attr-only, and 2 data + 1 attr-only.
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(3u, 2u, false, true), 1u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(3u, 2u, true, true), 2u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(3u, 2u, false, false), 3u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(3u, 1u, false, true), 2u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(3u, 1u, true, true), 3u);
+
+  // Zero-open and inconsistent inputs fall back to total_open_or_pending
+  // without subtraction (so any total >= 2 denies an exclusive oplock).
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(0u, 0u, false, true), 0u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(1u, 1u, false, true), 1u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(2u, 2u, false, true), 2u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(2u, 5u, true, true), 2u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(2u, 5u, false, true), 2u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(2u, 0u, true, true), 2u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(0u, 0u, true, true), 0u);
+  EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(0u, 1u, false, true), 0u);
+}
+
 }  // namespace

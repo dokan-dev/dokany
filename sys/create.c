@@ -94,6 +94,7 @@ DokanFreeCCB(__in PREQUEST_CONTEXT RequestContext, __in PDokanCCB ccb) {
 
   DokanFCBLockRW(fcb);
 
+  ASSERT(!ccb->AttributeOnlyCounted);
   DOKAN_LOG_FINE_IRP(RequestContext, "Free CCB=%p", ccb);
 
   if (IsListEmpty(&ccb->NextCCB)) {
@@ -276,6 +277,7 @@ static VOID DokanUnwindRetryCreateState(__in PREQUEST_CONTEXT RequestContext,
                                         __in PDokanCCB Ccb,
                                         __in PDokanFCB Fcb) {
   ASSERT(!Ccb->PendingCreateCounted);
+  ASSERT(!Ccb->AttributeOnlyCounted);
   ASSERT(!Ccb->PendingOverwriteCounted);
   Ccb->OplockBreakInProgress = FALSE;
   DokanMaybeBackOutAtomicOplockRequest(Ccb, RequestContext->Irp);
@@ -751,10 +753,221 @@ static BOOLEAN DokanIsDestructiveFileCreate(__in PDokanFCB Fcb,
                    !DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY));
 }
 
-// Validates image/data section constraints and flushes/purges cached data
-// before dispatching a destructive FILE_OVERWRITE, FILE_OVERWRITE_IF, or
-// FILE_SUPERSEDE create to user mode. Must be called on a create dispatch or
-// oplock-retry thread at PASSIVE_LEVEL (never on a user-mode pull thread) with
+// Declared in WDK ntifs.h under NTDDI_WIN10_FE (build 20348); sys/sys.vcxproj
+// targets NTDDI_VERSION=0x0A000000, so provide the fallback constant and pass
+// it only to g_FsRtlOplockBreakH2 when resolved in DriverEntry.
+#ifndef OPLOCK_FLAG_BREAKING_FOR_SHARING_VIOLATION
+#define OPLOCK_FLAG_BREAKING_FOR_SHARING_VIOLATION 0x00000080
+#endif
+
+// Returns a conservative superset of the requested and privilege-granted create
+// access bits; any extra bit only keeps the open counted or breaks a handle
+// oplock. Must run at PASSIVE_LEVEL because ACCESS_STATE may reside in paged
+// pool.
+static ACCESS_MASK DokanGetEffectiveCreateAccess(
+    __in const IO_STACK_LOCATION *IrpSp,
+    __in const EVENT_CONTEXT *EventContext) {
+  ACCESS_MASK access =
+      EventContext->Operation.Create.SecurityContext.DesiredAccess;
+  const ACCESS_STATE *accessState =
+      IrpSp->Parameters.Create.SecurityContext->AccessState;
+  if (accessState != NULL) {
+    // Include PreviouslyGrantedAccess (such as ACCESS_SYSTEM_SECURITY
+    // granted via SeSecurityPrivilege), RemainingDesiredAccess, and
+    // OriginalDesiredAccess so stripped or unmapped bits stay visible.
+    access |= accessState->RemainingDesiredAccess |
+              accessState->PreviouslyGrantedAccess |
+              accessState->OriginalDesiredAccess;
+  }
+  return access;
+}
+
+// Requests an asynchronous handle-level oplock break after a sharing violation
+// in IRP_MJ_CREATE. On build 20348+, calls FsRtlOplockBreakH2 with the
+// incoming access and share masks so share-compatible RH/atomic holders are
+// skipped (FsRtlOplockBreakH alone ignores the flag without those masks).
+// Returns STATUS_PENDING if the IRP was parked for retry, STATUS_SUCCESS if no
+// handle oplock needed breaking, or an error status (such as
+// STATUS_CANNOT_BREAK_OPLOCK or STATUS_INSUFFICIENT_RESOURCES). Caller must
+// run at PASSIVE_LEVEL holding DokanFCBLockRW(Fcb) exclusively with no
+// committed share access, pending counts, or atomic oplock reservation on the
+// CCB.
+static NTSTATUS DokanBreakHandleOplockForSharingViolation(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    __in const EVENT_CONTEXT *EventContext) {
+  OplockDebugRecordFlag(Fcb, DOKAN_OPLOCK_DEBUG_EXPLICIT_BREAK_IN_CREATE);
+  OplockDebugRecordProcess(Fcb);
+
+  PIRP_ENTRY cancelEntry =
+      DokanAllocateCreateCancelEntry(RequestContext->DeviceObject);
+  if (cancelEntry == NULL) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  NTSTATUS breakStatus;
+  if (g_FsRtlOplockBreakH2 != NULL) {
+    ACCESS_MASK grantedAccess =
+        DokanGetEffectiveCreateAccess(RequestContext->IrpSp, EventContext);
+    if (FlagOn(grantedAccess, MAXIMUM_ALLOWED)) {
+      // dokan3.sys does not run SeAccessCheck in kernel, so expand
+      // MAXIMUM_ALLOWED to all share-checked rights to avoid skipping a
+      // conflicting handle oplock (matching DokanCheckShareAccess).
+      grantedAccess = (grantedAccess & ~(ACCESS_MASK)MAXIMUM_ALLOWED) |
+                      FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA |
+                      FILE_EXECUTE | DELETE;
+    }
+    USHORT shareAccess = RequestContext->IrpSp->Parameters.Create.ShareAccess;
+    breakStatus =
+        g_FsRtlOplockBreakH2(DokanGetFcbOplock(Fcb), RequestContext->Irp,
+                             OPLOCK_FLAG_BREAKING_FOR_SHARING_VIOLATION,
+                             cancelEntry, DokanRetryCreateAfterOplockBreak,
+                             DokanPrePostIrp, &grantedAccess, &shareAccess);
+  } else {
+    breakStatus = FsRtlOplockBreakH(
+        DokanGetFcbOplock(Fcb), RequestContext->Irp, 0u, cancelEntry,
+        DokanRetryCreateAfterOplockBreak, DokanPrePostIrp);
+  }
+  if (breakStatus == STATUS_PENDING) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "FsRtlOplockBreakH returned STATUS_PENDING");
+    return STATUS_PENDING;
+  }
+
+  DokanFreeIrpEntry(cancelEntry);
+  if (breakStatus != STATUS_SUCCESS) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "FsRtlOplockBreakH returned 0x%x %s",
+                       breakStatus, DokanGetNTSTATUSStr(breakStatus));
+    return NT_SUCCESS(breakStatus) ? STATUS_DRIVER_INTERNAL_ERROR : breakStatus;
+  }
+  return STATUS_SUCCESS;
+}
+
+// Handles a failed DokanCheckShareAccess result in IRP_MJ_CREATE. On
+// STATUS_SHARING_VIOLATION without FILE_COMPLETE_IF_OPLOCKED, requests an async
+// handle-oplock break; if none is active, re-checks share access. Caller must
+// hold DokanFCBLockRW(Fcb) exclusively.
+static NTSTATUS DokanHandleCreateShareAccessFailure(
+    __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT FileObject,
+    __in PDokanFCB Fcb, __in const EVENT_CONTEXT *EventContext,
+    __in NTSTATUS ShareStatus) {
+  DOKAN_LOG_FINE_IRP(RequestContext,
+                     "DokanCheckShareAccess failed with 0x%x %s", ShareStatus,
+                     DokanGetNTSTATUSStr(ShareStatus));
+
+  const BOOLEAN completeIfOplocked =
+      BooleanFlagOn(RequestContext->IrpSp->Parameters.Create.Options,
+                    FILE_COMPLETE_IF_OPLOCKED);
+  if (ShareStatus != STATUS_SHARING_VIOLATION || completeIfOplocked) {
+    if (ShareStatus == STATUS_SHARING_VIOLATION) {
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "Failing a create with FILE_COMPLETE_IF_OPLOCKED because "
+          "of sharing violation");
+    }
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Create: sharing/oplock failed, status = 0x%08x",
+                       ShareStatus);
+    return ShareStatus;
+  }
+
+  NTSTATUS breakStatus = DokanBreakHandleOplockForSharingViolation(
+      RequestContext, Fcb, EventContext);
+  if (breakStatus != STATUS_SUCCESS) {
+    return breakStatus;
+  }
+
+  NTSTATUS recheckStatus = DokanCheckShareAccess(
+      RequestContext, FileObject, Fcb,
+      EventContext->Operation.Create.SecurityContext.DesiredAccess,
+      EventContext->Operation.Create.ShareAccess);
+  DOKAN_LOG_FINE_IRP(RequestContext,
+                     "Checked share access again, status = 0x%08x",
+                     recheckStatus);
+  return recheckStatus;
+}
+
+// Rejects a destructive create against an active SEC_IMAGE mapping with
+// STATUS_SHARING_VIOLATION, breaking any conflicting handle-level oplock first
+// unless FILE_COMPLETE_IF_OPLOCKED is set. Must run at PASSIVE_LEVEL with
+// DokanFCBLockRW(Fcb) held exclusively and neither Vcb->Resource nor
+// Fcb->PagingIoResource held.
+static NTSTATUS DokanCheckDestructiveImageSection(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    __in PDokanCCB Ccb, __in const EVENT_CONTEXT *EventContext) {
+  if (Fcb->SectionObjectPointers.ImageSectionObject == NULL ||
+      MmFlushImageSection(&Fcb->SectionObjectPointers, MmFlushForWrite)) {
+    return STATUS_SUCCESS;
+  }
+
+  DOKAN_LOG_FINE_IRP(RequestContext,
+                     "Cannot overwrite/supersede active image section FCB=%p",
+                     Fcb);
+  if (FlagOn(RequestContext->IrpSp->Parameters.Create.Options,
+             FILE_COMPLETE_IF_OPLOCKED) ||
+      (Fcb->UncleanCount == 0 && Fcb->PendingCreateCount == 0)) {
+    return STATUS_SHARING_VIOLATION;
+  }
+
+  // Clear any latched break flag and back out any atomic oplock reservation
+  // before FsRtlOplockBreakH can park the IRP or inspect our own reservation.
+  Ccb->OplockBreakInProgress = FALSE;
+  DokanMaybeBackOutAtomicOplockRequest(Ccb, RequestContext->Irp);
+
+  NTSTATUS breakStatus = DokanBreakHandleOplockForSharingViolation(
+      RequestContext, Fcb, EventContext);
+  return (breakStatus == STATUS_SUCCESS) ? STATUS_SHARING_VIOLATION
+                                         : breakStatus;
+}
+
+// Evaluates create oplock state and active SEC_IMAGE checks in NTFS order.
+// With FILE_OPEN_REQUIRING_OPLOCK and no active legacy batch/filter oplock,
+// the image-section check runs first so non-handle oplocks (R, RW, Level 1)
+// fail with STATUS_SHARING_VIOLATION without breaking, while handle and atomic
+// oplocks go through FsRtlOplockBreakH. Otherwise FsRtlCheckOplock runs first
+// so plain and FILE_COMPLETE_IF_OPLOCKED creates start the oplock break before
+// MmFlushImageSection rejects the create. Caller must run at PASSIVE_LEVEL with
+// DokanFCBLockRW(Fcb) held exclusively and neither Vcb->Resource nor
+// Fcb->PagingIoResource held.
+static NTSTATUS DokanEvaluateCreateOplockAndImageSection(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    __in PDokanCCB Ccb, __in const EVENT_CONTEXT *EventContext,
+    __in BOOLEAN OpenRequiringOplock, __in BOOLEAN IsDestructiveCreate) {
+  const BOOLEAN checkImageFirst =
+      (BOOLEAN)(IsDestructiveCreate && OpenRequiringOplock &&
+                !FsRtlCurrentBatchOplock(DokanGetFcbOplock(Fcb)));
+  NTSTATUS status = STATUS_SUCCESS;
+
+  if (checkImageFirst) {
+    status = DokanCheckDestructiveImageSection(RequestContext, Fcb, Ccb,
+                                               EventContext);
+    if (status == STATUS_PENDING || !NT_SUCCESS(status)) {
+      return status;
+    }
+  }
+
+  status = DokanEvaluateCreateOplockState(RequestContext, Fcb, Ccb,
+                                          OpenRequiringOplock);
+  if (status == STATUS_PENDING || !NT_SUCCESS(status)) {
+    return status;
+  }
+
+  if (IsDestructiveCreate && !checkImageFirst) {
+    NTSTATUS imageStatus = DokanCheckDestructiveImageSection(
+        RequestContext, Fcb, Ccb, EventContext);
+    if (imageStatus == STATUS_PENDING || !NT_SUCCESS(imageStatus)) {
+      return imageStatus;
+    }
+  }
+
+  return status;
+}
+
+// Validates data-section constraints and flushes/purges cached data before
+// dispatching a destructive FILE_OVERWRITE, FILE_OVERWRITE_IF, or
+// FILE_SUPERSEDE create to user mode. ImageSectionObject was already checked
+// by DokanEvaluateCreateOplockAndImageSection under the same exclusive
+// DokanFCBLockRW(Fcb). Must be called on a create dispatch or oplock-retry
+// thread at PASSIVE_LEVEL (never on a user-mode pull thread) with
 // DokanFCBLockRW(Fcb) held exclusively and neither Vcb->Resource nor
 // Fcb->PagingIoResource held.
 static NTSTATUS DokanPrepareOverwriteOrSupersedeCreate(
@@ -762,14 +975,6 @@ static NTSTATUS DokanPrepareOverwriteOrSupersedeCreate(
     __in BOOLEAN IsDestructiveCreate) {
   if (!IsDestructiveCreate) {
     return STATUS_SUCCESS;
-  }
-
-  if (Fcb->SectionObjectPointers.ImageSectionObject != NULL &&
-      !MmFlushImageSection(&Fcb->SectionObjectPointers, MmFlushForWrite)) {
-    DOKAN_LOG_FINE_IRP(RequestContext,
-                       "Cannot overwrite/supersede active image section FCB=%p",
-                       Fcb);
-    return STATUS_SHARING_VIOLATION;
   }
 
   if (Fcb->SectionObjectPointers.DataSectionObject != NULL) {
@@ -789,20 +994,19 @@ static NTSTATUS DokanPrepareOverwriteOrSupersedeCreate(
   return STATUS_SUCCESS;
 }
 
-// Validates destructive overwrite/supersede section constraints and commits
-// share-access, pending-create, and pending-overwrite admission state. Must be
-// called on a create dispatch or oplock-retry thread at PASSIVE_LEVEL (never
-// on a user-mode pull thread) with DokanFCBLockRW(Fcb) held exclusively and
-// neither Vcb->Resource nor Fcb->PagingIoResource held.
+// Validates destructive overwrite/supersede data-section constraints and
+// commits share-access, pending-create, attribute-only, and pending-overwrite
+// admission state. Must be called on a create dispatch or oplock-retry thread
+// at PASSIVE_LEVEL (never on a user-mode pull thread) with
+// DokanFCBLockRW(Fcb) held exclusively and neither Vcb->Resource nor
+// Fcb->PagingIoResource held.
 static NTSTATUS DokanPrepareAndAdmitCreate(
     __in PREQUEST_CONTEXT RequestContext, __in PFILE_OBJECT FileObject,
     __in PDokanFCB Fcb, __in PDokanCCB Ccb,
-    __in const EVENT_CONTEXT *EventContext, __in ULONG Disposition,
-    __in BOOLEAN OpenTargetDirectory, __in BOOLEAN CheckedShareAccess) {
-  BOOLEAN isDestructiveCreate =
-      DokanIsDestructiveFileCreate(Fcb, Disposition, OpenTargetDirectory);
+    __in const EVENT_CONTEXT *EventContext, __in BOOLEAN IsDestructiveCreate,
+    __in BOOLEAN CheckedShareAccess) {
   NTSTATUS status = DokanPrepareOverwriteOrSupersedeCreate(RequestContext, Fcb,
-                                                           isDestructiveCreate);
+                                                           IsDestructiveCreate);
   if (!NT_SUCCESS(status)) {
     return status;
   }
@@ -831,6 +1035,14 @@ static NTSTATUS DokanPrepareAndAdmitCreate(
     }
     ++Fcb->PendingCreateCount;
     Ccb->PendingCreateCounted = TRUE;
+    ASSERT(!Ccb->AttributeOnlyCounted);
+    const ACCESS_MASK effectiveAccess =
+        DokanGetEffectiveCreateAccess(RequestContext->IrpSp, EventContext);
+    if (DokanCoreIsAttributeOnlyAccess(effectiveAccess,
+                                       IsDestructiveCreate != FALSE)) {
+      ++Fcb->AttributeOnlyOpenCount;
+      Ccb->AttributeOnlyCounted = TRUE;
+    }
     DokanUpdateFcbOpenOrPendingCreateLocked(Fcb);
   }
 
@@ -839,7 +1051,7 @@ static NTSTATUS DokanPrepareAndAdmitCreate(
   // concurrent write high-water mark per pending CCB (starting at 0 here) so
   // writes completed before this create starts are not carried into it, while
   // a failed overlapping create leaves sibling pending CCBs untouched.
-  if (isDestructiveCreate && !Ccb->PendingOverwriteCounted) {
+  if (IsDestructiveCreate && !Ccb->PendingOverwriteCounted) {
     InterlockedExchange64(&Ccb->OverwriteConcurrentWriteEnd, 0);
     DokanAcquirePendingOverwriteRef(Fcb);
     Ccb->PendingOverwriteCounted = TRUE;
@@ -1511,126 +1723,27 @@ Return Value:
           eventContext->Operation.Create.ShareAccess);
 
       if (!NT_SUCCESS(status)) {
-
-        DOKAN_LOG_FINE_IRP(RequestContext, "DokanCheckShareAccess failed with 0x%x %s",
-                         status, DokanGetNTSTATUSStr(status));
-
-        NTSTATUS OplockBreakStatus = STATUS_SUCCESS;
-
-        //
-        //  If we got a sharing violation try to break outstanding
-        //  handle
-        //  oplocks and retry the sharing check.  If the caller
-        //  specified
-        //  FILE_COMPLETE_IF_OPLOCKED we don't bother breaking the
-        //  oplock;
-        //  we just return the sharing violation.
-        //
-        if ((status == STATUS_SHARING_VIOLATION) &&
-            !FlagOn(RequestContext->IrpSp->Parameters.Create.Options,
-                    FILE_COMPLETE_IF_OPLOCKED)) {
-
-          POPLOCK oplock = DokanGetFcbOplock(fcb);
-          // This may enter a wait state!
-
-          OplockDebugRecordFlag(fcb,
-                                DOKAN_OPLOCK_DEBUG_EXPLICIT_BREAK_IN_CREATE);
-          OplockDebugRecordProcess(fcb);
-
-          PIRP_ENTRY cancelEntry =
-              DokanAllocateCreateCancelEntry(RequestContext->DeviceObject);
-          if (cancelEntry == NULL) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-            __leave;
-          }
-
-          OplockBreakStatus = FsRtlOplockBreakH(
-              oplock, RequestContext->Irp, 0, cancelEntry,
-              DokanRetryCreateAfterOplockBreak, DokanPrePostIrp);
-
-          //
-          //  If FsRtlOplockBreakH returned STATUS_PENDING,
-          //  then the IRP
-          //  has been posted and we need to stop working.
-          //
-          if (OplockBreakStatus == STATUS_PENDING) {
-            DOKAN_LOG_FINE_IRP(RequestContext, "FsRtlOplockBreakH returned STATUS_PENDING");
-            status = STATUS_PENDING;
-            __leave;
-            //
-            //  If FsRtlOplockBreakH returned an error
-            //  we want to return that now.
-            //
-          }
-          DokanFreeIrpEntry(cancelEntry);
-          if (!NT_SUCCESS(OplockBreakStatus)) {
-            DOKAN_LOG_FINE_IRP(RequestContext, "FsRtlOplockBreakH returned 0x%x %s",
-                          OplockBreakStatus,
-                          DokanGetNTSTATUSStr(OplockBreakStatus));
-            status = OplockBreakStatus;
-            __leave;
-
-            //
-            //  Otherwise FsRtlOplockBreakH returned
-            //  STATUS_SUCCESS, indicating
-            //  that there is no oplock to be broken.
-            //  The sharing violation is
-            //  returned in that case.
-            //
-            //  We actually now pass null for the callback to
-            //  FsRtlOplockBreakH so it will block until
-            //  the oplock break is sent to holder of the oplock.
-            //  This doesn't necessarily mean that the
-            //  resourc was freed (file was closed) yet,
-            //  but we check share access again in case it was
-            //  to see if we can proceed normally or if we
-            //  still have to reutrn a sharing violation.
-          } else {
-            status = DokanCheckShareAccess(
-                RequestContext, fileObject, fcb,
-                eventContext->Operation.Create.SecurityContext.DesiredAccess,
-                eventContext->Operation.Create.ShareAccess);
-            DOKAN_LOG_FINE_IRP(RequestContext, "Checked share access again, status = 0x%08x",
-                      status);
-            NT_ASSERT(OplockBreakStatus == STATUS_SUCCESS);
-            if (status != STATUS_SUCCESS)
-              __leave;
-          }
-
-          // The initial sharing check failed with something other than
-          // STATUS_SHARING_VIOLATION, or it hit STATUS_SHARING_VIOLATION while
-          // FILE_COMPLETE_IF_OPLOCKED was set (which bypasses
-          // FsRtlOplockBreakH here and fails immediately without entering user
-          // mode). Either way this create is over.
-        } else {
-
-          if (status == STATUS_SHARING_VIOLATION &&
-              FlagOn(RequestContext->IrpSp->Parameters.Create.Options,
-                     FILE_COMPLETE_IF_OPLOCKED)) {
-            DOKAN_LOG_FINE_IRP(
-                RequestContext,
-                "Failing a create with FILE_COMPLETE_IF_OPLOCKED because "
-                "of sharing violation");
-          }
-
-          DOKAN_LOG_FINE_IRP(RequestContext,
-                             "Create: sharing/oplock failed, status = 0x%08x",
-                             status);
+        status = DokanHandleCreateShareAccessFailure(RequestContext, fileObject,
+                                                     fcb, eventContext, status);
+        if (status != STATUS_SUCCESS) {
           __leave;
         }
       }
       checkedShareAccess = TRUE;
     }
 
-    status = DokanEvaluateCreateOplockState(RequestContext, fcb, ccb,
-                                            openRequiringOplock);
+    const BOOLEAN isDestructiveCreate =
+        DokanIsDestructiveFileCreate(fcb, disposition, openTargetDirectory);
+    status = DokanEvaluateCreateOplockAndImageSection(
+        RequestContext, fcb, ccb, eventContext, openRequiringOplock,
+        isDestructiveCreate);
     if (status == STATUS_PENDING || !NT_SUCCESS(status)) {
       __leave;
     }
 
-    status = DokanPrepareAndAdmitCreate(
-        RequestContext, fileObject, fcb, ccb, eventContext, disposition,
-        openTargetDirectory, checkedShareAccess);
+    status = DokanPrepareAndAdmitCreate(RequestContext, fileObject, fcb, ccb,
+                                        eventContext, isDestructiveCreate,
+                                        checkedShareAccess);
     if (!NT_SUCCESS(status)) {
       __leave;
     }
@@ -1655,6 +1768,8 @@ Return Value:
       if (ccb != NULL) {
         ASSERT(!ccb->PendingOverwriteCounted || fcbLocked);
         DokanReleasePendingOverwriteIfCounted(ccb);
+        ASSERT(!ccb->AttributeOnlyCounted || fcbLocked);
+        DokanReleaseAttributeOnlyIfCounted(ccb);
         ASSERT(!ccb->PendingCreateCounted || fcbLocked);
         DokanReleasePendingCreateIfCounted(ccb);
         ccb->OplockBreakInProgress = FALSE;
@@ -1890,6 +2005,7 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
   } else {
     ccb->OplockBreakInProgress = FALSE;
     DokanReleasePendingOverwriteIfCounted(ccb);
+    DokanReleaseAttributeOnlyIfCounted(ccb);
     DokanReleasePendingCreateIfCounted(ccb);
     DokanMaybeBackOutAtomicOplockRequest(ccb, RequestContext->Irp);
     DokanRemoveShareAccessIfAdded(RequestContext->IrpSp->FileObject, ccb);

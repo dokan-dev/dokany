@@ -523,6 +523,7 @@ VOID DokanDeleteFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
 
   ASSERT(Fcb->UncleanCount == 0);
   ASSERT(Fcb->PendingCreateCount == 0);
+  ASSERT(Fcb->AttributeOnlyOpenCount == 0);
   ASSERT(!Fcb->HasOpenOrPendingCreate);
   ASSERT(Fcb->PendingOverwriteCount == 0);
   ASSERT(IsListEmpty(&Fcb->PendingTruncateList));
