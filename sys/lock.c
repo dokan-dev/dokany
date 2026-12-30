@@ -44,8 +44,9 @@ static BOOLEAN DokanLockNeedsOplockCheck(
     // (including synchronous I/O-manager IRP_MN_UNLOCK_ALL on process handle
     // close) skip oplock breaks: every waiting user-mode lock already broke
     // conflicting oplocks on IRP_MN_LOCK, and DokanGetOplockRequestCount
-    // declines shared file oplocks while exclusive oplocks require UncleanCount
-    // == 1.
+    // declines shared file oplocks while exclusive oplocks allow no other
+    // non-attribute-only open (attribute-only handles lack FILE_READ_DATA and
+    // FILE_WRITE_DATA, so they cannot hold byte-range locks).
     return RequestContext->IrpSp->MinorFunction == IRP_MN_LOCK;
   }
 

@@ -20,6 +20,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "core/create_rules.h"
 #include "core/wire_validate.h"
 #include "core/volume_label.h"
 #include "dokan.h"
@@ -92,13 +93,28 @@ void DokanMaybeLogOplockResult(__in PDOKAN_LOGGER Logger,
 
 static ULONG DokanGetOplockRequestCount(
     __in const REQUEST_CONTEXT *RequestContext, __in const DokanDCB *Dcb,
-    __in PDokanFCB Fcb) {
+    __in PDokanFCB Fcb, __in const DokanCCB *Ccb, __in ULONG FsControlCode) {
   // Exclusive oplocks depend on the open-handle count (including creates
   // already admitted to user mode that have not yet incremented UncleanCount),
   // which the kernel tracks regardless of whether byte-range locks are handled
-  // in user mode.
+  // in user mode. FSCTL_REQUEST_OPLOCK excludes peer attribute-only opens while
+  // legacy Level 1, Batch, and Filter oplocks count every open.
   if (!FsRtlOplockIsSharedRequest(RequestContext->Irp)) {
-    return (ULONG)Fcb->UncleanCount + (ULONG)Fcb->PendingCreateCount;
+    const ULONG total =
+        (ULONG)Fcb->UncleanCount + (ULONG)Fcb->PendingCreateCount;
+    ASSERT(Fcb->UncleanCount >= 0);
+    ASSERT(Fcb->PendingCreateCount >= 0);
+    ASSERT(Fcb->AttributeOnlyOpenCount >= 0);
+    ASSERT((ULONG)Fcb->AttributeOnlyOpenCount <= total);
+    ASSERT(!Ccb->AttributeOnlyCounted || Fcb->AttributeOnlyOpenCount > 0);
+    ASSERT(Ccb->AttributeOnlyCounted ||
+           (ULONG)Fcb->AttributeOnlyOpenCount < total);
+    const uint32_t attrOnly = Fcb->AttributeOnlyOpenCount > 0
+                                  ? (uint32_t)Fcb->AttributeOnlyOpenCount
+                                  : 0u;
+    return DokanCoreExclusiveOplockOpenCount(
+        total, attrOnly, Ccb->AttributeOnlyCounted != FALSE,
+        FsControlCode == FSCTL_REQUEST_OPLOCK);
   }
   // Directories cannot carry byte-range locks, so shared directory oplocks
   // (Read / Read-Handle) remain eligible regardless of lock mode.
@@ -224,7 +240,17 @@ NTSTATUS DokanOplockRequest(__in PREQUEST_CONTEXT RequestContext) {
       DokanFCBLockRW(fcb);
       acquiredFcb = TRUE;
 
-      oplockCount = DokanGetOplockRequestCount(RequestContext, dcb, fcb);
+      // Reject new requests after IRP_MJ_CLEANUP starts (published under
+      // Fcb->MainResource RW in DokanDispatchCleanup) so a racing request
+      // cannot be counted or granted after cleanup drains this handle.
+      if ((ReadNoFence((LONG const volatile *)&fileObject->Flags) &
+           FO_CLEANUP_COMPLETE) != 0) {
+        status = STATUS_FILE_CLOSED;
+        __leave;
+      }
+
+      oplockCount = DokanGetOplockRequestCount(RequestContext, dcb, fcb, ccb,
+                                               fsControlCode);
     } else if ((fsControlCode == FSCTL_OPLOCK_BREAK_ACKNOWLEDGE) ||
                (fsControlCode == FSCTL_OPBATCH_ACK_CLOSE_PENDING) ||
                (fsControlCode == FSCTL_OPLOCK_BREAK_NOTIFY) ||

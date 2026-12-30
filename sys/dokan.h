@@ -100,6 +100,19 @@ extern BOOLEAN g_FixFileNameForReparseMountPoint;
 // releases manually registered non-PnP volume records on
 // IOCTL_MOUNTMGR_VOLUME_REMOVAL_NOTIFICATION.
 extern BOOLEAN g_SupportsMountMgrVolumeRemoval;
+// Resolved via MmGetSystemRoutineAddress in DriverEntry on Windows Server 2022
+// (build 20348, NTDDI_WIN10_FE) and later; NULL on older builds. Matches the
+// WDK ntifs.h FsRtlOplockBreakH2 declaration (kept dynamic because
+// sys/sys.vcxproj targets NTDDI_VERSION=0x0A000000).
+typedef _Must_inspect_result_ _IRQL_requires_max_(APC_LEVEL)
+NTSTATUS NTAPI DOKAN_FSRTL_OPLOCK_BREAK_H2(
+    _In_ POPLOCK Oplock, _In_ PIRP Irp, _In_ ULONG Flags,
+    _In_opt_ PVOID Context,
+    _In_opt_ POPLOCK_WAIT_COMPLETE_ROUTINE CompletionRoutine,
+    _In_opt_ POPLOCK_FS_PREPOST_IRP PostIrpRoutine,
+    _In_opt_ PACCESS_MASK GrantedAccess, _In_opt_ PUSHORT ShareAccess);
+typedef DOKAN_FSRTL_OPLOCK_BREAK_H2 *PFN_FSRTL_OPLOCK_BREAK_H2;
+extern PFN_FSRTL_OPLOCK_BREAK_H2 g_FsRtlOplockBreakH2;
 // Global control DEVICE_OBJECT published before clearing DO_DEVICE_INITIALIZING
 // on the registered filesystem devices so control-device accounting and
 // DokanUnload can locate DOKAN_GLOBAL even after DriverObject->DeviceObject is
@@ -823,6 +836,11 @@ typedef struct _DokanFileControlBlock {
   // currently pending in user mode (not yet counted in UncleanCount and not
   // including parked pre-admission oplock retries).
   LONG PendingCreateCount;
+  // Locking: DokanFCBLockRW. Subset of (UncleanCount + PendingCreateCount)
+  // whose effective create access satisfies DokanCoreIsAttributeOnlyAccess.
+  // Invariant: 0 <= AttributeOnlyOpenCount <= UncleanCount +
+  // PendingCreateCount.
+  LONG AttributeOnlyOpenCount;
   // NotificationEvent signaled iff PendingCreateCount == 0. Cleared on 0 -> 1
   // and set on 1 -> 0 strictly under DokanFCBLockRW(Fcb) so POSIX
   // node-replacing renames can drain already-admitted creates on the target
@@ -1272,6 +1290,12 @@ typedef struct _DokanContextControlBlock {
   // UncleanCount reaches 0.
   BOOLEAN FinalDeleteCleanup;
 
+  // Locking: DokanFCBLockRW(Fcb). TRUE iff this handle or admitted create is
+  // counted in Fcb->AttributeOnlyOpenCount. Stays TRUE across
+  // DokanFinalizeSuccessfulCreate and clears on create failure unwind or
+  // DokanExecuteCleanup. Placed here to reuse tail padding before ProcessId.
+  BOOLEAN AttributeOnlyCounted;
+
   // The process that created the CCB, for debugging purposes.
   HANDLE ProcessId;
 } DokanCCB, *PDokanCCB;
@@ -1305,6 +1329,17 @@ static __inline VOID DokanReleasePendingCreateIfCounted(__in PDokanCCB Ccb) {
       KeSetEvent(&Ccb->Fcb->PendingCreateDoneEvent, IO_NO_INCREMENT, FALSE);
     }
     DokanUpdateFcbOpenOrPendingCreateLocked(Ccb->Fcb);
+  }
+}
+
+// Must be called with DokanFCBLockRW(Ccb->Fcb) held whenever
+// Ccb->AttributeOnlyCounted is TRUE.
+static __inline VOID DokanReleaseAttributeOnlyIfCounted(__in PDokanCCB Ccb) {
+  if (Ccb->AttributeOnlyCounted) {
+    ASSERT(ExIsResourceAcquiredExclusiveLite(&Ccb->Fcb->MainResource));
+    Ccb->AttributeOnlyCounted = FALSE;
+    ASSERT(Ccb->Fcb->AttributeOnlyOpenCount > 0);
+    --Ccb->Fcb->AttributeOnlyOpenCount;
   }
 }
 

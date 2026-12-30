@@ -49,6 +49,7 @@ VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext,
 
   DokanFCBLockRW(fcb);
 
+  DokanReleaseAttributeOnlyIfCounted(ccb);
   LONG remainingUnclean = InterlockedDecrement(&fcb->UncleanCount);
   ASSERT(fcb->PendingCleanupCount > 0);
   --fcb->PendingCleanupCount;

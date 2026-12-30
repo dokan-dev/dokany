@@ -40,6 +40,13 @@ extern "C" {
 
 #define DOKAN_CORE_FILE_ATTRIBUTE_TEMPORARY 0x00000100u
 
+#define DOKAN_CORE_FILE_READ_ATTRIBUTES 0x00000080u
+#define DOKAN_CORE_FILE_WRITE_ATTRIBUTES 0x00000100u
+#define DOKAN_CORE_SYNCHRONIZE 0x00100000u
+#define DOKAN_CORE_ATTRIBUTE_ONLY_ACCESS_MASK                           \
+  (DOKAN_CORE_FILE_READ_ATTRIBUTES | DOKAN_CORE_FILE_WRITE_ATTRIBUTES | \
+   DOKAN_CORE_SYNCHRONIZE)
+
 #define DOKAN_CORE_STATUS_ACCESS_DENIED 0xC0000022u
 #define DOKAN_CORE_STATUS_OBJECT_NAME_NOT_FOUND 0xC0000034u
 #define DOKAN_CORE_STATUS_MEDIA_WRITE_PROTECTED 0xC00000A2u
@@ -102,6 +109,29 @@ bool DokanCoreNormalizeCreateReply(uint32_t reply_status, uint64_t reply_info,
                                    bool is_read_only, uint32_t orig_disposition,
                                    bool open_target_dir, uint32_t *out_status,
                                    uint64_t *out_info);
+
+// Returns true iff a non-destructive create requests a non-empty subset of
+// DOKAN_CORE_ATTRIBUTE_ONLY_ACCESS_MASK (FILE_READ_ATTRIBUTES,
+// FILE_WRITE_ATTRIBUTES, SYNCHRONIZE). NTFS excludes peer opens with only these
+// bits when counting handles for exclusive FSCTL_REQUEST_OPLOCK (RW / RWH).
+bool DokanCoreIsAttributeOnlyAccess(uint32_t access_mask,
+                                    bool is_destructive_create);
+
+// Computes the OpenCount passed to FsRtlOplockFsctrl for an exclusive oplock
+// request. Caller must ensure the requester is still counted in
+// total_open_or_pending (not FO_CLEANUP_COMPLETE). Legacy oplocks (Level 1,
+// Batch, Filter) count every open and admitted create. Modern
+// FSCTL_REQUEST_OPLOCK (RW / RWH) excludes peer attribute-only opens. Unlike
+// NTFS (which omits an attribute-only requester beside a single
+// non-attribute-only peer), this still counts the requester itself so an
+// exclusive oplock never coexists with another non-attribute-only open (see
+// DokanLockNeedsOplockCheck in sys/lock.c). Falls back to
+// total_open_or_pending without subtraction when attr_only_open_or_pending is
+// inconsistent with total_open_or_pending or requester_is_attr_only.
+uint32_t DokanCoreExclusiveOplockOpenCount(uint32_t total_open_or_pending,
+                                           uint32_t attr_only_open_or_pending,
+                                           bool requester_is_attr_only,
+                                           bool is_modern_request);
 
 #ifdef __cplusplus
 }
