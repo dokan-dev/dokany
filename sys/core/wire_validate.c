@@ -447,22 +447,25 @@ static bool CheckedAddU32(uint32_t a, uint32_t b, uint32_t *out_sum) {
 
 static bool PlanIntermediateUnicodeSlot(uint32_t str_len, uint32_t header_size,
                                         uint32_t struct_size,
-                                        uint32_t pointer_align,
+                                        uint32_t slot_align,
                                         uint32_t *out_slot_size,
                                         uint16_t *out_max_len) {
   if ((str_len & 1u) != 0u) {
     return false;
   }
-  uint32_t raw_slot = struct_size;
-  if (str_len > 0u) {
-    uint32_t with_nul = 0u;
-    if (!CheckedAddU32(str_len, 2u, &with_nul) ||
-        !CheckedAddU32(struct_size, with_nul, &raw_slot)) {
-      return false;
-    }
+  if (str_len == 0u) {
+    *out_slot_size = 0u;
+    *out_max_len = 0u;
+    return true;
+  }
+  uint32_t with_nul = 0u;
+  uint32_t raw_slot = 0u;
+  if (!CheckedAddU32(str_len, 2u, &with_nul) ||
+      !CheckedAddU32(struct_size, with_nul, &raw_slot)) {
+    return false;
   }
   uint32_t aligned_slot = 0u;
-  if (!AlignUpU32(raw_slot, pointer_align, &aligned_slot)) {
+  if (!AlignUpU32(raw_slot, slot_align, &aligned_slot)) {
     return false;
   }
   const uint32_t max_len = aligned_slot - header_size;
@@ -474,21 +477,21 @@ static bool PlanIntermediateUnicodeSlot(uint32_t str_len, uint32_t header_size,
   return true;
 }
 
-bool DokanCorePlanCreateEvent(
-    uint32_t base_event_size, uint32_t access_state_offset,
-    uint32_t create_op_offset, uint32_t intermediate_header_size,
-    uint32_t intermediate_struct_size, uint32_t pointer_align, uint32_t sd_len,
-    uint32_t obj_name_len, uint32_t obj_type_len, uint32_t file_name_len,
-    uint32_t max_frame_size, DOKAN_CORE_CREATE_EVENT_LAYOUT *out_layout) {
+bool DokanCorePlanCreateEvent(uint32_t base_event_size,
+                              uint32_t intermediate_header_size,
+                              uint32_t intermediate_struct_size,
+                              uint32_t slot_align, uint32_t sd_len,
+                              uint32_t obj_name_len, uint32_t obj_type_len,
+                              uint32_t file_name_len, uint32_t max_frame_size,
+                              DOKAN_CORE_CREATE_EVENT_LAYOUT *out_layout) {
   if (out_layout == NULL) {
     return false;
   }
   static const DOKAN_CORE_CREATE_EVENT_LAYOUT kZeroLayout = {0};
   *out_layout = kZeroLayout;
 
-  if ((pointer_align != 4u && pointer_align != 8u) || base_event_size == 0u ||
-      access_state_offset >= base_event_size ||
-      create_op_offset >= base_event_size || intermediate_header_size == 0u ||
+  if ((slot_align != 4u && slot_align != 8u) || base_event_size == 0u ||
+      intermediate_header_size == 0u ||
       intermediate_header_size > UINT32_MAX - 2u ||
       intermediate_struct_size < intermediate_header_size + 2u ||
       (file_name_len & 1u) != 0u) {
@@ -496,19 +499,19 @@ bool DokanCorePlanCreateEvent(
   }
 
   uint32_t aligned_base = 0u;
-  if (!AlignUpU32(base_event_size, pointer_align, &aligned_base)) {
+  if (!AlignUpU32(base_event_size, slot_align, &aligned_base)) {
     return false;
   }
 
   uint32_t sd_slot = 0u;
-  if (sd_len > 0u && !AlignUpU32(sd_len, pointer_align, &sd_slot)) {
+  if (sd_len > 0u && !AlignUpU32(sd_len, slot_align, &sd_slot)) {
     return false;
   }
 
   uint32_t obj_name_slot = 0u;
   uint16_t obj_name_max_len = 0u;
   if (!PlanIntermediateUnicodeSlot(obj_name_len, intermediate_header_size,
-                                   intermediate_struct_size, pointer_align,
+                                   intermediate_struct_size, slot_align,
                                    &obj_name_slot, &obj_name_max_len)) {
     return false;
   }
@@ -516,7 +519,7 @@ bool DokanCorePlanCreateEvent(
   uint32_t obj_type_slot = 0u;
   uint16_t obj_type_max_len = 0u;
   if (!PlanIntermediateUnicodeSlot(obj_type_len, intermediate_header_size,
-                                   intermediate_struct_size, pointer_align,
+                                   intermediate_struct_size, slot_align,
                                    &obj_type_slot, &obj_type_max_len)) {
     return false;
   }
@@ -527,10 +530,13 @@ bool DokanCorePlanCreateEvent(
   uint32_t file_name_with_nul = 0u;
   uint32_t raw_total = 0u;
   uint32_t aligned_total = 0u;
+  if (file_name_len > 0u &&
+      !CheckedAddU32(file_name_len, 2u, &file_name_with_nul)) {
+    return false;
+  }
   if (!CheckedAddU32(aligned_base, sd_slot, &obj_name_abs) ||
       !CheckedAddU32(obj_name_abs, obj_name_slot, &obj_type_abs) ||
       !CheckedAddU32(obj_type_abs, obj_type_slot, &file_name_abs) ||
-      !CheckedAddU32(file_name_len, 2u, &file_name_with_nul) ||
       !CheckedAddU32(file_name_abs, file_name_with_nul, &raw_total) ||
       !DokanCoreAlignEventContextLength(raw_total, base_event_size, 0u,
                                         &aligned_total) ||
@@ -542,11 +548,10 @@ bool DokanCorePlanCreateEvent(
   out_layout->sd_slot_size = sd_slot;
   out_layout->obj_name_slot_size = obj_name_slot;
   out_layout->obj_type_slot_size = obj_type_slot;
-  out_layout->sd_offset =
-      (sd_slot > 0u) ? (aligned_base - access_state_offset) : 0u;
-  out_layout->obj_name_offset = obj_name_abs - access_state_offset;
-  out_layout->obj_type_offset = obj_type_abs - access_state_offset;
-  out_layout->file_name_offset = file_name_abs - create_op_offset;
+  out_layout->sd_offset = (sd_slot > 0u) ? aligned_base : 0u;
+  out_layout->obj_name_offset = (obj_name_slot > 0u) ? obj_name_abs : 0u;
+  out_layout->obj_type_offset = (obj_type_slot > 0u) ? obj_type_abs : 0u;
+  out_layout->file_name_offset = (file_name_len > 0u) ? file_name_abs : 0u;
   out_layout->obj_name_max_len = obj_name_max_len;
   out_layout->obj_type_max_len = obj_type_max_len;
   out_layout->raw_event_length = raw_total;

@@ -59,21 +59,18 @@ VOID DOKANAPI DokanUseStdErr(BOOL Status) { g_UseStdErr = Status; }
 VOID DOKANAPI DokanDebugMode(BOOL Status) { g_DebugMode = Status; }
 
 VOID DispatchDriverLogs(PDOKAN_IO_EVENT IoEvent) {
-  UNREFERENCED_PARAMETER(IoEvent);
-
-  PDOKAN_LOG_MESSAGE log_message =
-      (PDOKAN_LOG_MESSAGE)((PCHAR)IoEvent->EventContext +
-                           sizeof(EVENT_CONTEXT));
-  if (log_message->MessageLength) {
-    ULONG paquet_size = FIELD_OFFSET(DOKAN_LOG_MESSAGE, Message[0]) +
-                        log_message->MessageLength;
-    if (((PCHAR)log_message + paquet_size) <=
-        ((PCHAR)IoEvent->EventContext + IoEvent->EventContext->Length)) {
-      DbgPrint("DriverLog: %.*s\n", log_message->MessageLength,
-               log_message->Message);
-    } else {
-      DbgPrint("Invalid driver log message received.\n");
-    }
+  const EVENT_CONTEXT *eventContext = IoEvent->EventContext;
+  const ULONG messageLength = eventContext->Operation.Log.MessageLength;
+  const ULONG messageOffset = eventContext->Operation.Log.MessageOffset;
+  const VOID *message = NULL;
+  if (!DokanResolveEventContextSlice(eventContext, messageOffset, messageLength,
+                                     /*Alignment=*/1u, &message) ||
+      messageLength > (ULONG)INT_MAX) {
+    DbgPrint("Invalid driver log message received.\n");
+    return;
+  }
+  if (messageLength > 0u && message != NULL) {
+    DbgPrint("DriverLog: %.*s\n", (int)messageLength, (const char *)message);
   }
 }
 

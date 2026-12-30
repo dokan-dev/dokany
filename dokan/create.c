@@ -29,71 +29,6 @@ C_ASSERT(sizeof(DOKAN_FILE_INFO) == (sizeof(void *) == 8 ? 48 : 40));
 C_ASSERT(FIELD_OFFSET(DOKAN_FILE_INFO, CaseSensitive) ==
          (sizeof(void *) == 8 ? 42 : 34));
 
-VOID SetIOSecurityContext(PEVENT_CONTEXT EventContext,
-                          PDOKAN_IO_SECURITY_CONTEXT ioSecurityContext) {
-  PDOKAN_UNICODE_STRING_INTERMEDIATE intermediateObjName = NULL;
-  PDOKAN_UNICODE_STRING_INTERMEDIATE intermediateObjType = NULL;
-
-  ioSecurityContext->AccessState.SecurityEvaluated =
-      EventContext->Operation.Create.SecurityContext.AccessState
-          .SecurityEvaluated;
-  ioSecurityContext->AccessState.GenerateAudit =
-      EventContext->Operation.Create.SecurityContext.AccessState.GenerateAudit;
-  ioSecurityContext->AccessState.GenerateOnClose =
-      EventContext->Operation.Create.SecurityContext.AccessState
-          .GenerateOnClose;
-  ioSecurityContext->AccessState.AuditPrivileges =
-      EventContext->Operation.Create.SecurityContext.AccessState
-          .AuditPrivileges;
-  ioSecurityContext->AccessState.Flags =
-      EventContext->Operation.Create.SecurityContext.AccessState.Flags;
-  ioSecurityContext->AccessState.RemainingDesiredAccess =
-      EventContext->Operation.Create.SecurityContext.AccessState
-          .RemainingDesiredAccess;
-  ioSecurityContext->AccessState.PreviouslyGrantedAccess =
-      EventContext->Operation.Create.SecurityContext.AccessState
-          .PreviouslyGrantedAccess;
-  ioSecurityContext->AccessState.OriginalDesiredAccess =
-      EventContext->Operation.Create.SecurityContext.AccessState
-          .OriginalDesiredAccess;
-
-  if (EventContext->Operation.Create.SecurityContext.AccessState
-          .SecurityDescriptorOffset > 0) {
-    ioSecurityContext->AccessState.SecurityDescriptor = (PSECURITY_DESCRIPTOR)(
-        (char *)&EventContext->Operation.Create.SecurityContext.AccessState +
-        EventContext->Operation.Create.SecurityContext.AccessState
-            .SecurityDescriptorOffset);
-  } else {
-    ioSecurityContext->AccessState.SecurityDescriptor = NULL;
-  }
-
-  intermediateObjName = (PDOKAN_UNICODE_STRING_INTERMEDIATE)(
-      (char *)&EventContext->Operation.Create.SecurityContext.AccessState +
-      EventContext->Operation.Create.SecurityContext.AccessState
-          .UnicodeStringObjectNameOffset);
-  intermediateObjType = (PDOKAN_UNICODE_STRING_INTERMEDIATE)(
-      (char *)&EventContext->Operation.Create.SecurityContext.AccessState +
-      EventContext->Operation.Create.SecurityContext.AccessState
-          .UnicodeStringObjectTypeOffset);
-
-  ioSecurityContext->AccessState.ObjectName.Length =
-      intermediateObjName->Length;
-  ioSecurityContext->AccessState.ObjectName.MaximumLength =
-      intermediateObjName->MaximumLength;
-  ioSecurityContext->AccessState.ObjectName.Buffer =
-      &intermediateObjName->Buffer[0];
-
-  ioSecurityContext->AccessState.ObjectType.Length =
-      intermediateObjType->Length;
-  ioSecurityContext->AccessState.ObjectType.MaximumLength =
-      intermediateObjType->MaximumLength;
-  ioSecurityContext->AccessState.ObjectType.Buffer =
-      &intermediateObjType->Buffer[0];
-
-  ioSecurityContext->DesiredAccess =
-      EventContext->Operation.Create.SecurityContext.DesiredAccess;
-}
-
 BOOL CreateSuccesStatusCheck(NTSTATUS status, ULONG disposition) {
   if (NT_SUCCESS(status))
     return TRUE;
@@ -230,25 +165,178 @@ cleanup:
   return hasPrivilege;
 }
 
+static VOID DokanRetireUnpublishedCreate(PDOKAN_IO_EVENT IoEvent,
+                                         LPCWSTR FileName) {
+  const DOKAN_OPERATIONS *ops = IoEvent->DokanInstance->DokanOperations;
+  // Keep DeletePending FALSE so a filesystem that returns STATUS_SUCCESS for an
+  // existing file cannot trigger deletion during rollback.
+  IoEvent->DokanFileInfo.DeletePending = FALSE;
+  if (ops->Cleanup != NULL) {
+    ops->Cleanup(FileName, &IoEvent->DokanFileInfo);
+  }
+  if (ops->CloseFile != NULL) {
+    ops->CloseFile(FileName, &IoEvent->DokanFileInfo);
+  }
+  IoEvent->DokanFileInfo.Context = 0;
+  IoEvent->DokanFileInfo.DeletePending = FALSE;
+}
+
+// Interim 3.0 bridge (#316): when kernel SeAssignSecurity failed on a
+// conditional create, avoid creating an orphan object (and leaking an OpenTable
+// entry when DokanCompleteCreate rejects FILE_CREATED) until ZwCreateFile
+// exposes DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED directly to filesystems.
+// Returns STATUS_SUCCESS when dispatch should proceed with *CallDisposition, or
+// a failing NTSTATUS to abort before calling ZwCreateFile.
+static NTSTATUS DokanPrepareSdAssignFailedCreate(
+    PDOKAN_IO_EVENT IoEvent, LPCWSTR FileName,
+    const DOKAN_IO_SECURITY_CONTEXT *SecurityContext, DWORD OrigOptions,
+    ULONG Disposition, PULONG CallDisposition) {
+  if ((IoEvent->EventContext->Flags & SL_OPEN_TARGET_DIRECTORY) != 0) {
+    *CallDisposition = FILE_OPEN;
+    return STATUS_SUCCESS;
+  }
+  *CallDisposition = Disposition;
+  const CREATE_CONTEXT *createCtx = &IoEvent->EventContext->Operation.Create;
+  if ((createCtx->CreateFlags & DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED) == 0u) {
+    return STATUS_SUCCESS;
+  }
+  const NTSTATUS sdAssignStatus = createCtx->SdAssignStatus;
+  assert(!NT_SUCCESS(sdAssignStatus));
+
+  if (Disposition == FILE_CREATE) {
+    return sdAssignStatus;
+  }
+  if (Disposition == FILE_OPEN_IF) {
+    *CallDisposition = FILE_OPEN;
+    return STATUS_SUCCESS;
+  }
+  if (Disposition == FILE_OVERWRITE_IF) {
+    *CallDisposition = FILE_OVERWRITE;
+    return STATUS_SUCCESS;
+  }
+  if (Disposition != FILE_SUPERSEDE) {
+    return STATUS_SUCCESS;
+  }
+
+  const DOKAN_OPERATIONS *ops = IoEvent->DokanInstance->DokanOperations;
+  if (ops->Cleanup == NULL || ops->CloseFile == NULL) {
+    return STATUS_SUCCESS;
+  }
+
+  // FILE_SUPERSEDE has no non-creating disposition, so probe existence first
+  // without mutating the caller's security context or creating the target.
+  DOKAN_IO_SECURITY_CONTEXT probeSecurity = *SecurityContext;
+  probeSecurity.DesiredAccess = FILE_READ_ATTRIBUTES;
+  probeSecurity.AccessState.RemainingDesiredAccess = FILE_READ_ATTRIBUTES;
+  probeSecurity.AccessState.PreviouslyGrantedAccess = 0;
+  probeSecurity.AccessState.OriginalDesiredAccess = FILE_READ_ATTRIBUTES;
+  const UCHAR origIsDirectory = IoEvent->DokanFileInfo.IsDirectory;
+  const DWORD probeOptions = OrigOptions & FILE_OPEN_REPARSE_POINT;
+
+  IoEvent->DokanFileInfo.IsDirectory = FALSE;
+  IoEvent->DokanFileInfo.Context = 0;
+  IoEvent->DokanFileInfo.DeletePending = FALSE;
+  NTSTATUS probeStatus = ops->ZwCreateFile(
+      FileName, &probeSecurity, FILE_READ_ATTRIBUTES, /*FileAttributes=*/0,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
+      probeOptions, &IoEvent->DokanFileInfo);
+
+  if (CreateSuccesStatusCheck(probeStatus, FILE_OPEN)) {
+    DokanRetireUnpublishedCreate(IoEvent, FileName);
+    IoEvent->DokanFileInfo.IsDirectory = origIsDirectory;
+    return STATUS_SUCCESS;
+  }
+
+  IoEvent->DokanFileInfo.IsDirectory = origIsDirectory;
+  IoEvent->DokanFileInfo.Context = 0;
+  IoEvent->DokanFileInfo.DeletePending = FALSE;
+  if (probeStatus == STATUS_OBJECT_NAME_NOT_FOUND) {
+    return sdAssignStatus;
+  }
+  // Only proceed to FILE_SUPERSEDE when the probe status indicates the target
+  // may already exist and requires FILE_SUPERSEDE's own access or sharing check
+  // (for example, DELETE without FILE_READ_ATTRIBUTES). Propagate all other
+  // probe failures (including STATUS_NO_MEMORY, STATUS_INSUFFICIENT_RESOURCES,
+  // path/name errors, and STATUS_DELETE_PENDING) so these hard failures never
+  // trigger a creating callback.
+  if (probeStatus == STATUS_ACCESS_DENIED ||
+      probeStatus == STATUS_SHARING_VIOLATION) {
+    return STATUS_SUCCESS;
+  }
+  return probeStatus;
+}
+
+static BOOL DokanFinalizeSdAssignFailedCreate(PDOKAN_IO_EVENT IoEvent,
+                                              LPCWSTR FileName,
+                                              ULONG OrigDisposition,
+                                              ULONG CallDisposition,
+                                              NTSTATUS *Status) {
+  if ((IoEvent->EventContext->Flags & SL_OPEN_TARGET_DIRECTORY) != 0) {
+    return TRUE;
+  }
+  const CREATE_CONTEXT *createCtx = &IoEvent->EventContext->Operation.Create;
+  if ((createCtx->CreateFlags & DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED) == 0u) {
+    return TRUE;
+  }
+  const NTSTATUS sdAssignStatus = createCtx->SdAssignStatus;
+  assert(!NT_SUCCESS(sdAssignStatus));
+
+  if ((OrigDisposition == FILE_OPEN_IF ||
+       OrigDisposition == FILE_OVERWRITE_IF) &&
+      *Status == STATUS_OBJECT_NAME_NOT_FOUND) {
+    *Status = sdAssignStatus;
+    return FALSE;
+  }
+  // If FILE_SUPERSEDE still created a new object (for example, after a
+  // concurrent unlink or when Cleanup/CloseFile are not both supplied), retire
+  // the handle locally before OpenTable publication because
+  // DokanCompleteCreate rejects FILE_CREATED replies on SD_ASSIGN_FAILED.
+  if (CallDisposition == FILE_SUPERSEDE && NT_SUCCESS(*Status)) {
+    DokanRetireUnpublishedCreate(IoEvent, FileName);
+    *Status = sdAssignStatus;
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static ULONG DokanCreateSuccessInformation(ULONG Disposition, NTSTATUS Status) {
+  if (Disposition == FILE_OVERWRITE) {
+    return FILE_OVERWRITTEN;
+  }
+  if (Disposition != FILE_CREATE && Disposition != FILE_OPEN_IF &&
+      Disposition != FILE_OVERWRITE_IF && Disposition != FILE_SUPERSEDE) {
+    return FILE_OPENED;
+  }
+  if (Status != STATUS_OBJECT_NAME_COLLISION) {
+    return FILE_CREATED;
+  }
+  if (Disposition == FILE_OPEN_IF) {
+    return FILE_OPENED;
+  }
+  if (Disposition == FILE_OVERWRITE_IF) {
+    return FILE_OVERWRITTEN;
+  }
+  if (Disposition == FILE_SUPERSEDE) {
+    return FILE_SUPERSEDED;
+  }
+  return FILE_CREATED;
+}
+
 VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
   static volatile LONG globalEventId = 0;
   ULONG currentEventId = InterlockedIncrement(&globalEventId);
   NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
   ULONG disposition;
+  ULONG callDisposition;
   DWORD options;
   DOKAN_IO_SECURITY_CONTEXT ioSecurityContext;
   ZeroMemory(&ioSecurityContext, sizeof(ioSecurityContext));
-  WCHAR *fileName;
+  WCHAR *fileName = NULL;
   BOOL childExisted = TRUE;
   BOOL openTargetDirectory =
       (IoEvent->EventContext->Flags & SL_OPEN_TARGET_DIRECTORY) != 0;
   WCHAR *origFileName = NULL;
   DWORD origOptions;
-
-  fileName = (WCHAR *)((PCHAR)&IoEvent->EventContext->Operation.Create +
-                       IoEvent->EventContext->Operation.Create.FileNameOffset);
-
-  CheckFileName(fileName);
 
   if (!DokanPrepareDispatchResult(IoEvent, 0, /*UseExtraMemoryPool=*/FALSE,
                                   /*ClearNonPoolBuffer=*/TRUE, NULL)) {
@@ -259,6 +347,15 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
       (IoEvent->EventContext->Flags & SL_CASE_SENSITIVE) != 0;
 
   assert(IoEvent->DokanOpenInfo == NULL);
+
+  if (!DokanDecodeCreateEventPayload(IoEvent->EventContext, &ioSecurityContext,
+                                     &fileName) ||
+      fileName == NULL) {
+    status = STATUS_INVALID_PARAMETER;
+    goto fail;
+  }
+
+  CheckFileName(fileName);
 
   if (HasLiteralDotOrDotDotSegment(fileName)) {
     status = STATUS_OBJECT_NAME_INVALID;
@@ -290,6 +387,7 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
             FILE_VALID_OPTION_FLAGS;
 
   origOptions = options;
+  callDisposition = openTargetDirectory ? FILE_OPEN : disposition;
 
   if (openTargetDirectory) {
     // NOTE: SL_OPEN_TARGET_DIRECTORY means open the parent directory of the
@@ -332,8 +430,6 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
   if (openTargetDirectory && origFileName == NULL) {
     status = STATUS_INSUFFICIENT_RESOURCES;
   } else if (IoEvent->DokanInstance->DokanOperations->ZwCreateFile) {
-    SetIOSecurityContext(IoEvent->EventContext, &ioSecurityContext);
-
     if ((origOptions & FILE_NON_DIRECTORY_FILE) &&
         (origOptions & FILE_DIRECTORY_FILE)) {
       status = STATUS_INVALID_PARAMETER;
@@ -376,6 +472,13 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
         IoEvent->DokanFileInfo.IsDirectory = TRUE;
       }
 
+      status = DokanPrepareSdAssignFailedCreate(IoEvent, fileName,
+                                                &ioSecurityContext, origOptions,
+                                                disposition, &callDisposition);
+      if (!NT_SUCCESS(status)) {
+        goto fail;
+      }
+
       PDOKAN_FILENAME_SLOT preparedName = DokanFilenameTablePrepare(
           &IoEvent->DokanInstance->FileNameTable, fileName);
       if (preparedName == NULL) {
@@ -393,9 +496,13 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
           openTargetDirectory
               ? 0
               : IoEvent->EventContext->Operation.Create.FileAttributes,
-          IoEvent->EventContext->Operation.Create.ShareAccess,
-          openTargetDirectory ? FILE_OPEN : disposition, options,
-          &IoEvent->DokanFileInfo);
+          IoEvent->EventContext->Operation.Create.ShareAccess, callDisposition,
+          options, &IoEvent->DokanFileInfo);
+
+      if (!DokanFinalizeSdAssignFailedCreate(IoEvent, fileName, disposition,
+                                             callDisposition, &status)) {
+        goto fail;
+      }
 
       if (openTargetDirectory) {
         if (status == STATUS_OBJECT_NAME_NOT_FOUND) {
@@ -413,8 +520,7 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
   IoEvent->DokanOpenInfo->IsDirectory = IoEvent->DokanFileInfo.IsDirectory;
   IoEvent->DokanOpenInfo->UserContext = IoEvent->DokanFileInfo.Context;
 
-  if (!CreateSuccesStatusCheck(status,
-                               openTargetDirectory ? FILE_OPEN : disposition)) {
+  if (!CreateSuccesStatusCheck(status, callDisposition)) {
     if (openTargetDirectory) {
       DbgPrint("SL_OPEN_TARGET_DIRECTORY specified\n");
     }
@@ -442,30 +548,13 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
     IoEvent->EventResult->Operation.Create.Information =
         childExisted ? FILE_EXISTS : FILE_DOES_NOT_EXIST;
   } else {
-    IoEvent->EventResult->Operation.Create.Information = FILE_OPENED;
-
-    if (disposition == FILE_CREATE || disposition == FILE_OPEN_IF ||
-        disposition == FILE_OVERWRITE_IF || disposition == FILE_SUPERSEDE) {
-      IoEvent->EventResult->Operation.Create.Information = FILE_CREATED;
-
-      if (status == STATUS_OBJECT_NAME_COLLISION) {
-        if (disposition == FILE_OPEN_IF) {
-          IoEvent->EventResult->Operation.Create.Information = FILE_OPENED;
-        } else if (disposition == FILE_OVERWRITE_IF) {
-          IoEvent->EventResult->Operation.Create.Information = FILE_OVERWRITTEN;
-        } else if (disposition == FILE_SUPERSEDE) {
-          IoEvent->EventResult->Operation.Create.Information = FILE_SUPERSEDED;
-        }
-      }
-    }
-
-    if (disposition == FILE_OVERWRITE) {
-      IoEvent->EventResult->Operation.Create.Information = FILE_OVERWRITTEN;
-    }
+    IoEvent->EventResult->Operation.Create.Information =
+        DokanCreateSuccessInformation(callDisposition, status);
   }
 
   if (IoEvent->DokanFileInfo.IsDirectory) {
-    IoEvent->EventResult->Operation.Create.Flags |= DOKAN_FILE_DIRECTORY;
+    IoEvent->EventResult->Operation.Create.Flags |=
+        DOKAN_CREATE_REPLY_DIRECTORY;
   }
   goto cleanup;
 

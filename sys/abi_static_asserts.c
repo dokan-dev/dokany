@@ -169,10 +169,39 @@ DOKAN_STATIC_ASSERT((offsetof(EVENT_CONTEXT, Operation.Create.FcbId) % 8u) ==
                         0u,
                     "EVENT_CONTEXT.Operation.Create.FcbId must be 8-byte "
                     "aligned");
+DOKAN_STATIC_ASSERT(
+    (offsetof(EVENT_CONTEXT, Operation.Create.AllocationSize) % 8u) == 0u,
+    "EVENT_CONTEXT.Operation.Create.AllocationSize must be 8-byte aligned");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Log) == 40,
+                    "EVENT_CONTEXT.Operation.Log offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Staged) == 40,
+                    "EVENT_CONTEXT.Operation.Staged offset changed");
+
+// Closed 5-bit EVENT_CONTEXT.FileFlags wire mask and create flag constants.
+DOKAN_STATIC_ASSERT(DOKAN_DELETE_ON_CLOSE == 16u,
+                    "DOKAN_DELETE_ON_CLOSE value drift");
+DOKAN_STATIC_ASSERT(DOKAN_PAGING_IO == 32u, "DOKAN_PAGING_IO value drift");
+DOKAN_STATIC_ASSERT(DOKAN_SYNCHRONOUS_IO == 64u,
+                    "DOKAN_SYNCHRONOUS_IO value drift");
+DOKAN_STATIC_ASSERT(DOKAN_WRITE_TO_END_OF_FILE == 128u,
+                    "DOKAN_WRITE_TO_END_OF_FILE value drift");
+DOKAN_STATIC_ASSERT(DOKAN_NOCACHE == 256u, "DOKAN_NOCACHE value drift");
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_FILE_FLAGS_MASK == 0x1F0u,
+                    "DOKAN_EVENT_FILE_FLAGS_MASK value drift");
+DOKAN_STATIC_ASSERT((DOKAN_DELETE_ON_CLOSE + DOKAN_PAGING_IO +
+                     DOKAN_SYNCHRONOUS_IO + DOKAN_WRITE_TO_END_OF_FILE +
+                     DOKAN_NOCACHE) == DOKAN_EVENT_FILE_FLAGS_MASK,
+                    "DOKAN_EVENT_FILE_FLAGS_MASK bits overlap");
+DOKAN_STATIC_ASSERT(DOKAN_CREATE_REPLY_DIRECTORY == 1u,
+                    "DOKAN_CREATE_REPLY_DIRECTORY value drift");
+DOKAN_STATIC_ASSERT(DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED == 1u,
+                    "DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED value drift");
 
 // Per-operation EVENT_CONTEXT payload structs and intermediate wire types.
 DOKAN_STATIC_ASSERT(sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE) == 6,
                     "DOKAN_UNICODE_STRING_INTERMEDIATE size changed");
+DOKAN_STATIC_ASSERT(_Alignof(DOKAN_UNICODE_STRING_INTERMEDIATE) == 2,
+                    "DOKAN_UNICODE_STRING_INTERMEDIATE alignment changed");
 DOKAN_STATIC_ASSERT(offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer) == 4,
                     "DOKAN_UNICODE_STRING_INTERMEDIATE.Buffer offset changed");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Create) == 40,
@@ -183,39 +212,196 @@ DOKAN_STATIC_ASSERT(
     "changed");
 DOKAN_STATIC_ASSERT(sizeof(DOKAN_NOTIFY_PATH_INTERMEDIATE) == 12,
                     "DOKAN_NOTIFY_PATH_INTERMEDIATE size changed");
+DOKAN_STATIC_ASSERT(_Alignof(DOKAN_NOTIFY_PATH_INTERMEDIATE) == 4,
+                    "DOKAN_NOTIFY_PATH_INTERMEDIATE alignment changed");
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_ACCESS_STATE_INTERMEDIATE) == 32,
+                    "DOKAN_ACCESS_STATE_INTERMEDIATE size changed");
+DOKAN_STATIC_ASSERT(_Alignof(DOKAN_ACCESS_STATE_INTERMEDIATE) == 4,
+                    "DOKAN_ACCESS_STATE_INTERMEDIATE alignment changed");
+DOKAN_STATIC_ASSERT(
+    offsetof(DOKAN_ACCESS_STATE_INTERMEDIATE, SecurityDescriptorOffset) == 20,
+    "DOKAN_ACCESS_STATE_INTERMEDIATE.SecurityDescriptorOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(DOKAN_ACCESS_STATE_INTERMEDIATE,
+                             UnicodeStringObjectNameOffset) == 24,
+                    "DOKAN_ACCESS_STATE_INTERMEDIATE."
+                    "UnicodeStringObjectNameOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(DOKAN_ACCESS_STATE_INTERMEDIATE,
+                             UnicodeStringObjectTypeOffset) == 28,
+                    "DOKAN_ACCESS_STATE_INTERMEDIATE."
+                    "UnicodeStringObjectTypeOffset offset changed");
 DOKAN_STATIC_ASSERT(sizeof(DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE) == 36,
                     "DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE size changed");
-DOKAN_STATIC_ASSERT(sizeof(DOKAN_LOG_MESSAGE) == 8,
-                    "DOKAN_LOG_MESSAGE size changed");
+DOKAN_STATIC_ASSERT(_Alignof(DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE) == 4,
+                    "DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE alignment changed");
 
-DOKAN_STATIC_ASSERT(sizeof(CREATE_CONTEXT) == 64,
+DOKAN_STATIC_ASSERT(sizeof(CREATE_CONTEXT) == 88,
                     "CREATE_CONTEXT size changed");
 DOKAN_STATIC_ASSERT(_Alignof(CREATE_CONTEXT) == 8,
                     "CREATE_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(CREATE_CONTEXT, SecurityContext) == 0,
+                    "CREATE_CONTEXT.SecurityContext offset changed");
+DOKAN_STATIC_ASSERT(offsetof(CREATE_CONTEXT, FileAttributes) == 36,
+                    "CREATE_CONTEXT.FileAttributes offset changed");
+DOKAN_STATIC_ASSERT(offsetof(CREATE_CONTEXT, CreateOptions) == 40,
+                    "CREATE_CONTEXT.CreateOptions offset changed");
+DOKAN_STATIC_ASSERT(offsetof(CREATE_CONTEXT, ShareAccess) == 44,
+                    "CREATE_CONTEXT.ShareAccess offset changed");
+DOKAN_STATIC_ASSERT(offsetof(CREATE_CONTEXT, FileNameLength) == 48,
+                    "CREATE_CONTEXT.FileNameLength offset changed");
 DOKAN_STATIC_ASSERT(offsetof(CREATE_CONTEXT, FileNameOffset) == 52,
                     "CREATE_CONTEXT.FileNameOffset offset changed");
 DOKAN_STATIC_ASSERT(offsetof(CREATE_CONTEXT, FcbId) == 56,
                     "CREATE_CONTEXT.FcbId offset changed");
-DOKAN_STATIC_ASSERT(sizeof(CLEANUP_CONTEXT) == 4,
+DOKAN_STATIC_ASSERT(offsetof(CREATE_CONTEXT, AllocationSize) == 64,
+                    "CREATE_CONTEXT.AllocationSize offset changed");
+DOKAN_STATIC_ASSERT(offsetof(CREATE_CONTEXT, SecurityDescriptorLength) == 72,
+                    "CREATE_CONTEXT.SecurityDescriptorLength offset changed");
+DOKAN_STATIC_ASSERT(offsetof(CREATE_CONTEXT, CreateFlags) == 76,
+                    "CREATE_CONTEXT.CreateFlags offset changed");
+DOKAN_STATIC_ASSERT(offsetof(CREATE_CONTEXT, SdAssignStatus) == 80,
+                    "CREATE_CONTEXT.SdAssignStatus offset changed");
+DOKAN_STATIC_ASSERT(offsetof(CREATE_CONTEXT, Reserved0) == 84,
+                    "CREATE_CONTEXT.Reserved0 offset changed");
+
+DOKAN_STATIC_ASSERT(sizeof(CLEANUP_CONTEXT) == 8,
                     "CLEANUP_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(sizeof(CLOSE_CONTEXT) == 4, "CLOSE_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(_Alignof(CLEANUP_CONTEXT) == 4,
+                    "CLEANUP_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(CLEANUP_CONTEXT, Flags) == 0,
+                    "CLEANUP_CONTEXT.Flags offset changed");
+DOKAN_STATIC_ASSERT(offsetof(CLEANUP_CONTEXT, Reserved0) == 4,
+                    "CLEANUP_CONTEXT.Reserved0 offset changed");
+
+DOKAN_STATIC_ASSERT(sizeof(CLOSE_CONTEXT) == 8, "CLOSE_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(_Alignof(CLOSE_CONTEXT) == 4,
+                    "CLOSE_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(CLOSE_CONTEXT, Flags) == 0,
+                    "CLOSE_CONTEXT.Flags offset changed");
+DOKAN_STATIC_ASSERT(offsetof(CLOSE_CONTEXT, Reserved0) == 4,
+                    "CLOSE_CONTEXT.Reserved0 offset changed");
+
 DOKAN_STATIC_ASSERT(sizeof(DIRECTORY_CONTEXT) == 24,
                     "DIRECTORY_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(offsetof(DIRECTORY_CONTEXT, SearchPatternBase) == 20,
-                    "DIRECTORY_CONTEXT.SearchPatternBase offset changed");
+DOKAN_STATIC_ASSERT(_Alignof(DIRECTORY_CONTEXT) == 4,
+                    "DIRECTORY_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(DIRECTORY_CONTEXT, FileInformationClass) == 0,
+                    "DIRECTORY_CONTEXT.FileInformationClass offset changed");
+DOKAN_STATIC_ASSERT(offsetof(DIRECTORY_CONTEXT, FileIndex) == 4,
+                    "DIRECTORY_CONTEXT.FileIndex offset changed");
+DOKAN_STATIC_ASSERT(offsetof(DIRECTORY_CONTEXT, BufferLength) == 8,
+                    "DIRECTORY_CONTEXT.BufferLength offset changed");
+DOKAN_STATIC_ASSERT(offsetof(DIRECTORY_CONTEXT, SearchPatternLength) == 12,
+                    "DIRECTORY_CONTEXT.SearchPatternLength offset changed");
+DOKAN_STATIC_ASSERT(offsetof(DIRECTORY_CONTEXT, SearchPatternOffset) == 16,
+                    "DIRECTORY_CONTEXT.SearchPatternOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(DIRECTORY_CONTEXT, Flags) == 20,
+                    "DIRECTORY_CONTEXT.Flags offset changed");
+
 DOKAN_STATIC_ASSERT(sizeof(READ_CONTEXT) == 16, "READ_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(_Alignof(READ_CONTEXT) == 8,
+                    "READ_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(READ_CONTEXT, ByteOffset) == 0,
+                    "READ_CONTEXT.ByteOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(READ_CONTEXT, BufferLength) == 8,
+                    "READ_CONTEXT.BufferLength offset changed");
+DOKAN_STATIC_ASSERT(offsetof(READ_CONTEXT, Key) == 12,
+                    "READ_CONTEXT.Key offset changed");
+
 DOKAN_STATIC_ASSERT(sizeof(WRITE_CONTEXT) == 24, "WRITE_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(_Alignof(WRITE_CONTEXT) == 8,
+                    "WRITE_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(WRITE_CONTEXT, ByteOffset) == 0,
+                    "WRITE_CONTEXT.ByteOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(WRITE_CONTEXT, BufferLength) == 8,
+                    "WRITE_CONTEXT.BufferLength offset changed");
+DOKAN_STATIC_ASSERT(offsetof(WRITE_CONTEXT, BufferOffset) == 12,
+                    "WRITE_CONTEXT.BufferOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(WRITE_CONTEXT, RequestLength) == 16,
+                    "WRITE_CONTEXT.RequestLength offset changed");
+DOKAN_STATIC_ASSERT(offsetof(WRITE_CONTEXT, Key) == 20,
+                    "WRITE_CONTEXT.Key offset changed");
+
 DOKAN_STATIC_ASSERT(sizeof(FILEINFO_CONTEXT) == 8,
                     "FILEINFO_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(sizeof(SETFILE_CONTEXT) == 12,
+DOKAN_STATIC_ASSERT(_Alignof(FILEINFO_CONTEXT) == 4,
+                    "FILEINFO_CONTEXT alignment changed");
+
+DOKAN_STATIC_ASSERT(sizeof(SETFILE_CONTEXT) == 16,
                     "SETFILE_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(_Alignof(SETFILE_CONTEXT) == 4,
+                    "SETFILE_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(SETFILE_CONTEXT, FileInformationClass) == 0,
+                    "SETFILE_CONTEXT.FileInformationClass offset changed");
+DOKAN_STATIC_ASSERT(offsetof(SETFILE_CONTEXT, BufferLength) == 4,
+                    "SETFILE_CONTEXT.BufferLength offset changed");
+DOKAN_STATIC_ASSERT(offsetof(SETFILE_CONTEXT, BufferOffset) == 8,
+                    "SETFILE_CONTEXT.BufferOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(SETFILE_CONTEXT, Flags) == 12,
+                    "SETFILE_CONTEXT.Flags offset changed");
+
 DOKAN_STATIC_ASSERT(sizeof(VOLUME_CONTEXT) == 8, "VOLUME_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(_Alignof(VOLUME_CONTEXT) == 4,
+                    "VOLUME_CONTEXT alignment changed");
+
 DOKAN_STATIC_ASSERT(sizeof(LOCK_CONTEXT) == 24, "LOCK_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(sizeof(FLUSH_CONTEXT) == 4, "FLUSH_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(_Alignof(LOCK_CONTEXT) == 8,
+                    "LOCK_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(LOCK_CONTEXT, ByteOffset) == 0,
+                    "LOCK_CONTEXT.ByteOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(LOCK_CONTEXT, Length) == 8,
+                    "LOCK_CONTEXT.Length offset changed");
+DOKAN_STATIC_ASSERT(offsetof(LOCK_CONTEXT, Key) == 16,
+                    "LOCK_CONTEXT.Key offset changed");
+DOKAN_STATIC_ASSERT(offsetof(LOCK_CONTEXT, Reserved0) == 20,
+                    "LOCK_CONTEXT.Reserved0 offset changed");
+DOKAN_STATIC_ASSERT(
+    (_Generic(((LOCK_CONTEXT *)0)->ByteOffset, ULONGLONG: 1, default: 0)),
+    "LOCK_CONTEXT.ByteOffset must be ULONGLONG");
+DOKAN_STATIC_ASSERT(
+    (_Generic(((LOCK_CONTEXT *)0)->Length, ULONGLONG: 1, default: 0)),
+    "LOCK_CONTEXT.Length must be ULONGLONG");
+
+DOKAN_STATIC_ASSERT(sizeof(FLUSH_CONTEXT) == 8, "FLUSH_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(_Alignof(FLUSH_CONTEXT) == 4,
+                    "FLUSH_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(FLUSH_CONTEXT, Flags) == 0,
+                    "FLUSH_CONTEXT.Flags offset changed");
+DOKAN_STATIC_ASSERT(offsetof(FLUSH_CONTEXT, Reserved0) == 4,
+                    "FLUSH_CONTEXT.Reserved0 offset changed");
+
 DOKAN_STATIC_ASSERT(sizeof(SECURITY_CONTEXT) == 8,
                     "SECURITY_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(sizeof(SET_SECURITY_CONTEXT) == 12,
+DOKAN_STATIC_ASSERT(_Alignof(SECURITY_CONTEXT) == 4,
+                    "SECURITY_CONTEXT alignment changed");
+
+DOKAN_STATIC_ASSERT(sizeof(SET_SECURITY_CONTEXT) == 16,
                     "SET_SECURITY_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(_Alignof(SET_SECURITY_CONTEXT) == 4,
+                    "SET_SECURITY_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(SET_SECURITY_CONTEXT, SecurityInformation) == 0,
+                    "SET_SECURITY_CONTEXT.SecurityInformation offset changed");
+DOKAN_STATIC_ASSERT(offsetof(SET_SECURITY_CONTEXT, BufferLength) == 4,
+                    "SET_SECURITY_CONTEXT.BufferLength offset changed");
+DOKAN_STATIC_ASSERT(offsetof(SET_SECURITY_CONTEXT, BufferOffset) == 8,
+                    "SET_SECURITY_CONTEXT.BufferOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(SET_SECURITY_CONTEXT, Flags) == 12,
+                    "SET_SECURITY_CONTEXT.Flags offset changed");
+
+DOKAN_STATIC_ASSERT(sizeof(LOG_CONTEXT) == 8, "LOG_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(_Alignof(LOG_CONTEXT) == 4,
+                    "LOG_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(LOG_CONTEXT, MessageOffset) == 0,
+                    "LOG_CONTEXT.MessageOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(LOG_CONTEXT, MessageLength) == 4,
+                    "LOG_CONTEXT.MessageLength offset changed");
+
+DOKAN_STATIC_ASSERT(sizeof(STAGED_CONTEXT) == 8, "STAGED_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(_Alignof(STAGED_CONTEXT) == 4,
+                    "STAGED_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(STAGED_CONTEXT, RequestLength) == 0,
+                    "STAGED_CONTEXT.RequestLength offset changed");
+DOKAN_STATIC_ASSERT(offsetof(STAGED_CONTEXT, Reserved0) == 4,
+                    "STAGED_CONTEXT.Reserved0 offset changed");
 
 DOKAN_STATIC_ASSERT(DOKAN_EVENT_START_V3_0_SIZE == 96u,
                     "DOKAN_EVENT_START_V3_0_SIZE changed");

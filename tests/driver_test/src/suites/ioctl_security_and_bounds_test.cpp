@@ -56,12 +56,15 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <cwchar>
 #include <cwctype>
 #include <functional>
+#include <ios>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace dokan_driver_test {
@@ -105,6 +108,9 @@ constexpr UCHAR kIrpMjQueryInformation = 0x05;
 constexpr UCHAR kIrpMjFlushBuffers = 0x09;
 constexpr UCHAR kIrpMjQueryVolumeInformation = 0x0A;
 constexpr UCHAR kIrpMjDirectoryControl = 0x0C;
+constexpr UCHAR kIrpMjLockControl = 0x11;
+constexpr UCHAR kIrpMnLock = 0x01;
+constexpr UCHAR kIrpMnUnlockSingle = 0x02;
 constexpr UCHAR kIrpMjCleanup = 0x12;
 constexpr UCHAR kIrpMjQuerySecurity = 0x14;
 constexpr ULONG kFileOpened = 1;
@@ -971,7 +977,7 @@ EVENT_INFORMATION BuildPassThroughReply(const EVENT_CONTEXT *ev,
   if (ev->MajorFunction == kIrpMjCreate) {
     reply.Operation.Create.Information = kFileOpened;
     if (target_kind == MalformedReplyTarget::kDirectoryControl) {
-      reply.Flags = DOKAN_FILE_DIRECTORY;
+      reply.Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
     }
   }
   return reply;
@@ -5378,12 +5384,18 @@ void HandleLargeWriteEvent(const std::shared_ptr<DuplicateEventWriteState> &st,
 
 bool CreateEventMatchesSuffix(const EVENT_CONTEXT *ev, ULONG_PTR info_bytes,
                               std::wstring_view suffix) {
+  const size_t total = static_cast<size_t>(info_bytes);
+  const size_t hdr_size = ev->HeaderSize;
   const ULONG name_len = ev->Operation.Create.FileNameLength;
-  const ULONG rel_offset = ev->Operation.Create.FileNameOffset;
-  const size_t create_offset = offsetof(EVENT_CONTEXT, Operation.Create);
-  if ((name_len % sizeof(WCHAR)) != 0 || info_bytes < create_offset ||
-      rel_offset > info_bytes - create_offset ||
-      name_len > info_bytes - create_offset - rel_offset) {
+  const ULONG name_off = ev->Operation.Create.FileNameOffset;
+  if (hdr_size < DOKAN_EVENT_CONTEXT_V3_0_SIZE || hdr_size > total ||
+      (name_len % sizeof(WCHAR)) != 0) {
+    return false;
+  }
+  if (name_len == 0) {
+    return name_off == 0 && suffix.empty();
+  }
+  if (name_off < hdr_size || name_off > total || name_len > total - name_off) {
     return false;
   }
   const size_t wchar_count = name_len / sizeof(WCHAR);
@@ -5391,8 +5403,7 @@ bool CreateEventMatchesSuffix(const EVENT_CONTEXT *ev, ULONG_PTR info_bytes,
     return false;
   }
   std::wstring name(wchar_count, L'\0');
-  const auto *src =
-      reinterpret_cast<const uint8_t *>(&ev->Operation.Create) + rel_offset;
+  const auto *src = reinterpret_cast<const uint8_t *>(ev) + name_off;
   std::memcpy(name.data(), src, name_len);
   return std::wstring_view(name).substr(wchar_count - suffix.size()) == suffix;
 }
@@ -8662,15 +8673,15 @@ void AppendEventTrace(std::string *trace_out, size_t *logged_count,
                 static_cast<unsigned long>(ev_len));
   *trace_out += hdr;
   if (ev->MajorFunction == kIrpMjCreate) {
+    const ULONG hdr_size = ev->HeaderSize;
     const ULONG name_len = ev->Operation.Create.FileNameLength;
-    const ULONG rel_offset = ev->Operation.Create.FileNameOffset;
-    const size_t create_offset = offsetof(EVENT_CONTEXT, Operation.Create);
-    if ((name_len % sizeof(WCHAR)) == 0 && ev_len >= create_offset &&
-        rel_offset <= ev_len - create_offset &&
-        name_len <= ev_len - create_offset - rel_offset) {
+    const ULONG name_off = ev->Operation.Create.FileNameOffset;
+    if (hdr_size >= DOKAN_EVENT_CONTEXT_V3_0_SIZE && hdr_size <= ev_len &&
+        (name_len % sizeof(WCHAR)) == 0 && name_len > 0 &&
+        name_off >= hdr_size && name_off <= ev_len &&
+        name_len <= ev_len - name_off) {
       std::wstring name(name_len / sizeof(WCHAR), L'\0');
-      const auto *src =
-          reinterpret_cast<const uint8_t *>(&ev->Operation.Create) + rel_offset;
+      const auto *src = reinterpret_cast<const uint8_t *>(ev) + name_off;
       std::memcpy(name.data(), src, name_len);
       *trace_out += " name='" + fstest::core::WideToUtf8(name) + "'";
     }
@@ -11274,7 +11285,6 @@ std::vector<PulledCreateSummary> ExtractCreateEventsFromBatch(
     const uint8_t *buf, ULONG_PTR bytes) {
   std::vector<PulledCreateSummary> events;
   size_t offset = 0;
-  const size_t create_off = offsetof(EVENT_CONTEXT, Operation.Create);
   while (offset < bytes && bytes - offset >= sizeof(EVENT_CONTEXT)) {
     EVENT_CONTEXT ctx{};
     std::memcpy(&ctx, buf + offset, sizeof(ctx));
@@ -11282,14 +11292,14 @@ std::vector<PulledCreateSummary> ExtractCreateEventsFromBatch(
       break;
     }
     if (ctx.MajorFunction == kIrpMjCreate) {
+      const ULONG hdr_size = ctx.HeaderSize;
       const ULONG name_len = ctx.Operation.Create.FileNameLength;
       const ULONG name_off = ctx.Operation.Create.FileNameOffset;
-      if (name_len > 0 && (name_len & 1u) == 0 && create_off <= ctx.Length &&
-          name_off <= ctx.Length - create_off &&
-          name_len <= ctx.Length - create_off - name_off) {
+      if (hdr_size >= DOKAN_EVENT_CONTEXT_V3_0_SIZE && hdr_size <= ctx.Length &&
+          name_len > 0 && (name_len & 1u) == 0 && name_off >= hdr_size &&
+          name_off <= ctx.Length && name_len <= ctx.Length - name_off) {
         std::wstring name(name_len / sizeof(wchar_t), L'\0');
-        std::memcpy(name.data(), buf + offset + create_off + name_off,
-                    name_len);
+        std::memcpy(name.data(), buf + offset + name_off, name_len);
         events.push_back({std::move(name), ctx.SerialNumber, ctx.Length});
       }
     }
@@ -11576,23 +11586,26 @@ void VerifyCreateTargetPadding(const uint8_t *frame, const EVENT_CONTEXT *ctx,
   if (ctx->MajorFunction != kIrpMjCreate) {
     return;
   }
-  const size_t create_off = offsetof(EVENT_CONTEXT, Operation.Create);
   const ULONG name_len = ctx->Operation.Create.FileNameLength;
   const ULONG name_off = ctx->Operation.Create.FileNameOffset;
+  ASSERT_GE(ctx->HeaderSize, DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  ASSERT_LE(ctx->HeaderSize, ctx->Length);
   ASSERT_EQ(name_len % sizeof(wchar_t), 0u);
-  ASSERT_LE(create_off, ctx->Length);
-  ASSERT_LE(name_off, ctx->Length - create_off);
-  ASSERT_LE(name_len, ctx->Length - create_off - name_off);
   std::wstring name(name_len / sizeof(wchar_t), L'\0');
-  if (name_len > 0) {
-    std::memcpy(name.data(), frame + create_off + name_off, name_len);
+  if (name_len == 0) {
+    ASSERT_EQ(name_off, 0u);
+  } else {
+    ASSERT_GE(name_off, ctx->HeaderSize);
+    ASSERT_LE(name_off, ctx->Length);
+    ASSERT_LE(name_len, ctx->Length - name_off);
+    std::memcpy(name.data(), frame + name_off, name_len);
   }
   for (size_t i = 0; i < targets.size(); ++i) {
     if (name != targets[i]) {
       continue;
     }
     EXPECT_EQ(name_len, targets[i].size() * sizeof(wchar_t));
-    const size_t unpadded_end = create_off + name_off + name_len;
+    const size_t unpadded_end = static_cast<size_t>(name_off) + name_len;
     // DokanDispatchCreate appends a trailing NUL WCHAR after FileName; prove
     // alignment padding strictly beyond that NUL is present and zeroed.
     EXPECT_GT(ctx->Length, unpadded_end + sizeof(wchar_t));
@@ -14376,17 +14389,22 @@ bool CreateMatchesExactName(const EVENT_CONTEXT *ev, ULONG ev_len,
   if (ev->MajorFunction != kIrpMjCreate) {
     return false;
   }
-  const size_t create_off = offsetof(EVENT_CONTEXT, Operation.Create);
+  const ULONG hdr_size = ev->HeaderSize;
   const ULONG name_off = ev->Operation.Create.FileNameOffset;
   const ULONG name_len = ev->Operation.Create.FileNameLength;
-  if (create_off > ev_len || name_off > ev_len - create_off ||
-      name_len > ev_len - create_off - name_off ||
+  if (hdr_size < DOKAN_EVENT_CONTEXT_V3_0_SIZE || hdr_size > ev_len ||
       name_len != expected.size() * sizeof(wchar_t)) {
     return false;
   }
+  if (name_len == 0u) {
+    return name_off == 0u;
+  }
+  if (name_off < hdr_size || name_off > ev_len ||
+      name_len > ev_len - name_off) {
+    return false;
+  }
   const auto *raw = reinterpret_cast<const uint8_t *>(ev);
-  return std::memcmp(raw + create_off + name_off, expected.data(), name_len) ==
-         0;
+  return std::memcmp(raw + name_off, expected.data(), name_len) == 0;
 }
 
 bool OpenRawDirWhilePumping(RawDriverSession *session,
@@ -14437,7 +14455,7 @@ bool OpenRawDirWhilePumping(RawDriverSession *session,
           if (CreateMatchesExactName(ev, ev_len, rel_name)) {
             EVENT_INFORMATION reply = MakeSimpleReply(
                 ev->SerialNumber, STATUS_SUCCESS, dir_ctx, kFileOpened);
-            reply.Operation.Create.Flags = DOKAN_FILE_DIRECTORY;
+            reply.Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
             static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL,
                                                &reply, sizeof(reply), nullptr,
                                                0, timeout_ms));
@@ -14462,22 +14480,29 @@ void VerifyDirPatternFramePadding(const uint8_t *frame,
   }
   const size_t idx = static_cast<size_t>(ctx->Context - kOddPatDirContextBase);
   const std::wstring &expected = patterns[idx];
-  const size_t base_off =
-      offsetof(EVENT_CONTEXT, Operation.Directory.SearchPatternBase);
   const ULONG pat_off = ctx->Operation.Directory.SearchPatternOffset;
   const ULONG pat_len = ctx->Operation.Directory.SearchPatternLength;
-  EXPECT_EQ(pat_off, 0u);
-  ASSERT_LE(base_off, ctx->Length);
-  ASSERT_LE(pat_off, ctx->Length - base_off);
-  ASSERT_LE(pat_len, ctx->Length - base_off - pat_off);
+  ASSERT_GE(ctx->HeaderSize, DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  ASSERT_LE(ctx->HeaderSize, ctx->Length);
+  EXPECT_EQ(ctx->FileFlags & ~DOKAN_EVENT_FILE_FLAGS_MASK, 0u);
+  EXPECT_EQ(ctx->Operation.Directory.Flags, 0u);
+  EXPECT_EQ(pat_off, static_cast<ULONG>(sizeof(EVENT_CONTEXT)));
+  ASSERT_GE(pat_off, ctx->HeaderSize);
+  ASSERT_LE(pat_off, ctx->Length);
+  ASSERT_LE(pat_len, ctx->Length - pat_off);
   ASSERT_EQ(pat_len, expected.size() * sizeof(wchar_t));
-  EXPECT_EQ(std::memcmp(frame + base_off + pat_off, expected.data(), pat_len),
-            0);
+  EXPECT_EQ(std::memcmp(frame + pat_off, expected.data(), pat_len), 0);
 
+  constexpr size_t kDirEnd =
+      offsetof(EVENT_CONTEXT, Operation.Directory) + sizeof(DIRECTORY_CONTEXT);
+  for (size_t pad = kDirEnd; pad < sizeof(EVENT_CONTEXT); ++pad) {
+    EXPECT_EQ(frame[pad], 0u) << "Non-zero union tail byte at offset " << pad;
+  }
   const size_t unpadded_alloc = sizeof(EVENT_CONTEXT) + pat_len;
   EXPECT_NE(unpadded_alloc % 8u, 0u);
   EXPECT_EQ(ctx->Length, (unpadded_alloc + 7u) & ~size_t{7u});
-  for (size_t pad = base_off + pat_off + pat_len; pad < ctx->Length; ++pad) {
+  for (size_t pad = static_cast<size_t>(pat_off) + pat_len; pad < ctx->Length;
+       ++pad) {
     EXPECT_EQ(frame[pad], 0u) << "Non-zero padding byte at offset " << pad;
   }
   (*matched)[idx] = true;
@@ -17664,26 +17689,33 @@ struct DrainedRawEvents {
 
 void RecordRawLogFrame(const uint8_t *frame, size_t frame_len,
                        bool keep_messages, DrainedRawEvents *out) {
-  constexpr size_t kMsgHeader =
-      sizeof(EVENT_CONTEXT) + offsetof(DOKAN_LOG_MESSAGE, Message);
-  if (frame_len < kMsgHeader) {
+  if (frame_len < sizeof(EVENT_CONTEXT)) {
     ++out->malformed_logs;
     return;
   }
-  ULONG msg_len = 0;
-  std::memcpy(&msg_len,
-              frame + sizeof(EVENT_CONTEXT) +
-                  offsetof(DOKAN_LOG_MESSAGE, MessageLength),
-              sizeof(msg_len));
-  if (static_cast<size_t>(msg_len) > frame_len - kMsgHeader) {
+  EVENT_CONTEXT ev{};
+  std::memcpy(&ev, frame, sizeof(ev));
+  const size_t hdr_size = ev.HeaderSize;
+  const ULONG msg_off = ev.Operation.Log.MessageOffset;
+  const ULONG msg_len = ev.Operation.Log.MessageLength;
+  const bool valid_slice =
+      (msg_len == 0u) ? (msg_off == 0u)
+                      : (msg_off >= hdr_size && msg_off <= frame_len &&
+                         static_cast<size_t>(msg_len) <= frame_len - msg_off);
+  if (hdr_size < DOKAN_EVENT_CONTEXT_V3_0_SIZE || hdr_size > frame_len ||
+      ev.SerialNumber != 0u || !valid_slice) {
     ++out->malformed_logs;
     return;
   }
   ++out->log_count;
   if (keep_messages) {
-    out->log_messages.emplace_back(
-        reinterpret_cast<const char *>(frame + kMsgHeader),
-        static_cast<size_t>(msg_len));
+    if (msg_len == 0u) {
+      out->log_messages.emplace_back();
+    } else {
+      out->log_messages.emplace_back(
+          reinterpret_cast<const char *>(frame + msg_off),
+          static_cast<size_t>(msg_len));
+    }
   }
 }
 
@@ -19169,6 +19201,763 @@ TEST(IoctlSecurityAndBoundsSuite,
         << error;
     slot_guard.Disarm();
   }
+}
+
+constexpr ULONG64 kEvCtxFileCtx = 0x6101u;
+constexpr ULONG64 kEvCtxDelCtx = 0x6102u;
+constexpr ULONG64 kEvCtxDirCtx = 0x6103u;
+constexpr ULONG kEvCtxInlineWriteBytes = 512u;
+constexpr ULONG kEvCtxStagedWriteBytes = 65536u;
+constexpr uint8_t kEvCtxStagedFill = 0x5Cu;
+
+struct EvCtxLockRecord {
+  UCHAR minor = 0;
+  ULONGLONG offset = 0;
+  ULONGLONG length = 0;
+  ULONG key = 0;
+  ULONG reserved0 = 0;
+  ULONG file_flags = 0;
+};
+
+struct EvCtxDirRecord {
+  ULONG pat_off = 0;
+  ULONG pat_len = 0;
+  ULONG flags = 0;
+  ULONG file_flags = 0;
+};
+
+struct EvCtxWirePumpState {
+  fstest::core::UniqueHandle disk;
+  DWORD self_pid = 0;
+  DWORD timeout_ms = 0;
+  std::atomic<bool> stop{false};
+  std::atomic<bool> pump_error{false};
+  std::atomic<bool> saw_pattern_log{false};
+  std::mutex mu;
+  size_t leaked_flags_count = 0;
+  UCHAR first_leaked_mj = 0;
+  ULONG first_leaked_flags = 0;
+  size_t log_count = 0;
+  size_t malformed_logs = 0;
+  bool pattern_log_clean_end = false;
+  std::vector<LONGLONG> file_create_alloc_sizes;
+  std::vector<ULONG> file_create_flags;
+  std::vector<ULONG> dir_create_flags;
+  bool saw_read = false;
+  ULONG read_flags = 0;
+  ULONG read_key = 0xFFFFFFFFu;
+  bool saw_inline_write = false;
+  ULONG inline_buf_off = 0;
+  ULONG inline_buf_len = 0;
+  ULONG inline_key = 0xFFFFFFFFu;
+  ULONG inline_flags = 0;
+  bool saw_staged_stub = false;
+  ULONG stub_buf_off = 0xFFFFFFFFu;
+  ULONG stub_buf_len = 0;
+  ULONG stub_req_len = 0;
+  ULONG stub_key = 0xFFFFFFFFu;
+  ULONG stub_flags = 0;
+  bool fetched_ok = false;
+  ULONG fetched_buf_off = 0;
+  ULONG fetched_buf_len = 0;
+  ULONG fetched_req_len = 0xFFFFFFFFu;
+  ULONG fetched_key = 0xFFFFFFFFu;
+  ULONG fetched_flags = 0;
+  bool fetched_payload_ok = false;
+  bool saw_volume = false;
+  ULONG volume_flags = 0;
+  std::vector<EvCtxDirRecord> dir_queries;
+  std::vector<EvCtxLockRecord> locks;
+  std::vector<ULONG> file_cleanup_flags;
+  std::vector<ULONG> del_cleanup_flags;
+};
+
+void SendEvCtxPayloadReply(HANDLE disk, ULONG64 serial, NTSTATUS status,
+                           const void *payload, ULONG payload_len,
+                           DWORD timeout_ms) {
+  const size_t total = (std::max)(sizeof(EVENT_INFORMATION),
+                                  offsetof(EVENT_INFORMATION, Buffer) +
+                                      static_cast<size_t>(payload_len));
+  const size_t words = (total + sizeof(uint64_t) - 1u) / sizeof(uint64_t);
+  std::vector<uint64_t> buf(words, 0u);
+  auto *raw = reinterpret_cast<uint8_t *>(buf.data());
+  auto *reply = reinterpret_cast<EVENT_INFORMATION *>(raw);
+  reply->Length = static_cast<ULONG>(total);
+  reply->SerialNumber = serial;
+  reply->Status = status;
+  reply->BufferLength = payload_len;
+  if (payload != nullptr && payload_len > 0u) {
+    std::memcpy(raw + offsetof(EVENT_INFORMATION, Buffer), payload,
+                payload_len);
+  }
+  static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, raw,
+                                     static_cast<ULONG>(total), nullptr, 0u,
+                                     timeout_ms));
+}
+
+void HandleEvCtxLogEvent(EvCtxWirePumpState *st, const EVENT_CONTEXT *ev,
+                         ULONG ev_len) {
+  const ULONG msg_off = ev->Operation.Log.MessageOffset;
+  const ULONG msg_len = ev->Operation.Log.MessageLength;
+  const bool slice_ok =
+      (msg_len == 0u) ? (msg_off == 0u)
+                      : (msg_off == sizeof(EVENT_CONTEXT) &&
+                         msg_off <= ev_len && msg_len <= ev_len - msg_off);
+  const bool valid =
+      ev->SerialNumber == 0u &&
+      ev->HeaderSize == DOKAN_EVENT_CONTEXT_V3_0_SIZE && slice_ok &&
+      ev_len == ((sizeof(EVENT_CONTEXT) + static_cast<size_t>(msg_len) + 7u) &
+                 ~size_t{7u});
+  std::lock_guard<std::mutex> lock(st->mu);
+  if (!valid) {
+    ++st->malformed_logs;
+    return;
+  }
+  ++st->log_count;
+  if (msg_len == 0u) {
+    return;
+  }
+  const std::string_view msg(reinterpret_cast<const char *>(ev) + msg_off,
+                             msg_len);
+  constexpr std::string_view kNeedle = "ccb->SearchPattern evpq";
+  const size_t pos = msg.find(kNeedle);
+  if (pos != std::string_view::npos) {
+    const size_t end = pos + kNeedle.size();
+    st->pattern_log_clean_end =
+        (end == msg.size() || msg[end] == '\r' || msg[end] == '\n');
+    st->saw_pattern_log.store(true, std::memory_order_release);
+  }
+}
+
+void HandleEvCtxWriteEvent(EvCtxWirePumpState *st, const EVENT_CONTEXT *ev) {
+  const ULONG req_len = ev->Operation.Write.RequestLength;
+  if (req_len == 0u) {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->saw_inline_write = true;
+    st->inline_buf_off = ev->Operation.Write.BufferOffset;
+    st->inline_buf_len = ev->Operation.Write.BufferLength;
+    st->inline_key = ev->Operation.Write.Key;
+    st->inline_flags = ev->FileFlags;
+  } else {
+    EVENT_INFORMATION req{};
+    req.Length = DOKAN_EVENT_INFO_HEADER_SIZE;
+    req.SerialNumber = ev->SerialNumber;
+    const size_t words =
+        (static_cast<size_t>(req_len) + sizeof(uint64_t) - 1u) /
+        sizeof(uint64_t);
+    std::vector<uint64_t> full_words(words, 0u);
+    auto *full_raw = reinterpret_cast<uint8_t *>(full_words.data());
+    const FsctlOutcome fetch = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_WRITE, &req, DOKAN_EVENT_INFO_HEADER_SIZE,
+        full_raw, req_len, st->timeout_ms);
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->saw_staged_stub = true;
+    st->stub_buf_off = ev->Operation.Write.BufferOffset;
+    st->stub_buf_len = ev->Operation.Write.BufferLength;
+    st->stub_req_len = req_len;
+    st->stub_key = ev->Operation.Write.Key;
+    st->stub_flags = ev->FileFlags;
+    if (fetch.succeeded_strict() && fetch.information == req_len &&
+        req_len >= sizeof(EVENT_CONTEXT)) {
+      const auto *full = reinterpret_cast<const EVENT_CONTEXT *>(full_raw);
+      st->fetched_ok = true;
+      st->fetched_buf_off = full->Operation.Write.BufferOffset;
+      st->fetched_buf_len = full->Operation.Write.BufferLength;
+      st->fetched_req_len = full->Operation.Write.RequestLength;
+      st->fetched_key = full->Operation.Write.Key;
+      st->fetched_flags = full->FileFlags;
+      if (st->fetched_buf_off <= req_len &&
+          st->fetched_buf_len <= req_len - st->fetched_buf_off) {
+        st->fetched_payload_ok = AllBytesEqual(
+            full_raw, st->fetched_buf_off,
+            static_cast<size_t>(st->fetched_buf_off) + st->fetched_buf_len,
+            kEvCtxStagedFill);
+      }
+    }
+  }
+  EVENT_INFORMATION reply =
+      MakeSimpleReply(ev->SerialNumber, STATUS_SUCCESS, /*context=*/0u);
+  reply.BufferLength = ev->Operation.Write.BufferLength;
+  reply.Operation.Write.CurrentByteOffset.QuadPart =
+      ev->Operation.Write.ByteOffset.QuadPart +
+      ev->Operation.Write.BufferLength;
+  static_cast<void>(SendFsctlBounded(st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL,
+                                     &reply, sizeof(reply), nullptr, 0u,
+                                     st->timeout_ms));
+}
+
+void HandleEvCtxCreateEvent(EvCtxWirePumpState *st, const EVENT_CONTEXT *ev,
+                            ULONG ev_len) {
+  ULONG64 ctx = 1u;
+  ULONG flags = 0u;
+  ULONG info = kFileOpened;
+  if (ev->ProcessId == st->self_pid) {
+    const ULONG disp = (ev->Operation.Create.CreateOptions >> 24) & 0xFFu;
+    const ULONG opts = ev->Operation.Create.CreateOptions;
+    if (CreateMatchesExactName(ev, ev_len, L"\\evctx_file.bin")) {
+      ctx = kEvCtxFileCtx;
+      info = (disp == fstest::nt::kFileCreate)
+                 ? static_cast<ULONG>(fstest::nt::kFileCreated)
+                 : kFileOpened;
+      std::lock_guard<std::mutex> lock(st->mu);
+      if (disp == fstest::nt::kFileCreate) {
+        st->file_create_alloc_sizes.push_back(
+            ev->Operation.Create.AllocationSize.QuadPart);
+      }
+      st->file_create_flags.push_back(ev->FileFlags);
+    } else if (CreateMatchesExactName(ev, ev_len, L"\\evctx_del.bin") &&
+               disp == fstest::nt::kFileCreate &&
+               (opts & fstest::nt::kFileDeleteOnClose) != 0u) {
+      ctx = kEvCtxDelCtx;
+      info = static_cast<ULONG>(fstest::nt::kFileCreated);
+    } else if (CreateMatchesExactName(ev, ev_len, L"\\evctx_dir")) {
+      ctx = kEvCtxDirCtx;
+      flags = DOKAN_CREATE_REPLY_DIRECTORY;
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->dir_create_flags.push_back(ev->FileFlags);
+    }
+  }
+  EVENT_INFORMATION reply =
+      MakeSimpleReply(ev->SerialNumber, STATUS_SUCCESS, ctx, info);
+  reply.Operation.Create.Flags = flags;
+  static_cast<void>(SendFsctlBounded(st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL,
+                                     &reply, sizeof(reply), nullptr, 0u,
+                                     st->timeout_ms));
+}
+
+void HandleEvCtxWireEvent(EvCtxWirePumpState *st, const EVENT_CONTEXT *ev,
+                          ULONG ev_len) {
+  if ((ev->FileFlags & ~DOKAN_EVENT_FILE_FLAGS_MASK) != 0u) {
+    std::lock_guard<std::mutex> lock(st->mu);
+    if (st->leaked_flags_count++ == 0u) {
+      st->first_leaked_mj = ev->MajorFunction;
+      st->first_leaked_flags = ev->FileFlags;
+    }
+  }
+  if (ev->MajorFunction == DOKAN_IRP_LOG_MESSAGE) {
+    HandleEvCtxLogEvent(st, ev, ev_len);
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjClose || ev->SerialNumber == 0u) {
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjCreate) {
+    HandleEvCtxCreateEvent(st, ev, ev_len);
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjWrite && ev->Context == kEvCtxFileCtx) {
+    HandleEvCtxWriteEvent(st, ev);
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjRead && ev->Context == kEvCtxFileCtx) {
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->saw_read = true;
+      st->read_flags = ev->FileFlags;
+      st->read_key = ev->Operation.Read.Key;
+    }
+    const ULONG out_len =
+        (std::min)(ev->Operation.Read.BufferLength, kEvCtxInlineWriteBytes);
+    std::vector<uint8_t> zeros(out_len, 0u);
+    SendEvCtxPayloadReply(st->disk.get(), ev->SerialNumber, STATUS_SUCCESS,
+                          zeros.data(), out_len, st->timeout_ms);
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjQueryVolumeInformation &&
+      ev->Context == kEvCtxFileCtx &&
+      ev->Operation.Volume.FsInformationClass ==
+          static_cast<ULONG>(fstest::nt::FsInfoClass::FileFsSizeInformation)) {
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->saw_volume = true;
+      st->volume_flags = ev->FileFlags;
+    }
+    fstest::nt::FileFsSizeInfo info{};
+    info.total_allocation_units.QuadPart = 1024;
+    info.available_allocation_units.QuadPart = 512;
+    info.sectors_per_allocation_unit = 8;
+    info.bytes_per_sector = 512;
+    SendEvCtxPayloadReply(st->disk.get(), ev->SerialNumber, STATUS_SUCCESS,
+                          &info, static_cast<ULONG>(sizeof(info)),
+                          st->timeout_ms);
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjDirectoryControl &&
+      ev->MinorFunction == kIrpMnQueryDirectory &&
+      ev->Context == kEvCtxDirCtx) {
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->dir_queries.push_back({ev->Operation.Directory.SearchPatternOffset,
+                                 ev->Operation.Directory.SearchPatternLength,
+                                 ev->Operation.Directory.Flags, ev->FileFlags});
+    }
+    SendEvCtxPayloadReply(st->disk.get(), ev->SerialNumber, STATUS_NO_SUCH_FILE,
+                          nullptr, 0u, st->timeout_ms);
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjLockControl && ev->Context == kEvCtxFileCtx) {
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->locks.push_back({ev->MinorFunction, ev->Operation.Lock.ByteOffset,
+                           ev->Operation.Lock.Length, ev->Operation.Lock.Key,
+                           ev->Operation.Lock.Reserved0, ev->FileFlags});
+    }
+    SendEvCtxPayloadReply(st->disk.get(), ev->SerialNumber, STATUS_SUCCESS,
+                          nullptr, 0u, st->timeout_ms);
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjCleanup) {
+    if (ev->Context == kEvCtxFileCtx || ev->Context == kEvCtxDelCtx) {
+      std::lock_guard<std::mutex> lock(st->mu);
+      auto &dst = (ev->Context == kEvCtxFileCtx) ? st->file_cleanup_flags
+                                                 : st->del_cleanup_flags;
+      dst.push_back(ev->FileFlags);
+    }
+    SendEvCtxPayloadReply(st->disk.get(), ev->SerialNumber, STATUS_SUCCESS,
+                          nullptr, 0u, st->timeout_ms);
+    return;
+  }
+  SendEvCtxPayloadReply(st->disk.get(), ev->SerialNumber,
+                        STATUS_NOT_IMPLEMENTED, nullptr, 0u, st->timeout_ms);
+}
+
+void PumpEvCtxWireEvents(const std::shared_ptr<EvCtxWirePumpState> &st) {
+  const EVENT_INFORMATION probe = MakeNonBlockingProbe();
+  std::vector<uint8_t> buf(EVENT_CONTEXT_MAX_SIZE * 2u, 0u);
+  while (!st->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome res = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &probe, sizeof(probe),
+        buf.data(), static_cast<ULONG>(buf.size()), st->timeout_ms);
+    if (!res.ok()) {
+      if (!st->stop.load(std::memory_order_acquire)) {
+        st->pump_error.store(true, std::memory_order_release);
+      }
+      return;
+    }
+    if (res.information == 0u) {
+      WaitBoundedMs(2);
+      continue;
+    }
+    ForEachPulledEvent(buf, res.information,
+                       [&](const EVENT_CONTEXT *ev, ULONG ev_len) {
+                         HandleEvCtxWireEvent(st.get(), ev, ev_len);
+                       });
+  }
+}
+
+// Expects file_h to be opened for synchronous I/O (FO_SYNCHRONOUS_IO). Keeps
+// the IO_STATUS_BLOCK on the heap and cancels/abandons it if a pending call
+// does not drain so a late kernel completion cannot write to freed memory.
+void IssueEvCtxLockAndUnlock(HANDLE file_h, ULONGLONG offset, ULONGLONG length,
+                             ULONG key, BOOLEAN exclusive, DWORD timeout_ms) {
+  const auto &ntdll = fstest::core::Ntdll();
+  fstest::core::UniqueHandle evt(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(evt.valid());
+  LARGE_INTEGER off_li{};
+  LARGE_INTEGER len_li{};
+  off_li.QuadPart = static_cast<LONGLONG>(offset);
+  len_li.QuadPart = static_cast<LONGLONG>(length);
+  auto iosb = std::make_unique<fstest::nt::IoStatusBlock>();
+  NTSTATUS st = ntdll.NtLockFile(file_h, evt.get(), nullptr, nullptr,
+                                 iosb.get(), &off_li, &len_li, key,
+                                 /*fail_immediately=*/TRUE, exclusive);
+  if (st == STATUS_PENDING) {
+    const DWORD wait_rc = ::WaitForSingleObject(evt.get(), timeout_ms);
+    if (wait_rc != WAIT_OBJECT_0) {
+      ::CancelIoEx(file_h, nullptr);
+      if (::WaitForSingleObject(evt.get(), 1000u) != WAIT_OBJECT_0) {
+        static_cast<void>(iosb.release());
+      }
+      FAIL() << "NtLockFile wait failed (rc=" << wait_rc << ")";
+    }
+    st = iosb->status;
+  }
+  ASSERT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
+
+  *iosb = {};
+  st = ntdll.NtUnlockFile(file_h, iosb.get(), &off_li, &len_li, key);
+  if (st == STATUS_PENDING) {
+    ::CancelIoEx(file_h, nullptr);
+    static_cast<void>(iosb.release());
+    FAIL() << "NtUnlockFile unexpectedly returned STATUS_PENDING";
+  }
+  ASSERT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
+}
+
+// Verifies closed 5-bit EVENT_CONTEXT.FileFlags across create/cleanup/read/
+// write/directory/volume/lock/log, CREATE_CONTEXT.AllocationSize forwarding,
+// staged-write stub BufferOffset == 0 vs fetched BufferOffset == 128,
+// READ/WRITE_CONTEXT.Key == 0, LOG_CONTEXT raw framing (including %wZ logging
+// of an 8-byte-multiple search pattern), and unsigned 64-bit LOCK_CONTEXT
+// ranges with ByteOffset >= 2^63 and Length >= 2^63.
+TEST(IoctlSecurityAndBoundsSuite,
+     EventContextClosedFileFlagsAllocationSizeAndLockRanges) {
+  static_assert(sizeof(EVENT_CONTEXT) == 128u);
+  static_assert(sizeof(CREATE_CONTEXT) == 88u);
+  static_assert(std::is_same_v<decltype(LOCK_CONTEXT::ByteOffset), ULONGLONG>);
+  static_assert(std::is_same_v<decltype(LOCK_CONTEXT::Length), ULONGLONG>);
+
+  namespace nt = fstest::nt;
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtLockFile, nullptr);
+  ASSERT_NE(ntdll.NtUnlockFile, nullptr);
+  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
+  ASSERT_NE(ntdll.NtQueryDirectoryFile, nullptr);
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::string error;
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(),
+                            DOKAN_EVENT_FILELOCK_USER_MODE |
+                                DOKAN_EVENT_DISPATCH_DRIVER_LOGS |
+                                DOKAN_EVENT_ALLOW_IPC_BATCHING,
+                            /*gc_interval_ms=*/2000u, timeout_ms, &error))
+      << error;
+  auto disk = OpenNtObject(KernelDeviceToNtPath(session.info().device_name),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0u);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+  ASSERT_TRUE(ArmRawSession(disk.value->get(), timeout_ms).succeeded_strict());
+
+  auto st = std::make_shared<EvCtxWirePumpState>();
+  st->disk = std::move(*disk.value);
+  st->self_pid = ::GetCurrentProcessId();
+  st->timeout_ms = timeout_ms;
+
+  ScopedWorker pump(timeout_ms);
+  RawSessionStopGuard stop_guard(
+      &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms);
+  ASSERT_TRUE(pump.Start([st] { PumpEvCtxWireEvents(st); }));
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, slot.mount_point()[0]) + L":";
+  constexpr LONGLONG kAllocSize = 0x123450000LL;
+  LARGE_INTEGER alloc_li{};
+  alloc_li.QuadPart = kAllocSize;
+  auto file_h = fstest::core::NtCreateFilePath(
+      prefix + L"\\evctx_file.bin",
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      FILE_ATTRIBUTE_NORMAL, kShareAll, nt::kFileCreate,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert |
+          nt::kFileNoIntermediateBuffering,
+      nullptr, nullptr, 0u, &alloc_li);
+  ASSERT_TRUE(file_h.ok()) << fstest::core::FormatNtStatus(file_h.status);
+
+  VirtualBuffer inline_buf(kEvCtxInlineWriteBytes);
+  VirtualBuffer staged_buf(kEvCtxStagedWriteBytes);
+  VirtualBuffer read_buf(kEvCtxInlineWriteBytes);
+  ASSERT_NE(inline_buf.ptr, nullptr);
+  ASSERT_NE(staged_buf.ptr, nullptr);
+  ASSERT_NE(read_buf.ptr, nullptr);
+  std::memset(inline_buf.ptr, 0x3A, kEvCtxInlineWriteBytes);
+  std::memset(staged_buf.ptr, kEvCtxStagedFill, kEvCtxStagedWriteBytes);
+  std::memset(read_buf.ptr, 0, kEvCtxInlineWriteBytes);
+
+  DWORD transferred = 0;
+  ASSERT_NE(::WriteFile(file_h.value->get(), inline_buf.ptr,
+                        kEvCtxInlineWriteBytes, &transferred, nullptr),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(transferred, kEvCtxInlineWriteBytes);
+
+  LARGE_INTEGER zero_pos{};
+  ASSERT_NE(
+      ::SetFilePointerEx(file_h.value->get(), zero_pos, nullptr, FILE_BEGIN),
+      FALSE);
+  ASSERT_NE(::WriteFile(file_h.value->get(), staged_buf.ptr,
+                        kEvCtxStagedWriteBytes, &transferred, nullptr),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(transferred, kEvCtxStagedWriteBytes);
+
+  ASSERT_NE(
+      ::SetFilePointerEx(file_h.value->get(), zero_pos, nullptr, FILE_BEGIN),
+      FALSE);
+  ASSERT_NE(::ReadFile(file_h.value->get(), read_buf.ptr,
+                       kEvCtxInlineWriteBytes, &transferred, nullptr),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  EXPECT_EQ(transferred, kEvCtxInlineWriteBytes);
+
+  // Re-open the written file while still open so DOKAN_FILE_CHANGE_LAST_WRITE
+  // is set on the FCB and must be masked out of EVENT_CONTEXT.FileFlags.
+  auto file_h2 = fstest::core::NtCreateFilePath(
+      prefix + L"\\evctx_file.bin", FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      FILE_ATTRIBUTE_NORMAL, kShareAll, nt::kFileOpen,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert);
+  ASSERT_TRUE(file_h2.ok()) << fstest::core::FormatNtStatus(file_h2.status);
+
+  // Volume query on an open file handle (ccb != NULL, DOKAN_FILE_OPENED set).
+  nt::IoStatusBlock vol_iosb{};
+  nt::FileFsSizeInfo fs_size{};
+  const NTSTATUS vol_st = ntdll.NtQueryVolumeInformationFile(
+      file_h.value->get(), &vol_iosb, &fs_size, sizeof(fs_size),
+      nt::FsInfoClass::FileFsSizeInformation);
+  EXPECT_EQ(vol_st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(vol_st);
+
+  // Unsigned 64-bit byte-range locks with ByteOffset >= 2^63 and Length >=
+  // 2^63.
+  constexpr ULONGLONG kHighOff = 0x8000000000001000ULL;
+  constexpr ULONGLONG kHighOffLen = 0x2000ULL;
+  constexpr ULONGLONG kLowOff = 0x10ULL;
+  constexpr ULONGLONG kHighLen = 0x8000000000000000ULL;
+  constexpr ULONG kLockKey = 0x12345678u;
+  ASSERT_NO_FATAL_FAILURE(IssueEvCtxLockAndUnlock(
+      file_h.value->get(), kHighOff, kHighOffLen, kLockKey, TRUE, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(IssueEvCtxLockAndUnlock(
+      file_h.value->get(), kLowOff, kHighLen, kLockKey, FALSE, timeout_ms));
+
+  // Directory open + re-open (DOKAN_FILE_DIRECTORY set on FCB) and NULL plus
+  // 4-WCHAR (8-byte exact multiple) search-pattern queries.
+  auto dir_h1 = OpenNtObject(
+      prefix + L"\\evctx_dir", FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll,
+      FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(dir_h1.ok()) << fstest::core::FormatNtStatus(dir_h1.status);
+  auto dir_h2 = OpenNtObject(
+      prefix + L"\\evctx_dir", FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll,
+      FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(dir_h2.ok()) << fstest::core::FormatNtStatus(dir_h2.status);
+  std::vector<uint64_t> dir_buf(32u, 0u);
+  nt::IoStatusBlock dir_iosb{};
+  EXPECT_EQ(
+      ntdll.NtQueryDirectoryFile(
+          dir_h1.value->get(), nullptr, nullptr, nullptr, &dir_iosb,
+          dir_buf.data(), static_cast<ULONG>(dir_buf.size() * sizeof(uint64_t)),
+          nt::FileInfoClass::FileBothDirectoryInformation, TRUE, nullptr, TRUE),
+      STATUS_NO_SUCH_FILE);
+  std::wstring pat = L"evpq";
+  nt::UnicodeString pat_us = nt::MakeUnicodeString(pat.data(), pat.size());
+  EXPECT_EQ(
+      ntdll.NtQueryDirectoryFile(
+          dir_h2.value->get(), nullptr, nullptr, nullptr, &dir_iosb,
+          dir_buf.data(), static_cast<ULONG>(dir_buf.size() * sizeof(uint64_t)),
+          nt::FileInfoClass::FileBothDirectoryInformation, TRUE, &pat_us, TRUE),
+      STATUS_NO_SUCH_FILE);
+
+  // Delete-on-close cleanup emits DOKAN_DELETE_ON_CLOSE and nothing else.
+  auto del_h = fstest::core::NtCreateFilePath(
+      prefix + L"\\evctx_del.bin", DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      FILE_ATTRIBUTE_NORMAL, kShareAll, nt::kFileCreate,
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert |
+          nt::kFileDeleteOnClose);
+  ASSERT_TRUE(del_h.ok()) << fstest::core::FormatNtStatus(del_h.status);
+  del_h.value->reset();
+  dir_h2.value->reset();
+  dir_h1.value->reset();
+  file_h2.value->reset();
+  file_h.value->reset();
+
+  const ULONGLONG log_deadline = ::GetTickCount64() + 1000u;
+  while (!st->saw_pattern_log.load(std::memory_order_acquire) &&
+         ::GetTickCount64() < log_deadline) {
+    WaitBoundedMs(10);
+  }
+
+  stop_guard.ReleaseNow();
+  ASSERT_TRUE(pump.Join(timeout_ms));
+  EXPECT_FALSE(st->pump_error.load(std::memory_order_acquire));
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+
+  std::lock_guard<std::mutex> lock(st->mu);
+  EXPECT_EQ(st->leaked_flags_count, 0u)
+      << "mj=0x" << std::hex << static_cast<unsigned>(st->first_leaked_mj)
+      << " flags=0x" << st->first_leaked_flags;
+  EXPECT_EQ(st->malformed_logs, 0u);
+  EXPECT_GT(st->log_count, 0u);
+  EXPECT_TRUE(st->saw_pattern_log.load(std::memory_order_acquire));
+  EXPECT_TRUE(st->pattern_log_clean_end);
+
+  ASSERT_EQ(st->file_create_alloc_sizes.size(), 1u);
+  EXPECT_EQ(st->file_create_alloc_sizes[0], kAllocSize);
+  ASSERT_GE(st->file_create_flags.size(), 2u);
+  for (ULONG f : st->file_create_flags) {
+    EXPECT_EQ(f, 0u);
+  }
+  ASSERT_GE(st->dir_create_flags.size(), 2u);
+  for (ULONG f : st->dir_create_flags) {
+    EXPECT_EQ(f, 0u);
+  }
+
+  EXPECT_TRUE(st->saw_read);
+  EXPECT_EQ(st->read_key, 0u);
+  EXPECT_EQ(st->read_flags, DOKAN_SYNCHRONOUS_IO | DOKAN_NOCACHE);
+
+  EXPECT_TRUE(st->saw_inline_write);
+  EXPECT_EQ(st->inline_buf_off, sizeof(EVENT_CONTEXT));
+  EXPECT_EQ(st->inline_buf_len, kEvCtxInlineWriteBytes);
+  EXPECT_EQ(st->inline_key, 0u);
+  EXPECT_EQ(st->inline_flags, DOKAN_SYNCHRONOUS_IO | DOKAN_NOCACHE);
+
+  EXPECT_TRUE(st->saw_staged_stub);
+  EXPECT_EQ(st->stub_buf_off, 0u);
+  EXPECT_EQ(st->stub_buf_len, kEvCtxStagedWriteBytes);
+  EXPECT_EQ(st->stub_req_len, sizeof(EVENT_CONTEXT) + kEvCtxStagedWriteBytes);
+  EXPECT_EQ(st->stub_key, 0u);
+  EXPECT_EQ(st->stub_flags, DOKAN_SYNCHRONOUS_IO | DOKAN_NOCACHE);
+  EXPECT_TRUE(st->fetched_ok);
+  EXPECT_EQ(st->fetched_buf_off, sizeof(EVENT_CONTEXT));
+  EXPECT_EQ(st->fetched_buf_len, kEvCtxStagedWriteBytes);
+  EXPECT_EQ(st->fetched_req_len, 0u);
+  EXPECT_EQ(st->fetched_key, 0u);
+  EXPECT_EQ(st->fetched_flags & ~DOKAN_EVENT_FILE_FLAGS_MASK, 0u);
+  EXPECT_TRUE(st->fetched_payload_ok);
+
+  EXPECT_TRUE(st->saw_volume);
+  EXPECT_EQ(st->volume_flags, 0u);
+
+  ASSERT_EQ(st->dir_queries.size(), 2u);
+  EXPECT_EQ(st->dir_queries[0].pat_off, 0u);
+  EXPECT_EQ(st->dir_queries[0].pat_len, 0u);
+  EXPECT_EQ(st->dir_queries[0].flags, 0u);
+  EXPECT_EQ(st->dir_queries[0].file_flags, 0u);
+  EXPECT_EQ(st->dir_queries[1].pat_off, sizeof(EVENT_CONTEXT));
+  EXPECT_EQ(st->dir_queries[1].pat_len, 8u);
+  EXPECT_EQ(st->dir_queries[1].flags, 0u);
+  EXPECT_EQ(st->dir_queries[1].file_flags, 0u);
+
+  std::vector<EvCtxLockRecord> explicit_locks;
+  for (const EvCtxLockRecord &rec : st->locks) {
+    EXPECT_EQ(rec.reserved0, 0u);
+    EXPECT_EQ(rec.file_flags, 0u);
+    if (rec.minor == kIrpMnLock || rec.minor == kIrpMnUnlockSingle) {
+      explicit_locks.push_back(rec);
+    }
+  }
+  ASSERT_EQ(explicit_locks.size(), 4u);
+  EXPECT_EQ(explicit_locks[0].minor, kIrpMnLock);
+  EXPECT_EQ(explicit_locks[0].offset, kHighOff);
+  EXPECT_EQ(explicit_locks[0].length, kHighOffLen);
+  EXPECT_EQ(explicit_locks[0].key, kLockKey);
+  EXPECT_EQ(explicit_locks[1].minor, kIrpMnUnlockSingle);
+  EXPECT_EQ(explicit_locks[1].offset, kHighOff);
+  EXPECT_EQ(explicit_locks[1].length, kHighOffLen);
+  EXPECT_EQ(explicit_locks[1].key, kLockKey);
+  EXPECT_EQ(explicit_locks[2].minor, kIrpMnLock);
+  EXPECT_EQ(explicit_locks[2].offset, kLowOff);
+  EXPECT_EQ(explicit_locks[2].length, kHighLen);
+  EXPECT_EQ(explicit_locks[2].key, kLockKey);
+  EXPECT_EQ(explicit_locks[3].minor, kIrpMnUnlockSingle);
+  EXPECT_EQ(explicit_locks[3].offset, kLowOff);
+  EXPECT_EQ(explicit_locks[3].length, kHighLen);
+  EXPECT_EQ(explicit_locks[3].key, kLockKey);
+
+  ASSERT_GE(st->file_cleanup_flags.size(), 2u);
+  for (ULONG f : st->file_cleanup_flags) {
+    EXPECT_EQ(f, 0u);
+  }
+  ASSERT_EQ(st->del_cleanup_flags.size(), 1u);
+  EXPECT_EQ(st->del_cleanup_flags[0], DOKAN_DELETE_ON_CLOSE);
+}
+
+struct WriteAlignProbe {
+  DOKAN_OPERATIONS orig_ops{};
+  DWORD self_pid = 0;
+  std::mutex mu;
+  std::vector<std::pair<DWORD, uintptr_t>> samples;
+};
+
+NTSTATUS DOKAN_CALLBACK ProbeAlignedWriteFile(
+    LPCWSTR file_name, LPCVOID buffer, DWORD bytes_to_write,
+    LPDWORD bytes_written, LONGLONG offset, const DOKAN_FILE_INFO *file_info) {
+  auto probe = std::static_pointer_cast<WriteAlignProbe>(
+      ControllableFs::UserDataFromInfo(file_info));
+  if (probe == nullptr) {
+    return STATUS_INTERNAL_ERROR;
+  }
+  if (file_info->ProcessId == probe->self_pid && file_name != nullptr &&
+      ControllableFs::NormalizeKey(file_name) == L"\\ALIGN.BIN") {
+    std::lock_guard<std::mutex> lock(probe->mu);
+    probe->samples.emplace_back(bytes_to_write,
+                                reinterpret_cast<uintptr_t>(buffer));
+  }
+  return probe->orig_ops.WriteFile(file_name, buffer, bytes_to_write,
+                                   bytes_written, offset, file_info);
+}
+
+void RunWriteAlignmentCheck(bool single_thread, ULONG64 extra_options,
+                            std::span<const DWORD> sizes, DWORD timeout_ms) {
+  auto fs = ControllableFs::Create(L"WriteAlignVol");
+  auto probe = std::make_shared<WriteAlignProbe>();
+  probe->self_pid = ::GetCurrentProcessId();
+  fs->SetUserData(probe);
+
+  MountConfig cfg;
+  cfg.single_thread = single_thread;
+  cfg.extra_options = extra_options;
+  cfg.customize_ops = [probe](DOKAN_OPERATIONS *ops) {
+    probe->orig_ops = *ops;
+    ops->WriteFile = &ProbeAlignedWriteFile;
+  };
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  fstest::core::UniqueHandle h(::CreateFileW(
+      mount.Path(L"align.bin").c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+      nullptr, CREATE_ALWAYS, FILE_FLAG_NO_BUFFERING, nullptr));
+  ASSERT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  std::vector<uint8_t> expected;
+  for (size_t i = 0; i < sizes.size(); ++i) {
+    const DWORD sz = sizes[i];
+    const uint8_t fill = static_cast<uint8_t>(0x21u + i * 0x13u);
+    VirtualBuffer buf(sz);
+    ASSERT_NE(buf.ptr, nullptr);
+    std::memset(buf.ptr, fill, sz);
+    DWORD written = 0;
+    ASSERT_NE(::WriteFile(h.get(), buf.ptr, sz, &written, nullptr), FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+    ASSERT_EQ(written, sz);
+    expected.insert(expected.end(), sz, fill);
+  }
+  h.reset();
+
+  std::vector<uint8_t> actual;
+  ASSERT_TRUE(fs->ReadNodeBytes(L"\\align.bin", &actual));
+  EXPECT_EQ(actual, expected);
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+
+  std::lock_guard<std::mutex> lock(probe->mu);
+  for (DWORD sz : sizes) {
+    SCOPED_TRACE(sz);
+    size_t matches = 0;
+    for (const auto &[seen_sz, addr] : probe->samples) {
+      if (seen_sz == sz) {
+        ++matches;
+        EXPECT_EQ(addr % 64u, 0u) << "addr=0x" << std::hex << addr;
+      }
+    }
+    EXPECT_GE(matches, 1u);
+  }
+}
+
+// Verifies DOKAN_IO_BATCH 64-byte alignment delivers 64-byte-aligned WriteFile
+// callback buffers for frame-0 inline writes (4 KiB), pooled staged writes
+// (64 KiB), and non-pooled heap staged writes (256 KiB), including staged
+// writes when DOKAN_OPTION_ALLOW_IPC_BATCHING is enabled.
+TEST(IoctlSecurityAndBoundsSuite,
+     WriteCallbackBufferIs64ByteAlignedForInlineAndStagedWrites) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  // SingleThread disables IPC batching so the 4 KiB inline write is always
+  // frame 0 of DOKAN_IO_BATCH (offset 64 + 128 = 192, 192 % 64 == 0).
+  constexpr std::array<DWORD, 3> kAllSizes = {4096u, 65536u, 262144u};
+  ASSERT_NO_FATAL_FAILURE(RunWriteAlignmentCheck(
+      /*single_thread=*/true, /*extra_options=*/0u, kAllSizes, timeout_ms));
+
+  // Staged FSCTL_EVENT_WRITE payloads always occupy frame 0 of their own
+  // DOKAN_IO_BATCH, even when IPC batching is enabled.
+  constexpr std::array<DWORD, 2> kStagedSizes = {65536u, 262144u};
+  ASSERT_NO_FATAL_FAILURE(RunWriteAlignmentCheck(
+      /*single_thread=*/false, DOKAN_OPTION_ALLOW_IPC_BATCHING, kStagedSizes,
+      timeout_ms));
 }
 
 }  // namespace

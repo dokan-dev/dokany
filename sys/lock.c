@@ -203,15 +203,18 @@ DokanDispatchLock(__in PREQUEST_CONTEXT RequestContext) {
 
     // parameters of Lock
     eventContext->Operation.Lock.ByteOffset =
-        RequestContext->IrpSp->Parameters.LockControl.ByteOffset;
+        (ULONGLONG)
+            RequestContext->IrpSp->Parameters.LockControl.ByteOffset.QuadPart;
     if (RequestContext->IrpSp->Parameters.LockControl.Length != NULL) {
-      eventContext->Operation.Lock.Length.QuadPart =
-          RequestContext->IrpSp->Parameters.LockControl.Length->QuadPart;
+      eventContext->Operation.Lock.Length =
+          (ULONGLONG)
+              RequestContext->IrpSp->Parameters.LockControl.Length->QuadPart;
     } else {
       DOKAN_LOG_FINE_IRP(RequestContext, "LockControl.Length = NULL");
     }
     eventContext->Operation.Lock.Key =
         RequestContext->IrpSp->Parameters.LockControl.Key;
+    eventContext->Operation.Lock.Reserved0 = 0;
 
     // register this IRP to waiting IRP list and make it pending status
     status = DokanRegisterPendingIrp(RequestContext, eventContext);

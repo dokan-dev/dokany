@@ -46,6 +46,7 @@ extern "C" {
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <ios>
 #include <limits>
@@ -87,6 +88,9 @@ struct DispatchStubState {
   int event_completion_calls = 0;
   int release_open_info_calls = 0;
   int spy_get_security_calls = 0;
+  int spy_set_security_calls = 0;
+  const void *last_set_security_sd = nullptr;
+  ULONG last_set_security_len = 0;
   int free_event_result_calls = 0;
   int ioctl_calls = 0;
   PEVENT_INFORMATION last_freed_result = nullptr;
@@ -205,6 +209,16 @@ NTSTATUS DOKAN_CALLBACK SpyGetFileSecurity(LPCWSTR, PSECURITY_INFORMATION,
                                            PSECURITY_DESCRIPTOR, ULONG, PULONG,
                                            const DOKAN_FILE_INFO *) {
   ++g_stub.spy_get_security_calls;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS DOKAN_CALLBACK SpySetFileSecurity(LPCWSTR, PSECURITY_INFORMATION,
+                                           PSECURITY_DESCRIPTOR sd,
+                                           ULONG buffer_length,
+                                           const DOKAN_FILE_INFO *) {
+  ++g_stub.spy_set_security_calls;
+  g_stub.last_set_security_sd = sd;
+  g_stub.last_set_security_len = buffer_length;
   return STATUS_SUCCESS;
 }
 
@@ -1218,6 +1232,478 @@ TEST(DokanEventResultSuite,
   EXPECT_EQ(advance, kLargeBytes);
 }
 
+void WriteIntermediateUnicode(uint8_t *base, ULONG offset, USHORT len,
+                              USHORT max_len, std::wstring_view text) {
+  std::memcpy(
+      base + offset + offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, Length), &len,
+      sizeof(len));
+  std::memcpy(base + offset +
+                  offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, MaximumLength),
+              &max_len, sizeof(max_len));
+  if (!text.empty()) {
+    std::memcpy(
+        base + offset + offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer),
+        text.data(), text.size() * sizeof(WCHAR));
+  }
+}
+
+void InitExtendedCreateFrame(std::vector<uint64_t> *words) {
+  constexpr USHORT kExtHdr = 136u;
+  constexpr ULONG kFrameLen = 256u;
+  words->assign(kFrameLen / sizeof(uint64_t), 0u);
+  auto *raw = reinterpret_cast<uint8_t *>(words->data());
+  std::memset(raw + DOKAN_EVENT_CONTEXT_V3_0_SIZE, 0xEE,
+              kExtHdr - DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+
+  auto *ctx = reinterpret_cast<EVENT_CONTEXT *>(raw);
+  ctx->Length = kFrameLen;
+  ctx->HeaderSize = kExtHdr;
+  ctx->MajorFunction = IRP_MJ_CREATE;
+  ctx->SerialNumber = 11u;
+
+  SECURITY_DESCRIPTOR_RELATIVE sd{};
+  sd.Revision = SECURITY_DESCRIPTOR_REVISION;
+  sd.Control = SE_SELF_RELATIVE;
+  std::memcpy(raw + 136u, &sd, sizeof(sd));
+
+  WriteIntermediateUnicode(raw, 160u, 4u, 12u, L"ab");
+  WriteIntermediateUnicode(raw, 176u, 8u, 12u, L"File");
+  constexpr WCHAR kFileName[] = L"\\a.txt";
+  std::memcpy(raw + 192u, kFileName, sizeof(kFileName));
+
+  auto &create = ctx->Operation.Create;
+  auto &as = create.SecurityContext.AccessState;
+  as.SecurityEvaluated = TRUE;
+  as.GenerateAudit = TRUE;
+  as.Flags = 0x55u;
+  as.RemainingDesiredAccess = FILE_READ_DATA;
+  as.PreviouslyGrantedAccess = SYNCHRONIZE;
+  as.OriginalDesiredAccess = GENERIC_READ;
+  as.SecurityDescriptorOffset = 136u;
+  as.UnicodeStringObjectNameOffset = 160u;
+  as.UnicodeStringObjectTypeOffset = 176u;
+  create.SecurityContext.DesiredAccess = FILE_READ_DATA | SYNCHRONIZE;
+  create.SecurityDescriptorLength = static_cast<ULONG>(sizeof(sd));
+  create.FileNameOffset = 192u;
+  create.FileNameLength = static_cast<ULONG>(sizeof(kFileName) - sizeof(WCHAR));
+}
+
+TEST(DokanEventResultSuite, DecodeEventContextPayloadsWithExtendedHeaderSize) {
+  static_assert(DOKAN_IO_BATCH_ALIGNMENT == 64u);
+  static_assert(offsetof(DOKAN_IO_BATCH, EventContext) == 64u);
+  static_assert(sizeof(DOKAN_IO_BATCH) == 192u);
+
+  constexpr USHORT kExtHdr = 136u;
+  constexpr size_t kBufBytes = 1024u;
+  // Heap-allocate uint64_t words so EVENT_CONTEXT is 8-byte aligned on Win32.
+  std::vector<uint64_t> words(kBufBytes / sizeof(uint64_t), 0u);
+  auto *raw = reinterpret_cast<uint8_t *>(words.data());
+  auto *ctx = reinterpret_cast<EVENT_CONTEXT *>(raw);
+
+  // (a) DokanResolveEventContextSlice (including LOG_CONTEXT framing).
+  {
+    std::memset(raw, 0, kBufBytes);
+    std::memset(raw + DOKAN_EVENT_CONTEXT_V3_0_SIZE, 0xEE,
+                kExtHdr - DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+    ctx->HeaderSize = kExtHdr;
+    ctx->Length = 160u;
+
+    const VOID *out = raw;
+    EXPECT_FALSE(DokanResolveEventContextSlice(nullptr, 0u, 0u, 1u, &out));
+    EXPECT_EQ(out, nullptr);
+    for (ULONG bad_align : {0u, 3u, 6u}) {
+      EXPECT_FALSE(
+          DokanResolveEventContextSlice(ctx, 136u, 8u, bad_align, &out));
+      EXPECT_EQ(out, nullptr);
+    }
+
+    ctx->HeaderSize = 120u;
+    EXPECT_FALSE(DokanResolveEventContextSlice(ctx, 0u, 0u, 1u, &out));
+    ctx->HeaderSize = 200u;
+    EXPECT_FALSE(DokanResolveEventContextSlice(ctx, 0u, 0u, 1u, &out));
+    ctx->HeaderSize = kExtHdr;
+
+    EXPECT_TRUE(DokanResolveEventContextSlice(ctx, 0u, 0u, 8u, &out));
+    EXPECT_EQ(out, nullptr);
+    EXPECT_FALSE(DokanResolveEventContextSlice(ctx, 136u, 0u, 1u, &out));
+    EXPECT_FALSE(DokanResolveEventContextSlice(ctx, 0u, 4u, 1u, &out));
+    EXPECT_FALSE(DokanResolveEventContextSlice(ctx, 128u, 8u, 1u, &out));
+    EXPECT_TRUE(DokanResolveEventContextSlice(ctx, 136u, 24u, 8u, &out));
+    EXPECT_EQ(out, raw + 136u);
+    EXPECT_FALSE(DokanResolveEventContextSlice(ctx, 136u, 25u, 1u, &out));
+    EXPECT_FALSE(
+        DokanResolveEventContextSlice(ctx, 136u, 0xFFFFFFFFu, 1u, &out));
+    EXPECT_FALSE(
+        DokanResolveEventContextSlice(ctx, 0xFFFFFFF0u, 32u, 1u, &out));
+
+    EXPECT_TRUE(DokanResolveEventContextSlice(ctx, 138u, 4u, 2u, &out));
+    EXPECT_FALSE(DokanResolveEventContextSlice(ctx, 138u, 4u, 4u, &out));
+    EXPECT_TRUE(DokanResolveEventContextSlice(ctx, 140u, 4u, 4u, &out));
+    EXPECT_FALSE(DokanResolveEventContextSlice(ctx, 140u, 4u, 8u, &out));
+
+    // LOG_CONTEXT payload slice.
+    ctx->MajorFunction = DOKAN_IRP_LOG_MESSAGE;
+    ctx->Length = 144u;
+    ctx->Operation.Log.MessageOffset = 136u;
+    ctx->Operation.Log.MessageLength = 5u;
+    std::memcpy(raw + 136u, "hello", 5u);
+    EXPECT_TRUE(DokanResolveEventContextSlice(
+        ctx, ctx->Operation.Log.MessageOffset, ctx->Operation.Log.MessageLength,
+        1u, &out));
+    ASSERT_EQ(out, raw + 136u);
+    EXPECT_EQ(std::string_view(static_cast<const char *>(out), 5u), "hello");
+    EXPECT_FALSE(DokanResolveEventContextSlice(ctx, 128u, 5u, 1u, &out));
+    EXPECT_FALSE(DokanResolveEventContextSlice(ctx, 136u, 0u, 1u, &out));
+  }
+
+  // (b) DokanDecodeCreateEventPayload: valid full, valid absent optionals, and
+  // malformed/overlapping/pre-HeaderSize rejections.
+  {
+    std::vector<uint64_t> cwords;
+    InitExtendedCreateFrame(&cwords);
+    auto *craw = reinterpret_cast<uint8_t *>(cwords.data());
+    auto *cctx = reinterpret_cast<EVENT_CONTEXT *>(craw);
+
+    DOKAN_IO_SECURITY_CONTEXT sec{};
+    PWCHAR file_name = nullptr;
+    ASSERT_TRUE(DokanDecodeCreateEventPayload(cctx, &sec, &file_name));
+    EXPECT_EQ(sec.AccessState.SecurityEvaluated, TRUE);
+    EXPECT_EQ(sec.AccessState.GenerateAudit, TRUE);
+    EXPECT_EQ(sec.AccessState.Flags, 0x55u);
+    EXPECT_EQ(sec.AccessState.RemainingDesiredAccess,
+              static_cast<ACCESS_MASK>(FILE_READ_DATA));
+    EXPECT_EQ(sec.AccessState.PreviouslyGrantedAccess,
+              static_cast<ACCESS_MASK>(SYNCHRONIZE));
+    EXPECT_EQ(sec.AccessState.OriginalDesiredAccess,
+              static_cast<ACCESS_MASK>(GENERIC_READ));
+    EXPECT_EQ(sec.DesiredAccess,
+              static_cast<ACCESS_MASK>(FILE_READ_DATA | SYNCHRONIZE));
+    EXPECT_EQ(sec.AccessState.SecurityDescriptor, craw + 136u);
+    EXPECT_EQ(sec.AccessState.ObjectName.Length, 4u);
+    EXPECT_EQ(sec.AccessState.ObjectName.MaximumLength, 12u);
+    EXPECT_EQ(reinterpret_cast<uint8_t *>(sec.AccessState.ObjectName.Buffer),
+              craw + 164u);
+    EXPECT_EQ(sec.AccessState.ObjectType.Length, 8u);
+    EXPECT_EQ(sec.AccessState.ObjectType.MaximumLength, 12u);
+    EXPECT_EQ(reinterpret_cast<uint8_t *>(sec.AccessState.ObjectType.Buffer),
+              craw + 180u);
+    ASSERT_EQ(reinterpret_cast<uint8_t *>(file_name), craw + 192u);
+    EXPECT_STREQ(file_name, L"\\a.txt");
+
+    // Absent SD, ObjectName, and ObjectType decode to zero/NULL.
+    InitExtendedCreateFrame(&cwords);
+    cctx->Operation.Create.SecurityContext.AccessState
+        .SecurityDescriptorOffset = 0u;
+    cctx->Operation.Create.SecurityDescriptorLength = 0u;
+    cctx->Operation.Create.SecurityContext.AccessState
+        .UnicodeStringObjectNameOffset = 0u;
+    cctx->Operation.Create.SecurityContext.AccessState
+        .UnicodeStringObjectTypeOffset = 0u;
+    constexpr WCHAR kRoot[] = L"\\";
+    std::memcpy(craw + 136u, kRoot, sizeof(kRoot));
+    cctx->Operation.Create.FileNameOffset = 136u;
+    cctx->Operation.Create.FileNameLength = sizeof(WCHAR);
+    ASSERT_TRUE(DokanDecodeCreateEventPayload(cctx, &sec, &file_name));
+    EXPECT_EQ(sec.AccessState.SecurityDescriptor, nullptr);
+    EXPECT_EQ(sec.AccessState.ObjectName.Length, 0u);
+    EXPECT_EQ(sec.AccessState.ObjectName.MaximumLength, 0u);
+    EXPECT_EQ(sec.AccessState.ObjectName.Buffer, nullptr);
+    EXPECT_EQ(sec.AccessState.ObjectType.Length, 0u);
+    EXPECT_EQ(sec.AccessState.ObjectType.MaximumLength, 0u);
+    EXPECT_EQ(sec.AccessState.ObjectType.Buffer, nullptr);
+    EXPECT_STREQ(file_name, L"\\");
+
+    // DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED is valid with a failing
+    // SdAssignStatus and an absent security descriptor.
+    cctx->Operation.Create.CreateFlags = DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED;
+    cctx->Operation.Create.SdAssignStatus = STATUS_INVALID_OWNER;
+    ASSERT_TRUE(DokanDecodeCreateEventPayload(cctx, &sec, &file_name));
+    EXPECT_EQ(sec.AccessState.SecurityDescriptor, nullptr);
+    EXPECT_STREQ(file_name, L"\\");
+
+    // NULL EventContext fails closed and zeroes outputs.
+    EXPECT_FALSE(DokanDecodeCreateEventPayload(nullptr, &sec, &file_name));
+    EXPECT_EQ(file_name, nullptr);
+    EXPECT_EQ(sec.DesiredAccess, 0u);
+
+    auto expect_rejected = [&](const char *label, auto mutate) {
+      SCOPED_TRACE(label);
+      InitExtendedCreateFrame(&cwords);
+      auto *mraw = reinterpret_cast<uint8_t *>(cwords.data());
+      auto *mctx = reinterpret_cast<EVENT_CONTEXT *>(mraw);
+      mutate(mctx, mraw);
+      sec.DesiredAccess = 0x1234u;
+      file_name = reinterpret_cast<PWCHAR>(mraw);
+      EXPECT_FALSE(DokanDecodeCreateEventPayload(mctx, &sec, &file_name));
+      EXPECT_EQ(file_name, nullptr);
+      EXPECT_EQ(sec.AccessState.SecurityDescriptor, nullptr);
+      EXPECT_EQ(sec.DesiredAccess, 0u);
+    };
+
+    expect_rejected("sd_below_header", [](EVENT_CONTEXT *c, uint8_t *) {
+      c->Operation.Create.SecurityContext.AccessState.SecurityDescriptorOffset =
+          128u;
+    });
+    expect_rejected("sd_off_without_len", [](EVENT_CONTEXT *c, uint8_t *) {
+      c->Operation.Create.SecurityDescriptorLength = 0u;
+    });
+    expect_rejected("sd_len_without_off", [](EVENT_CONTEXT *c, uint8_t *) {
+      c->Operation.Create.SecurityContext.AccessState.SecurityDescriptorOffset =
+          0u;
+    });
+    expect_rejected("sd_misaligned", [](EVENT_CONTEXT *c, uint8_t *) {
+      c->Operation.Create.SecurityContext.AccessState.SecurityDescriptorOffset =
+          138u;
+    });
+    expect_rejected("sd_too_short", [](EVENT_CONTEXT *c, uint8_t *) {
+      c->Operation.Create.SecurityDescriptorLength = 16u;
+    });
+    expect_rejected("sd_not_self_relative", [](EVENT_CONTEXT *, uint8_t *r) {
+      SECURITY_DESCRIPTOR_RELATIVE sd{};
+      sd.Revision = SECURITY_DESCRIPTOR_REVISION;
+      std::memcpy(r + 136u, &sd, sizeof(sd));
+    });
+    expect_rejected("sd_overlaps_obj_name", [](EVENT_CONTEXT *c, uint8_t *) {
+      c->Operation.Create.SecurityDescriptorLength = 25u;
+    });
+    expect_rejected("sd_assign_failed_with_success_status", [](EVENT_CONTEXT *c,
+                                                               uint8_t *) {
+      c->Operation.Create.SecurityContext.AccessState.SecurityDescriptorOffset =
+          0u;
+      c->Operation.Create.SecurityDescriptorLength = 0u;
+      c->Operation.Create.CreateFlags = DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED;
+      c->Operation.Create.SdAssignStatus = STATUS_SUCCESS;
+    });
+    expect_rejected(
+        "sd_assign_failed_with_sd", [](EVENT_CONTEXT *c, uint8_t *) {
+          c->Operation.Create.CreateFlags = DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED;
+          c->Operation.Create.SdAssignStatus = STATUS_INVALID_OWNER;
+        });
+    expect_rejected("obj_name_below_header", [](EVENT_CONTEXT *c, uint8_t *) {
+      c->Operation.Create.SecurityContext.AccessState
+          .UnicodeStringObjectNameOffset = 128u;
+    });
+    expect_rejected("obj_name_odd_offset", [](EVENT_CONTEXT *c, uint8_t *) {
+      c->Operation.Create.SecurityContext.AccessState
+          .UnicodeStringObjectNameOffset = 161u;
+    });
+    expect_rejected("obj_name_zero_len", [](EVENT_CONTEXT *, uint8_t *r) {
+      WriteIntermediateUnicode(r, 160u, 0u, 12u, L"");
+    });
+    expect_rejected("obj_name_odd_len", [](EVENT_CONTEXT *, uint8_t *r) {
+      WriteIntermediateUnicode(r, 160u, 3u, 12u, L"");
+    });
+    expect_rejected("obj_name_odd_max", [](EVENT_CONTEXT *, uint8_t *r) {
+      WriteIntermediateUnicode(r, 160u, 4u, 11u, L"");
+    });
+    expect_rejected("obj_name_len_gt_max", [](EVENT_CONTEXT *, uint8_t *r) {
+      WriteIntermediateUnicode(r, 160u, 14u, 12u, L"");
+    });
+    expect_rejected("obj_name_overlaps_type", [](EVENT_CONTEXT *, uint8_t *r) {
+      WriteIntermediateUnicode(r, 160u, 4u, 14u, L"");
+    });
+    expect_rejected("obj_type_exceeds_frame", [](EVENT_CONTEXT *, uint8_t *r) {
+      WriteIntermediateUnicode(r, 176u, 8u, 100u, L"");
+    });
+    expect_rejected("obj_type_truncated_hdr", [](EVENT_CONTEXT *c, uint8_t *) {
+      c->Operation.Create.SecurityContext.AccessState
+          .UnicodeStringObjectTypeOffset = 254u;
+    });
+    expect_rejected("file_name_empty", [](EVENT_CONTEXT *c, uint8_t *) {
+      c->Operation.Create.FileNameOffset = 0u;
+      c->Operation.Create.FileNameLength = 0u;
+    });
+    expect_rejected("file_name_below_header", [](EVENT_CONTEXT *c, uint8_t *) {
+      c->Operation.Create.FileNameOffset = 128u;
+    });
+    expect_rejected("file_name_odd_offset", [](EVENT_CONTEXT *c, uint8_t *) {
+      c->Operation.Create.FileNameOffset = 193u;
+    });
+    expect_rejected("file_name_odd_len", [](EVENT_CONTEXT *c, uint8_t *) {
+      c->Operation.Create.FileNameLength = 11u;
+    });
+    expect_rejected("file_name_len_overflow", [](EVENT_CONTEXT *c, uint8_t *) {
+      c->Operation.Create.FileNameLength = 0xFFFFFFFEu;
+    });
+    expect_rejected("file_name_missing_nul", [](EVENT_CONTEXT *, uint8_t *r) {
+      const WCHAR non_nul = L'Z';
+      std::memcpy(r + 192u + 12u, &non_nul, sizeof(non_nul));
+    });
+    expect_rejected("file_name_nul_past_end", [](EVENT_CONTEXT *c, uint8_t *) {
+      c->Operation.Create.FileNameOffset = 244u;
+      c->Operation.Create.FileNameLength = 12u;
+    });
+    expect_rejected("file_name_overlaps_type",
+                    [](EVENT_CONTEXT *c, uint8_t *r) {
+                      c->Operation.Create.FileNameOffset = 190u;
+                      const WCHAR nul = L'\0';
+                      std::memcpy(r + 190u + 12u, &nul, sizeof(nul));
+                    });
+    expect_rejected(
+        "file_name_nul_overlaps_sd", [](EVENT_CONTEXT *c, uint8_t *r) {
+          // FileName chars occupy [136, 148) and its trailing NUL
+          // occupies [148, 150), overlapping SD [148, 168) while
+          // keeping SD.Control == SE_SELF_RELATIVE intact.
+          auto &as = c->Operation.Create.SecurityContext.AccessState;
+          as.UnicodeStringObjectNameOffset = 0u;
+          as.UnicodeStringObjectTypeOffset = 0u;
+          as.SecurityDescriptorOffset = 148u;
+          c->Operation.Create.SecurityDescriptorLength =
+              static_cast<ULONG>(sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+          SECURITY_DESCRIPTOR_RELATIVE sd{};
+          sd.Control = SE_SELF_RELATIVE;
+          std::memcpy(r + 148u, &sd, sizeof(sd));
+          constexpr WCHAR kName[] = L"\\a.txt";
+          std::memcpy(r + 136u, kName, sizeof(kName));
+          c->Operation.Create.FileNameOffset = 136u;
+          c->Operation.Create.FileNameLength =
+              static_cast<ULONG>(sizeof(kName) - sizeof(WCHAR));
+        });
+  }
+
+  // (c) DokanCopyDirectorySearchPattern: absent, exact 8-byte multiples
+  // followed by 0x5A poison, 259/260/264-WCHAR stack-vs-heap boundary, and
+  // malformed slices.
+  {
+    constexpr size_t kStackCap = 260u;
+    WCHAR stack[kStackCap];
+    LPCWSTR pat = nullptr;
+    PWCHAR heap = nullptr;
+
+    EXPECT_EQ(
+        DokanCopyDirectorySearchPattern(nullptr, stack, kStackCap, &pat, &heap),
+        STATUS_INVALID_PARAMETER);
+
+    auto prepare_dir = [&](std::wstring_view text) {
+      std::memset(raw, 0x5A, kBufBytes);
+      std::memset(raw, 0, DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+      std::memset(raw + DOKAN_EVENT_CONTEXT_V3_0_SIZE, 0xEE,
+                  kExtHdr - DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+      const ULONG bytes = static_cast<ULONG>(text.size() * sizeof(WCHAR));
+      ctx->HeaderSize = kExtHdr;
+      ctx->Length = (kExtHdr + bytes + 7u) & ~7u;
+      ctx->MajorFunction = IRP_MJ_DIRECTORY_CONTROL;
+      ctx->Operation.Directory.SearchPatternLength = bytes;
+      ctx->Operation.Directory.SearchPatternOffset = bytes > 0u ? kExtHdr : 0u;
+      if (bytes > 0u) {
+        std::memcpy(raw + kExtHdr, text.data(), bytes);
+      }
+    };
+
+    prepare_dir(L"");
+    EXPECT_EQ(
+        DokanCopyDirectorySearchPattern(ctx, stack, kStackCap, &pat, &heap),
+        STATUS_SUCCESS);
+    EXPECT_EQ(pat, nullptr);
+    EXPECT_EQ(heap, nullptr);
+
+    for (std::wstring_view exact :
+         {std::wstring_view(L"abcd"), std::wstring_view(L"kept.txt")}) {
+      prepare_dir(exact);
+      EXPECT_EQ(ctx->Length,
+                kExtHdr + static_cast<ULONG>(exact.size() * sizeof(WCHAR)));
+      ASSERT_EQ(
+          DokanCopyDirectorySearchPattern(ctx, stack, kStackCap, &pat, &heap),
+          STATUS_SUCCESS);
+      EXPECT_EQ(pat, stack);
+      EXPECT_EQ(heap, nullptr);
+      EXPECT_EQ(std::wstring_view(pat), exact);
+    }
+
+    const std::wstring fit_stack(kStackCap - 1u, L's');
+    prepare_dir(fit_stack);
+    ASSERT_EQ(
+        DokanCopyDirectorySearchPattern(ctx, stack, kStackCap, &pat, &heap),
+        STATUS_SUCCESS);
+    EXPECT_EQ(pat, stack);
+    EXPECT_EQ(heap, nullptr);
+    EXPECT_EQ(std::wstring_view(pat), fit_stack);
+
+    for (size_t chars : {kStackCap, size_t{264u}}) {
+      const std::wstring long_pat(chars, L'h');
+      prepare_dir(long_pat);
+      ASSERT_EQ(
+          DokanCopyDirectorySearchPattern(ctx, stack, kStackCap, &pat, &heap),
+          STATUS_SUCCESS);
+      ASSERT_NE(heap, nullptr);
+      EXPECT_EQ(pat, heap);
+      EXPECT_EQ(std::wstring_view(pat), long_pat);
+      std::free(heap);
+      heap = nullptr;
+    }
+
+    struct BadDir {
+      ULONG off;
+      ULONG len;
+    };
+    const BadDir kBadDirs[] = {
+        {128u, 8u}, {136u, 0u}, {0u, 8u}, {137u, 6u}, {136u, 7u}, {136u, 10u},
+    };
+    for (const BadDir &bd : kBadDirs) {
+      prepare_dir(L"abcd");
+      ctx->Operation.Directory.SearchPatternOffset = bd.off;
+      ctx->Operation.Directory.SearchPatternLength = bd.len;
+      EXPECT_EQ(
+          DokanCopyDirectorySearchPattern(ctx, stack, kStackCap, &pat, &heap),
+          STATUS_INVALID_PARAMETER);
+      EXPECT_EQ(pat, nullptr);
+      EXPECT_EQ(heap, nullptr);
+    }
+  }
+
+  // (d) DispatchSetSecurity honors extended HeaderSize = 136 and validates
+  // alignment, minimum length, and SE_SELF_RELATIVE.
+  {
+    auto run_set_sec = [&](ULONG off, ULONG len,
+                           SECURITY_DESCRIPTOR_CONTROL ctl,
+                           NTSTATUS expected_status, int expected_calls) {
+      ScopedStubState stub_guard;
+      ScopedSecurityHarness harness(L"\\sec.txt");
+      harness.ops().SetFileSecurity = SpySetFileSecurity;
+
+      std::vector<uint64_t> swords(256u / sizeof(uint64_t), 0u);
+      auto *sraw = reinterpret_cast<uint8_t *>(swords.data());
+      std::memset(sraw + DOKAN_EVENT_CONTEXT_V3_0_SIZE, 0xEE,
+                  kExtHdr - DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+      auto *sctx = reinterpret_cast<EVENT_CONTEXT *>(sraw);
+      sctx->HeaderSize = kExtHdr;
+      sctx->Length = 160u;
+      sctx->MajorFunction = IRP_MJ_SET_SECURITY;
+      sctx->SerialNumber = 77u;
+      sctx->Operation.SetSecurity.SecurityInformation =
+          DACL_SECURITY_INFORMATION;
+      sctx->Operation.SetSecurity.BufferOffset = off;
+      sctx->Operation.SetSecurity.BufferLength = len;
+
+      SECURITY_DESCRIPTOR_RELATIVE sd{};
+      sd.Revision = SECURITY_DESCRIPTOR_REVISION;
+      sd.Control = ctl;
+      if (off + sizeof(sd) <= 256u) {
+        std::memcpy(sraw + off, &sd, sizeof(sd));
+      }
+
+      harness.io_event().EventContext = sctx;
+      DispatchSetSecurity(&harness.io_event());
+
+      EXPECT_EQ(g_stub.event_completion_calls, 1);
+      EXPECT_EQ(g_stub.completed_status, expected_status);
+      EXPECT_EQ(g_stub.spy_set_security_calls, expected_calls);
+      if (expected_calls == 1) {
+        EXPECT_EQ(g_stub.last_set_security_sd, sraw + off);
+        EXPECT_EQ(g_stub.last_set_security_len, len);
+      }
+    };
+
+    constexpr ULONG kSdLen =
+        static_cast<ULONG>(sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+    run_set_sec(136u, kSdLen, SE_SELF_RELATIVE, STATUS_SUCCESS, 1);
+    run_set_sec(128u, kSdLen, SE_SELF_RELATIVE, STATUS_INVALID_PARAMETER, 0);
+    run_set_sec(136u, kSdLen, 0u, STATUS_INVALID_PARAMETER, 0);
+    run_set_sec(136u, 16u, SE_SELF_RELATIVE, STATUS_INVALID_PARAMETER, 0);
+    run_set_sec(138u, kSdLen, SE_SELF_RELATIVE, STATUS_INVALID_PARAMETER, 0);
+  }
+}
+
 TEST(DokanEventResultSuite,
      SendAndPullSendsFallbackReplyOnNonMainThreadAndReleasesBeforeIoctl) {
   const HANDLE kFakeDevice =
@@ -2210,18 +2696,26 @@ fstest::core::NtResult<fstest::core::UniqueHandle> OpenRawDiskControlHandle(
 
 bool ExtractBatchCreatePath(const uint8_t *frame, size_t frame_len,
                             const EVENT_CONTEXT &ev, std::wstring *name_out) {
-  constexpr size_t kCreateOffset = offsetof(EVENT_CONTEXT, Operation.Create);
-  const ULONG rel_offset = ev.Operation.Create.FileNameOffset;
+  const size_t hdr_size = ev.HeaderSize;
+  const ULONG name_off = ev.Operation.Create.FileNameOffset;
   const ULONG name_len = ev.Operation.Create.FileNameLength;
-  if ((name_len % sizeof(wchar_t)) != 0u || frame_len < kCreateOffset ||
-      rel_offset > frame_len - kCreateOffset ||
-      name_len > frame_len - kCreateOffset - rel_offset) {
+  if (hdr_size < DOKAN_EVENT_CONTEXT_V3_0_SIZE || hdr_size > frame_len ||
+      (name_len % sizeof(wchar_t)) != 0u) {
+    return false;
+  }
+  if (name_len == 0u) {
+    if (name_off != 0u) {
+      return false;
+    }
+    name_out->clear();
+    return true;
+  }
+  if (name_off < hdr_size || name_off > frame_len ||
+      name_len > frame_len - name_off) {
     return false;
   }
   name_out->assign(name_len / sizeof(wchar_t), L'\0');
-  if (name_len > 0u) {
-    std::memcpy(name_out->data(), frame + kCreateOffset + rel_offset, name_len);
-  }
+  std::memcpy(name_out->data(), frame + name_off, name_len);
   return true;
 }
 
@@ -2375,7 +2869,7 @@ bool HandleReplyBatchCreate(ReplyBatchPumpState *st, const uint8_t *frame,
   hdr.Operation.Create.Information =
       static_cast<ULONG>(fstest::nt::kFileOpened);
   if (is_root) {
-    hdr.Operation.Create.Flags = DOKAN_FILE_DIRECTORY;
+    hdr.Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
   }
   reply_out->clear();
   AppendReplyBatchFrame(reply_out, hdr, nullptr, 0u, /*pad_to_8=*/false);

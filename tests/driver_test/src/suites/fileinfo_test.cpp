@@ -575,16 +575,25 @@ struct DeferredRawReplyGuard {
 
 bool ExtractCreatePath(const EVENT_CONTEXT *ev, ULONG ev_len,
                        std::wstring *name_out) {
+  const ULONG hdr_size = ev->HeaderSize;
   const ULONG name_len = ev->Operation.Create.FileNameLength;
-  const ULONG rel_offset = ev->Operation.Create.FileNameOffset;
-  constexpr size_t kCreateOffset = offsetof(EVENT_CONTEXT, Operation.Create);
-  if ((name_len % sizeof(WCHAR)) != 0u || ev_len < kCreateOffset ||
-      rel_offset > ev_len - kCreateOffset ||
-      name_len > ev_len - kCreateOffset - rel_offset) {
+  const ULONG name_off = ev->Operation.Create.FileNameOffset;
+  if (hdr_size < DOKAN_EVENT_CONTEXT_V3_0_SIZE || hdr_size > ev_len ||
+      (name_len % sizeof(WCHAR)) != 0u) {
     return false;
   }
-  const auto *src =
-      reinterpret_cast<const uint8_t *>(&ev->Operation.Create) + rel_offset;
+  if (name_len == 0u) {
+    if (name_off != 0u) {
+      return false;
+    }
+    name_out->clear();
+    return true;
+  }
+  if (name_off < hdr_size || name_off > ev_len ||
+      name_len > ev_len - name_off) {
+    return false;
+  }
+  const auto *src = reinterpret_cast<const uint8_t *>(ev) + name_off;
   *name_out = ExtractWideString(src, name_len);
   return true;
 }
@@ -640,7 +649,7 @@ bool HandleRawCreate(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
   EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, ctx);
   reply->Status = STATUS_SUCCESS;
   if (is_root || is_subdir) {
-    reply->Operation.Create.Flags = DOKAN_FILE_DIRECTORY;
+    reply->Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
   }
   reply->Operation.Create.Information = static_cast<ULONG>(create_info);
   return true;

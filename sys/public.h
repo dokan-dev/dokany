@@ -203,20 +203,35 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #define DOKAN_DEBUG_VALID_MASK \
   (DOKAN_DEBUG_DEFAULT | DOKAN_DEBUG_LOCK | DOKAN_DEBUG_OPLOCKS)
 
-// used in CCB->Flags and FCB->Flags
-#define DOKAN_FILE_DIRECTORY 1
-#define DOKAN_FILE_DELETED 2
-#define DOKAN_FILE_OPENED 4
-#define DOKAN_DIR_MATCH_ALL 8
-#define DOKAN_DELETE_ON_CLOSE 16
-#define DOKAN_PAGING_IO 32
-#define DOKAN_SYNCHRONOUS_IO 64
-#define DOKAN_WRITE_TO_END_OF_FILE 128
-#define DOKAN_NOCACHE 256
-#define DOKAN_RETRY_CREATE 512
-#define DOKAN_EVER_USED_IN_NOTIFY_LIST 1024
-#define DOKAN_FILE_CHANGE_LAST_WRITE 2048
-#define DOKAN_FCB_STATE_DELETE_PENDING 4096
+// Closed 5-bit EVENT_CONTEXT.FileFlags wire mask. Kernel-internal CCB/FCB state
+// bits live in sys/dokan.h and are never emitted on the wire.
+// DOKAN_DELETE_ON_CLOSE is meaningful only on IRP_MJ_CLEANUP (set on the last
+// handle's cleanup when the object is delete-pending and not already
+// POSIX-unlinked); consumers must ignore it on other frames, where it may
+// reflect the handle's armed FILE_DELETE_ON_CLOSE bit.
+#define DOKAN_DELETE_ON_CLOSE 16u
+#define DOKAN_PAGING_IO 32u
+#define DOKAN_SYNCHRONOUS_IO 64u
+#define DOKAN_WRITE_TO_END_OF_FILE 128u
+#define DOKAN_NOCACHE 256u
+#define DOKAN_EVENT_FILE_FLAGS_MASK                                 \
+  (DOKAN_DELETE_ON_CLOSE | DOKAN_PAGING_IO | DOKAN_SYNCHRONOUS_IO | \
+   DOKAN_WRITE_TO_END_OF_FILE | DOKAN_NOCACHE)
+
+// Flags for EVENT_INFORMATION.Operation.Create.Flags.
+#define DOKAN_CREATE_REPLY_DIRECTORY 1u
+
+// Flags for CREATE_CONTEXT.CreateFlags.
+// Set on FILE_OPEN_IF, FILE_OVERWRITE_IF, and FILE_SUPERSEDE when
+// SeAssignSecurity failed at dispatch; CREATE_CONTEXT.SdAssignStatus carries
+// the failing NTSTATUS and the driver rejects a FILE_CREATED reply with that
+// status.
+#define DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED 1u
+// Reserved 3.x CREATE_CONTEXT.CreateFlags bits (comment-only; zero in 3.0.0):
+//   bit 1: KERNEL_REQUESTOR (#149)
+//   bit 2: RAW_SD (feature bit 10, #316)
+//   bit 3: QUERY_ON_CREATE (feature bit 12, #899, optional)
+//   bit 4: OPEN_BY_ID (feature bit 20)
 
 // Used in EVENT_START.DeviceType and EVENT_MOUNT_POINT_INFO.Type.
 #define DOKAN_DISK_FILE_SYSTEM 0u
@@ -278,16 +293,19 @@ typedef struct _DOKAN_ACCESS_STATE_INTERMEDIATE {
   ACCESS_MASK PreviouslyGrantedAccess;
   ACCESS_MASK OriginalDesiredAccess;
 
-  // Offset from the beginning of this structure to a SECURITY_DESCRIPTOR
-  // if 0 that means there is no security descriptor
+  // Offset from the beginning of the enclosing EVENT_CONTEXT to a self-relative
+  // SECURITY_DESCRIPTOR of CREATE_CONTEXT.SecurityDescriptorLength bytes
+  // (>= EVENT_CONTEXT.HeaderSize when present, or 0 iff absent).
   ULONG SecurityDescriptorOffset;
 
-  // Offset from the beginning of this structure to a
-  // DOKAN_UNICODE_STRING_INTERMEDIATE
+  // Offset from the beginning of the enclosing EVENT_CONTEXT to a non-empty
+  // DOKAN_UNICODE_STRING_INTERMEDIATE (>= EVENT_CONTEXT.HeaderSize when
+  // present, or 0 iff absent).
   ULONG UnicodeStringObjectNameOffset;
 
-  // Offset from the beginning of this structure to a
-  // DOKAN_UNICODE_STRING_INTERMEDIATE
+  // Offset from the beginning of the enclosing EVENT_CONTEXT to a non-empty
+  // DOKAN_UNICODE_STRING_INTERMEDIATE (>= EVENT_CONTEXT.HeaderSize when
+  // present, or 0 iff absent).
   ULONG UnicodeStringObjectTypeOffset;
 } DOKAN_ACCESS_STATE_INTERMEDIATE, *PDOKAN_ACCESS_STATE_INTERMEDIATE;
 
@@ -307,44 +325,86 @@ typedef struct _CREATE_CONTEXT {
   ULONG FileAttributes;
   ULONG CreateOptions;
   ULONG ShareAccess;
+  // UTF-16 byte length of FileName excluding its trailing NUL terminator.
   ULONG FileNameLength;
 
-  // Offset from the beginning of this structure to the string
+  // Offset from the beginning of the enclosing EVENT_CONTEXT to the
+  // NUL-terminated UTF-16 FileName (>= EVENT_CONTEXT.HeaderSize when present,
+  // or 0 iff FileNameLength == 0).
   ULONG FileNameOffset;
 
   // Monotonic per-mount FCB identifier (starts at 1).
   ULONG64 FcbId;
+
+  // Initial allocation size from IRP->Overlay.AllocationSize (#898).
+  LARGE_INTEGER AllocationSize;
+
+  // Byte length of the self-relative SECURITY_DESCRIPTOR at
+  // SecurityContext.AccessState.SecurityDescriptorOffset, or 0 iff absent.
+  ULONG SecurityDescriptorLength;
+
+  // Bitmask of DOKAN_CREATE_FLAG_* values.
+  ULONG CreateFlags;
+
+  // Failing NTSTATUS from SeAssignSecurity when
+  // DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED is set; STATUS_SUCCESS (0) otherwise.
+  NTSTATUS SdAssignStatus;
+
+  // Reserved; 0 in 3.0.0.
+  ULONG Reserved0;
 } CREATE_CONTEXT, *PCREATE_CONTEXT;
 
 typedef struct _CLEANUP_CONTEXT {
-  ULONG Reserved;
+  // Reserved; 0 in 3.0.0.
+  ULONG Flags;
+  // Reserved; 0 in 3.0.0.
+  ULONG Reserved0;
 } CLEANUP_CONTEXT, *PCLEANUP_CONTEXT;
 
 typedef struct _CLOSE_CONTEXT {
-  ULONG Reserved;
+  // Reserved; 0 in 3.0.0.
+  ULONG Flags;
+  // Reserved; 0 in 3.0.0.
+  ULONG Reserved0;
 } CLOSE_CONTEXT, *PCLOSE_CONTEXT;
 
 typedef struct _DIRECTORY_CONTEXT {
   ULONG FileInformationClass;
   ULONG FileIndex;
   ULONG BufferLength;
+  // UTF-16 byte length of the counted search pattern (not guaranteed to be
+  // NUL-terminated on the wire), or 0 when absent.
   ULONG SearchPatternLength;
+  // Offset from the beginning of the enclosing EVENT_CONTEXT to the counted
+  // UTF-16 search pattern (>= EVENT_CONTEXT.HeaderSize when present, or 0 iff
+  // SearchPatternLength == 0).
   ULONG SearchPatternOffset;
-  WCHAR SearchPatternBase[1];
+  // Reserved; 0 in 3.0.0.
+  ULONG Flags;
 } DIRECTORY_CONTEXT, *PDIRECTORY_CONTEXT;
 
 typedef struct _READ_CONTEXT {
   LARGE_INTEGER ByteOffset;
   ULONG BufferLength;
+  // Reserved for 3.x USER_LOCK_EX (feature bit 9, #1571); 0 in 3.0.0.
+  ULONG Key;
 } READ_CONTEXT, *PREAD_CONTEXT;
 
 typedef struct _WRITE_CONTEXT {
   LARGE_INTEGER ByteOffset;
+  // Exact byte length of the write request (including on staged-write stubs
+  // where RequestLength > 0).
   ULONG BufferLength;
+  // Offset from the beginning of the enclosing EVENT_CONTEXT to the inline
+  // write payload (>= EVENT_CONTEXT.HeaderSize) when RequestLength == 0 and
+  // BufferLength > 0; 0 when no inline payload is present (staged-write stub
+  // with RequestLength > 0, or BufferLength == 0).
   ULONG BufferOffset;
   // Total 8-byte-rounded byte size of the staged EVENT_CONTEXT frame to fetch
-  // via FSCTL_EVENT_WRITE, or 0 for inline writes.
+  // via FSCTL_EVENT_WRITE, or 0 for inline writes and fetched staged frames.
   ULONG RequestLength;
+  // Reserved for 3.x USER_LOCK_EX (feature bit 9, #1571); 0 in 3.0.0.
+  ULONG Key;
 } WRITE_CONTEXT, *PWRITE_CONTEXT;
 
 typedef struct _FILEINFO_CONTEXT {
@@ -355,7 +415,12 @@ typedef struct _FILEINFO_CONTEXT {
 typedef struct _SETFILE_CONTEXT {
   ULONG FileInformationClass;
   ULONG BufferLength;
+  // Offset from the beginning of the enclosing EVENT_CONTEXT to the
+  // FileInformation payload (>= EVENT_CONTEXT.HeaderSize when present, or 0 iff
+  // BufferLength == 0).
   ULONG BufferOffset;
+  // Reserved; 0 in 3.0.0.
+  ULONG Flags;
 } SETFILE_CONTEXT, *PSETFILE_CONTEXT;
 
 typedef struct _VOLUME_CONTEXT {
@@ -364,13 +429,17 @@ typedef struct _VOLUME_CONTEXT {
 } VOLUME_CONTEXT, *PVOLUME_CONTEXT;
 
 typedef struct _LOCK_CONTEXT {
-  LARGE_INTEGER ByteOffset;
-  LARGE_INTEGER Length;
+  ULONGLONG ByteOffset;
+  ULONGLONG Length;
   ULONG Key;
+  ULONG Reserved0;
 } LOCK_CONTEXT, *PLOCK_CONTEXT;
 
 typedef struct _FLUSH_CONTEXT {
-  ULONG Reserved;
+  // Reserved for 3.x FLUSH_VOLUME (feature bit 6, #1665: VOLUME, PURGE); 0 in
+  // 3.0.0.
+  ULONG Flags;
+  ULONG Reserved0;
 } FLUSH_CONTEXT, *PFLUSH_CONTEXT;
 
 typedef struct _SECURITY_CONTEXT {
@@ -381,8 +450,29 @@ typedef struct _SECURITY_CONTEXT {
 typedef struct _SET_SECURITY_CONTEXT {
   SECURITY_INFORMATION SecurityInformation;
   ULONG BufferLength;
+  // Offset from the beginning of the enclosing EVENT_CONTEXT to the
+  // self-relative SECURITY_DESCRIPTOR (>= EVENT_CONTEXT.HeaderSize when
+  // present, or 0 iff BufferLength == 0).
   ULONG BufferOffset;
+  // Reserved for 3.x SET_SECURITY_TOKEN (feature bit 11, #1707); 0 in 3.0.0.
+  ULONG Flags;
 } SET_SECURITY_CONTEXT, *PSET_SECURITY_CONTEXT;
+
+// Payload descriptor for DOKAN_IRP_LOG_MESSAGE (0x20, SerialNumber == 0).
+typedef struct _LOG_CONTEXT {
+  // Offset from the beginning of the enclosing EVENT_CONTEXT to raw CHAR log
+  // bytes (>= EVENT_CONTEXT.HeaderSize when present, or 0 iff
+  // MessageLength == 0). Not guaranteed to be NUL-terminated.
+  ULONG MessageOffset;
+  ULONG MessageLength;
+} LOG_CONTEXT, *PLOG_CONTEXT;
+
+// Reserved for 3.x STAGED_EVENTS (feature bit 5, FSCTL 0x817) with
+// EVENT_CONTEXT.EventFlags bit 0; unused in 3.0.0.
+typedef struct _STAGED_CONTEXT {
+  ULONG RequestLength;
+  ULONG Reserved0;
+} STAGED_CONTEXT, *PSTAGED_CONTEXT;
 
 #define DOKAN_EVENT_CONTEXT_V3_0_SIZE 128u
 
@@ -393,10 +483,14 @@ typedef struct _SET_SECURITY_CONTEXT {
 // comparing against sizeof(EVENT_CONTEXT)). Length is always >= HeaderSize and
 // rounded up to an 8-byte boundary (with trailing padding bytes zeroed) so
 // consecutive batched frames in a pull buffer are naturally 8-byte aligned.
-// Flags carries IO_STACK_LOCATION::Flags; Reserved0 and EventFlags are zero in
-// 3.0.0 (EventFlags bit 0 is reserved for 3.x STAGED_EVENTS via 0x817).
-// Per-operation payload length fields (such as Operation.Write.BufferLength and
-// Operation.Create.FileNameLength) carry the exact unpadded byte counts.
+// Every variable-length payload offset inside Operation is relative to the
+// beginning of EVENT_CONTEXT: >= HeaderSize when an inline slice is present,
+// and 0 iff absent. Flags carries IO_STACK_LOCATION::Flags; Reserved0 and
+// EventFlags are zero in 3.0.0 (EventFlags bit 0 is reserved for 3.x
+// STAGED_EVENTS via 0x817). FileFlags is restricted to
+// DOKAN_EVENT_FILE_FLAGS_MASK. Per-operation payload length fields (such as
+// Operation.Write.BufferLength and Operation.Create.FileNameLength) carry the
+// exact unpadded byte counts.
 typedef struct _EVENT_CONTEXT {
   ULONG Length;
   ULONG MountId;
@@ -424,6 +518,8 @@ typedef struct _EVENT_CONTEXT {
     FLUSH_CONTEXT Flush;
     SECURITY_CONTEXT Security;
     SET_SECURITY_CONTEXT SetSecurity;
+    LOG_CONTEXT Log;
+    STAGED_CONTEXT Staged;
     ULONG64 Reserved[11];
   } Operation;
 } EVENT_CONTEXT, *PEVENT_CONTEXT;
@@ -863,12 +959,6 @@ typedef struct _EVENT_MOUNT_POINT_INFO {
 // Any outbound EVENT_CONTEXT with SerialNumber == 0 denotes a no-reply
 // notification; user mode must never send a reply frame for it.
 #define DOKAN_IRP_LOG_MESSAGE 0x20
-
-// Driver log message disptached during DOKAN_IRP_LOG_MESSAGE event.
-typedef struct _DOKAN_LOG_MESSAGE {
-  ULONG MessageLength;
-  CHAR Message[1];
-} DOKAN_LOG_MESSAGE, *PDOKAN_LOG_MESSAGE;
 
 #pragma pack(pop)
 

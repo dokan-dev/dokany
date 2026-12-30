@@ -1715,21 +1715,26 @@ void RunPagingWriteFailures(const std::shared_ptr<ControllableFs> &fs,
 bool ExtractCreateEventKey(const EVENT_CONTEXT *ev, ULONG_PTR bytes_received,
                            std::wstring *key_out) {
   key_out->clear();
-  const size_t create_offset = offsetof(EVENT_CONTEXT, Operation.Create);
-  const ULONG rel_offset = ev->Operation.Create.FileNameOffset;
+  const size_t total = static_cast<size_t>(bytes_received);
+  const size_t hdr_size = ev->HeaderSize;
+  const ULONG name_off = ev->Operation.Create.FileNameOffset;
   const ULONG name_bytes = ev->Operation.Create.FileNameLength;
-  if (bytes_received < create_offset ||
-      rel_offset > static_cast<size_t>(bytes_received) - create_offset ||
-      name_bytes >
-          static_cast<size_t>(bytes_received) - create_offset - rel_offset ||
+  if (hdr_size < DOKAN_EVENT_CONTEXT_V3_0_SIZE || hdr_size > total ||
       (name_bytes % sizeof(wchar_t)) != 0) {
     return false;
   }
   const size_t wchar_count = name_bytes / sizeof(wchar_t);
   std::wstring name(wchar_count, L'\0');
-  if (name_bytes > 0) {
-    const auto *src =
-        reinterpret_cast<const uint8_t *>(&ev->Operation.Create) + rel_offset;
+  if (name_bytes == 0) {
+    if (name_off != 0) {
+      return false;
+    }
+  } else {
+    if (name_off < hdr_size || name_off > total ||
+        name_bytes > total - name_off) {
+      return false;
+    }
+    const auto *src = reinterpret_cast<const uint8_t *>(ev) + name_off;
     std::memcpy(name.data(), src, name_bytes);
   }
   while (!name.empty() && name.back() == L'\0') {
@@ -5756,7 +5761,7 @@ bool HandleRawFcbCreate(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
   reply->Operation.Create.Information =
       static_cast<ULONG>(fstest::nt::kFileOpened);
   if (is_dir) {
-    reply->Operation.Create.Flags = DOKAN_FILE_DIRECTORY;
+    reply->Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
   }
   return true;
 }

@@ -81,7 +81,6 @@ counts and modifiers live in the JSON manifests under `baselines/`.
 | [GAP-45](#gap-45-synchronous-append-writes-corrupt-currentbyteoffset) | Synchronous Append Writes Corrupt `CurrentByteOffset` | `memfs`, `mirror` | Semantic Bug |
 | [GAP-46](#gap-46-memfs-does-not-trim-excess-preallocation-on-close) | `memfs` Does Not Trim Excess Preallocation on Close | `memfs` | Semantic Bug |
 | [GAP-47](#gap-47-filefsvolumeinformation-hardcodes-zero-volumecreationtime) | `FileFsVolumeInformation` Hardcodes Zero `VolumeCreationTime` | `memfs`, `mirror` | Semantic Bug |
-| [GAP-48](#gap-48-creator-security-descriptor-assignment-errors-silently-dropped) | Creator Security Descriptor Assignment Errors Silently Dropped | `memfs`, `mirror` | Semantic Bug |
 | [GAP-49](#gap-49-setsecurity-reuses-handle-open-token-instead-of-caller-token) | `SetSecurity` Reuses Handle-Open Token Instead of Caller Token | `memfs`, `mirror` | Semantic Bug |
 | [GAP-50](#gap-50-memfs-non-i30-index_allocation-status) | `memfs` Non-`$I30` `$INDEX_ALLOCATION` Status | `memfs` | Semantic Bug |
 | [GAP-51](#gap-51-memfs-does-not-persist-or-inherit-file_attribute_pinned) | `memfs` Does Not Persist or Inherit `FILE_ATTRIBUTE_PINNED` | `memfs` | Unimplemented NTFS Feature |
@@ -363,9 +362,11 @@ NT-native `DOKAN_FILE_INFORMATION` (`ChangeTime`, independent
 `dokan/create.c` and validation in `dokan/setfile.c`), and both `mirror`
 (`samples/dokan_mirror/mirror_operations.c`) and `memfs`
 (`samples/dokan_memfs/`) persist independent `ChangeTime` and `AllocationSize`
-and implement `SetValidDataLength`, `CREATE_CONTEXT` (`sys/public.h:191-200`) /
-`DOKAN_OPERATIONS::ZwCreateFile` still do not forward create-time
-`Irp->Overlay.AllocationSize`. In addition, `DokanInitializeFcb`
+and implement `SetValidDataLength`, and `dokan3.sys` now carries create-time
+`Irp->Overlay.AllocationSize` in `CREATE_CONTEXT.AllocationSize`
+(`sys/public.h`, `sys/create.c`), `dokan3.dll` `DispatchCreate`
+(`dokan/create.c`) and `DOKAN_OPERATIONS::ZwCreateFile` still do not surface it
+to user-mode filesystems. In addition, `DokanInitializeFcb`
 (`sys/util/fcb.c:56`) still initializes `ValidDataLength` to `MAXLONGLONG`,
 and `DokanDispatchRead` (`sys/read.c:142`) / `DokanDispatchWrite`
 (`sys/write.c:75`) return `STATUS_INVALID_PARAMETER` instead of
@@ -1375,41 +1376,6 @@ field to report a volume creation time.
 
 - `InfoQueriesTest.FileFsVolumeInfoReportsNonZeroCreationTime`
   (`memfs`, `mirror`)
-
-### GAP-48: Creator Security Descriptor Assignment Errors Silently Dropped
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`, `mirror`
-- **Related:** [#316](https://github.com/dokan-dev/dokany/issues/316) (parent
-  security descriptor forwarding in `SeAssignSecurity`)
-
-**NTFS Specification (Microsoft proof):**
-Per MS-FSA 2.1.5.1.1 (Creation of a New File),
-[`ZwCreateFile`][wdk-zwcreatefile], and `SeAssignSecurity` (verified against
-NTFS on Windows 10 build 19045 and Windows 11 build 26200), creating a new file
-with a security descriptor whose owner SID is not assignable by the caller's
-token without `SeRestorePrivilege` must fail with `STATUS_INVALID_OWNER`
-without creating the file.
-
-**Observed Dokan Behavior:**
-`DokanDispatchCreate` (`sys/create.c:742-758`) calls `SeAssignSecurity` with
-`ParentDescriptor = NULL` and discards every non-`STATUS_SUCCESS` return in an
-`else` branch setting `newFileSecurityDescriptor = NULL`
-(`sys/create.c:756-758`). `SetIOSecurityContext` (`dokan/create.c:60-68`) then
-forwards `SecurityDescriptor = NULL`, so both `memfs`
-(`samples/dokan_memfs/filenodes_create.cpp:205-211`) and `mirror`
-(`samples/dokan_mirror/mirror_operations.c:207-213`) create the file with
-default/inherited security and return `STATUS_SUCCESS`, silently dropping the
-entire creator security descriptor.
-
-**Covered Tests:**
-
-<!-- markdownlint-disable MD013 -->
-
-- `SecurityAclTest.CreateFileUnassignableOwnerWithoutRestorePrivilegeFailsInvalidOwner`
-  (`memfs`, `mirror`)
-
-<!-- markdownlint-enable MD013 -->
 
 ### GAP-49: `SetSecurity` Reuses Handle-Open Token Instead of Caller Token
 

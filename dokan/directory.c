@@ -63,16 +63,6 @@ static VOID DokanFillDirTimesAndSizes(
       DokanResolveChangeTime(FindData->ChangeTime, FindData->LastWriteTime);
 }
 
-static PWCHAR GetDirectorySearchPattern(PDOKAN_IO_EVENT IoEvent) {
-  if (IoEvent->EventContext->Operation.Directory.SearchPatternLength == 0) {
-    return NULL;
-  }
-  return (PWCHAR)((SIZE_T)&IoEvent->EventContext->Operation.Directory
-                      .SearchPatternBase[0] +
-                  (SIZE_T)IoEvent->EventContext->Operation.Directory
-                      .SearchPatternOffset);
-}
-
 static ULONG GetDirectoryInfoHeaderSize(FILE_INFORMATION_CLASS DirectoryInfo) {
   switch (DirectoryInfo) {
   case FileDirectoryInformation:
@@ -335,6 +325,7 @@ static NTSTATUS MatchFiles(PDOKAN_IO_EVENT IoEvent, PDOKAN_DIR_LIST DirList,
 static BOOL AddMissingCurrentAndParentFolder(PDOKAN_IO_EVENT IoEvent,
                                              LPCWSTR DirectoryName,
                                              PDOKAN_DIR_LIST DirList,
+                                             LPCWSTR SearchPattern,
                                              BOOL FilterPattern) {
   BOOLEAN currentFolder = FALSE;
   BOOLEAN parentFolder = FALSE;
@@ -350,13 +341,14 @@ static BOOL AddMissingCurrentAndParentFolder(PDOKAN_IO_EVENT IoEvent,
   BOOL matchCurrent = TRUE;
   BOOL matchParent = TRUE;
   if (FilterPattern) {
-    PWCHAR pattern = GetDirectorySearchPattern(IoEvent);
     BOOL caseSensitive = (IoEvent->DokanInstance->DokanOptions->Options &
                           DOKAN_OPTION_CASE_SENSITIVE) != 0;
-    matchCurrent = (!pattern || wcscmp(pattern, L"*") == 0 ||
-                    DokanIsNameInExpression(pattern, L".", !caseSensitive));
-    matchParent = (!pattern || wcscmp(pattern, L"*") == 0 ||
-                   DokanIsNameInExpression(pattern, L"..", !caseSensitive));
+    matchCurrent =
+        (!SearchPattern || wcscmp(SearchPattern, L"*") == 0 ||
+         DokanIsNameInExpression(SearchPattern, L".", !caseSensitive));
+    matchParent =
+        (!SearchPattern || wcscmp(SearchPattern, L"*") == 0 ||
+         DokanIsNameInExpression(SearchPattern, L"..", !caseSensitive));
     if (!matchCurrent && !matchParent) {
       return TRUE;
     }
@@ -428,9 +420,9 @@ static VOID StripDotAndDotDotEntries(PDOKAN_DIR_LIST DirList) {
 }
 
 static VOID FilterDirectoryList(PDOKAN_IO_EVENT IoEvent,
-                                PDOKAN_DIR_LIST DirList) {
-  PWCHAR pattern = GetDirectorySearchPattern(IoEvent);
-  if (!pattern || wcscmp(pattern, L"*") == 0) {
+                                PDOKAN_DIR_LIST DirList,
+                                LPCWSTR SearchPattern) {
+  if (!SearchPattern || wcscmp(SearchPattern, L"*") == 0) {
     return;
   }
 
@@ -440,7 +432,7 @@ static VOID FilterDirectoryList(PDOKAN_IO_EVENT IoEvent,
   size_t writeIdx = 0;
   for (size_t readIdx = 0; readIdx < count; ++readIdx) {
     LPCWSTR name = DokanDirList_GetName(DirList, readIdx, NULL);
-    if (DokanIsNameInExpression(pattern, name, !caseSensitive)) {
+    if (DokanIsNameInExpression(SearchPattern, name, !caseSensitive)) {
       DokanDirList_MoveEntry(DirList, writeIdx, readIdx);
       ++writeIdx;
     }
@@ -508,7 +500,7 @@ static NTSTATUS InvokeFindFilesChunk(PDOKAN_IO_EVENT IoEvent,
 static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
                                                    PDOKAN_OPEN_INFO openInfo,
                                                    LPCWSTR DirectoryName,
-                                                   PWCHAR searchPattern) {
+                                                   LPCWSTR searchPattern) {
   ULONG startIndex = IoEvent->EventContext->Operation.Directory.FileIndex;
   NTSTATUS status = STATUS_SUCCESS;
   BOOL forceScan = FALSE;
@@ -647,6 +639,7 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
       // When FilterDirectoryList runs next, defer wildcard matching of '.'/'..'
       // to it so they are evaluated once rather than twice.
       if (!AddMissingCurrentAndParentFolder(IoEvent, DirectoryName, dirList,
+                                            searchPattern,
                                             !patternFilterNeeded)) {
         fsStatus = STATUS_NO_MEMORY;
         break;
@@ -656,7 +649,7 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
       StripDotAndDotDotEntries(dirList);
     }
     if (patternFilterNeeded) {
-      FilterDirectoryList(IoEvent, dirList);
+      FilterDirectoryList(IoEvent, dirList, searchPattern);
     }
 
     size_t chunkCount = DokanDirList_GetCount(dirList);
@@ -767,13 +760,28 @@ VOID DispatchDirectoryInformation(PDOKAN_IO_EVENT IoEvent) {
 
   IoEvent->EventResult->Operation.Directory.Index = startIndex;
 
-  PWCHAR searchPattern = GetDirectorySearchPattern(IoEvent);
+  WCHAR patternStack[DOKAN_MATCH_STACK_LEN];
+  LPCWSTR searchPattern = NULL;
+  PWCHAR heapPattern = NULL;
+  NTSTATUS patternStatus = DokanCopyDirectorySearchPattern(
+      IoEvent->EventContext, patternStack, DOKAN_MATCH_STACK_LEN,
+      &searchPattern, &heapPattern);
+  if (!NT_SUCCESS(patternStatus)) {
+    DbgPrint("Dokan Error: Invalid directory search pattern (0x%lx)\n",
+             patternStatus);
+    DokanFilenameStringRelease(fileName);
+    IoEvent->EventResult->BufferLength = 0;
+    IoEvent->EventResult->Status = patternStatus;
+    EventCompletion(IoEvent);
+    return;
+  }
 
   EnterCriticalSection(&openInfo->DirScanLock);
   NTSTATUS status = DispatchDirectoryInformationLocked(
       IoEvent, openInfo, fileName->Buffer, searchPattern);
   LeaveCriticalSection(&openInfo->DirScanLock);
 
+  free(heapPattern);
   DokanFilenameStringRelease(fileName);
   IoEvent->EventResult->Status = status;
   EventCompletion(IoEvent);

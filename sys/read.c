@@ -219,6 +219,8 @@ Return Value:
     // user-mode file system application can return this size
     eventContext->Operation.Read.BufferLength =
         RequestContext->IrpSp->Parameters.Read.Length;
+    // Reserved for 3.x USER_LOCK_EX (feature bit 9, #1571); zero in 3.0.0.
+    eventContext->Operation.Read.Key = 0;
 
     //
     //  We now check whether we can proceed based on the state of

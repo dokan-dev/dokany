@@ -194,6 +194,61 @@ struct scoped_file_lock_detach {
   scoped_file_lock_detach &operator=(const scoped_file_lock_detach &) = delete;
 };
 
+bool is_truncating_disposition(DWORD disposition) {
+  return disposition == FILE_SUPERSEDE || disposition == FILE_OVERWRITE ||
+         disposition == FILE_OVERWRITE_IF;
+}
+
+int truncate_opened_file(const struct fuse_operations &ops,
+                         const std::string &fallback_name,
+                         const DOKAN_FILE_INFO *dokan_file_info) {
+  impl_file_handle *raw_hndl = get_file_handle(dokan_file_info);
+  impl_file_handle::scoped_use hndl(raw_hndl);
+  if (raw_hndl != nullptr && !hndl) {
+    return -EBADF;
+  }
+  std::shared_ptr<const std::string> opened_name =
+      hndl ? hndl->get_name() : std::shared_ptr<const std::string>();
+  const char *target =
+      opened_name ? opened_name->c_str() : fallback_name.c_str();
+  // Prefer handle-based ftruncate when the opened handle is writable (or when
+  // path-based truncate is absent); FILE_SUPERSEDE with read-only DesiredAccess
+  // opens O_RDONLY, where POSIX ftruncate rejects the descriptor while
+  // path-based truncate preserves prior behavior.
+  if (ops.ftruncate && hndl &&
+      (hndl->open_flags() != O_RDONLY || !ops.truncate)) {
+    fuse_file_info finfo(hndl->make_finfo());
+    return ops.ftruncate(target, 0, &finfo);
+  }
+  if (!ops.truncate) {
+    return -EINVAL;
+  }
+  return ops.truncate(target, 0);
+}
+
+win_error finalize_existing_file_open(impl_fuse_context *ctx,
+                                      const struct fuse_operations &ops,
+                                      LPCWSTR file_name,
+                                      const std::string &resolved_name,
+                                      DWORD creation_disposition,
+                                      PDOKAN_FILE_INFO dokan_file_info) {
+  if (is_truncating_disposition(creation_disposition)) {
+    const int trunc_res =
+        truncate_opened_file(ops, resolved_name, dokan_file_info);
+    if (trunc_res < 0) {
+      ctx->close_file(file_name, dokan_file_info);
+      dokan_file_info->Context = 0;
+      return trunc_res;
+    }
+  }
+  if (creation_disposition == FILE_OVERWRITE_IF ||
+      creation_disposition == FILE_OPEN_IF ||
+      creation_disposition == FILE_SUPERSEDE) {
+    return win_error(STATUS_OBJECT_NAME_COLLISION, true);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int impl_fuse_context::do_delete_directory(
@@ -647,32 +702,25 @@ win_error impl_fuse_context::create_file(LPCWSTR file_name, DWORD access_mode,
       return do_open_dir(file_name, dokan_file_info);
     } else {
       // Existing file
-      // Check if we'll be able to truncate or delete the opened file
-      // TODO: race condition here?
-      if (creation_disposition == FILE_OVERWRITE) {
-        if (!ops_.unlink)
-          return -EINVAL;
-        CHECKED(ops_.unlink(fname.c_str())); // Delete file
-        // And create it!
-        return do_create_file(file_name, creation_disposition, share_mode,
-                              access_mode, dokan_file_info);
-      } else if (creation_disposition == FILE_SUPERSEDE ||
-                 creation_disposition == FILE_OVERWRITE_IF) {
-        if (!ops_.truncate)
-          return -EINVAL;
-        CHECKED(ops_.truncate(fname.c_str(), 0));
-      } else if (creation_disposition == FILE_CREATE) {
+      if (creation_disposition == FILE_CREATE) {
         return win_error(STATUS_OBJECT_NAME_COLLISION, true);
       }
-
-      long res = do_open_file(file_name, share_mode, access_mode, dokan_file_info);
-      if (res == 0 &&
-        (creation_disposition == FILE_OVERWRITE_IF ||
-        creation_disposition == FILE_OPEN_IF)) {
-        return win_error(STATUS_OBJECT_NAME_COLLISION, true);
+      // Open before truncating so a missing/failing open or share conflict does
+      // not discard existing file contents; check truncate support upfront so
+      // we do not open a handle that cannot be truncated.
+      if (is_truncating_disposition(creation_disposition) && !ops_.ftruncate &&
+          !ops_.truncate) {
+        return -EINVAL;
       }
 
-      return res;
+      int res =
+          do_open_file(file_name, share_mode, access_mode, dokan_file_info);
+      if (res != 0) {
+        return res;
+      }
+
+      return finalize_existing_file_open(this, ops_, file_name, fname,
+                                         creation_disposition, dokan_file_info);
     }
   }
 }

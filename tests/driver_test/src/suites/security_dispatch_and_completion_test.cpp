@@ -20,13 +20,16 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "harness/dokan_headers.h"
+#include "harness/controllable_fs.h"
 #include "harness/gate.h"
 #include "harness/mount_allocator.h"
 #include "harness/raw_ioctl.h"
+#include "harness/scoped_mount.h"
 #include "harness/test_config.h"
 #include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/ntdll.h"
+#include "fstest/core/security.h"
 #include "fstest/core/status.h"
 #include "sys/public.h"
 
@@ -35,6 +38,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -161,17 +165,22 @@ bool CreateEventMatchesSuffix(const EVENT_CONTEXT *ev, ULONG ev_len,
   if (ev->MajorFunction != kIrpMjCreate) {
     return false;
   }
+  const ULONG hdr_size = ev->HeaderSize;
   const ULONG name_len = ev->Operation.Create.FileNameLength;
-  const ULONG rel_offset = ev->Operation.Create.FileNameOffset;
-  const size_t create_offset = offsetof(EVENT_CONTEXT, Operation.Create);
-  if ((name_len % sizeof(WCHAR)) != 0 || ev_len < create_offset ||
-      rel_offset > ev_len - create_offset ||
-      name_len > ev_len - create_offset - rel_offset) {
+  const ULONG name_off = ev->Operation.Create.FileNameOffset;
+  if (hdr_size < DOKAN_EVENT_CONTEXT_V3_0_SIZE || hdr_size > ev_len ||
+      (name_len % sizeof(WCHAR)) != 0) {
+    return false;
+  }
+  if (name_len == 0) {
+    return name_off == 0 && suffix.empty();
+  }
+  if (name_off < hdr_size || name_off > ev_len ||
+      name_len > ev_len - name_off) {
     return false;
   }
   std::wstring name(name_len / sizeof(WCHAR), L'\0');
-  const auto *src =
-      reinterpret_cast<const uint8_t *>(&ev->Operation.Create) + rel_offset;
+  const auto *src = reinterpret_cast<const uint8_t *>(ev) + name_off;
   std::memcpy(name.data(), src, name_len);
   return fstest::core::EndsWithIgnoreCase(name, suffix);
 }
@@ -857,6 +866,855 @@ TEST(SecurityDispatchAndCompletionSuite,
   }
   ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
   slot_guard.Disarm();
+}
+
+struct RawCreateSdRequest {
+  std::wstring nt_path;
+  std::wstring suffix;
+  ULONG disposition = 0;
+  ULONG create_options = 0;
+  std::shared_ptr<fstest::core::UniqueLocalMem<void>> sd;
+  std::shared_ptr<fstest::core::UniqueHandle> impersonate_token;
+  ULONG reply_create_info = 0;
+  ULONG reply_create_flags = 0;
+  ULONG64 context_id = 0;
+};
+
+constexpr ACCESS_MASK kRawCreateSdAccess = FILE_READ_DATA | FILE_WRITE_DATA |
+                                           FILE_READ_ATTRIBUTES | DELETE |
+                                           SYNCHRONIZE;
+
+struct RawCreateSdOutcome {
+  bool impersonate_ok = true;
+  DWORD impersonate_err = ERROR_SUCCESS;
+  NTSTATUS client_status = STATUS_UNSUCCESSFUL;
+  ULONG_PTR client_info = 0;
+  std::vector<std::vector<uint8_t>> frames;
+  fstest::core::UniqueHandle handle;
+};
+
+struct RawCreateSdWorkerState {
+  RawCreateSdRequest req;
+  bool impersonate_ok = true;
+  DWORD impersonate_err = ERROR_SUCCESS;
+  NTSTATUS status = STATUS_UNSUCCESSFUL;
+  ULONG_PTR info = 0;
+  fstest::core::UniqueHandle handle;
+};
+
+void ExecuteRawCreateWithSdWorker(
+    const std::shared_ptr<RawCreateSdWorkerState> &ws) {
+  fstest::core::ScopedImpersonation imp;
+  if (ws->req.impersonate_token != nullptr &&
+      ws->req.impersonate_token->valid()) {
+    imp = fstest::core::ScopedImpersonation(ws->req.impersonate_token->get());
+    if (!imp.active()) {
+      ws->impersonate_ok = false;
+      ws->impersonate_err = imp.error();
+      return;
+    }
+  }
+  void *sd_ptr = (ws->req.sd != nullptr) ? ws->req.sd->get() : nullptr;
+  auto res = fstest::core::NtCreateFilePath(
+      ws->req.nt_path, kRawCreateSdAccess, FILE_ATTRIBUTE_NORMAL, kShareAll,
+      ws->req.disposition, ws->req.create_options, /*root_directory=*/nullptr,
+      /*ea_buffer=*/nullptr, /*ea_length=*/0u,
+      /*allocation_size=*/nullptr, fstest::nt::kObjCaseInsensitive, sd_ptr);
+  ws->status = res.status;
+  ws->info = res.information;
+  if (res.ok()) {
+    ws->handle = std::move(*res.value);
+  }
+}
+
+bool IsMatchingRawCreateSdEvent(const EVENT_CONTEXT *ev, ULONG ev_len,
+                                const RawCreateSdRequest &req, DWORD self_pid) {
+  if (ev->ProcessId != self_pid ||
+      !CreateEventMatchesSuffix(ev, ev_len, req.suffix)) {
+    return false;
+  }
+  // Skip synchronous minifilter metadata probes (such as fileinfo.sys's
+  // FILE_OPEN carrying FILE_COMPLETE_IF_OPLOCKED | FILE_OPEN_FOR_BACKUP_INTENT
+  // before FltReissueSynchronousIo, #1703).
+  constexpr ULONG kFilterProbeOpts = fstest::nt::kFileCompleteIfOplocked |
+                                     fstest::nt::kFileOpenForBackupIntent;
+  const ULONG create_opts = ev->Operation.Create.CreateOptions;
+  const ULONG disposition = (create_opts >> 24) & 0xFFu;
+  const ACCESS_MASK desired =
+      ev->Operation.Create.SecurityContext.DesiredAccess;
+  return disposition == req.disposition &&
+         (desired & kRawCreateSdAccess) == kRawCreateSdAccess &&
+         (create_opts & kFilterProbeOpts) == 0u;
+}
+
+bool DrainRawCreateSdEventsOnce(HANDLE disk, const RawCreateSdRequest &req,
+                                DWORD self_pid, DWORD timeout_ms,
+                                std::vector<uint8_t> *out_buf,
+                                RawCreateSdOutcome *out, bool *had_events) {
+  *had_events = false;
+  const EVENT_INFORMATION probe = MakeNonBlockingProbe();
+  const FsctlOutcome res = SendFsctlBounded(
+      disk, FSCTL_EVENT_PROCESS_N_PULL, &probe, sizeof(probe), out_buf->data(),
+      static_cast<ULONG>(out_buf->size()), timeout_ms);
+  if (!res.ok()) {
+    return false;
+  }
+  if (res.information == 0u) {
+    return true;
+  }
+  *had_events = true;
+  bool reply_failed = false;
+  ForEachPulledEvent(
+      *out_buf, res.information, [&](const EVENT_CONTEXT *ev, ULONG ev_len) {
+        if (ev->SerialNumber == 0u) {
+          return;
+        }
+        if (!IsMatchingRawCreateSdEvent(ev, ev_len, req, self_pid)) {
+          ReplyToIncidentalEvent(disk, ev, timeout_ms);
+          return;
+        }
+        const auto *raw = reinterpret_cast<const uint8_t *>(ev);
+        out->frames.emplace_back(raw, raw + ev_len);
+        EVENT_INFORMATION reply =
+            MakeSimpleReply(ev->SerialNumber, STATUS_SUCCESS, req.context_id,
+                            req.reply_create_info);
+        reply.Operation.Create.Flags = req.reply_create_flags;
+        const FsctlOutcome send =
+            SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &reply,
+                             sizeof(reply), nullptr, 0u, timeout_ms);
+        if (!send.succeeded_strict()) {
+          reply_failed = true;
+        }
+      });
+  return !reply_failed;
+}
+
+bool RunRawCreateWithSd(HANDLE disk, RawSessionStopGuard *stop_guard,
+                        const RawCreateSdRequest &req, DWORD timeout_ms,
+                        RawCreateSdOutcome *out) {
+  *out = RawCreateSdOutcome{};
+  auto ws = std::make_shared<RawCreateSdWorkerState>();
+  ws->req = req;
+
+  ScopedWorker worker(timeout_ms);
+  ReleaseSessionOnAbort abort_guard{stop_guard};
+  if (!worker.Start([ws] { ExecuteRawCreateWithSdWorker(ws); })) {
+    return false;
+  }
+
+  const DWORD self_pid = ::GetCurrentProcessId();
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE * 4u, 0u);
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  bool joined = false;
+  while (::GetTickCount64() < deadline) {
+    if (worker.Join(0)) {
+      joined = true;
+      break;
+    }
+    bool had_events = false;
+    if (!DrainRawCreateSdEventsOnce(disk, req, self_pid, timeout_ms, &out_buf,
+                                    out, &had_events)) {
+      return false;
+    }
+    if (!had_events && worker.Join(5)) {
+      joined = true;
+      break;
+    }
+  }
+  if (!joined) {
+    return false;
+  }
+  // One trailing non-blocking drain ensures a dispatch-time failure did not
+  // leave a matching create frame sitting in NotifyEvent.
+  bool had_events = false;
+  if (out->frames.empty() &&
+      !DrainRawCreateSdEventsOnce(disk, req, self_pid, timeout_ms, &out_buf,
+                                  out, &had_events)) {
+    return false;
+  }
+  abort_guard.armed = false;
+  out->impersonate_ok = ws->impersonate_ok;
+  out->impersonate_err = ws->impersonate_err;
+  out->client_status = ws->status;
+  out->client_info = ws->info;
+  out->handle = std::move(ws->handle);
+  return true;
+}
+
+void VerifyCreateFrameSlicesDisjoint(const std::vector<uint8_t> &frame,
+                                     const EVENT_CONTEXT &ev,
+                                     std::vector<uint8_t> *sd_out) {
+  ASSERT_GE(frame.size(), sizeof(EVENT_CONTEXT));
+  ASSERT_EQ(ev.HeaderSize, DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  ASSERT_EQ(ev.Length, frame.size());
+  EXPECT_EQ(ev.FileFlags & ~DOKAN_EVENT_FILE_FLAGS_MASK, 0u);
+  EXPECT_EQ(ev.Operation.Create.Reserved0, 0u);
+
+  struct Span {
+    ULONG off;
+    ULONG len;
+  };
+  std::vector<Span> spans;
+  const auto &as = ev.Operation.Create.SecurityContext.AccessState;
+  const ULONG sd_off = as.SecurityDescriptorOffset;
+  const ULONG sd_len = ev.Operation.Create.SecurityDescriptorLength;
+  ASSERT_GT(sd_len, 0u);
+  ASSERT_GE(sd_off, ev.HeaderSize);
+  EXPECT_EQ(sd_off % 8u, 0u);
+  ASSERT_LE(sd_off, frame.size());
+  ASSERT_LE(sd_len, frame.size() - sd_off);
+  sd_out->assign(frame.data() + sd_off, frame.data() + sd_off + sd_len);
+  spans.push_back({sd_off, sd_len});
+
+  constexpr ULONG kUsHdr =
+      static_cast<ULONG>(offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer));
+  for (const ULONG us_off :
+       {as.UnicodeStringObjectNameOffset, as.UnicodeStringObjectTypeOffset}) {
+    if (us_off == 0u) {
+      continue;
+    }
+    ASSERT_GE(us_off, ev.HeaderSize);
+    EXPECT_EQ(us_off % 8u, 0u);
+    ASSERT_LE(us_off, frame.size());
+    ASSERT_LE(kUsHdr, frame.size() - us_off);
+    USHORT len = 0;
+    USHORT max_len = 0;
+    std::memcpy(&len, frame.data() + us_off, sizeof(len));
+    std::memcpy(&max_len, frame.data() + us_off + sizeof(len), sizeof(max_len));
+    EXPECT_GT(len, 0u);
+    EXPECT_EQ(len % sizeof(WCHAR), 0u);
+    EXPECT_EQ(max_len % sizeof(WCHAR), 0u);
+    EXPECT_LE(static_cast<ULONG>(len) + sizeof(WCHAR), max_len);
+    ASSERT_LE(max_len, frame.size() - us_off - kUsHdr);
+    spans.push_back({us_off, kUsHdr + max_len});
+  }
+
+  const ULONG name_off = ev.Operation.Create.FileNameOffset;
+  const ULONG name_len = ev.Operation.Create.FileNameLength;
+  ASSERT_GT(name_len, 0u);
+  ASSERT_EQ(name_len % sizeof(WCHAR), 0u);
+  ASSERT_GE(name_off, ev.HeaderSize);
+  EXPECT_EQ(name_off % 8u, 0u);
+  ASSERT_LE(name_off, frame.size());
+  ASSERT_LE(name_len + sizeof(WCHAR), frame.size() - name_off);
+  WCHAR nul = L'X';
+  std::memcpy(&nul, frame.data() + name_off + name_len, sizeof(nul));
+  EXPECT_EQ(nul, L'\0');
+  spans.push_back({name_off, name_len + static_cast<ULONG>(sizeof(WCHAR))});
+
+  for (size_t i = 0; i < spans.size(); ++i) {
+    for (size_t j = i + 1u; j < spans.size(); ++j) {
+      const bool disjoint = (spans[i].off + spans[i].len <= spans[j].off) ||
+                            (spans[j].off + spans[j].len <= spans[i].off);
+      EXPECT_TRUE(disjoint)
+          << "Overlapping create slices " << i << " and " << j;
+    }
+  }
+}
+
+void MakeUnassignableOwnerSdAndToken(
+    std::shared_ptr<fstest::core::UniqueLocalMem<void>> *bad_sd_out,
+    std::shared_ptr<fstest::core::UniqueHandle> *no_restore_out) {
+  auto user_sid = fstest::core::GetCurrentUserSidString();
+  ASSERT_TRUE(user_sid.ok()) << fstest::core::FormatWin32Error(user_sid.error);
+  const wchar_t *unassignable_sid =
+      (*user_sid.value == L"S-1-5-19") ? L"S-1-5-20" : L"S-1-5-19";
+  auto bad_sd_res = fstest::core::SddlToSecurityDescriptor(
+      std::wstring(L"O:") + unassignable_sid + L"D:P(A;;FA;;;WD)");
+  ASSERT_TRUE(bad_sd_res.ok())
+      << fstest::core::FormatWin32Error(bad_sd_res.error);
+  *bad_sd_out = std::make_shared<fstest::core::UniqueLocalMem<void>>(
+      std::move(*bad_sd_res.value));
+
+  auto no_restore_res =
+      fstest::core::CreateTokenWithoutPrivilege(SE_RESTORE_NAME);
+  ASSERT_TRUE(no_restore_res.ok())
+      << fstest::core::FormatWin32Error(no_restore_res.error);
+  *no_restore_out = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*no_restore_res.value));
+}
+
+void ExpectSdAssignFailedCreateEvents(const RawCreateSdOutcome &out,
+                                      bool allow_destructive_reissue,
+                                      EVENT_CONTEXT *first_ev_out) {
+  if (allow_destructive_reissue) {
+    // On non-removable local disk volumes, inbox fileinfo.sys can reissue a
+    // failed FILE_OVERWRITE_IF or FILE_SUPERSEDE via FltReissueSynchronousIo
+    // (#1703). Every emitted attempt must carry the same SD-failure metadata.
+    ASSERT_GE(out.frames.size(), 1u);
+  } else {
+    ASSERT_EQ(out.frames.size(), 1u);
+  }
+  for (size_t i = 0; i < out.frames.size(); ++i) {
+    SCOPED_TRACE(i);
+    ASSERT_GE(out.frames[i].size(), sizeof(EVENT_CONTEXT));
+    EVENT_CONTEXT ev{};
+    std::memcpy(&ev, out.frames[i].data(), sizeof(ev));
+    EXPECT_EQ(ev.Operation.Create.CreateFlags,
+              DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED);
+    EXPECT_EQ(ev.Operation.Create.SdAssignStatus, STATUS_INVALID_OWNER);
+    EXPECT_EQ(ev.Operation.Create.SecurityDescriptorLength, 0u);
+    EXPECT_EQ(ev.Operation.Create.SecurityContext.AccessState
+                  .SecurityDescriptorOffset,
+              0u);
+    EXPECT_EQ(ev.Operation.Create.Reserved0, 0u);
+    if (i == 0u) {
+      *first_ev_out = ev;
+    }
+  }
+}
+
+// Verifies SeAssignSecurity failure handling across create dispositions:
+// FILE_CREATE fails at dispatch without emitting an event; FILE_OPEN and
+// FILE_OVERWRITE skip SeAssignSecurity; FILE_OPEN_IF, FILE_OVERWRITE_IF, and
+// FILE_SUPERSEDE carry DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED + SdAssignStatus and
+// reject raw FILE_CREATED replies while accepting FILE_OPENED/FILE_OVERWRITTEN;
+// and a valid SD on FILE_CREATE forwards an 8-byte-aligned
+// EVENT_CONTEXT-relative self-relative descriptor disjoint from sibling slices.
+TEST(SecurityDispatchAndCompletionSuite,
+     CreateSecurityDescriptorAssignFailureByDisposition) {
+  namespace nt = fstest::nt;
+  std::shared_ptr<fstest::core::UniqueLocalMem<void>> bad_sd;
+  std::shared_ptr<fstest::core::UniqueHandle> no_restore;
+  ASSERT_NO_FATAL_FAILURE(
+      MakeUnassignableOwnerSdAndToken(&bad_sd, &no_restore));
+
+  auto good_sd_res =
+      fstest::core::SddlToSecurityDescriptor(L"D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+  ASSERT_TRUE(good_sd_res.ok())
+      << fstest::core::FormatWin32Error(good_sd_res.error);
+  auto good_sd = std::make_shared<fstest::core::UniqueLocalMem<void>>(
+      std::move(*good_sd_res.value));
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  ASSERT_TRUE(ArmRawSession(session.disk_handle(), timeout_ms).ok());
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, slot.mount_point()[0]) + L":";
+  constexpr ULONG kSyncFileOpts =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+
+  {
+    RawSessionStopGuard stop_guard(&session, nullptr, timeout_ms);
+    ULONG64 next_ctx = 0x300u;
+
+    auto run_case =
+        [&](std::wstring_view suffix, ULONG disposition, ULONG create_options,
+            std::shared_ptr<fstest::core::UniqueLocalMem<void>> sd,
+            std::shared_ptr<fstest::core::UniqueHandle> token, ULONG reply_info,
+            ULONG reply_flags, RawCreateSdOutcome *out) {
+          RawCreateSdRequest req;
+          req.nt_path = prefix + std::wstring(suffix);
+          req.suffix = std::wstring(suffix);
+          req.disposition = disposition;
+          req.create_options = create_options;
+          req.sd = std::move(sd);
+          req.impersonate_token = std::move(token);
+          req.reply_create_info = reply_info;
+          req.reply_create_flags = reply_flags;
+          req.context_id = ++next_ctx;
+          ASSERT_TRUE(RunRawCreateWithSd(session.disk_handle(), &stop_guard,
+                                         req, timeout_ms, out));
+          ASSERT_TRUE(out->impersonate_ok)
+              << fstest::core::FormatWin32Error(out->impersonate_err);
+        };
+
+    // (1) FILE_CREATE fails at dispatch with STATUS_INVALID_OWNER and 0 events.
+    {
+      RawCreateSdOutcome out;
+      ReleaseSessionOnAbort out_abort{&stop_guard};
+      ASSERT_NO_FATAL_FAILURE(run_case(
+          L"\\sd_file_create.bin", nt::kFileCreate, kSyncFileOpts, bad_sd,
+          no_restore, static_cast<ULONG>(nt::kFileCreated), 0u, &out));
+      EXPECT_EQ(out.client_status, STATUS_INVALID_OWNER)
+          << fstest::core::FormatNtStatus(out.client_status);
+      EXPECT_EQ(out.frames.size(), 0u);
+      EXPECT_FALSE(out.handle.valid());
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &out.handle,
+                              timeout_ms);
+      out_abort.armed = false;
+    }
+
+    // (2) FILE_OPEN and FILE_OVERWRITE skip SeAssignSecurity entirely.
+    struct SkipCase {
+      const wchar_t *suffix;
+      ULONG disposition;
+      ULONG reply_info;
+    };
+    const SkipCase kSkipCases[] = {
+        {L"\\sd_file_open.bin", nt::kFileOpen,
+         static_cast<ULONG>(nt::kFileOpened)},
+        {L"\\sd_file_overwrite.bin", nt::kFileOverwrite,
+         static_cast<ULONG>(nt::kFileOverwritten)},
+    };
+    for (const SkipCase &tc : kSkipCases) {
+      SCOPED_TRACE(fstest::core::WideToUtf8(tc.suffix));
+      RawCreateSdOutcome out;
+      ReleaseSessionOnAbort out_abort{&stop_guard};
+      ASSERT_NO_FATAL_FAILURE(run_case(tc.suffix, tc.disposition, kSyncFileOpts,
+                                       bad_sd, no_restore, tc.reply_info, 0u,
+                                       &out));
+      EXPECT_EQ(out.client_status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(out.client_status);
+      EXPECT_EQ(out.client_info, tc.reply_info);
+      ASSERT_EQ(out.frames.size(), 1u);
+      ASSERT_GE(out.frames[0].size(), sizeof(EVENT_CONTEXT));
+      EVENT_CONTEXT ev{};
+      std::memcpy(&ev, out.frames[0].data(), sizeof(ev));
+      EXPECT_EQ(ev.Operation.Create.CreateFlags, 0u);
+      EXPECT_EQ(ev.Operation.Create.SdAssignStatus, STATUS_SUCCESS);
+      EXPECT_EQ(ev.Operation.Create.SecurityDescriptorLength, 0u);
+      EXPECT_EQ(ev.Operation.Create.SecurityContext.AccessState
+                    .SecurityDescriptorOffset,
+                0u);
+      EXPECT_EQ(ev.Operation.Create.Reserved0, 0u);
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &out.handle,
+                              timeout_ms);
+      out_abort.armed = false;
+    }
+
+    // (3) Conditional-create dispositions report SD_ASSIGN_FAILED and reject
+    // raw FILE_CREATED replies, while FILE_OPENED / FILE_OVERWRITTEN replies
+    // succeed.
+    struct CondCase {
+      const wchar_t *suffix;
+      ULONG disposition;
+      ULONG reply_info;
+      NTSTATUS expected_status;
+      bool allow_destructive_reissue;
+    };
+    const CondCase kCondCases[] = {
+        {L"\\sd_open_if_created.bin", nt::kFileOpenIf,
+         static_cast<ULONG>(nt::kFileCreated), STATUS_INVALID_OWNER, false},
+        {L"\\sd_overwrite_if_created.bin", nt::kFileOverwriteIf,
+         static_cast<ULONG>(nt::kFileCreated), STATUS_INVALID_OWNER, true},
+        {L"\\sd_supersede_created.bin", nt::kFileSupersede,
+         static_cast<ULONG>(nt::kFileCreated), STATUS_INVALID_OWNER, true},
+        {L"\\sd_open_if_opened.bin", nt::kFileOpenIf,
+         static_cast<ULONG>(nt::kFileOpened), STATUS_SUCCESS, false},
+        {L"\\sd_overwrite_if_overwritten.bin", nt::kFileOverwriteIf,
+         static_cast<ULONG>(nt::kFileOverwritten), STATUS_SUCCESS, false},
+    };
+    for (const CondCase &tc : kCondCases) {
+      SCOPED_TRACE(fstest::core::WideToUtf8(tc.suffix));
+      RawCreateSdOutcome out;
+      ReleaseSessionOnAbort out_abort{&stop_guard};
+      ASSERT_NO_FATAL_FAILURE(run_case(tc.suffix, tc.disposition, kSyncFileOpts,
+                                       bad_sd, no_restore, tc.reply_info, 0u,
+                                       &out));
+      EVENT_CONTEXT ev{};
+      ASSERT_NO_FATAL_FAILURE(ExpectSdAssignFailedCreateEvents(
+          out, tc.allow_destructive_reissue, &ev));
+      EXPECT_EQ(out.client_status, tc.expected_status)
+          << fstest::core::FormatNtStatus(out.client_status);
+      if (tc.expected_status == STATUS_SUCCESS) {
+        EXPECT_EQ(out.client_info, tc.reply_info);
+        EXPECT_TRUE(out.handle.valid());
+      } else {
+        EXPECT_EQ(out.client_info, 0u);
+        EXPECT_FALSE(out.handle.valid());
+      }
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &out.handle,
+                              timeout_ms);
+      out_abort.armed = false;
+    }
+
+    // (3b) Hold a shared regular-file handle open across a rejected
+    // FILE_OPEN_IF + FILE_CREATED + DOKAN_CREATE_REPLY_DIRECTORY reply so
+    // OpenCount stays >= 1 (preventing DokanResetFcbOpenLifetimeFlags from
+    // clearing DOKAN_FILE_DIRECTORY on reopen), then confirm on the same live
+    // FCB that DokanCompleteCreate did not mark it as a directory.
+    {
+      auto held_handle = std::make_shared<fstest::core::UniqueHandle>();
+      RawCreateSdOutcome held;
+      ReleaseSessionOnAbort held_abort{&stop_guard};
+      ASSERT_NO_FATAL_FAILURE(run_case(
+          L"\\sd_open_if_created_dir.bin", nt::kFileOpen, kSyncFileOpts,
+          nullptr, nullptr, static_cast<ULONG>(nt::kFileOpened), 0u, &held));
+      ASSERT_EQ(held.client_status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(held.client_status);
+      ASSERT_TRUE(held.handle.valid());
+      ASSERT_EQ(held.frames.size(), 1u);
+      ASSERT_GE(held.frames[0].size(), sizeof(EVENT_CONTEXT));
+      EVENT_CONTEXT held_ev{};
+      std::memcpy(&held_ev, held.frames[0].data(), sizeof(held_ev));
+      ASSERT_NE(held_ev.Operation.Create.FcbId, 0u);
+      *held_handle = std::move(held.handle);
+
+      {
+        RawCreateSdOutcome rej;
+        ReleaseSessionOnAbort rej_abort{&stop_guard};
+        ASSERT_NO_FATAL_FAILURE(
+            run_case(L"\\sd_open_if_created_dir.bin", nt::kFileOpenIf,
+                     nt::kFileSynchronousIoNonalert, bad_sd, no_restore,
+                     static_cast<ULONG>(nt::kFileCreated),
+                     DOKAN_CREATE_REPLY_DIRECTORY, &rej));
+        EVENT_CONTEXT rej_ev{};
+        ASSERT_NO_FATAL_FAILURE(ExpectSdAssignFailedCreateEvents(
+            rej, /*allow_destructive_reissue=*/false, &rej_ev));
+        EXPECT_EQ(rej_ev.Operation.Create.FcbId,
+                  held_ev.Operation.Create.FcbId);
+        EXPECT_EQ(rej.client_status, STATUS_INVALID_OWNER)
+            << fstest::core::FormatNtStatus(rej.client_status);
+        EXPECT_EQ(rej.client_info, 0u);
+        EXPECT_FALSE(rej.handle.valid());
+        CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &rej.handle,
+                                timeout_ms);
+        rej_abort.armed = false;
+      }
+
+      if (fstest::core::Ntdll().NtQueryDirectoryFile != nullptr) {
+        auto q_status = std::make_shared<NTSTATUS>(STATUS_UNSUCCESSFUL);
+        {
+          ScopedWorker q_worker(timeout_ms);
+          ReleaseSessionOnAbort q_abort{&stop_guard};
+          ASSERT_TRUE(q_worker.Start([held_handle, q_status] {
+            nt::IoStatusBlock iosb{};
+            std::vector<uint64_t> buf(32u, 0u);
+            *q_status = fstest::core::Ntdll().NtQueryDirectoryFile(
+                held_handle->get(), nullptr, nullptr, nullptr, &iosb,
+                buf.data(), static_cast<ULONG>(buf.size() * sizeof(uint64_t)),
+                nt::FileInfoClass::FileBothDirectoryInformation, TRUE, nullptr,
+                TRUE);
+          }));
+          ASSERT_TRUE(
+              JoinWhilePumping(session.disk_handle(), &q_worker, timeout_ms));
+          q_abort.armed = false;
+        }
+        // A leaked DOKAN_FILE_DIRECTORY would reach ReplyToIncidentalEvent and
+        // return STATUS_NOT_IMPLEMENTED instead of STATUS_INVALID_PARAMETER.
+        EXPECT_EQ(*q_status, STATUS_INVALID_PARAMETER)
+            << fstest::core::FormatNtStatus(*q_status);
+      }
+
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard,
+                              held_handle.get(), timeout_ms);
+      held_abort.armed = false;
+    }
+
+    // (4) Valid SD on FILE_CREATE forwards an 8-byte-aligned
+    // EVENT_CONTEXT-relative self-relative SD disjoint from sibling slices.
+    {
+      RawCreateSdOutcome out;
+      ReleaseSessionOnAbort out_abort{&stop_guard};
+      ASSERT_NO_FATAL_FAILURE(run_case(
+          L"\\sd_valid_create.bin", nt::kFileCreate, kSyncFileOpts, good_sd,
+          nullptr, static_cast<ULONG>(nt::kFileCreated), 0u, &out));
+      EXPECT_EQ(out.client_status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(out.client_status);
+      ASSERT_EQ(out.frames.size(), 1u);
+      ASSERT_GE(out.frames[0].size(), sizeof(EVENT_CONTEXT));
+      EVENT_CONTEXT ev{};
+      std::memcpy(&ev, out.frames[0].data(), sizeof(ev));
+      EXPECT_EQ(ev.Operation.Create.CreateFlags, 0u);
+      EXPECT_EQ(ev.Operation.Create.SdAssignStatus, STATUS_SUCCESS);
+      std::vector<uint8_t> captured_sd;
+      ASSERT_NO_FATAL_FAILURE(
+          VerifyCreateFrameSlicesDisjoint(out.frames[0], ev, &captured_sd));
+      ASSERT_NO_FATAL_FAILURE(VerifyCapturedSelfRelativeSd(
+          captured_sd, ev.Operation.Create.SecurityDescriptorLength));
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &out.handle,
+                              timeout_ms);
+      out_abort.armed = false;
+    }
+
+    stop_guard.ReleaseNow();
+    EXPECT_TRUE(stop_guard.released);
+  }
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
+struct DllSdAssignStats {
+  std::atomic<int> file_create_seen{0};
+  std::atomic<int> missing_post_creates{0};
+  std::atomic<int> oom_res_probe_failed{0};
+  std::atomic<int> oom_mem_probe_failed{0};
+  std::atomic<int> oom_supersede_calls{0};
+  std::atomic<int> race_probe_denied{0};
+  std::atomic<int> race_post_creates{0};
+  std::atomic<int> race_closes{0};
+  std::atomic<uint64_t> race_node_id{0};
+};
+
+bool IsDllSdAssignExistenceProbe(const OpContext &ctx) {
+  // Matches DokanPrepareSdAssignFailedCreate's FILE_OPEN probe (when the caller
+  // omits FILE_OPEN_REPARSE_POINT), excluding minifilter metadata probes such
+  // as fileinfo.sys's 0x100180 / 0x4140 open (#1703).
+  return ctx.create_disposition == fstest::nt::kFileOpen &&
+         ctx.desired_access == FILE_READ_ATTRIBUTES && ctx.create_options == 0u;
+}
+
+bool TryInjectProbeStatus(const OpContext &ctx, std::wstring_view target_path,
+                          NTSTATUS injected_status, std::atomic<int> *counter,
+                          NTSTATUS *status_out) {
+  if (ctx.normalized_path != target_path || !IsDllSdAssignExistenceProbe(ctx)) {
+    return false;
+  }
+  // Fail every matching probe so a synchronous fileinfo.sys
+  // FltReissueSynchronousIo retry of the failed FILE_SUPERSEDE observes the
+  // same injected probe status (#1703). FILE_SUPERSEDE itself is never
+  // intercepted here, so any fallthrough still increments oom_supersede_calls
+  // and creates the node.
+  counter->fetch_add(1, std::memory_order_acq_rel);
+  *status_out = injected_status;
+  return true;
+}
+
+bool HandleRaceSupersedeCreateHook(const OpContext &ctx,
+                                   DllSdAssignStats *stats,
+                                   NTSTATUS *status_out) {
+  if (ctx.normalized_path != L"\\DLL_SD_RACE_SUPERSEDE.BIN" ||
+      ctx.create_disposition != fstest::nt::kFileOpen) {
+    return false;
+  }
+  if (stats->race_post_creates.load(std::memory_order_acquire) > 0) {
+    // After the first FILE_SUPERSEDE creates and retires the node with
+    // DeletePending == FALSE, hide that leftover node from fileinfo.sys's
+    // post-failure FILE_OPEN probe and from the DLL probe of a synchronous
+    // FltReissueSynchronousIo retry (#1703) so this test isolates the
+    // single-attempt rollback. Without this guard on a non-removable volume,
+    // the reissued FILE_SUPERSEDE sees the leftover node and succeeds with
+    // FILE_SUPERSEDED until ZwCreateFile receives the SD-failure flag directly.
+    *status_out = STATUS_OBJECT_NAME_NOT_FOUND;
+    return true;
+  }
+  if (!IsDllSdAssignExistenceProbe(ctx)) {
+    return false;
+  }
+  stats->race_probe_denied.fetch_add(1, std::memory_order_acq_rel);
+  *status_out = STATUS_ACCESS_DENIED;
+  return true;
+}
+
+bool HandleDllSdAssignCreateHook(const OpContext &ctx, DllSdAssignStats *stats,
+                                 DWORD self_pid, NTSTATUS *status_out) {
+  if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid) {
+    return false;
+  }
+  if (ctx.normalized_path == L"\\DLL_SD_MISS_CREATE.BIN") {
+    stats->file_create_seen.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  if ((ctx.normalized_path == L"\\DLL_SD_OOM_RES_SUPERSEDE.BIN" ||
+       ctx.normalized_path == L"\\DLL_SD_OOM_MEM_SUPERSEDE.BIN") &&
+      ctx.create_disposition == fstest::nt::kFileSupersede) {
+    stats->oom_supersede_calls.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  return TryInjectProbeStatus(ctx, L"\\DLL_SD_OOM_RES_SUPERSEDE.BIN",
+                              STATUS_INSUFFICIENT_RESOURCES,
+                              &stats->oom_res_probe_failed, status_out) ||
+         TryInjectProbeStatus(ctx, L"\\DLL_SD_OOM_MEM_SUPERSEDE.BIN",
+                              STATUS_NO_MEMORY, &stats->oom_mem_probe_failed,
+                              status_out) ||
+         HandleRaceSupersedeCreateHook(ctx, stats, status_out);
+}
+
+void InstallDllSdAssignHooks(const std::shared_ptr<ControllableFs> &fs,
+                             const std::shared_ptr<DllSdAssignStats> &stats,
+                             DWORD self_pid) {
+  fs->SetHook(FsOp::kCreate, [stats, self_pid](const OpContext &ctx,
+                                               NTSTATUS *status_out) {
+    return HandleDllSdAssignCreateHook(ctx, stats.get(), self_pid, status_out);
+  });
+  fs->SetHook(
+      FsOp::kPostCreate, [stats, self_pid](const OpContext &ctx, NTSTATUS *) {
+        if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid) {
+          return false;
+        }
+        if (ctx.normalized_path.rfind(L"\\DLL_SD_MISS_", 0) == 0 ||
+            ctx.normalized_path.rfind(L"\\DLL_SD_OOM_", 0) == 0) {
+          stats->missing_post_creates.fetch_add(1, std::memory_order_relaxed);
+        } else if (ctx.normalized_path == L"\\DLL_SD_RACE_SUPERSEDE.BIN" &&
+                   ctx.create_disposition == fstest::nt::kFileSupersede) {
+          stats->race_node_id.store(ctx.file_info->Context,
+                                    std::memory_order_release);
+          stats->race_post_creates.fetch_add(1, std::memory_order_release);
+        }
+        return false;
+      });
+  fs->SetHook(FsOp::kClose, [stats, self_pid](const OpContext &ctx,
+                                              NTSTATUS *) {
+    const uint64_t target = stats->race_node_id.load(std::memory_order_acquire);
+    if (target != 0 && ctx.file_info != nullptr &&
+        ctx.file_info->Context == target &&
+        ctx.file_info->ProcessId == self_pid) {
+      stats->race_closes.fetch_add(1, std::memory_order_relaxed);
+    }
+    return false;
+  });
+}
+
+// Verifies the dokan3.dll DispatchCreate bridge for
+// DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED: missing targets fail with
+// STATUS_INVALID_OWNER without creating orphan files or opening leaked handles,
+// missing parents and hard probe errors (STATUS_INSUFFICIENT_RESOURCES,
+// STATUS_NO_MEMORY) propagate without calling FILE_SUPERSEDE, existing targets
+// open with the expected Information, and a FILE_SUPERSEDE that creates after
+// STATUS_ACCESS_DENIED retires its handle locally before OpenTable insert.
+TEST(SecurityDispatchAndCompletionSuite,
+     CreateSecurityDescriptorAssignFailureViaDllLeavesNoOrphan) {
+  namespace nt = fstest::nt;
+  std::shared_ptr<fstest::core::UniqueLocalMem<void>> bad_sd;
+  std::shared_ptr<fstest::core::UniqueHandle> no_restore;
+  ASSERT_NO_FATAL_FAILURE(
+      MakeUnassignableOwnerSdAndToken(&bad_sd, &no_restore));
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"DokanSdAssignDll");
+  const std::vector<uint8_t> kKeep = {'k', 'e', 'e', 'p'};
+  fs->SeedFile(L"\\dll_sd_exist_open_if.bin", kKeep);
+  fs->SeedFile(L"\\dll_sd_exist_overwrite_if.bin", {'o', 'l', 'd', '1'});
+  fs->SeedFile(L"\\dll_sd_exist_supersede.bin", {'o', 'l', 'd', '2'});
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  auto stats = std::make_shared<DllSdAssignStats>();
+  fs->ClearCleanupRecords();
+  InstallDllSdAssignHooks(fs, stats, ::GetCurrentProcessId());
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, mount.mount_point()[0]) + L":";
+  constexpr ULONG kSyncFileOpts =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+  auto open_with_bad_sd = [&](std::wstring_view suffix, ULONG disposition,
+                              NTSTATUS *status_out, ULONG_PTR *info_out,
+                              fstest::core::UniqueHandle *handle_out) {
+    fstest::core::ScopedImpersonation imp(no_restore->get());
+    ASSERT_TRUE(imp.active()) << fstest::core::FormatWin32Error(imp.error());
+    auto res = fstest::core::NtCreateFilePath(
+        prefix + std::wstring(suffix),
+        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | DELETE |
+            SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, kShareAll, disposition, kSyncFileOpts,
+        /*root_directory=*/nullptr, /*ea_buffer=*/nullptr, /*ea_length=*/0u,
+        /*allocation_size=*/nullptr, nt::kObjCaseInsensitive, bad_sd->get());
+    *status_out = res.status;
+    *info_out = res.information;
+    if (res.ok()) {
+      *handle_out = std::move(*res.value);
+    }
+  };
+
+  struct FailCase {
+    const wchar_t *suffix;
+    ULONG disposition;
+    NTSTATUS expected_status;
+  };
+  const FailCase kFailCases[] = {
+      {L"\\dll_sd_miss_create.bin", nt::kFileCreate, STATUS_INVALID_OWNER},
+      {L"\\dll_sd_miss_open_if.bin", nt::kFileOpenIf, STATUS_INVALID_OWNER},
+      {L"\\dll_sd_miss_overwrite_if.bin", nt::kFileOverwriteIf,
+       STATUS_INVALID_OWNER},
+      {L"\\dll_sd_miss_supersede.bin", nt::kFileSupersede,
+       STATUS_INVALID_OWNER},
+      {L"\\dll_sd_no_parent\\child_open_if.bin", nt::kFileOpenIf,
+       STATUS_OBJECT_PATH_NOT_FOUND},
+      {L"\\dll_sd_no_parent\\child_supersede.bin", nt::kFileSupersede,
+       STATUS_OBJECT_PATH_NOT_FOUND},
+      {L"\\dll_sd_oom_res_supersede.bin", nt::kFileSupersede,
+       STATUS_INSUFFICIENT_RESOURCES},
+      {L"\\dll_sd_oom_mem_supersede.bin", nt::kFileSupersede, STATUS_NO_MEMORY},
+  };
+  for (const FailCase &tc : kFailCases) {
+    SCOPED_TRACE(fstest::core::WideToUtf8(tc.suffix));
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    ULONG_PTR info = 0;
+    fstest::core::UniqueHandle handle;
+    ASSERT_NO_FATAL_FAILURE(
+        open_with_bad_sd(tc.suffix, tc.disposition, &st, &info, &handle));
+    EXPECT_EQ(st, tc.expected_status) << fstest::core::FormatNtStatus(st);
+    EXPECT_FALSE(handle.valid());
+    std::vector<uint8_t> bytes;
+    EXPECT_FALSE(fs->ReadNodeBytes(tc.suffix, &bytes));
+  }
+  EXPECT_EQ(stats->file_create_seen.load(std::memory_order_relaxed), 0);
+  EXPECT_EQ(stats->missing_post_creates.load(std::memory_order_relaxed), 0);
+  EXPECT_GE(stats->oom_res_probe_failed.load(std::memory_order_acquire), 1);
+  EXPECT_GE(stats->oom_mem_probe_failed.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(stats->oom_supersede_calls.load(std::memory_order_relaxed), 0);
+
+  struct ExistingCase {
+    const wchar_t *suffix;
+    ULONG disposition;
+    ULONG_PTR expected_info;
+    std::vector<uint8_t> expected_bytes;
+  };
+  const ExistingCase kExistingCases[] = {
+      {L"\\dll_sd_exist_open_if.bin", nt::kFileOpenIf, nt::kFileOpened, kKeep},
+      {L"\\dll_sd_exist_overwrite_if.bin",
+       nt::kFileOverwriteIf,
+       nt::kFileOverwritten,
+       {}},
+      {L"\\dll_sd_exist_supersede.bin",
+       nt::kFileSupersede,
+       nt::kFileSuperseded,
+       {}},
+  };
+  for (const ExistingCase &tc : kExistingCases) {
+    SCOPED_TRACE(fstest::core::WideToUtf8(tc.suffix));
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    ULONG_PTR info = 0;
+    fstest::core::UniqueHandle handle;
+    ASSERT_NO_FATAL_FAILURE(
+        open_with_bad_sd(tc.suffix, tc.disposition, &st, &info, &handle));
+    EXPECT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
+    EXPECT_EQ(info, tc.expected_info);
+    EXPECT_TRUE(handle.valid());
+    std::vector<uint8_t> bytes;
+    ASSERT_TRUE(fs->ReadNodeBytes(tc.suffix, &bytes));
+    EXPECT_EQ(bytes, tc.expected_bytes);
+  }
+
+  // Simulate a probe returning STATUS_ACCESS_DENIED followed by FILE_SUPERSEDE
+  // creating a new node (concurrent unlink race): DispatchCreate must retire
+  // the handle locally with DeletePending == FALSE and fail with
+  // STATUS_INVALID_OWNER instead of leaking an OpenTable entry.
+  {
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    ULONG_PTR info = 0;
+    fstest::core::UniqueHandle handle;
+    ASSERT_NO_FATAL_FAILURE(open_with_bad_sd(L"\\dll_sd_race_supersede.bin",
+                                             nt::kFileSupersede, &st, &info,
+                                             &handle));
+    EXPECT_EQ(st, STATUS_INVALID_OWNER) << fstest::core::FormatNtStatus(st);
+    EXPECT_FALSE(handle.valid());
+    EXPECT_EQ(stats->race_probe_denied.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(stats->race_post_creates.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(stats->race_closes.load(std::memory_order_relaxed), 1);
+    const uint64_t race_id =
+        stats->race_node_id.load(std::memory_order_acquire);
+    ASSERT_NE(race_id, 0u);
+    int race_cleanups = 0;
+    for (const CleanupRecord &rec : fs->SnapshotCleanupRecords()) {
+      if (rec.node_id == race_id) {
+        ++race_cleanups;
+        EXPECT_FALSE(rec.delete_pending);
+        EXPECT_EQ(rec.remaining_open_handles, 0);
+      }
+    }
+    EXPECT_EQ(race_cleanups, 1);
+    std::vector<uint8_t> race_bytes;
+    ASSERT_TRUE(fs->ReadNodeBytes(L"\\dll_sd_race_supersede.bin", &race_bytes));
+    EXPECT_TRUE(race_bytes.empty());
+  }
+
+  fs->ClearHooks();
+  EXPECT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 }  // namespace

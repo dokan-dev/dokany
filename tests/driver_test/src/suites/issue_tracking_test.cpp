@@ -419,17 +419,24 @@ bool ExtractRawCreateKey(const uint8_t *frame, size_t frame_bytes,
     return false;
   }
   const size_t valid = (std::min)(static_cast<size_t>(ev->Length), frame_bytes);
-  const size_t create_offset = offsetof(EVENT_CONTEXT, Operation.Create);
-  const ULONG rel_offset = ev->Operation.Create.FileNameOffset;
+  const size_t hdr_size = ev->HeaderSize;
+  const ULONG name_off = ev->Operation.Create.FileNameOffset;
   const ULONG name_bytes = ev->Operation.Create.FileNameLength;
-  if ((name_bytes % sizeof(wchar_t)) != 0 ||
-      rel_offset > valid - create_offset ||
-      name_bytes > valid - create_offset - rel_offset) {
+  if (hdr_size < DOKAN_EVENT_CONTEXT_V3_0_SIZE || hdr_size > valid ||
+      (name_bytes % sizeof(wchar_t)) != 0) {
     return false;
   }
   std::wstring name(name_bytes / sizeof(wchar_t), L'\0');
-  if (name_bytes > 0) {
-    std::memcpy(name.data(), frame + create_offset + rel_offset, name_bytes);
+  if (name_bytes == 0) {
+    if (name_off != 0) {
+      return false;
+    }
+  } else {
+    if (name_off < hdr_size || name_off > valid ||
+        name_bytes > valid - name_off) {
+      return false;
+    }
+    std::memcpy(name.data(), frame + name_off, name_bytes);
   }
   while (!name.empty() && name.back() == L'\0') {
     name.pop_back();
@@ -449,7 +456,7 @@ void FillRawCreateReply(const uint8_t *frame, size_t frame_bytes,
   if (key == L"\\" || key == L"\\WATCH") {
     reply->Status = STATUS_SUCCESS;
     reply->Context = kRawWatchDirCtx;
-    reply->Operation.Create.Flags = DOKAN_FILE_DIRECTORY;
+    reply->Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
     reply->Operation.Create.Information = static_cast<ULONG>(nt::kFileOpened);
     return;
   }
@@ -1829,13 +1836,13 @@ TEST(IssueTrackingSuite, CreateEventUnicodeStringMaximumLengthBounds) {
     std::wstring path;
     bool has_security_ctx = false;
     bool has_sd = false;
+    uintptr_t sd_ptr = 0;
     USHORT obj_name_len = 0;
     USHORT obj_name_max = 0;
+    uintptr_t obj_name_buf = 0;
     USHORT obj_type_len = 0;
     USHORT obj_type_max = 0;
-    uintptr_t obj_name_end = 0;
-    uintptr_t obj_type_hdr = 0;
-    uintptr_t obj_type_end = 0;
+    uintptr_t obj_type_buf = 0;
     uintptr_t file_name_ptr = 0;
   };
   struct SharedSamples {
@@ -1861,16 +1868,13 @@ TEST(IssueTrackingSuite, CreateEventUnicodeStringMaximumLengthBounds) {
         s.has_security_ctx = true;
         const auto &as = ctx.security_context->AccessState;
         s.has_sd = (as.SecurityDescriptor != nullptr);
+        s.sd_ptr = reinterpret_cast<uintptr_t>(as.SecurityDescriptor);
         s.obj_name_len = as.ObjectName.Length;
         s.obj_name_max = as.ObjectName.MaximumLength;
+        s.obj_name_buf = reinterpret_cast<uintptr_t>(as.ObjectName.Buffer);
         s.obj_type_len = as.ObjectType.Length;
         s.obj_type_max = as.ObjectType.MaximumLength;
-        s.obj_name_end = reinterpret_cast<uintptr_t>(as.ObjectName.Buffer) +
-                         as.ObjectName.MaximumLength;
-        s.obj_type_hdr = reinterpret_cast<uintptr_t>(as.ObjectType.Buffer) -
-                         offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer);
-        s.obj_type_end = reinterpret_cast<uintptr_t>(as.ObjectType.Buffer) +
-                         as.ObjectType.MaximumLength;
+        s.obj_type_buf = reinterpret_cast<uintptr_t>(as.ObjectType.Buffer);
       }
       std::lock_guard<std::mutex> lock(shared->mutex);
       shared->items.push_back(std::move(s));
@@ -1923,12 +1927,37 @@ TEST(IssueTrackingSuite, CreateEventUnicodeStringMaximumLengthBounds) {
   for (const FrameSample &s : recorded) {
     SCOPED_TRACE(fstest::core::WideToUtf8(s.path));
     ASSERT_TRUE(s.has_security_ctx);
-    EXPECT_LE(static_cast<size_t>(s.obj_name_len) + sizeof(WCHAR),
-              static_cast<size_t>(s.obj_name_max));
-    EXPECT_LE(static_cast<size_t>(s.obj_type_len) + sizeof(WCHAR),
-              static_cast<size_t>(s.obj_type_max));
-    EXPECT_EQ(s.obj_name_end, s.obj_type_hdr);
-    EXPECT_EQ(s.obj_type_end, s.file_name_ptr);
+    constexpr uintptr_t kHdr =
+        offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer);
+    EXPECT_EQ(s.file_name_ptr % 8u, 0u);
+    const uintptr_t obj_type_hdr =
+        (s.obj_type_len > 0u) ? (s.obj_type_buf - kHdr) : s.file_name_ptr;
+    const uintptr_t obj_name_hdr =
+        (s.obj_name_len > 0u) ? (s.obj_name_buf - kHdr) : obj_type_hdr;
+    if (s.obj_name_len == 0u) {
+      EXPECT_EQ(s.obj_name_max, 0u);
+      EXPECT_EQ(s.obj_name_buf, 0u);
+    } else {
+      ASSERT_NE(s.obj_name_buf, 0u);
+      EXPECT_EQ(obj_name_hdr % 8u, 0u);
+      EXPECT_LE(static_cast<size_t>(s.obj_name_len) + sizeof(WCHAR),
+                static_cast<size_t>(s.obj_name_max));
+      EXPECT_EQ(s.obj_name_buf + s.obj_name_max, obj_type_hdr);
+    }
+    if (s.obj_type_len == 0u) {
+      EXPECT_EQ(s.obj_type_max, 0u);
+      EXPECT_EQ(s.obj_type_buf, 0u);
+    } else {
+      ASSERT_NE(s.obj_type_buf, 0u);
+      EXPECT_EQ(obj_type_hdr % 8u, 0u);
+      EXPECT_LE(static_cast<size_t>(s.obj_type_len) + sizeof(WCHAR),
+                static_cast<size_t>(s.obj_type_max));
+      EXPECT_EQ(s.obj_type_buf + s.obj_type_max, s.file_name_ptr);
+    }
+    if (s.has_sd) {
+      EXPECT_EQ(s.sd_ptr % 8u, 0u);
+      EXPECT_LT(s.sd_ptr, obj_name_hdr);
+    }
     if (s.path == L"\\BOUNDS_NO_SD.TXT") {
       saw_no_sd = true;
     } else if (s.path == L"\\BOUNDS_WITH_SD.TXT") {
@@ -2985,12 +3014,12 @@ ULONG BuildRawWriteOnceCreateReply(const uint8_t *frame, size_t frame_bytes,
   ULONG flags = 0;
   if (key == L"\\") {
     ctx = kRawCtxRoot;
-    flags = DOKAN_FILE_DIRECTORY;
+    flags = DOKAN_CREATE_REPLY_DIRECTORY;
   } else if (ev->ProcessId == self_pid && key == L"\\CTX_FILE.BIN") {
     ctx = kRawCtxFile;
   } else if (ev->ProcessId == self_pid && key == L"\\CTX_DIR") {
     ctx = kRawCtxDir;
-    flags = DOKAN_FILE_DIRECTORY;
+    flags = DOKAN_CREATE_REPLY_DIRECTORY;
   } else {
     return BuildAlignedRawReply(ev->SerialNumber, STATUS_OBJECT_NAME_NOT_FOUND,
                                 0, nullptr, 0, out_words);

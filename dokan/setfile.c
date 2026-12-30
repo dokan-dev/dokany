@@ -268,6 +268,70 @@ DokanSetValidDataLengthInformation(PDOKAN_IO_EVENT IoEvent, LPCWSTR FileName) {
       FileName, validInfo->ValidDataLength.QuadPart, fileInfo);
 }
 
+static BOOL ValidateSetFilePayload(_In_ const EVENT_CONTEXT *EventContext) {
+  const ULONG infoClass = EventContext->Operation.SetFile.FileInformationClass;
+  const ULONG bufOffset = EventContext->Operation.SetFile.BufferOffset;
+  const ULONG bufLength = EventContext->Operation.SetFile.BufferLength;
+  ULONG minLength = 0u;
+  ULONG alignment = 1u;
+
+  switch (infoClass) {
+    case FileAllocationInformation:
+      minLength = (ULONG)sizeof(FILE_ALLOCATION_INFORMATION);
+      alignment = (ULONG) _Alignof(FILE_ALLOCATION_INFORMATION);
+      break;
+    case FileBasicInformation:
+      minLength = (ULONG)sizeof(FILE_BASIC_INFORMATION);
+      alignment = (ULONG) _Alignof(FILE_BASIC_INFORMATION);
+      break;
+    case FileDispositionInformation:
+      minLength = (ULONG)sizeof(FILE_DISPOSITION_INFORMATION);
+      alignment = (ULONG) _Alignof(FILE_DISPOSITION_INFORMATION);
+      break;
+    case FileDispositionInformationEx:
+      minLength = (ULONG)sizeof(FILE_DISPOSITION_INFORMATION_EX);
+      alignment = (ULONG) _Alignof(FILE_DISPOSITION_INFORMATION_EX);
+      break;
+    case FileEndOfFileInformation:
+      minLength = (ULONG)sizeof(FILE_END_OF_FILE_INFORMATION);
+      alignment = (ULONG) _Alignof(FILE_END_OF_FILE_INFORMATION);
+      break;
+    case FileRenameInformation:
+    case FileRenameInformationEx:
+      minLength = (ULONG)FIELD_OFFSET(DOKAN_RENAME_INFORMATION, FileName);
+      alignment = (ULONG) _Alignof(DOKAN_RENAME_INFORMATION);
+      break;
+    case FileValidDataLengthInformation:
+      minLength = (ULONG)sizeof(FILE_VALID_DATA_LENGTH_INFORMATION);
+      alignment = (ULONG) _Alignof(FILE_VALID_DATA_LENGTH_INFORMATION);
+      break;
+    default:
+      break;
+  }
+
+  const VOID *payload = NULL;
+  if (!DokanResolveEventContextSlice(EventContext, bufOffset, bufLength,
+                                     alignment, &payload) ||
+      bufLength < minLength) {
+    return FALSE;
+  }
+  if (infoClass == FileRenameInformation ||
+      infoClass == FileRenameInformationEx) {
+    if (payload == NULL) {
+      return FALSE;
+    }
+    ULONG renameNameLen = 0u;
+    RtlCopyMemory(&renameNameLen,
+                  (const UCHAR *)payload +
+                      offsetof(DOKAN_RENAME_INFORMATION, FileNameLength),
+                  sizeof(renameNameLen));
+    if ((renameNameLen & 1u) != 0u || renameNameLen > bufLength - minLength) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
 VOID DispatchSetInformation(PDOKAN_IO_EVENT IoEvent) {
   NTSTATUS status = STATUS_INVALID_PARAMETER;
   ULONG fileInformationClass =
@@ -275,6 +339,12 @@ VOID DispatchSetInformation(PDOKAN_IO_EVENT IoEvent) {
 
   PDOKAN_SHARED_FILENAME fileName = DokanAcquireEventFileNameOrFail(IoEvent);
   if (fileName == NULL) {
+    return;
+  }
+
+  if (!ValidateSetFilePayload(IoEvent->EventContext)) {
+    DokanFilenameStringRelease(fileName);
+    DokanCompleteDispatchError(IoEvent, STATUS_INVALID_PARAMETER);
     return;
   }
 

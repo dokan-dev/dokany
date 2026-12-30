@@ -49,8 +49,8 @@ VOID DispatchLock(PDOKAN_IO_EVENT IoEvent) {
     if (IoEvent->DokanInstance->DokanOperations->LockFile) {
       status = IoEvent->DokanInstance->DokanOperations->LockFile(
           fileName->Buffer,
-          IoEvent->EventContext->Operation.Lock.ByteOffset.QuadPart,
-          IoEvent->EventContext->Operation.Lock.Length.QuadPart,
+          (LONGLONG)IoEvent->EventContext->Operation.Lock.ByteOffset,
+          (LONGLONG)IoEvent->EventContext->Operation.Lock.Length,
           // EventContext->Operation.Lock.Key,
           &IoEvent->DokanFileInfo);
 
@@ -67,8 +67,8 @@ VOID DispatchLock(PDOKAN_IO_EVENT IoEvent) {
     if (IoEvent->DokanInstance->DokanOperations->UnlockFile) {
       status = IoEvent->DokanInstance->DokanOperations->UnlockFile(
           fileName->Buffer,
-          IoEvent->EventContext->Operation.Lock.ByteOffset.QuadPart,
-          IoEvent->EventContext->Operation.Lock.Length.QuadPart,
+          (LONGLONG)IoEvent->EventContext->Operation.Lock.ByteOffset,
+          (LONGLONG)IoEvent->EventContext->Operation.Lock.Length,
           // EventContext->Operation.Lock.Key,
           &IoEvent->DokanFileInfo);
 

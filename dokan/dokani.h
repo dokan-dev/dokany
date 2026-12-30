@@ -27,6 +27,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <windows.h>
 #undef WIN32_NO_STATUS
 #include <stdio.h>
+#include <stddef.h>
 
 #include "dokan.h"
 #include "fileinfo.h"
@@ -158,6 +159,14 @@ typedef struct _DOKAN_OPEN_INFO {
   PEVENT_CONTEXT EventContext;
 } DOKAN_OPEN_INFO, *PDOKAN_OPEN_INFO;
 
+// Alignment (in bytes) of DOKAN_IO_BATCH allocations and of
+// DOKAN_IO_BATCH.EventContext[0]. Paired with
+// DOKAN_EVENT_CONTEXT_V3_0_SIZE == 128, the first inline write payload in a
+// batch (and every staged FSCTL_EVENT_WRITE payload) starts at offset 192
+// (64-byte aligned). Subsequent batched frames advance by 8-byte-aligned
+// EVENT_CONTEXT.Length.
+#define DOKAN_IO_BATCH_ALIGNMENT 64u
+
 /**
  * \struct DOKAN_IO_BATCH
  * \brief Dokan IO batch buffer
@@ -194,12 +203,25 @@ typedef struct _DOKAN_IO_BATCH {
    */
   HANDLE OverlappedEvent;
   /**
+   * Explicit padding placing EventContext[0] at offset 64 on Win32 (40 bytes)
+   * and x64/ARM64 (32 bytes) without adding __declspec(align(64)) (which would
+   * trigger C4324 and over-align stack-allocated test instances).
+   */
+  UCHAR AlignPad[DOKAN_IO_BATCH_ALIGNMENT -
+                 (sizeof(PDOKAN_INSTANCE) + sizeof(DWORD) + sizeof(BOOL) +
+                  sizeof(BOOL) + sizeof(LONG) + sizeof(HANDLE))];
+  /**
    * The actual buffer used to pull events from kernel.
    * It may contain multiple EVENT_CONTEXT depending on what the kernel has to offer right now.
    * A high activity will generate multiple EVENT_CONTEXT to be batched in a single pull.
    */
   EVENT_CONTEXT EventContext[1];
 } DOKAN_IO_BATCH, *PDOKAN_IO_BATCH;
+
+C_ASSERT(offsetof(DOKAN_IO_BATCH, EventContext) == DOKAN_IO_BATCH_ALIGNMENT);
+C_ASSERT(((offsetof(DOKAN_IO_BATCH, EventContext) +
+           DOKAN_EVENT_CONTEXT_V3_0_SIZE) %
+          DOKAN_IO_BATCH_ALIGNMENT) == 0u);
 
 /**
  * \struct DOKAN_IO_EVENT
@@ -276,6 +298,40 @@ BOOL DokanValidateEventContextFrame(_In_reads_bytes_opt_(RemainingBytes)
                                         const EVENT_CONTEXT *Context,
                                     _In_ size_t RemainingBytes,
                                     _Out_ size_t *OutAdvance);
+
+// Validates an EVENT_CONTEXT-relative trailing slice [Offset, Offset + Length)
+// against Context->HeaderSize (>= DOKAN_EVENT_CONTEXT_V3_0_SIZE) and
+// Context->Length. Empty slices (Length == 0) require Offset == 0 and set
+// *OutPtr to NULL. Non-empty slices require Offset >= HeaderSize, power-of-two
+// Alignment satisfied by both Context and Offset, and fit inside
+// Context->Length without overflow.
+BOOL DokanResolveEventContextSlice(
+    _In_opt_ const EVENT_CONTEXT *Context, _In_ ULONG Offset, _In_ ULONG Length,
+    _In_ ULONG Alignment, _Outptr_result_maybenull_ const VOID **OutPtr);
+
+// Validates and decodes all variable-length slices of an IRP_MJ_CREATE
+// EVENT_CONTEXT (optional self-relative SecurityDescriptor, optional
+// ObjectName/ObjectType DOKAN_UNICODE_STRING_INTERMEDIATE slots, and non-empty
+// NUL-terminated UTF-16 FileName), enforcing EVENT_CONTEXT-relative offsets
+// (>= HeaderSize, 0 iff absent) and pairwise non-overlap so callers may safely
+// normalize *OutFileName in place. Zeroes outputs on failure.
+BOOL DokanDecodeCreateEventPayload(
+    _Inout_opt_ PEVENT_CONTEXT EventContext,
+    _Out_ PDOKAN_IO_SECURITY_CONTEXT OutSecurityContext,
+    _Outptr_result_maybenull_ PWCHAR *OutFileName);
+
+// Validates and copies the counted UTF-16 search pattern from an
+// IRP_MJ_DIRECTORY_CONTROL EVENT_CONTEXT into a NUL-terminated string, using
+// StackBuffer when it fits (including trailing NUL) and malloc otherwise. When
+// SearchPatternLength == 0 (and SearchPatternOffset == 0), sets *OutPattern and
+// *OutHeapPattern to NULL and returns STATUS_SUCCESS. On success, the caller
+// must call free(*OutHeapPattern) when non-NULL.
+NTSTATUS DokanCopyDirectorySearchPattern(
+    _In_opt_ const EVENT_CONTEXT *EventContext,
+    _Out_writes_opt_(StackCapacityChars) PWCHAR StackBuffer,
+    _In_ size_t StackCapacityChars,
+    _Outptr_result_maybenull_ LPCWSTR *OutPattern,
+    _Outptr_result_maybenull_ PWCHAR *OutHeapPattern);
 
 VOID
 GetRawDeviceName(LPCWSTR DeviceName, LPWSTR DestinationBuffer,

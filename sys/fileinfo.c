@@ -2207,16 +2207,18 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
     eventContext->Operation.SetFile.FileInformationClass =
         RequestContext->IrpSp->Parameters.SetFile.FileInformationClass;
 
-    // the offset from beginning of structure to fill FileInfo
-    eventContext->Operation.SetFile.BufferOffset = sizeof(EVENT_CONTEXT);
-    eventContext->Operation.SetFile.BufferLength =
+    // Offset from the beginning of EVENT_CONTEXT to FileInformation (0 iff
+    // absent).
+    const ULONG setFileLength =
         RequestContext->IrpSp->Parameters.SetFile.Length;
-    if (RequestContext->IrpSp->Parameters.SetFile.Length > 0) {
+    eventContext->Operation.SetFile.BufferOffset =
+        (setFileLength > 0) ? (ULONG)sizeof(EVENT_CONTEXT) : 0u;
+    eventContext->Operation.SetFile.BufferLength = setFileLength;
+    if (setFileLength > 0) {
       // copy FileInformation
       RtlCopyMemory(
           (PCHAR)eventContext + eventContext->Operation.SetFile.BufferOffset,
-          RequestContext->Irp->AssociatedIrp.SystemBuffer,
-          RequestContext->IrpSp->Parameters.SetFile.Length);
+          RequestContext->Irp->AssociatedIrp.SystemBuffer, setFileLength);
     }
 
     if (!isPagingIo) {

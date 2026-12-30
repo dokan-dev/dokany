@@ -63,7 +63,8 @@ VOID SetCommonEventContext(__in PREQUEST_CONTEXT RequestContext,
   EventContext->Flags = RequestContext->IrpSp->Flags;
 
   if (Ccb) {
-    EventContext->FileFlags = DokanCCBFlagsGet(Ccb);
+    EventContext->FileFlags =
+        DokanCCBFlagsGet(Ccb) & DOKAN_EVENT_FILE_FLAGS_MASK;
   }
 
   EventContext->ProcessId = RequestContext->ProcessId;

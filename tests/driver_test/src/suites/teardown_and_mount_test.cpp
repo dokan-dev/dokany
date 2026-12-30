@@ -4043,23 +4043,29 @@ struct RawLogPumpState {
 
 void InspectRawDriverLogFrame(const uint8_t *frame, size_t frame_len,
                               RawLogPumpState *state) {
-  constexpr size_t kMsgHeader =
-      sizeof(EVENT_CONTEXT) + offsetof(DOKAN_LOG_MESSAGE, Message);
-  if (frame_len < kMsgHeader) {
+  if (frame_len < sizeof(EVENT_CONTEXT)) {
     state->malformed_logs.fetch_add(1u, std::memory_order_relaxed);
     return;
   }
-  ULONG msg_len = 0;
-  std::memcpy(&msg_len,
-              frame + sizeof(EVENT_CONTEXT) +
-                  offsetof(DOKAN_LOG_MESSAGE, MessageLength),
-              sizeof(msg_len));
-  if (static_cast<size_t>(msg_len) > frame_len - kMsgHeader) {
+  EVENT_CONTEXT ev{};
+  std::memcpy(&ev, frame, sizeof(ev));
+  const size_t hdr_size = ev.HeaderSize;
+  const ULONG msg_off = ev.Operation.Log.MessageOffset;
+  const ULONG msg_len = ev.Operation.Log.MessageLength;
+  const bool valid_slice =
+      (msg_len == 0u) ? (msg_off == 0u)
+                      : (msg_off >= hdr_size && msg_off <= frame_len &&
+                         static_cast<size_t>(msg_len) <= frame_len - msg_off);
+  if (hdr_size < DOKAN_EVENT_CONTEXT_V3_0_SIZE || hdr_size > frame_len ||
+      ev.SerialNumber != 0u || !valid_slice) {
     state->malformed_logs.fetch_add(1u, std::memory_order_relaxed);
     return;
   }
-  const std::string_view msg(reinterpret_cast<const char *>(frame + kMsgHeader),
-                             static_cast<size_t>(msg_len));
+  const std::string_view msg =
+      (msg_len > 0u)
+          ? std::string_view(reinterpret_cast<const char *>(frame + msg_off),
+                             static_cast<size_t>(msg_len))
+          : std::string_view{};
   state->log_messages_seen.fetch_add(1u, std::memory_order_relaxed);
   if (msg.find("Pending Registration: STATUS_PENDING") !=
       std::string_view::npos) {
@@ -4080,17 +4086,17 @@ void InspectRawDriverLogFrame(const uint8_t *frame, size_t frame_len,
 
 bool IsLogLockProbeCreate(const uint8_t *frame, size_t frame_len,
                           const EVENT_CONTEXT &ev) {
-  constexpr size_t kCreateOffset = offsetof(EVENT_CONTEXT, Operation.Create);
   constexpr size_t kExpectedBytes = kLogLockProbeName.size() * sizeof(WCHAR);
+  const size_t hdr_size = ev.HeaderSize;
   const size_t name_len = ev.Operation.Create.FileNameLength;
-  const size_t rel_offset = ev.Operation.Create.FileNameOffset;
-  if (name_len != kExpectedBytes || frame_len < kCreateOffset ||
-      rel_offset > frame_len - kCreateOffset ||
-      name_len > frame_len - kCreateOffset - rel_offset) {
+  const size_t name_off = ev.Operation.Create.FileNameOffset;
+  if (name_len != kExpectedBytes || hdr_size < DOKAN_EVENT_CONTEXT_V3_0_SIZE ||
+      hdr_size > frame_len || name_off < hdr_size || name_off > frame_len ||
+      name_len > frame_len - name_off) {
     return false;
   }
   std::wstring name(kLogLockProbeName.size(), L'\0');
-  std::memcpy(name.data(), frame + kCreateOffset + rel_offset, kExpectedBytes);
+  std::memcpy(name.data(), frame + name_off, kExpectedBytes);
   for (size_t i = 0; i < kLogLockProbeName.size(); ++i) {
     WCHAR ch = name[i];
     if (ch >= L'A' && ch <= L'Z') {

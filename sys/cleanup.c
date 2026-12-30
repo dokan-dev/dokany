@@ -292,8 +292,7 @@ Return Value:
   }
 
   eventContext->Context = ccb->UserContext;
-  eventContext->FileFlags |=
-      DokanCCBFlagsGet(ccb) | (deletePending ? DOKAN_DELETE_ON_CLOSE : 0);
+  eventContext->FileFlags = deletePending ? DOKAN_DELETE_ON_CLOSE : 0u;
 
   // Register this IRP to the pending IRP list. If synchronous registration
   // fails (e.g. unmount, cancellation, or OOM), tear down local handle state

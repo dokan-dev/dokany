@@ -420,7 +420,7 @@ void HandleRawEvent(RawRenamePumpState *st, const uint8_t *buf,
     EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, ctx);
     reply->Status = STATUS_SUCCESS;
     if (is_dir) {
-      reply->Operation.Create.Flags = DOKAN_FILE_DIRECTORY;
+      reply->Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
     }
     reply->Operation.Create.Information =
         static_cast<ULONG>(fstest::nt::kFileOpened);

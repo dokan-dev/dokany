@@ -27,11 +27,11 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 // EVENT_CONTEXT_MAX_SIZE and sizeof(EVENT_CONTEXT) are both 8-byte aligned
 // (pinned in abi_static_asserts.c), so
 // maxPatternLength = EVENT_CONTEXT_MAX_SIZE - sizeof(EVENT_CONTEXT) keeps the
-// 8-byte-rounded EVENT_CONTEXT length <= EVENT_CONTEXT_MAX_SIZE while leaving
-// headroom after SearchPatternBase[0] + patternLen for the NUL terminator.
-C_ASSERT(sizeof(EVENT_CONTEXT) >=
-         FIELD_OFFSET(EVENT_CONTEXT, Operation.Directory.SearchPatternBase) +
-             sizeof(WCHAR));
+// 8-byte-rounded EVENT_CONTEXT length <= EVENT_CONTEXT_MAX_SIZE and fits in a
+// counted UNICODE_STRING (the wire search pattern starts at
+// sizeof(EVENT_CONTEXT) and is not guaranteed to be NUL-terminated).
+C_ASSERT(EVENT_CONTEXT_MAX_SIZE - sizeof(EVENT_CONTEXT) <= MAXUSHORT);
+C_ASSERT((sizeof(EVENT_CONTEXT) % sizeof(WCHAR)) == 0);
 
 NTSTATUS
 DokanQueryDirectory(__in PREQUEST_CONTEXT RequestContext);
@@ -138,14 +138,14 @@ static NTSTATUS DokanAllocateQueryDirectoryEvent(
       newPattern = NULL;
     } else if (latchMatchAll) {
       DokanCCBFlagsSetBit(Ccb, DOKAN_DIR_MATCH_ALL);
-      eventContext->FileFlags |= DOKAN_DIR_MATCH_ALL;
     }
 
     if (patternLen > 0 && patternBuf != NULL) {
       eventContext->Operation.Directory.SearchPatternLength = patternLen;
-      eventContext->Operation.Directory.SearchPatternOffset = 0;
-      RtlCopyMemory(&eventContext->Operation.Directory.SearchPatternBase[0],
-                    patternBuf, patternLen);
+      eventContext->Operation.Directory.SearchPatternOffset =
+          (ULONG)sizeof(EVENT_CONTEXT);
+      RtlCopyMemory((PCHAR)eventContext + sizeof(EVENT_CONTEXT), patternBuf,
+                    patternLen);
     }
 
     *InitialQueryOut = latching;
@@ -267,8 +267,15 @@ DokanQueryDirectory(__in PREQUEST_CONTEXT RequestContext) {
   eventContext->Operation.Directory.FileIndex = index;
 
   if (eventContext->Operation.Directory.SearchPatternLength > 0) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "ccb->SearchPattern %ws",
-                       &eventContext->Operation.Directory.SearchPatternBase[0]);
+    UNICODE_STRING searchPattern;
+    searchPattern.Length =
+        (USHORT)eventContext->Operation.Directory.SearchPatternLength;
+    searchPattern.MaximumLength = searchPattern.Length;
+    searchPattern.Buffer =
+        (PWCH)((PCHAR)eventContext +
+               eventContext->Operation.Directory.SearchPatternOffset);
+    DOKAN_LOG_FINE_IRP(RequestContext, "ccb->SearchPattern %wZ",
+                       &searchPattern);
   }
 
   // DokanRegisterPendingIrp frees eventContext and any allocated MDL if
