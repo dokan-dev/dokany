@@ -62,6 +62,7 @@ DWORD SendWriteRequest(PDOKAN_IO_EVENT IoEvent, ULONG WriteEventContextLength,
          IoEvent->EventResultSize >= DOKAN_EVENT_INFO_HEADER_SIZE);
   IoEvent->EventResult->Length = DOKAN_EVENT_INFO_HEADER_SIZE;
   IoEvent->EventResult->Flags = 0;
+  IoEvent->EventResult->BufferLength = 0;
   IoEvent->EventResult->PullEventTimeoutMs = 0;
   DWORD bytesReturned = 0;
   DWORD lastError = SendOverlappedDeviceIoControl(
@@ -98,6 +99,37 @@ static VOID ReleaseExtraWriteIoBatch(PDOKAN_IO_BATCH WriteIoBatch,
   } else {
     FreeIoBatchBuffer(WriteIoBatch);
   }
+}
+
+static VOID PopulateWriteSuccessReply(
+    _Inout_ PEVENT_INFORMATION EventResult,
+    _In_ const EVENT_CONTEXT *WriteEventContext, _In_ ULONG WrittenLength) {
+  if (WrittenLength > WriteEventContext->Operation.Write.BufferLength) {
+    EventResult->Status = STATUS_INVALID_PARAMETER;
+    return;
+  }
+  const LONGLONG byteOffset =
+      WriteEventContext->Operation.Write.ByteOffset.QuadPart;
+  const BOOL isAppend =
+      (WriteEventContext->FileFlags & DOKAN_WRITE_TO_END_OF_FILE) != 0u ||
+      byteOffset == -1;
+  if (isAppend) {
+    // DOKAN_OPERATIONS::WriteFile has no out-parameter for the resolved append
+    // end offset yet (#1555); leave HAS_END_OFFSET clear and EndOffset zero.
+    EventResult->Operation.Write.BytesWritten = WrittenLength;
+    EventResult->Operation.Write.Flags = 0u;
+    EventResult->Operation.Write.EndOffset.QuadPart = 0;
+    return;
+  }
+  if (byteOffset < 0 ||
+      (ULONGLONG)WrittenLength > (ULONGLONG)(MAXLONGLONG - byteOffset)) {
+    EventResult->Status = STATUS_INVALID_PARAMETER;
+    return;
+  }
+  EventResult->Operation.Write.BytesWritten = WrittenLength;
+  EventResult->Operation.Write.Flags = DOKAN_WRITE_REPLY_HAS_END_OFFSET;
+  EventResult->Operation.Write.EndOffset.QuadPart =
+      byteOffset + (LONGLONG)WrittenLength;
 }
 
 VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
@@ -192,9 +224,8 @@ VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
   IoEvent->EventResult->BufferLength = 0;
 
   if (status == STATUS_SUCCESS) {
-    IoEvent->EventResult->BufferLength = writtenLength;
-    IoEvent->EventResult->Operation.Write.CurrentByteOffset.QuadPart =
-        writeEventContext->Operation.Write.ByteOffset.QuadPart + writtenLength;
+    PopulateWriteSuccessReply(IoEvent->EventResult, writeEventContext,
+                              writtenLength);
   }
 
   ReleaseExtraWriteIoBatch(writeIoBatch, IoEvent->IoBatch);

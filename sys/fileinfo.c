@@ -237,6 +237,8 @@ static VOID DokanPublishQueryFileSizes(__in PREQUEST_CONTEXT RequestContext,
                   header->FileSize.QuadPart != FileSize);
     InterlockedExchange64(&header->AllocationSize.QuadPart, AllocationSize);
     InterlockedExchange64(&header->FileSize.QuadPart, FileSize);
+    // Keep in sync with DokanFileAllReplyMayBumpSizeEpoch /
+    // DokanClassifySizeEpochEffect (sys/event.c).
     if (changed) {
       DokanBumpFcbSizeEpochLocked(Fcb);
     }
@@ -2282,10 +2284,10 @@ static BOOLEAN IsInSameDirectory(__in_opt const UNICODE_STRING *FileName1,
 // Validates a successful rename reply and transfers ownership of the
 // dispatch-staged canonical destination filename buffer. dokan3.dll
 // (dokan/setfile.c) commits FileNameTable renames strictly on STATUS_SUCCESS
-// and sends BufferLength == 0 for any non-zero NT_SUCCESS status, so normalize
-// non-zero NT_SUCCESS replies to STATUS_INVALID_PARAMETER without mutating
-// Vcb->FcbTable (leaving the staged context for DokanCompleteSetInformation's
-// __finally to free with MarkOutcomeUnknown=FALSE).
+// (and always sends BufferLength == 0), so normalize non-zero NT_SUCCESS
+// replies to STATUS_INVALID_PARAMETER without mutating Vcb->FcbTable (leaving
+// the staged context for DokanCompleteSetInformation's __finally to free with
+// MarkOutcomeUnknown=FALSE).
 static _Success_(NT_SUCCESS(return)) NTSTATUS DokanConsumePendingRenameContext(
     __in PREQUEST_CONTEXT RequestContext, __inout PDokanFCB Fcb,
     _Outptr_ PDOKAN_PENDING_RENAME *OutPendingRename) {
@@ -2326,7 +2328,7 @@ static _Success_(NT_SUCCESS(return)) NTSTATUS DokanConsumePendingRenameContext(
 // against DokanDispatchCleanup and rename completion.
 static VOID DokanCompleteDispositionInformation(
     __in PREQUEST_CONTEXT RequestContext, __inout PDokanFCB Fcb,
-    __inout PDokanCCB Ccb, __in PEVENT_INFORMATION EventInfo) {
+    __inout PDokanCCB Ccb) {
   BOOLEAN isEx = FALSE;
   uint32_t rawFlags = 0;
   const NTSTATUS readStatus =
@@ -2382,18 +2384,15 @@ static VOID DokanCompleteDispositionInformation(
     return;
   }
 
-  // Check both the validated request's delete intent and the replied echo so a
-  // raw responder (or a non-zero NT_SUCCESS callback, where dokan/setfile.c
-  // leaves Operation.Delete.DeletePending zero) cannot report success for a
-  // volume-root delete.
+  // Disposition replies carry no DeletePending echo; derive delete intent
+  // directly from the validated request and preserve STATUS_CANNOT_DELETE
+  // precedence on the volume root (including for non-zero NT_SUCCESS replies).
   BOOLEAN requestDelete = (BOOLEAN)(rawFlags != 0u);
   if (isEx) {
     requestDelete =
         (BOOLEAN)((rawFlags & DOKAN_CORE_FILE_DISPOSITION_DELETE) != 0u);
   }
-  const BOOLEAN replyDelete =
-      (BOOLEAN)(EventInfo->Operation.Delete.DeletePending != 0);
-  if ((requestDelete || replyDelete) &&
+  if (requestDelete &&
       DokanCoreIsVolumeRootPath((const uint16_t *)Fcb->FileName.Buffer,
                                 Fcb->FileName.Length)) {
     DOKAN_LOG_FINE_IRP(RequestContext,
@@ -2402,9 +2401,8 @@ static VOID DokanCompleteDispositionInformation(
     return;
   }
 
-  // dokan/setfile.c populates Operation.Delete.DeletePending only on
-  // STATUS_SUCCESS; reject other NT_SUCCESS replies instead of treating a
-  // zeroed echo as a clear of DOKAN_FCB_STATE_DELETE_PENDING.
+  // Only exact STATUS_SUCCESS commits a disposition transition; reject other
+  // NT_SUCCESS replies with STATUS_INVALID_PARAMETER.
   if (RequestContext->Irp->IoStatus.Status != STATUS_SUCCESS) {
     DOKAN_LOG_FINE_IRP(
         RequestContext,
@@ -2414,7 +2412,7 @@ static VOID DokanCompleteDispositionInformation(
     return;
   }
 
-  if (!replyDelete) {
+  if (!requestDelete) {
     DokanFCBFlagsClearBit(Fcb, DOKAN_FCB_STATE_DELETE_PENDING);
     DOKAN_LOG_FINE_IRP(RequestContext, "FileObject->DeletePending = FALSE");
     fileObject->DeletePending = FALSE;
@@ -2487,6 +2485,7 @@ static VOID DokanApplyCompletedSetFileSize(
       InterlockedExchange64(&header->FileSize.QuadPart, reconciledEof);
     }
   }
+  // Keep in sync with DokanClassifySizeEpochEffect (sys/event.c).
   DokanBumpFcbSizeEpochLocked(Fcb);
   KeReleaseSpinLock(&Fcb->SizeLock, oldIrql);
 
@@ -2673,8 +2672,8 @@ static BOOLEAN DokanCompleteSetInformationInternal(
 
   __try {
     // IRP_MJ_SET_INFORMATION writes no output payload; never leak user mode's
-    // EventInfo->BufferLength (such as an echoed rename path length) back to
-    // the caller via IoStatus.Information.
+    // EventInfo->BufferLength (even if an in-bounds payload is supplied) back
+    // to the caller via IoStatus.Information.
     RequestContext->Irp->IoStatus.Information = 0;
     RequestContext->Irp->IoStatus.Status = EventInfo->Status;
 
@@ -2688,6 +2687,23 @@ static BOOLEAN DokanCompleteSetInformationInternal(
     DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p infoClass=%s",
                        RequestContext->IrpSp->FileObject,
                        DokanGetFileInformationClassStr(infoClass));
+
+    // Validate Operation.SetFile before paging size updates and before
+    // DokanPrepareRenameCompletion so an invalid rename reply is rejected
+    // without detaching a conflicting target FCB or deferring.
+    if (!DokanValidateSetFileReply(infoClass, EventInfo)) {
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "Rejected invalid SetFile reply infoClass=%s Flags=0x%08lx "
+          "Outcome=%lu NotifyFilter=0x%08lx Reserved0=0x%08lx",
+          DokanGetFileInformationClassStr(infoClass),
+          EventInfo->Operation.SetFile.Flags,
+          EventInfo->Operation.SetFile.Outcome,
+          EventInfo->Operation.SetFile.NotifyFilter,
+          EventInfo->Operation.SetFile.Reserved0);
+      RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+      __leave;
+    }
 
     if (!NT_SUCCESS(RequestContext->Irp->IoStatus.Status)) {
       __leave;
@@ -2731,8 +2747,7 @@ static BOOLEAN DokanCompleteSetInformationInternal(
         break;
       case FileDispositionInformation:
       case FileDispositionInformationEx:
-        DokanCompleteDispositionInformation(RequestContext, fcb, ccb,
-                                            EventInfo);
+        DokanCompleteDispositionInformation(RequestContext, fcb, ccb);
         break;
       case FileRenameInformation:
       case FileRenameInformationEx: {

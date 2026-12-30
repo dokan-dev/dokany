@@ -985,10 +985,12 @@ typedef struct _DokanFileControlBlock {
   // and never hold across Cc*/Mm*, IPC, logging, or notifications.
   KSPIN_LOCK SizeLock;
   // Monotonic counter incremented under SizeLock whenever a kernel-observed
-  // size mutation completes (extending write, positive non-paging write while
-  // PendingOverwriteCount > 0, FileEndOfFileInformation,
-  // FileAllocationInformation, or overwrite/supersede create) or a query reply
-  // changes cached FileSize or AllocationSize. Read lock-free via
+  // size mutation completes (non-paging write advancing cached FileSize or
+  // AllocationSize, reporting DOKAN_WRITE_REPLY_EOF_EXTENDED, or recording a
+  // concurrent write end while PendingOverwriteCount > 0;
+  // FileEndOfFileInformation; FileAllocationInformation; or
+  // overwrite/supersede create) or a query reply changes cached FileSize or
+  // AllocationSize. Read lock-free via
   // DokanReadFcbSizeEpoch at query dispatch so delayed query replies cannot
   // overwrite newer cached sizes. Among overlapping queries sharing an epoch,
   // the first size-changing reply wins; an external backing-store change seen
@@ -1503,6 +1505,87 @@ static __inline LONG64 DokanReadFcbFileSize(__in const DokanFCB *Fcb) {
   return ReadAcquire64(&Fcb->AdvancedFCBHeader.FileSize.QuadPart);
 }
 
+static __inline LONG64 DokanReadFcbAllocationSize(__in const DokanFCB *Fcb) {
+  return ReadAcquire64(&Fcb->AdvancedFCBHeader.AllocationSize.QuadPart);
+}
+
+// Snapshot of a validated non-paging IRP_MJ_WRITE reply's offset/size metadata,
+// preserved across contended Fcb->MainResource deferral after
+// IrpEntry->EventInfo is cleared. Flags holds the validated
+// DOKAN_WRITE_REPLY_* bits with DOKAN_WRITE_REPLY_HAS_END_OFFSET normalized to
+// whether EndOffset is a valid resolved end offset (always set for non-append
+// writes with BytesWritten > 0; set for append writes only when the reply
+// supplied DOKAN_WRITE_REPLY_HAS_END_OFFSET).
+typedef struct _DOKAN_DEFERRED_WRITE_RESULT {
+  LONG64 EndOffset;
+  LONG64 EndOfFile;
+  LONG64 AllocationSize;
+  ULONG Flags;
+} DOKAN_DEFERRED_WRITE_RESULT, *PDOKAN_DEFERRED_WRITE_RESULT;
+
+static __inline VOID DokanInitDeferredWriteResult(
+    __in const EVENT_INFORMATION *EventInfo, __in BOOLEAN HasValidEndOffset,
+    __in LONG64 ResolvedEndOffset, __out PDOKAN_DEFERRED_WRITE_RESULT Out) {
+  const ULONG wireFlags = EventInfo->Operation.Write.Flags;
+  Out->Flags = (wireFlags & ~DOKAN_WRITE_REPLY_HAS_END_OFFSET) |
+               (HasValidEndOffset ? DOKAN_WRITE_REPLY_HAS_END_OFFSET : 0u);
+  Out->EndOffset = HasValidEndOffset ? ResolvedEndOffset : 0;
+  if ((wireFlags & DOKAN_WRITE_REPLY_HAS_SIZES) != 0u) {
+    Out->EndOfFile = EventInfo->Operation.Write.EndOfFile.QuadPart;
+    Out->AllocationSize = EventInfo->Operation.Write.AllocationSize.QuadPart;
+  } else {
+    Out->EndOfFile = 0;
+    Out->AllocationSize = 0;
+  }
+}
+
+static __inline LONG64 DokanGetWriteResultTargetEof(
+    __in const DOKAN_DEFERRED_WRITE_RESULT *Result) {
+  const LONG64 endOff = (Result->Flags & DOKAN_WRITE_REPLY_HAS_END_OFFSET) != 0u
+                            ? Result->EndOffset
+                            : 0;
+  const LONG64 eof = (Result->Flags & DOKAN_WRITE_REPLY_HAS_SIZES) != 0u
+                         ? Result->EndOfFile
+                         : 0;
+  return eof > endOff ? eof : endOff;
+}
+
+// Returns TRUE when a validated, non-paging, positive-length IRP_MJ_WRITE reply
+// may advance cached FCB FileSize/AllocationSize, record a concurrent write end
+// for a pending overwrite/resize, bump SizeEpoch, or emit
+// FILE_NOTIFY_CHANGE_SIZE. Shared by DokanTryCompleteWrite (sys/write.c) and
+// DokanClassifyWriteSizeEffect (sys/event.c) so batch size-barrier
+// classification stays in sync with write completion.
+static __inline BOOLEAN DokanWriteResultNeedsFcbUpdate(
+    __in const DokanFCB *Fcb, __in const DOKAN_DEFERRED_WRITE_RESULT *Result,
+    __in BOOLEAN HasPendingOverwrite) {
+  const BOOLEAN hasEndOffset =
+      (BOOLEAN)((Result->Flags & DOKAN_WRITE_REPLY_HAS_END_OFFSET) != 0u);
+  const BOOLEAN hasSizes =
+      (BOOLEAN)((Result->Flags & DOKAN_WRITE_REPLY_HAS_SIZES) != 0u);
+  if ((Result->Flags & DOKAN_WRITE_REPLY_EOF_EXTENDED) != 0u) {
+    return TRUE;
+  }
+  if (!hasEndOffset && !hasSizes) {
+    return FALSE;
+  }
+  if (HasPendingOverwrite) {
+    return TRUE;
+  }
+  const LONG64 targetEof = DokanGetWriteResultTargetEof(Result);
+  if (DokanReadFcbFileSize(Fcb) < targetEof) {
+    return TRUE;
+  }
+  if (hasSizes) {
+    const LONG64 targetAlloc =
+        Result->AllocationSize > targetEof ? Result->AllocationSize : targetEof;
+    if (DokanReadFcbAllocationSize(Fcb) < targetAlloc) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
 _Requires_lock_held_(Fcb->SizeLock) static __inline VOID
     DokanBumpFcbSizeEpochLocked(__inout PDokanFCB Fcb) {
   const LONG64 next = (LONG64)((ULONG64)Fcb->SizeEpoch + 1u);
@@ -1634,9 +1717,9 @@ typedef struct _IRP_ENTRY {
   // TRUE while this IRP_ENTRY holds a reference on
   // RequestContext.Dcb->CancelWorkRundown (released by DokanFreeIrpEntry).
   BOOLEAN CancelRundownAcquired;
-  // Validated end offset for a contended non-paging IRP_MJ_WRITE completion
+  // Validated reply metadata for a contended non-paging IRP_MJ_WRITE completion
   // handed to DokanCompleteWriteWorkItem (unused otherwise).
-  LONG64 DeferredWriteEndOffset;
+  DOKAN_DEFERRED_WRITE_RESULT DeferredWriteResult;
 } IRP_ENTRY, *PIRP_ENTRY;
 
 typedef struct _DRIVER_EVENT_CONTEXT {
@@ -1959,6 +2042,11 @@ typedef struct _DOKAN_PENDING_RENAME {
   // Pinned contended FCB while a POSIX node-replacing rename completion is
   // deferred onto CancelWorkItem.
   PDokanFCB ContendedFcb;
+  // Snapshot of EVENT_INFORMATION.Operation.SetFile.{Flags, Outcome} preserved
+  // across deferred POSIX rename completion after IrpEntry->EventInfo is
+  // cleared.
+  ULONG DeferredSetFileFlags;
+  ULONG DeferredSetFileOutcome;
 } DOKAN_PENDING_RENAME, *PDOKAN_PENDING_RENAME;
 
 // Frees any stashed large-write EVENT_CONTEXT stored in
@@ -2124,25 +2212,25 @@ VOID DokanCompleteRead(__in PREQUEST_CONTEXT RequestContext,
                        __in PEVENT_INFORMATION EventInfo);
 
 // Validates an IRP_MJ_WRITE reply, populates Irp->IoStatus, and attempts to
-// finish EOF, flag, and file-pointer updates without blocking on
+// finish size, notification, flag, and file-pointer updates without blocking on
 // Fcb->MainResource. Returns TRUE when all completion updates ran inline
-// (always TRUE for failed, invalid, zero-byte, paging, and end-offset-less
-// append replies, and whenever MainResource is unneeded or acquired shared
-// without waiting). Returns FALSE with *OutDeferredWriteEnd populated when
-// MainResource was contended; the caller must then invoke
-// DokanFinishDeferredWrite before completing the IRP.
+// (always TRUE for failed, invalid, zero-byte, and paging replies, and whenever
+// MainResource is unneeded or acquired shared without waiting). Returns FALSE
+// with *OutDeferredWrite populated when MainResource was contended; the caller
+// must then invoke DokanFinishDeferredWrite before completing the IRP.
 _IRQL_requires_max_(APC_LEVEL) _Check_return_ BOOLEAN
     DokanTryCompleteWrite(__in PREQUEST_CONTEXT RequestContext,
                           __in const EVENT_INFORMATION *EventInfo,
-                          __out PLONG64 OutDeferredWriteEnd);
+                          __out PDOKAN_DEFERRED_WRITE_RESULT OutDeferredWrite);
 
 // Finishes a non-paging IRP_MJ_WRITE completion after DokanTryCompleteWrite
 // returned FALSE: acquires Fcb->MainResource shared (blocking), applies the
-// pending-overwrite/EOF update and size notification, and updates modified
-// flags and synchronous CurrentByteOffset. Does not complete the IRP.
-_IRQL_requires_max_(APC_LEVEL) VOID
-    DokanFinishDeferredWrite(__in PREQUEST_CONTEXT RequestContext,
-                             __in LONG64 WriteEndOffset);
+// pending-overwrite/size update and size notification, and updates modified
+// flags and (when DOKAN_WRITE_REPLY_HAS_END_OFFSET is set in
+// WriteResult->Flags) synchronous CurrentByteOffset. Does not complete the IRP.
+_IRQL_requires_max_(APC_LEVEL) VOID DokanFinishDeferredWrite(
+    __in PREQUEST_CONTEXT RequestContext,
+    __in const DOKAN_DEFERRED_WRITE_RESULT *WriteResult);
 
 VOID DokanCompleteQueryInformation(__in PREQUEST_CONTEXT RequestContext,
                                    __in PEVENT_INFORMATION EventInfo);

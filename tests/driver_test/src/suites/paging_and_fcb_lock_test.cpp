@@ -5584,8 +5584,12 @@ struct RawIoReplyPlan {
   bool armed = false;
   ULONG expected_request_len = 0;
   NTSTATUS status = STATUS_SUCCESS;
-  ULONG buffer_length = 0;
-  LONGLONG current_byte_offset = 0;
+  ULONG buffer_length = 0;  // inline bytes for read; BytesWritten for write
+  ULONG flags = 0;
+  ULONG direct_length = 0;  // read only
+  LONGLONG end_offset = 0;  // write only
+  LONGLONG end_of_file = 0;
+  LONGLONG allocation_size = 0;
   uint8_t fill_byte = 0x5Au;
 };
 
@@ -5618,6 +5622,9 @@ struct RawFcbPumpState {
   bool allow_map_set_size = false;
   bool enable_map_reads = false;
   bool clamp_map_paging_writes = false;
+  ULONG map_paging_write_extra_flags = 0;
+  LONGLONG map_paging_write_eof = 0;
+  LONGLONG map_paging_write_alloc = 0;
   uint8_t map_read_fill = 0x3Cu;
   LONGLONG map_std_info_eof = kBlockSize;
   LONGLONG map_std_info_alloc = -1;
@@ -5947,7 +5954,8 @@ void HandleRawFcbRead(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
       std::memset(reply_buf->payload(), plan.fill_byte, plan.buffer_length);
     }
     reply->Status = plan.status;
-    reply->Operation.Read.CurrentByteOffset.QuadPart = plan.current_byte_offset;
+    reply->Operation.Read.Flags = plan.flags;
+    reply->Operation.Read.DirectLength = plan.direct_length;
     return;
   }
   if (!enabled) {
@@ -5976,8 +5984,6 @@ void HandleRawFcbRead(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
     std::memset(reply_buf->payload(), fill, to_read);
   }
   reply->Status = STATUS_SUCCESS;
-  reply->Operation.Read.CurrentByteOffset.QuadPart =
-      offset + static_cast<LONGLONG>(to_read);
 }
 
 ULONG ClampRawPagingWriteLength(LONGLONG base, ULONG req_len,
@@ -5994,15 +6000,19 @@ ULONG ClampRawPagingWriteLength(LONGLONG base, ULONG req_len,
 
 bool HandleRawFcbWrite(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
                        RawFcbReplyBuffer *reply_buf) {
-  // For IRP_MJ_WRITE, BufferLength reports bytes written rather than inline
-  // reply payload bytes (Length stays sizeof(EVENT_INFORMATION)).
+  // For IRP_MJ_WRITE, BufferLength stays 0 and Operation.Write.BytesWritten
+  // reports bytes written (Length stays sizeof(EVENT_INFORMATION)).
   const LONGLONG raw_offset = ev->Operation.Write.ByteOffset.QuadPart;
   const LONGLONG base = (raw_offset >= 0) ? raw_offset : 0;
   const ULONG req_len = ev->Operation.Write.BufferLength;
   const bool is_paging = (ev->FileFlags & DOKAN_PAGING_IO) != 0u;
   NTSTATUS status = STATUS_SUCCESS;
   ULONG written = req_len;
-  LONGLONG end_offset = base + static_cast<LONGLONG>(req_len);
+  ULONG write_flags = (raw_offset >= 0) ? DOKAN_WRITE_REPLY_HAS_END_OFFSET : 0u;
+  LONGLONG end_offset =
+      (raw_offset >= 0) ? (raw_offset + static_cast<LONGLONG>(req_len)) : 0;
+  LONGLONG reply_eof = 0;
+  LONGLONG reply_alloc = 0;
   bool held = false;
   bool signal_write_held = false;
 
@@ -6022,7 +6032,10 @@ bool HandleRawFcbWrite(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
                st->write_reply_plan.armed && len_matches) {
       status = st->write_reply_plan.status;
       written = st->write_reply_plan.buffer_length;
-      end_offset = st->write_reply_plan.current_byte_offset;
+      write_flags = st->write_reply_plan.flags;
+      end_offset = st->write_reply_plan.end_offset;
+      reply_eof = st->write_reply_plan.end_of_file;
+      reply_alloc = st->write_reply_plan.allocation_size;
       st->write_reply_plan.armed = false;
       ++st->injected_writes_consumed;
       st->last_write_raw_offset = raw_offset;
@@ -6034,6 +6047,10 @@ bool HandleRawFcbWrite(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
             ClampRawPagingWriteLength(base, req_len, st->map_std_info_eof);
       }
       end_offset = base + static_cast<LONGLONG>(written);
+      write_flags =
+          DOKAN_WRITE_REPLY_HAS_END_OFFSET | st->map_paging_write_extra_flags;
+      reply_eof = st->map_paging_write_eof;
+      reply_alloc = st->map_paging_write_alloc;
       ++st->map_paging_writes_seen;
       if (end_offset > st->map_max_paging_write_end) {
         st->map_max_paging_write_end = end_offset;
@@ -6050,8 +6067,12 @@ bool HandleRawFcbWrite(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
 
   EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, ev->Context);
   reply->Status = status;
-  reply->BufferLength = written;
-  reply->Operation.Write.CurrentByteOffset.QuadPart = end_offset;
+  reply->BufferLength = 0u;
+  reply->Operation.Write.BytesWritten = written;
+  reply->Operation.Write.Flags = write_flags;
+  reply->Operation.Write.EndOffset.QuadPart = end_offset;
+  reply->Operation.Write.EndOfFile.QuadPart = reply_eof;
+  reply->Operation.Write.AllocationSize.QuadPart = reply_alloc;
   return true;
 }
 
@@ -6692,12 +6713,19 @@ FsctlOutcome SendHeldRenameReply(HANDLE disk, const HeldRawEvent &held,
 
 FsctlOutcome SendHeldWriteReply(HANDLE disk, const HeldRawEvent &held,
                                 NTSTATUS status, ULONG bytes_written,
-                                LONGLONG end_offset, DWORD timeout_ms) {
+                                LONGLONG end_offset, DWORD timeout_ms,
+                                ULONG flags = DOKAN_WRITE_REPLY_HAS_END_OFFSET,
+                                LONGLONG end_of_file = 0,
+                                LONGLONG allocation_size = 0) {
   RawFcbReplyBuffer reply_buf;
   EVENT_INFORMATION *reply = reply_buf.Reset(held.serial, held.context);
   reply->Status = status;
-  reply->BufferLength = bytes_written;
-  reply->Operation.Write.CurrentByteOffset.QuadPart = end_offset;
+  reply->BufferLength = 0u;
+  reply->Operation.Write.BytesWritten = bytes_written;
+  reply->Operation.Write.Flags = flags;
+  reply->Operation.Write.EndOffset.QuadPart = end_offset;
+  reply->Operation.Write.EndOfFile.QuadPart = end_of_file;
+  reply->Operation.Write.AllocationSize.QuadPart = allocation_size;
   return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, reply_buf.data(),
                           reply_buf.byte_size, nullptr, 0, timeout_ms);
 }
@@ -9957,18 +9985,37 @@ void ExpectCachedFileSizeViaNotify(const std::wstring &nt_dir_path,
 }
 
 void ArmRawWriteReply(const RawFcbMountHarness &env, ULONG expected_req_len,
-                      NTSTATUS status, ULONG reply_len, LONGLONG reported_end) {
+                      NTSTATUS status, ULONG bytes_written,
+                      LONGLONG reported_end,
+                      ULONG flags = DOKAN_WRITE_REPLY_HAS_END_OFFSET,
+                      LONGLONG end_of_file = 0, LONGLONG allocation_size = 0) {
+  RawIoReplyPlan plan{};
+  plan.armed = true;
+  plan.expected_request_len = expected_req_len;
+  plan.status = status;
+  plan.buffer_length = bytes_written;
+  plan.flags = flags;
+  plan.end_offset = reported_end;
+  plan.end_of_file = end_of_file;
+  plan.allocation_size = allocation_size;
   std::lock_guard<std::mutex> lock(env.st->mu);
-  env.st->write_reply_plan = RawIoReplyPlan{true,      expected_req_len, status,
-                                            reply_len, reported_end,     0x5Au};
+  env.st->write_reply_plan = plan;
 }
 
 void ArmRawReadReply(const RawFcbMountHarness &env, ULONG expected_req_len,
-                     NTSTATUS status, ULONG reply_len, LONGLONG reported_end,
-                     uint8_t fill_byte = 0x5Au) {
+                     NTSTATUS status, ULONG reply_len,
+                     uint8_t fill_byte = 0x5Au, ULONG flags = 0u,
+                     ULONG direct_length = 0u) {
+  RawIoReplyPlan plan{};
+  plan.armed = true;
+  plan.expected_request_len = expected_req_len;
+  plan.status = status;
+  plan.buffer_length = reply_len;
+  plan.flags = flags;
+  plan.direct_length = direct_length;
+  plan.fill_byte = fill_byte;
   std::lock_guard<std::mutex> lock(env.st->mu);
-  env.st->read_reply_plan = RawIoReplyPlan{
-      true, expected_req_len, status, reply_len, reported_end, fill_byte};
+  env.st->read_reply_plan = plan;
 }
 
 void OpenRawTrackedRwPair(const RawFcbMountHarness &env, std::wstring_view leaf,
@@ -10061,7 +10108,8 @@ TEST(PagingAndFcbLockSuite, WriteReplyOversizedBufferLengthRejected) {
   for (const ULONG bad_len :
        {kWriteLen + 1u, (std::numeric_limits<ULONG>::max)()}) {
     SCOPED_TRACE(bad_len);
-    ArmRawWriteReply(env, kWriteLen, STATUS_SUCCESS, bad_len, 65536);
+    ArmRawWriteReply(env, kWriteLen, STATUS_SUCCESS, bad_len,
+                     static_cast<LONGLONG>(bad_len));
     EXPECT_EQ(NtAsyncTransferAt(
                   async_h.get(), kWriteOffset, buf.data(), kWriteLen,
                   /*is_write=*/true, timeout_ms, &info,
@@ -10272,7 +10320,8 @@ void RunZeroByteWriteReplyCase(const std::shared_ptr<ControllableFs> &fs,
         ctx.file_info->ProcessId == self_pid && ctx.length == request_len) {
       // ControllableFs::HandleWrite leaves *bytes_written = 0 when
       // a hook returns true, so dokan/write.c sends STATUS_SUCCESS
-      // with BufferLength = 0 and CurrentByteOffset = kHighOffset.
+      // with BufferLength = 0, BytesWritten = 0, HAS_END_OFFSET, and
+      // EndOffset = kHighOffset.
       zero_hits->fetch_add(1, std::memory_order_acq_rel);
       *st = STATUS_SUCCESS;
       return true;
@@ -10412,12 +10461,34 @@ TEST(PagingAndFcbLockSuite, WriteReplyBogusCurrentByteOffsetIgnored) {
       OpenOverlappedDirWatchNt(env.nt_prefix, &size_dir, &size_guard));
   std::vector<std::wstring> seen;
 
-  // Negative reported CurrentByteOffset (-5) is ignored: end_offset = 5016.
-  ASSERT_NO_FATAL_FAILURE(
-      ArmDirNotifyFilter(size_dir.get(), FILE_NOTIFY_CHANGE_SIZE, &size_guard));
+  // Non-append writes reject HAS_END_OFFSET with EndOffset < BytesWritten and
+  // reject non-zero EndOffset when HAS_END_OFFSET is clear.
   std::vector<uint8_t> buf(32u, 0x51u);
   ULONG_PTR info = 0;
-  ArmRawWriteReply(env, 16u, STATUS_SUCCESS, 16u, -5);
+  struct BadEndCase {
+    ULONG flags;
+    LONGLONG end_offset;
+  };
+  constexpr BadEndCase kBadEnds[] = {
+      {DOKAN_WRITE_REPLY_HAS_END_OFFSET, -5},
+      {DOKAN_WRITE_REPLY_HAS_END_OFFSET, 15},
+      {0u, 5016},
+  };
+  for (const auto &tc : kBadEnds) {
+    SCOPED_TRACE(tc.end_offset);
+    ArmRawWriteReply(env, 16u, STATUS_SUCCESS, 16u, tc.end_offset, tc.flags);
+    EXPECT_EQ(NtSyncTransferAt(sync_h.get(), 5000, buf.data(), 16u,
+                               /*is_write=*/true, &info),
+              STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(sync_h.get(), 0));
+  }
+
+  // Smaller-but-valid EndOffset (16 >= BytesWritten, < 5016) is ignored in
+  // favor of the kernel-computed end_offset = 5016.
+  ASSERT_NO_FATAL_FAILURE(
+      ArmDirNotifyFilter(size_dir.get(), FILE_NOTIFY_CHANGE_SIZE, &size_guard));
+  ArmRawWriteReply(env, 16u, STATUS_SUCCESS, 16u, 16);
   ASSERT_EQ(NtSyncTransferAt(sync_h.get(), 5000, buf.data(), 16u,
                              /*is_write=*/true, &info),
             STATUS_SUCCESS);
@@ -10430,7 +10501,15 @@ TEST(PagingAndFcbLockSuite, WriteReplyBogusCurrentByteOffsetIgnored) {
   size_guard.CancelAndDrain();
   size_dir.reset();
 
-  // INT64_MAX reported CurrentByteOffset is ignored: end_offset = 6016, and
+  // HAS_END_OFFSET clear with EndOffset == 0 also computes 5516 in-kernel.
+  ArmRawWriteReply(env, 16u, STATUS_SUCCESS, 16u, 0, /*flags=*/0u);
+  ASSERT_EQ(NtSyncTransferAt(sync_h.get(), 5500, buf.data(), 16u,
+                             /*is_write=*/true, &info),
+            STATUS_SUCCESS);
+  EXPECT_EQ(info, ULONG_PTR{16});
+  ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(sync_h.get(), 5516));
+
+  // INT64_MAX reported EndOffset is ignored: end_offset = 6016, and
   // cached FileSize advances only to 6016 (not INT64_MAX).
   ArmRawWriteReply(env, 16u, STATUS_SUCCESS, 16u, kMaxOffset);
   ASSERT_EQ(NtSyncTransferAt(sync_h.get(), 6000, buf.data(), 16u,
@@ -10471,7 +10550,7 @@ TEST(PagingAndFcbLockSuite, WriteReplyBogusCurrentByteOffsetIgnored) {
 
   {
     std::lock_guard<std::mutex> lock(env.st->mu);
-    EXPECT_EQ(env.st->injected_writes_consumed, 4);
+    EXPECT_EQ(env.st->injected_writes_consumed, 8);
   }
   async_h.reset();
   sync_h.reset();
@@ -10506,8 +10585,9 @@ void RunDokanDllAppendGap45Check(DWORD timeout_ms) {
   fstest::core::UniqueHandle h = std::move(*h_res.value);
   ASSERT_NO_FATAL_FAILURE(SetCurrentFilePosition(h.get(), kInitialPos));
 
-  // 4-byte and 1-byte appends: dokan/write.c sends -1 + written (3 and 0), both
-  // in [0, written). They must succeed without corrupting CurrentByteOffset.
+  // 4-byte and 1-byte appends: dokan/write.c leaves HAS_END_OFFSET clear and
+  // EndOffset == 0 until WriteFile reports the resolved append EOF (#1555).
+  // They must succeed without corrupting CurrentByteOffset.
   ULONG_PTR info = 0;
   std::array<char, 4> tail = {'T', 'A', 'I', 'L'};
   ASSERT_EQ(NtSyncTransferAt(h.get(), kWriteToEof, tail.data(), 4u,
@@ -10523,7 +10603,8 @@ void RunDokanDllAppendGap45Check(DWORD timeout_ms) {
   EXPECT_EQ(info, ULONG_PTR{1});
   ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(h.get(), kInitialPos));
 
-  // 0-byte append: dokan/write.c sends -1 + 0 = -1 with BufferLength = 0.
+  // 0-byte append: dokan/write.c sends BytesWritten = 0, Flags = 0,
+  // EndOffset = 0.
   auto zero_hits = std::make_shared<std::atomic<int>>(0);
   {
     ScopedClearHooks clear_hooks{fs};
@@ -10625,8 +10706,10 @@ TEST(PagingAndFcbLockSuite, WriteReplyAppendGap45StillSucceeds) {
   ULONG_PTR info = 0;
   bool was_pending = false;
 
-  // Raw negative CurrentByteOffset with written > 0 is rejected.
-  for (const LONGLONG bad_end : {LONGLONG{-1}, LONGLONG{-500}}) {
+  // HAS_END_OFFSET with EndOffset < BytesWritten (including the removed
+  // 0 <= reported < written shim) is rejected with STATUS_INVALID_PARAMETER.
+  for (const LONGLONG bad_end :
+       {LONGLONG{-1}, LONGLONG{-500}, LONGLONG{0}, LONGLONG{9}}) {
     SCOPED_TRACE(bad_end);
     ArmRawWriteReply(env, kLen, STATUS_SUCCESS, kLen, bad_end);
     EXPECT_EQ(NtSyncTransferAt(sync_h.get(), kWriteToEof, buf.data(), kLen,
@@ -10641,6 +10724,17 @@ TEST(PagingAndFcbLockSuite, WriteReplyAppendGap45StillSucceeds) {
       EXPECT_NE(env.st->last_write_flags & DOKAN_WRITE_TO_END_OF_FILE, 0u);
     }
   }
+  // HAS_END_OFFSET clear with non-zero EndOffset is also rejected.
+  for (const LONGLONG bad_end : {LONGLONG{-1}, LONGLONG{9}, LONGLONG{10}}) {
+    SCOPED_TRACE(bad_end);
+    ArmRawWriteReply(env, kLen, STATUS_SUCCESS, kLen, bad_end, /*flags=*/0u);
+    EXPECT_EQ(NtSyncTransferAt(sync_h.get(), kWriteToEof, buf.data(), kLen,
+                               /*is_write=*/true, &info),
+              STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    ASSERT_NO_FATAL_FAILURE(
+        AssertCurrentFilePosition(sync_h.get(), kInitialPos));
+  }
   ArmRawWriteReply(env, kLen, STATUS_SUCCESS, kLen, -1);
   EXPECT_EQ(
       NtAsyncTransferAt(async_h.get(), kWriteToEof, buf.data(), kLen,
@@ -10650,29 +10744,42 @@ TEST(PagingAndFcbLockSuite, WriteReplyAppendGap45StillSucceeds) {
   EXPECT_TRUE(was_pending);
   EXPECT_EQ(info, ULONG_PTR{0});
 
-  // Raw 0 <= reported < written (GAP-45 shim) succeeds without updating
-  // CurrentByteOffset or cached FileSize. Include kGapLen = 6000 with
-  // reported = 5999 (-1 + 6000, above initial cached EOF 4096 and above the
-  // 5000 positive control below) so forwarding reported or written to
-  // DokanApplyWriteEndLocked would be observable via
-  // FILE_NOTIFY_CHANGE_SIZE rather than masked by the <= 4096 fast path.
-  ArmRawWriteReply(env, kLen, STATUS_SUCCESS, kLen, 9);
+  constexpr ULONG kGapLen = 6000u;
+  static_assert(sizeof(EVENT_CONTEXT) + kGapLen < EVENT_CONTEXT_MAX_SIZE);
+  std::vector<uint8_t> gap_buf(kGapLen, 0x62u);
+  ArmRawWriteReply(env, kGapLen, STATUS_SUCCESS, kGapLen,
+                   static_cast<LONGLONG>(kGapLen) - 1);
+  EXPECT_EQ(NtSyncTransferAt(sync_h.get(), kWriteToEof, gap_buf.data(), kGapLen,
+                             /*is_write=*/true, &info),
+            STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(info, ULONG_PTR{0});
+  ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(sync_h.get(), kInitialPos));
+
+  // Interim append contract (#1555): HAS_END_OFFSET clear with EndOffset == 0
+  // succeeds without updating CurrentByteOffset or cached FileSize (even when
+  // BytesWritten == 6000 > initial cached EOF 4096).
+  ArmRawWriteReply(env, kLen, STATUS_SUCCESS, kLen, 0, /*flags=*/0u);
   ASSERT_EQ(NtSyncTransferAt(sync_h.get(), kWriteToEof, buf.data(), kLen,
                              /*is_write=*/true, &info),
             STATUS_SUCCESS);
   EXPECT_EQ(info, static_cast<ULONG_PTR>(kLen));
   ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(sync_h.get(), kInitialPos));
 
-  constexpr ULONG kGapLen = 6000u;
-  static_assert(sizeof(EVENT_CONTEXT) + kGapLen < EVENT_CONTEXT_MAX_SIZE);
-  std::vector<uint8_t> gap_buf(kGapLen, 0x62u);
-  ArmRawWriteReply(env, kGapLen, STATUS_SUCCESS, kGapLen,
-                   static_cast<LONGLONG>(kGapLen) - 1);
+  ArmRawWriteReply(env, kGapLen, STATUS_SUCCESS, kGapLen, 0, /*flags=*/0u);
   ASSERT_EQ(NtSyncTransferAt(sync_h.get(), kWriteToEof, gap_buf.data(), kGapLen,
                              /*is_write=*/true, &info),
             STATUS_SUCCESS);
   EXPECT_EQ(info, static_cast<ULONG_PTR>(kGapLen));
   ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(sync_h.get(), kInitialPos));
+
+  // Exact boundary: HAS_END_OFFSET with EndOffset == BytesWritten (10 <= 4096)
+  // succeeds and updates CurrentByteOffset without emitting a size notify.
+  ArmRawWriteReply(env, kLen, STATUS_SUCCESS, kLen, kLen);
+  ASSERT_EQ(NtSyncTransferAt(sync_h.get(), kWriteToEof, buf.data(), kLen,
+                             /*is_write=*/true, &info),
+            STATUS_SUCCESS);
+  EXPECT_EQ(info, static_cast<ULONG_PTR>(kLen));
+  ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(sync_h.get(), kLen));
 
   std::vector<std::wstring> seen;
   ASSERT_NO_FATAL_FAILURE(FenceSizeNotify(size_dir.get(), &size_guard,
@@ -10680,9 +10787,9 @@ TEST(PagingAndFcbLockSuite, WriteReplyAppendGap45StillSucceeds) {
                                           &sentinel_eof, timeout_ms, &seen));
   EXPECT_FALSE(ContainsNotifyLeaf(seen, L"raw_append.bin"));
 
-  // Raw reported >= written (5000 >= 10, with 4096 < 5000 < 5999) updates
+  // HAS_END_OFFSET with EndOffset == 5000 (4096 < 5000 < 6000) updates
   // CurrentByteOffset and cached FileSize, emitting FILE_NOTIFY_CHANGE_SIZE and
-  // also proving the 5999 GAP-45 reply did not silently advance cached EOF.
+  // proving the 6000-byte flag-less append did not advance cached EOF.
   ASSERT_NO_FATAL_FAILURE(
       ArmDirNotifyFilter(size_dir.get(), FILE_NOTIFY_CHANGE_SIZE, &size_guard));
   ArmRawWriteReply(env, kLen, STATUS_SUCCESS, kLen, 5000);
@@ -10696,8 +10803,17 @@ TEST(PagingAndFcbLockSuite, WriteReplyAppendGap45StillSucceeds) {
                                           &sentinel_eof, timeout_ms, &seen));
   EXPECT_TRUE(ContainsNotifyLeaf(seen, L"raw_append.bin"));
 
-  // Raw 0-byte append with reported = -1 succeeds and preserves position.
-  ArmRawWriteReply(env, kLen, STATUS_SUCCESS, 0u, -1);
+  // 0-byte append rejects negative EndOffset (with or without HAS_END_OFFSET)
+  // and accepts Flags == 0, EndOffset == 0 while preserving position.
+  for (const ULONG flags :
+       {ULONG{DOKAN_WRITE_REPLY_HAS_END_OFFSET}, ULONG{0}}) {
+    ArmRawWriteReply(env, kLen, STATUS_SUCCESS, 0u, -1, flags);
+    EXPECT_EQ(NtSyncTransferAt(sync_h.get(), kWriteToEof, buf.data(), kLen,
+                               /*is_write=*/true, &info),
+              STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+  }
+  ArmRawWriteReply(env, kLen, STATUS_SUCCESS, 0u, 0, /*flags=*/0u);
   ASSERT_EQ(NtSyncTransferAt(sync_h.get(), kWriteToEof, buf.data(), kLen,
                              /*is_write=*/true, &info),
             STATUS_SUCCESS);
@@ -10706,7 +10822,7 @@ TEST(PagingAndFcbLockSuite, WriteReplyAppendGap45StillSucceeds) {
 
   {
     std::lock_guard<std::mutex> lock(env.st->mu);
-    EXPECT_EQ(env.st->injected_writes_consumed, 7);
+    EXPECT_EQ(env.st->injected_writes_consumed, 16);
   }
   size_guard.CancelAndDrain();
   size_dir.reset();
@@ -10727,6 +10843,9 @@ void ConfigureRawPagingFile(const RawFcbMountHarness &env,
   env.st->enable_map_reads = true;
   env.st->allow_map_set_size = true;
   env.st->clamp_map_paging_writes = clamp_paging_writes;
+  env.st->map_paging_write_extra_flags = 0u;
+  env.st->map_paging_write_eof = 0;
+  env.st->map_paging_write_alloc = 0;
   env.st->suppress_map_size_queries = false;
   env.st->suppress_map_size_queries_on_set_eof = suppress_on_set_eof;
   env.st->map_std_info_eof = eof;
@@ -10823,11 +10942,23 @@ TEST(PagingAndFcbLockSuite, PagingWriteDoesNotAdvanceCachedFileSize) {
         << fstest::core::FormatNtStatus(same_eof);
 
     // Flush a second unclamped final-page paging write (after SetEndOfFile)
-    // and verify cached FileSize is still 5000 via FILE_NOTIFY_CHANGE_SIZE.
+    // carrying HAS_SIZES | GROWTH_KNOWN | EOF_EXTENDED and verify paging writes
+    // ignore them: no FILE_NOTIFY_CHANGE_SIZE and cached FileSize stays 5000.
+    fstest::core::UniqueHandle pg_dir;
+    AsyncRequestGuard pg_guard;
+    ASSERT_NO_FATAL_FAILURE(
+        OpenOverlappedDirWatchNt(env.nt_prefix, &pg_dir, &pg_guard));
+    ASSERT_NO_FATAL_FAILURE(
+        ArmDirNotifyFilter(pg_dir.get(), FILE_NOTIFY_CHANGE_SIZE, &pg_guard));
     {
       std::lock_guard<std::mutex> lock(env.st->mu);
       env.st->map_paging_writes_seen = 0;
       env.st->map_max_paging_write_end = 0;
+      env.st->map_paging_write_extra_flags = DOKAN_WRITE_REPLY_HAS_SIZES |
+                                             DOKAN_WRITE_REPLY_GROWTH_KNOWN |
+                                             DOKAN_WRITE_REPLY_EOF_EXTENDED;
+      env.st->map_paging_write_eof = 16384;
+      env.st->map_paging_write_alloc = 32768;
     }
     std::memset(bytes + kPage1Offset, 0x78u, kTailBytes);
     ASSERT_NE(::FlushViewOfFile(bytes + kPage1Offset, kTailBytes), FALSE)
@@ -10836,7 +10967,17 @@ TEST(PagingAndFcbLockSuite, PagingWriteDoesNotAdvanceCachedFileSize) {
       std::lock_guard<std::mutex> lock(env.st->mu);
       ASSERT_GE(env.st->map_paging_writes_seen, 1);
       ASSERT_GE(env.st->map_max_paging_write_end, kAllocSize);
+      env.st->map_paging_write_extra_flags = 0u;
+      env.st->map_paging_write_eof = 0;
+      env.st->map_paging_write_alloc = 0;
     }
+    std::vector<std::wstring> pg_seen;
+    ASSERT_NO_FATAL_FAILURE(
+        FenceSizeNotify(pg_dir.get(), &pg_guard, sentinel.get(),
+                        L"sentinel.bin", &sentinel_eof, timeout_ms, &pg_seen));
+    EXPECT_FALSE(ContainsNotifyLeaf(pg_seen, L"paging_eof.bin"));
+    pg_guard.CancelAndDrain();
+    pg_dir.reset();
     view.reset();
     sec.reset();
 
@@ -10975,8 +11116,7 @@ TEST(PagingAndFcbLockSuite, ReadReplyFailurePreservesCallerBuffer) {
     SCOPED_TRACE(tc.name);
     ULONG_PTR info = 0;
     std::fill(buf.begin(), buf.end(), kSentinel);
-    ArmRawReadReply(env, kReadLen, tc.reply_status, tc.reply_len, 999,
-                    kPayloadFill);
+    ArmRawReadReply(env, kReadLen, tc.reply_status, tc.reply_len, kPayloadFill);
     EXPECT_EQ(NtSyncTransferAt(sync_h.get(), /*byte_offset=*/100, buf.data(),
                                kReadLen, /*is_write=*/false, &info,
                                tc.poison_sync_iosb),
@@ -10988,8 +11128,7 @@ TEST(PagingAndFcbLockSuite, ReadReplyFailurePreservesCallerBuffer) {
 
     bool was_pending = false;
     std::fill(buf.begin(), buf.end(), kSentinel);
-    ArmRawReadReply(env, kReadLen, tc.reply_status, tc.reply_len, 999,
-                    kPayloadFill);
+    ArmRawReadReply(env, kReadLen, tc.reply_status, tc.reply_len, kPayloadFill);
     EXPECT_EQ(NtAsyncTransferAt(
                   async_h.get(), /*byte_offset=*/100, buf.data(), kReadLen,
                   /*is_write=*/false, timeout_ms, &info,
@@ -11003,7 +11142,7 @@ TEST(PagingAndFcbLockSuite, ReadReplyFailurePreservesCallerBuffer) {
   // Short non-paging read copies [0, 12) and leaves [12, 64) untouched.
   std::fill(buf.begin(), buf.end(), kSentinel);
   ULONG_PTR info = 0;
-  ArmRawReadReply(env, kReadLen, STATUS_SUCCESS, 12u, 112, kPayloadFill);
+  ArmRawReadReply(env, kReadLen, STATUS_SUCCESS, 12u, kPayloadFill);
   ASSERT_EQ(NtSyncTransferAt(sync_h.get(), 100, buf.data(), kReadLen,
                              /*is_write=*/false, &info),
             STATUS_SUCCESS);
@@ -11025,7 +11164,6 @@ TEST(PagingAndFcbLockSuite, ReadReplyFailurePreservesCallerBuffer) {
 }
 
 TEST(PagingAndFcbLockSuite, ReadReplyBogusCurrentByteOffsetIgnored) {
-  constexpr LONGLONG kMaxOffset = (std::numeric_limits<LONGLONG>::max)();
   constexpr LONGLONG kUseFilePointer = -2;
   constexpr LONGLONG kAsyncPos = 17;
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
@@ -11044,37 +11182,51 @@ TEST(PagingAndFcbLockSuite, ReadReplyBogusCurrentByteOffsetIgnored) {
   std::vector<uint8_t> buf(32u, 0xA5u);
   ULONG_PTR info = 0;
 
-  ArmRawReadReply(env, 32u, STATUS_SUCCESS, 20u, -5, 0x11u);
+  ArmRawReadReply(env, 32u, STATUS_SUCCESS, 20u, 0x11u);
   ASSERT_EQ(NtSyncTransferAt(sync_h.get(), 100, buf.data(), 32u,
                              /*is_write=*/false, &info),
             STATUS_SUCCESS);
   EXPECT_EQ(info, ULONG_PTR{20});
   ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(sync_h.get(), 120));
 
-  ArmRawReadReply(env, 32u, STATUS_SUCCESS, 32u, kMaxOffset, 0x22u);
+  ArmRawReadReply(env, 32u, STATUS_SUCCESS, 32u, 0x22u);
   ASSERT_EQ(NtSyncTransferAt(sync_h.get(), 200, buf.data(), 32u,
                              /*is_write=*/false, &info),
             STATUS_SUCCESS);
   EXPECT_EQ(info, ULONG_PTR{32});
   ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(sync_h.get(), 232));
 
-  ArmRawReadReply(env, 16u, STATUS_SUCCESS, 10u, -999, 0x33u);
+  ArmRawReadReply(env, 16u, STATUS_SUCCESS, 10u, 0x33u);
   ASSERT_EQ(NtSyncTransferAt(sync_h.get(), kUseFilePointer, buf.data(), 16u,
                              /*is_write=*/false, &info),
             STATUS_SUCCESS);
   EXPECT_EQ(info, ULONG_PTR{10});
   ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(sync_h.get(), 242));
 
-  ArmRawReadReply(env, 32u, STATUS_SUCCESS, 16u, kMaxOffset, 0x44u);
+  ArmRawReadReply(env, 32u, STATUS_SUCCESS, 16u, 0x44u);
   ASSERT_EQ(NtAsyncTransferAt(async_h.get(), 300, buf.data(), 32u,
                               /*is_write=*/false, timeout_ms, &info),
             STATUS_SUCCESS);
   EXPECT_EQ(info, ULONG_PTR{16});
   ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(async_h.get(), kAsyncPos));
 
+  // Non-zero Operation.Read.{Flags, DirectLength} are rejected on 0x812
+  // without touching the caller buffer or CurrentByteOffset.
+  for (const bool set_direct : {false, true}) {
+    std::fill(buf.begin(), buf.end(), 0xA5u);
+    ArmRawReadReply(env, 32u, STATUS_SUCCESS, 16u, 0x55u, set_direct ? 0u : 1u,
+                    set_direct ? 16u : 0u);
+    EXPECT_EQ(NtSyncTransferAt(sync_h.get(), 400, buf.data(), 32u,
+                               /*is_write=*/false, &info),
+              STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    EXPECT_TRUE(AllBytesEqual(buf, 0xA5u));
+    ASSERT_NO_FATAL_FAILURE(AssertCurrentFilePosition(sync_h.get(), 242));
+  }
+
   {
     std::lock_guard<std::mutex> lock(env.st->mu);
-    EXPECT_EQ(env.st->injected_reads_consumed, 4);
+    EXPECT_EQ(env.st->injected_reads_consumed, 6);
   }
   async_h.reset();
   sync_h.reset();
@@ -13143,6 +13295,344 @@ TEST(PagingAndFcbLockSuite,
     ASSERT_NO_FATAL_FAILURE(RunCoalescedDeferredWriteBurstCase(
         kUnmountBurstCount, /*unmount_while_queued=*/true, wait_ms, neg_ms));
   }
+}
+
+void AssertRawCachedAllocSizeEquals(HANDLE sync_h, HANDLE async_h,
+                                    DWORD expected_alloc, DWORD wait_ms) {
+  // sys/fscontrol.c delegates shared oplock eligibility to
+  // FsRtlCheckLockForOplockRequest(&Fcb->FileLock, &AllocationSize): a lock at
+  // expected_alloc sits outside [0, AllocationSize) so a Read oplock is
+  // granted, whereas a lock at expected_alloc - 1 declines it.
+  ASSERT_GT(expected_alloc, 0u);
+  ASSERT_NE(::LockFile(sync_h, expected_alloc, 0u, 1u, 0u), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  {
+    AsyncRequestGuard op_guard;
+    DWORD err = ERROR_SUCCESS;
+    EXPECT_TRUE(StartPendingOplockRequest(async_h, OPLOCK_LEVEL_CACHE_READ,
+                                          &op_guard, &err))
+        << "Expected Read oplock granted with lock at " << expected_alloc
+        << "; err=" << fstest::core::FormatWin32Error(err);
+    if (op_guard.req != nullptr && op_guard.req->pending) {
+      EXPECT_EQ(::WaitForSingleObject(op_guard.req->event.get(), 50u),
+                WAIT_TIMEOUT);
+    }
+    op_guard.CancelAndDrain();
+  }
+  ASSERT_NE(::UnlockFile(sync_h, expected_alloc, 0u, 1u, 0u), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  ASSERT_NE(::LockFile(sync_h, expected_alloc - 1u, 0u, 1u, 0u), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  AssertSharedFileOplocksDeclined(async_h, wait_ms);
+  ASSERT_NE(::UnlockFile(sync_h, expected_alloc - 1u, 0u, 1u, 0u), FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+}
+
+struct DeferredWriteMetadataCase {
+  const char *name;
+  const wchar_t *leaf;
+  LONGLONG write_offset;
+  ULONG reply_flags;
+  LONGLONG reply_end_offset;
+  LONGLONG reply_eof;
+  LONGLONG reply_alloc;
+  LONGLONG expected_pos;
+  LONGLONG expected_eof;
+  DWORD expected_alloc;  // 0 skips AllocationSize oplock probe
+  bool expect_notify;
+};
+
+void RunDeferredWriteMetadataCase(const DeferredWriteMetadataCase &tc,
+                                  DWORD wait_ms, DWORD neg_ms) {
+  SCOPED_TRACE(tc.name);
+  constexpr ULONG kWriteLen = 16u;
+  constexpr LONGLONG kInitialPos = 77;
+  const std::wstring leaf = tc.leaf;
+
+  RawFcbMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(env.Start(/*event_flags=*/0, /*gc_interval_ms=*/0,
+                                    L"defer_meta_probe.bin", wait_ms));
+
+  fstest::core::UniqueHandle map_raw;
+  fstest::core::UniqueHandle async_raw;
+  ASSERT_NO_FATAL_FAILURE(OpenRawTrackedRwPair(env, leaf, kBlockSize,
+                                               /*suppress_after_query=*/false,
+                                               &map_raw, &async_raw));
+  auto wr_res =
+      OpenNtObject(env.nt_prefix + leaf, kRawRwAccess, kShareAll,
+                   FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(wr_res.ok()) << fstest::core::FormatNtStatus(wr_res.status);
+  auto q_res = OpenNtObject(
+      env.nt_prefix + leaf, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(q_res.ok()) << fstest::core::FormatNtStatus(q_res.status);
+
+  DebugLockHandles handles;
+  handles.map_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(map_raw));
+  handles.query1_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*q_res.value));
+  auto write_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*wr_res.value));
+  auto async_h =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(async_raw));
+  ASSERT_NO_FATAL_FAILURE(SetCurrentFilePosition(write_h->get(), kInitialPos));
+
+  fstest::core::UniqueHandle sentinel;
+  LONGLONG sentinel_eof = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      OpenRawSentinel(env, L"sentinel.bin", &sentinel, &sentinel_eof));
+
+  auto open_disk = [&env]() {
+    return OpenNtObject(env.disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        /*create_options=*/0);
+  };
+  auto write_disk_res = open_disk();
+  auto reply_disk_res = open_disk();
+  ASSERT_TRUE(write_disk_res.ok() && reply_disk_res.ok());
+  auto write_disk = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*write_disk_res.value));
+  handles.reply_disk = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*reply_disk_res.value));
+
+  fstest::core::UniqueHandle size_dir;
+  AsyncRequestGuard size_guard;
+  ASSERT_NO_FATAL_FAILURE(
+      OpenOverlappedDirWatchNt(env.nt_prefix, &size_dir, &size_guard));
+  ASSERT_NO_FATAL_FAILURE(
+      ArmDirNotifyFilter(size_dir.get(), FILE_NOTIFY_CHANGE_SIZE, &size_guard));
+
+  auto write_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  auto map_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  auto ack_done = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  auto write_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto write_info = std::make_shared<std::atomic<ULONG_PTR>>(0u);
+  auto ack_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto ack_timeout = std::make_shared<std::atomic<bool>>(false);
+  ASSERT_TRUE(write_done->valid() && map_done->valid() && ack_done->valid());
+
+  {
+    ScopedWorker write_worker(wait_ms);
+    ScopedWorker map_worker(wait_ms);
+    ScopedWorker query1_worker(wait_ms);
+    ScopedWorker write_reply_worker(wait_ms);
+    HeldRepliesGuard guard(env.st, handles.reply_disk->get(), wait_ms);
+
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      ::ResetEvent(env.st->write_held.get());
+      env.st->hold_write_count = 1u;
+    }
+    const LONGLONG wr_off = tc.write_offset;
+    ASSERT_TRUE(write_worker.Start(
+        [write_h, wr_off, write_done, write_status, write_info] {
+          std::array<uint8_t, kWriteLen> data{};
+          data.fill(0x5Cu);
+          ULONG_PTR info = 0;
+          const NTSTATUS st =
+              NtSyncTransferAt(write_h->get(), wr_off, data.data(), kWriteLen,
+                               /*is_write=*/true, &info);
+          write_status->store(st, std::memory_order_release);
+          write_info->store(info, std::memory_order_release);
+          ::SetEvent(write_done->get());
+        }));
+    HANDLE wr_waits[2] = {env.st->write_held.get(), write_done->get()};
+    ASSERT_EQ(::WaitForMultipleObjects(2u, wr_waits, FALSE, wait_ms),
+              WAIT_OBJECT_0);
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      guard.write_evs = std::move(env.st->held_write_evs);
+      env.st->held_write_evs.clear();
+    }
+    ASSERT_EQ(guard.write_evs.size(), 1u);
+
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      ::ResetEvent(env.st->std_info_held.get());
+      env.st->hold_std_info = true;
+    }
+    ASSERT_TRUE(map_worker.Start([h = handles.map_h, map_done] {
+      fstest::core::UniqueHandle sec(::CreateFileMappingW(
+          h->get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+      ::SetEvent(map_done->get());
+    }));
+    std::shared_ptr<QueryWaitResult> q1;
+    ASSERT_TRUE(WaitForLockedStdInfoHold(env.st, handles, map_done->get(),
+                                         wait_ms, &guard, &query1_worker, &q1));
+
+    const HeldRawEvent held_ev = guard.write_evs[0].ev;
+    const bool started = write_reply_worker.Start(
+        [write_disk, held_ev, tc, wait_ms, ack_status, ack_timeout, ack_done] {
+          const FsctlOutcome ack =
+              SendHeldWriteReply(write_disk->get(), held_ev, STATUS_SUCCESS,
+                                 kWriteLen, tc.reply_end_offset, wait_ms,
+                                 tc.reply_flags, tc.reply_eof, tc.reply_alloc);
+          ack_timeout->store(ack.timed_out, std::memory_order_release);
+          ack_status->store(ack.status, std::memory_order_release);
+          ::SetEvent(ack_done->get());
+        });
+    if (started) {
+      guard.write_evs.clear();
+    }
+    ASSERT_TRUE(started);
+    const DWORD probe_ms = (std::min)(wait_ms, DWORD{5000});
+    ASSERT_EQ(::WaitForSingleObject(ack_done->get(), probe_ms), WAIT_OBJECT_0);
+    ASSERT_TRUE(write_reply_worker.Join(wait_ms));
+    ASSERT_FALSE(ack_timeout->load(std::memory_order_acquire));
+    ASSERT_EQ(ack_status->load(std::memory_order_acquire), STATUS_SUCCESS);
+
+    EXPECT_EQ(::WaitForSingleObject(write_done->get(), 50u), WAIT_TIMEOUT);
+    EXPECT_EQ(::WaitForSingleObject(q1->done.get(), 0u), WAIT_TIMEOUT);
+    EXPECT_EQ(::WaitForSingleObject(size_guard.req->event.get(), 0u),
+              WAIT_TIMEOUT);
+
+    // Fail the held FileStandardInformation so NtCreateSection releases
+    // MainResource RW without creating a section or overwriting cached
+    // FileSize/AllocationSize (both remain kBlockSize == 4096).
+    {
+      std::lock_guard<std::mutex> lock(env.st->mu);
+      env.st->suppress_map_size_queries = true;
+    }
+    EVENT_INFORMATION fail_std{};
+    fail_std.Length = DOKAN_EVENT_INFO_HEADER_SIZE;
+    fail_std.SerialNumber = guard.std_info_ev.serial;
+    fail_std.Status = STATUS_IO_DEVICE_ERROR;
+    const FsctlOutcome rel = SendFsctlBounded(
+        handles.reply_disk->get(), FSCTL_EVENT_PROCESS_N_PULL, &fail_std,
+        DOKAN_EVENT_INFO_HEADER_SIZE, nullptr, 0, wait_ms);
+    if (rel.succeeded_strict()) {
+      guard.std_info_pending = false;
+    }
+    ASSERT_TRUE(rel.succeeded_strict())
+        << fstest::core::FormatNtStatus(rel.status);
+
+    ASSERT_TRUE(map_worker.Join(wait_ms));
+    ASSERT_TRUE(query1_worker.Join(wait_ms));
+    ASSERT_TRUE(write_worker.Join(wait_ms));
+  }
+
+  EXPECT_EQ(write_status->load(std::memory_order_acquire), STATUS_SUCCESS);
+  EXPECT_EQ(write_info->load(std::memory_order_acquire),
+            static_cast<ULONG_PTR>(kWriteLen));
+  ASSERT_NO_FATAL_FAILURE(
+      AssertCurrentFilePosition(write_h->get(), tc.expected_pos));
+
+  std::vector<std::wstring> seen;
+  ASSERT_NO_FATAL_FAILURE(FenceSizeNotify(size_dir.get(), &size_guard,
+                                          sentinel.get(), L"sentinel.bin",
+                                          &sentinel_eof, wait_ms, &seen));
+  EXPECT_EQ(ContainsNotifyLeaf(seen, leaf), tc.expect_notify);
+  size_guard.CancelAndDrain();
+  size_dir.reset();
+
+  if (tc.expected_alloc > 0u) {
+    ASSERT_NO_FATAL_FAILURE(AssertRawCachedAllocSizeEquals(
+        write_h->get(), async_h->get(), tc.expected_alloc, wait_ms));
+  }
+  ASSERT_NO_FATAL_FAILURE(AssertRawCachedEofEquals(
+      env, write_h->get(), leaf, tc.expected_eof, kWriteLen, wait_ms, neg_ms));
+
+  sentinel.reset();
+  handles.query1_h.reset();
+  handles.map_h.reset();
+  write_h.reset();
+  async_h.reset();
+  write_disk.reset();
+  handles.reply_disk.reset();
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+}
+
+void ExerciseInvalidWriteReplyFlags(DWORD wait_ms) {
+  constexpr ULONG kWriteLen = 16u;
+  constexpr LONGLONG kInitialPos = 55;
+  RawFcbMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(env.Start(/*event_flags=*/0, /*gc_interval_ms=*/0,
+                                    L"bad_wflags_probe.bin", wait_ms));
+  fstest::core::UniqueHandle sync_h;
+  fstest::core::UniqueHandle async_h;
+  ASSERT_NO_FATAL_FAILURE(
+      OpenRawTrackedRwPair(env, L"bad_wflags.bin", kBlockSize,
+                           /*suppress_after_query=*/true, &sync_h, &async_h));
+  ASSERT_NO_FATAL_FAILURE(SetCurrentFilePosition(sync_h.get(), kInitialPos));
+
+  struct BadCase {
+    const char *name;
+    NTSTATUS status;
+    ULONG flags;
+    LONGLONG eof;
+    LONGLONG alloc;
+  };
+  constexpr BadCase kCases[] = {
+      {"unknown_bit4", STATUS_SUCCESS, 0x10u, 0, 0},
+      {"eof_ext_without_growth", STATUS_SUCCESS, DOKAN_WRITE_REPLY_EOF_EXTENDED,
+       0, 0},
+      {"has_sizes_neg_eof", STATUS_SUCCESS, DOKAN_WRITE_REPLY_HAS_SIZES, -1, 0},
+      {"has_sizes_neg_alloc", STATUS_SUCCESS, DOKAN_WRITE_REPLY_HAS_SIZES, 0,
+       -1},
+      {"no_sizes_nonzero_eof", STATUS_SUCCESS, 0u, 1, 0},
+      {"no_sizes_nonzero_alloc", STATUS_SUCCESS, 0u, 0, 1},
+      {"err_unknown_bit4", STATUS_DISK_FULL, 0x10u, 0, 0},
+      {"err_eof_ext_alone", STATUS_DISK_FULL, DOKAN_WRITE_REPLY_EOF_EXTENDED, 0,
+       0},
+  };
+  std::array<uint8_t, kWriteLen> buf{};
+  buf.fill(0x33u);
+  for (const auto &tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ULONG_PTR info = 0;
+    ArmRawWriteReply(env, kWriteLen, tc.status, kWriteLen, 0, tc.flags, tc.eof,
+                     tc.alloc);
+    EXPECT_EQ(NtSyncTransferAt(sync_h.get(), 0, buf.data(), kWriteLen,
+                               /*is_write=*/true, &info),
+              STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, ULONG_PTR{0});
+    ASSERT_NO_FATAL_FAILURE(
+        AssertCurrentFilePosition(sync_h.get(), kInitialPos));
+  }
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    EXPECT_EQ(env.st->injected_writes_consumed,
+              static_cast<int>(std::size(kCases)));
+  }
+  async_h.reset();
+  sync_h.reset();
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+}
+
+// Verifies DOKAN_DEFERRED_WRITE_RESULT preserves Flags, EndOfFile, and
+// AllocationSize across contended Fcb->MainResource deferral (including
+// sub-4 KiB EOF_EXTENDED notifications, end-offset-less append deferral, and
+// GROWTH_KNOWN non-extending overwrite suppression), and that invalid
+// Operation.Write.{Flags, EndOfFile, AllocationSize} are rejected.
+TEST(PagingAndFcbLockSuite, DeferredWritePreservesFlagsAndSizes) {
+  const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  constexpr ULONG kHasEnd = DOKAN_WRITE_REPLY_HAS_END_OFFSET;
+  constexpr ULONG kHasSizes = DOKAN_WRITE_REPLY_HAS_SIZES;
+  constexpr ULONG kGrowth = DOKAN_WRITE_REPLY_GROWTH_KNOWN;
+  constexpr ULONG kExtended = DOKAN_WRITE_REPLY_EOF_EXTENDED;
+
+  constexpr DeferredWriteMetadataCase kCases[] = {
+      {"extending_has_sizes_and_alloc", L"defer_sizes.bin", 0,
+       kHasEnd | kHasSizes | kGrowth | kExtended, 16, 10000, 16384, 16, 10000,
+       16384u, true},
+      {"sub_4k_eof_extended", L"defer_sub4k.bin", 0,
+       kHasEnd | kGrowth | kExtended, 16, 0, 0, 16, kBlockSize, 0u, true},
+      {"append_no_end_offset_eof_extended", L"defer_append.bin", -1,
+       kGrowth | kExtended, 0, 0, 0, 77, kBlockSize, 0u, true},
+      {"non_extending_overwrite_suppresses_notify", L"defer_overwrite.bin",
+       kBlockSize, kHasEnd | kHasSizes | kGrowth, kBlockSize + 16, 8192, 8192,
+       kBlockSize + 16, 8192, 0u, false},
+  };
+  for (const auto &tc : kCases) {
+    ASSERT_NO_FATAL_FAILURE(RunDeferredWriteMetadataCase(tc, wait_ms, neg_ms));
+  }
+  ASSERT_NO_FATAL_FAILURE(ExerciseInvalidWriteReplyFlags(wait_ms));
 }
 
 bool ConsumeWidePrefix(std::wstring_view *cur,

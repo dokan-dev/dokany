@@ -162,6 +162,25 @@ typedef enum _DOKAN_CORE_IO_REPLY_ACTION {
   DokanCoreIoReplyOk = 2,
 } DOKAN_CORE_IO_REPLY_ACTION;
 
+// Mirrors of DOKAN_WRITE_REPLY_* from sys/public.h, pinned via _Static_assert
+// in sys/util/irp_buffer_helper.h and sys/abi_static_asserts.c.
+#define DOKAN_CORE_WRITE_REPLY_HAS_END_OFFSET (1u << 0)
+#define DOKAN_CORE_WRITE_REPLY_HAS_SIZES (1u << 1)
+#define DOKAN_CORE_WRITE_REPLY_GROWTH_KNOWN (1u << 2)
+#define DOKAN_CORE_WRITE_REPLY_EOF_EXTENDED (1u << 3)
+#define DOKAN_CORE_WRITE_REPLY_VALID_FLAGS                                    \
+  (DOKAN_CORE_WRITE_REPLY_HAS_END_OFFSET | DOKAN_CORE_WRITE_REPLY_HAS_SIZES | \
+   DOKAN_CORE_WRITE_REPLY_GROWTH_KNOWN | DOKAN_CORE_WRITE_REPLY_EOF_EXTENDED)
+
+// Validates EVENT_INFORMATION.Operation.Write.Flags and its optional size pair.
+// Always rejects unknown bits outside DOKAN_CORE_WRITE_REPLY_VALID_FLAGS and
+// EOF_EXTENDED without GROWTH_KNOWN (even when `!is_success`). When
+// `is_success` is true, requires `end_of_file >= 0 && allocation_size >= 0` if
+// HAS_SIZES is set, and `end_of_file == 0 && allocation_size == 0` otherwise.
+bool DokanCoreValidateWriteReplyFlags(uint32_t flags, bool is_success,
+                                      int64_t end_of_file,
+                                      int64_t allocation_size);
+
 typedef struct _DOKAN_CORE_IO_REPLY_INPUT {
   int64_t resolved_start_offset;
   int64_t reported_end_offset;
@@ -170,6 +189,7 @@ typedef struct _DOKAN_CORE_IO_REPLY_INPUT {
   bool is_success;
   bool is_write;
   bool is_append;
+  bool has_end_offset;
   bool is_synchronous_io;
   bool is_paging_io;
 } DOKAN_CORE_IO_REPLY_INPUT;
@@ -191,8 +211,11 @@ typedef struct _DOKAN_CORE_IO_REPLY_PLAN {
 //   `*out_plan` zeroed so callers keep the reply status, report 0 bytes, and
 //   skip buffer writes and metadata updates (even when
 //   `reply_length > requested_length`).
-// - Rejects `is_append` on reads or paging writes, and rejects
-//   `reply_length > requested_length` (never clamps), returning
+// - Rejects `is_append` on reads or paging writes, rejects `has_end_offset` on
+//   reads, rejects `reply_length > requested_length` (never clamps), and on
+//   writes requires `reported_end_offset >= reply_length` when
+//   `has_end_offset` is true or `reported_end_offset == 0` when false
+//   (including zero-byte and non-append writes), returning
 //   `DokanCoreIoReplyInvalid` with `*out_plan` zeroed.
 // - When `reply_length == 0`: suppresses end-offset, modified-flag, and
 //   current-offset updates; sets `zero_paging_tail` only for paging reads with
@@ -200,15 +223,15 @@ typedef struct _DOKAN_CORE_IO_REPLY_PLAN {
 // - For non-append (`!is_append`) replies with `reply_length > 0`: requires
 //   `resolved_start_offset >= 0` and `resolved_start_offset + reply_length <=
 //   INT64_MAX` (else `DokanCoreIoReplyInvalid`), computing `end_offset` in the
-//   kernel and ignoring `reported_end_offset`.
+//   kernel rather than trusting `reported_end_offset`.
 // - For append (`is_write && is_append && !is_paging_io`) replies with
-//   `reply_length > 0`: rejects `reported_end_offset < 0` with
-//   `DokanCoreIoReplyInvalid`. When `0 <= reported_end_offset < reply_length`
-//   (such as `dokan/write.c` sending `-1 + writtenLength` under GAP-45),
-//   returns `DokanCoreIoReplyOk` with `has_valid_end_offset = false` so callers
-//   skip updating cached file size and current byte offset until an append
-//   end-offset ABI lands (#1555). Otherwise accepts `reported_end_offset` with
-//   `has_valid_end_offset = true`.
+//   `reply_length > 0`: when `has_end_offset` is true, accepts
+//   `reported_end_offset` (already verified `>= reply_length`) with
+//   `has_valid_end_offset = true`. When `has_end_offset` is false (with
+//   `reported_end_offset == 0`), returns `DokanCoreIoReplyOk` with
+//   `has_valid_end_offset = false` so callers skip updating cached file size
+//   and current byte offset until `DOKAN_OPERATIONS::WriteFile` returns the
+//   resolved append end offset (#1555).
 // - On non-zero `DokanCoreIoReplyOk`: sets `bytes_transferred = reply_length`,
 //   `update_modified_flags = is_write`, `update_current_offset =
 //   has_valid_end_offset && is_synchronous_io && !is_paging_io`, and

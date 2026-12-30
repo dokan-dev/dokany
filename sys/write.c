@@ -381,50 +381,87 @@ DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
   return status;
 }
 
-static BOOLEAN DokanAdvanceFcbFileSizeMax(__in PDokanFCB Fcb,
-                                          __in LONG64 WriteEndOffset,
-                                          __in BOOLEAN ForceEpochBump) {
-  if (!ForceEpochBump && DokanReadFcbFileSize(Fcb) >= WriteEndOffset) {
+// Monotonically advances cached FCB FileSize (and, when HAS_SIZES is set,
+// EOF-clamped AllocationSize) under Fcb->SizeLock; never shrinks cached sizes
+// because concurrent write completions hold MainResource shared without a
+// QuerySizeEpoch and may arrive out of order. Returns TRUE when cached FileSize
+// advanced. Keep in sync with DokanWriteResultNeedsFcbUpdate (sys/dokan.h) and
+// DokanClassifySizeEpochEffect / DokanClassifyWriteSizeEffect (sys/event.c).
+static BOOLEAN DokanAdvanceFcbSizesMax(
+    __in PDokanFCB Fcb, __in const DOKAN_DEFERRED_WRITE_RESULT *Result,
+    __in BOOLEAN ForceEpochBump) {
+  const BOOLEAN hasEndOffset =
+      (BOOLEAN)((Result->Flags & DOKAN_WRITE_REPLY_HAS_END_OFFSET) != 0u);
+  const BOOLEAN hasSizes =
+      (BOOLEAN)((Result->Flags & DOKAN_WRITE_REPLY_HAS_SIZES) != 0u);
+  const BOOLEAN hasTargetEof = (BOOLEAN)(hasEndOffset || hasSizes);
+  const LONG64 targetEof = DokanGetWriteResultTargetEof(Result);
+  const LONG64 targetAlloc = (hasSizes && Result->AllocationSize > targetEof)
+                                 ? Result->AllocationSize
+                                 : targetEof;
+  if (!ForceEpochBump &&
+      (!hasTargetEof || DokanReadFcbFileSize(Fcb) >= targetEof) &&
+      (!hasSizes || DokanReadFcbAllocationSize(Fcb) >= targetAlloc)) {
     return FALSE;
   }
+
   KIRQL oldIrql;
-  BOOLEAN advanced = FALSE;
+  BOOLEAN fileSizeAdvanced = FALSE;
+  BOOLEAN allocAdvanced = FALSE;
   KeAcquireSpinLock(&Fcb->SizeLock, &oldIrql);
-  if (Fcb->AdvancedFCBHeader.FileSize.QuadPart < WriteEndOffset) {
-    InterlockedExchange64(&Fcb->AdvancedFCBHeader.FileSize.QuadPart,
-                          WriteEndOffset);
-    DokanBumpFcbSizeEpochLocked(Fcb);
-    advanced = TRUE;
-  } else if (ForceEpochBump) {
-    // A pending overwrite or resize may already have shrunk the backing file
-    // below cached FileSize. Bump SizeEpoch under the same SizeLock that
-    // rechecks FileSize so a query dispatched before this write completed
-    // cannot publish a stale pre-write shrunk EOF (which a later
-    // FileAllocationInformation clamp would not raise back to WriteEndOffset).
+  if (hasTargetEof && Fcb->AdvancedFCBHeader.FileSize.QuadPart < targetEof) {
+    InterlockedExchange64(&Fcb->AdvancedFCBHeader.FileSize.QuadPart, targetEof);
+    fileSizeAdvanced = TRUE;
+  }
+  if (hasSizes &&
+      Fcb->AdvancedFCBHeader.AllocationSize.QuadPart < targetAlloc) {
+    InterlockedExchange64(&Fcb->AdvancedFCBHeader.AllocationSize.QuadPart,
+                          targetAlloc);
+    allocAdvanced = TRUE;
+  }
+  if (fileSizeAdvanced || allocAdvanced || ForceEpochBump) {
+    // Bump SizeEpoch under the same SizeLock that rechecks cached sizes so a
+    // query dispatched before this write completed cannot publish a stale
+    // pre-write EOF (including during a pending overwrite/resize or a
+    // sub-4 KiB EOF_EXTENDED write below the initial placeholder FileSize).
     DokanBumpFcbSizeEpochLocked(Fcb);
   }
   KeReleaseSpinLock(&Fcb->SizeLock, oldIrql);
-  return advanced;
+  return fileSizeAdvanced;
 }
 
-// Serializes non-paging EOF updates under Fcb->MainResource RO against
+// Serializes non-paging size updates under Fcb->MainResource RO against
 // DokanCompleteCreate's and DokanCompleteSetInformation's MainResource RW so a
 // completing destructive create or resize cannot interleave between recording
-// concurrent write ends and advancing FileSize, and keeps Fcb->FileName stable
-// for DokanNotifyReportChange. Caller must hold Fcb->MainResource at least
-// shared.
-static VOID DokanApplyWriteEndLocked(__in PREQUEST_CONTEXT RequestContext,
-                                     __in PDokanFCB Fcb,
-                                     __in LONG64 WriteEndOffset,
-                                     __in ULONG BytesWritten) {
+// concurrent write ends and advancing cached sizes, and keeps Fcb->FileName
+// stable for DokanNotifyReportChange. Caller must hold Fcb->MainResource at
+// least shared.
+static VOID DokanApplyWriteEndLocked(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    __in const DOKAN_DEFERRED_WRITE_RESULT *Result, __in ULONG BytesWritten) {
   ASSERT(ExIsResourceAcquiredSharedLite(Fcb->AdvancedFCBHeader.Resource) > 0);
+  const BOOLEAN hasEndOffset =
+      (BOOLEAN)((Result->Flags & DOKAN_WRITE_REPLY_HAS_END_OFFSET) != 0u);
+  const BOOLEAN hasSizes =
+      (BOOLEAN)((Result->Flags & DOKAN_WRITE_REPLY_HAS_SIZES) != 0u);
+  const BOOLEAN growthKnown =
+      (BOOLEAN)((Result->Flags & DOKAN_WRITE_REPLY_GROWTH_KNOWN) != 0u);
+  const BOOLEAN eofExtended =
+      (BOOLEAN)((Result->Flags & DOKAN_WRITE_REPLY_EOF_EXTENDED) != 0u);
   BOOLEAN recordedPendingOverwrite = FALSE;
-  if (BytesWritten > 0 && ReadAcquire(&Fcb->PendingOverwriteCount) > 0) {
-    DokanRecordOverwriteConcurrentWriteEnd(Fcb, WriteEndOffset);
+  if (BytesWritten > 0 && (hasEndOffset || hasSizes) &&
+      ReadAcquire(&Fcb->PendingOverwriteCount) > 0) {
+    // Prefer EndOffset over EndOfFile so a pre-truncate in-place write cannot
+    // resurrect a larger prior EOF across a pending overwrite or resize.
+    const LONG64 recordedEnd =
+        hasEndOffset ? Result->EndOffset : Result->EndOfFile;
+    DokanRecordOverwriteConcurrentWriteEnd(Fcb, recordedEnd);
     recordedPendingOverwrite = TRUE;
   }
-  if (DokanAdvanceFcbFileSizeMax(Fcb, WriteEndOffset,
-                                 recordedPendingOverwrite)) {
+  const BOOLEAN fileSizeAdvanced = DokanAdvanceFcbSizesMax(
+      Fcb, Result, (BOOLEAN)(recordedPendingOverwrite || eofExtended));
+  const BOOLEAN notifySize = growthKnown ? eofExtended : fileSizeAdvanced;
+  if (notifySize) {
     DokanNotifyReportChange(RequestContext, Fcb, FILE_NOTIFY_CHANGE_SIZE,
                             FILE_ACTION_MODIFIED);
   }
@@ -458,13 +495,13 @@ static VOID DokanApplyWriteCompletionFlags(__in PREQUEST_CONTEXT RequestContext,
 _IRQL_requires_max_(APC_LEVEL) _Check_return_ BOOLEAN
     DokanTryCompleteWrite(__in PREQUEST_CONTEXT RequestContext,
                           __in const EVENT_INFORMATION *EventInfo,
-                          __out PLONG64 OutDeferredWriteEnd) {
+                          __out PDOKAN_DEFERRED_WRITE_RESULT OutDeferredWrite) {
   PDokanFCB fcb;
   PDokanCCB ccb;
   PFILE_OBJECT fileObject;
   BOOLEAN isPagingIo = FALSE;
 
-  *OutDeferredWriteEnd = 0;
+  RtlZeroMemory(OutDeferredWrite, sizeof(*OutDeferredWrite));
 
   fileObject = RequestContext->IrpSp->FileObject;
   ASSERT(fileObject != NULL);
@@ -485,9 +522,10 @@ _IRQL_requires_max_(APC_LEVEL) _Check_return_ BOOLEAN
   fcb = ccb->Fcb;
   ASSERT(fcb != NULL);
 
-  // ValidateMatchedReplyPayloadLocked exempts IRP_MJ_WRITE from inline-buffer
-  // bounds checks because BufferLength carries bytes written, so this is the
-  // authoritative bound against Parameters.Write.Length.
+  // ValidateReplyBatch verified BufferLength fits inside the frame; for
+  // IRP_MJ_WRITE, DokanValidateIrpIoReply additionally requires
+  // BufferLength == 0, valid Operation.Write.{Flags, EndOfFile,
+  // AllocationSize, EndOffset}, and BytesWritten <= Parameters.Write.Length.
   const ULONG writeLength = RequestContext->IrpSp->Parameters.Write.Length;
   DOKAN_CORE_IO_REPLY_PLAN plan = {0};
   const DOKAN_CORE_IO_REPLY_ACTION action = DokanValidateIrpIoReply(
@@ -498,12 +536,14 @@ _IRQL_requires_max_(APC_LEVEL) _Check_return_ BOOLEAN
     if (action == DokanCoreIoReplyFailed) {
       RequestContext->Irp->IoStatus.Status = EventInfo->Status;
     } else {
-      DOKAN_LOG_FINE_IRP(RequestContext,
-                         "Rejected invalid write reply Status=0x%08lx "
-                         "WriteLen=%lu ReplyLen=%lu ReportedEnd=%lld",
-                         (ULONG)EventInfo->Status, writeLength,
-                         EventInfo->BufferLength,
-                         EventInfo->Operation.Write.CurrentByteOffset.QuadPart);
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "Rejected invalid write reply Status=0x%08lx WriteLen=%lu "
+          "BufLen=%lu BytesWritten=%lu Flags=0x%08lx ReportedEnd=%lld",
+          (ULONG)EventInfo->Status, writeLength, EventInfo->BufferLength,
+          EventInfo->Operation.Write.BytesWritten,
+          EventInfo->Operation.Write.Flags,
+          EventInfo->Operation.Write.EndOffset.QuadPart);
       RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
     }
     return TRUE;
@@ -513,22 +553,25 @@ _IRQL_requires_max_(APC_LEVEL) _Check_return_ BOOLEAN
   RequestContext->Irp->IoStatus.Information = plan.bytes_transferred;
 
   const LONG64 writeEnd = (LONG64)plan.end_offset;
+  DOKAN_DEFERRED_WRITE_RESULT writeResult = {0};
+  DokanInitDeferredWriteResult(EventInfo, (BOOLEAN)plan.has_valid_end_offset,
+                               writeEnd, &writeResult);
   // Paging data writes never extend logical EOF (WDK/FastFAT contract and
-  // DOKAN_OPERATIONS::WriteFile), so do not advance cached FileSize or bump
-  // SizeEpoch here; otherwise a backend that does not clamp a final-page paging
-  // write would inflate cached FileSize past EOF. Also skip FCB locking,
-  // deferral, and change notifications on paging I/O (avoiding deadlock with
-  // Mm/Cc and unlocked fcb->FileName reads). Paging set-size updates remain in
-  // DokanApplyCompletedSetFileSize (sys/fileinfo.c). Fast-path non-paging
-  // writes when no destructive create or size change is in flight and FileSize
-  // already covers writeEnd.
-  const BOOLEAN needsEofUpdate =
+  // DOKAN_OPERATIONS::WriteFile), so do not advance cached sizes, apply
+  // HAS_SIZES/EOF_EXTENDED, or bump SizeEpoch here; otherwise a backend that
+  // does not clamp a final-page paging write would inflate cached FileSize past
+  // EOF. Also skip FCB locking, deferral, and change notifications on paging
+  // I/O (avoiding deadlock with Mm/Cc and unlocked fcb->FileName reads). Paging
+  // set-size updates remain in DokanApplyCompletedSetFileSize (sys/fileinfo.c).
+  // Keep this fast-path predicate in sync with DokanClassifySizeEpochEffect /
+  // DokanClassifyWriteSizeEffect (sys/event.c).
+  const BOOLEAN needsFcbUpdate =
       (BOOLEAN)(!isPagingIo && plan.bytes_transferred > 0 &&
-                plan.has_valid_end_offset &&
-                (ReadAcquire(&fcb->PendingOverwriteCount) != 0 ||
-                 DokanReadFcbFileSize(fcb) < writeEnd));
-  if (needsEofUpdate) {
-    // Defer the entire EOF update, flag/offset update, and IRP completion when
+                DokanWriteResultNeedsFcbUpdate(
+                    fcb, &writeResult,
+                    (BOOLEAN)(ReadAcquire(&fcb->PendingOverwriteCount) != 0)));
+  if (needsFcbUpdate) {
+    // Defer the entire size update, flag/offset update, and IRP completion when
     // MainResource is contended so the reply thread does not block behind a
     // section flush or NtCreateSection waiting on user mode. Do not advance
     // FileSize inline while deferring only
@@ -536,10 +579,10 @@ _IRQL_requires_max_(APC_LEVEL) _Check_return_ BOOLEAN
     // DokanCompleteCreate and DokanApplyCompletedSetFileSize and could roll
     // FileSize backward.
     if (!DokanFCBTryLockRO(fcb)) {
-      *OutDeferredWriteEnd = writeEnd;
+      *OutDeferredWrite = writeResult;
       return FALSE;
     }
-    DokanApplyWriteEndLocked(RequestContext, fcb, writeEnd,
+    DokanApplyWriteEndLocked(RequestContext, fcb, &writeResult,
                              plan.bytes_transferred);
     DokanFCBUnlock(fcb);
   }
@@ -550,9 +593,9 @@ _IRQL_requires_max_(APC_LEVEL) _Check_return_ BOOLEAN
   return TRUE;
 }
 
-_IRQL_requires_max_(APC_LEVEL) VOID
-    DokanFinishDeferredWrite(__in PREQUEST_CONTEXT RequestContext,
-                             __in LONG64 WriteEndOffset) {
+_IRQL_requires_max_(APC_LEVEL) VOID DokanFinishDeferredWrite(
+    __in PREQUEST_CONTEXT RequestContext,
+    __in const DOKAN_DEFERRED_WRITE_RESULT *WriteResult) {
   PFILE_OBJECT fileObject = RequestContext->IrpSp->FileObject;
   if (fileObject == NULL || fileObject->FsContext2 == NULL) {
     ASSERT(FALSE);
@@ -566,16 +609,20 @@ _IRQL_requires_max_(APC_LEVEL) VOID
   }
   ASSERT(!BooleanFlagOn(RequestContext->Irp->Flags, IRP_PAGING_IO));
   const ULONG bytesWritten = (ULONG)RequestContext->Irp->IoStatus.Information;
-  ASSERT(bytesWritten > 0 && WriteEndOffset >= (LONG64)bytesWritten);
+  const BOOLEAN hasEndOffset =
+      (BOOLEAN)((WriteResult->Flags & DOKAN_WRITE_REPLY_HAS_END_OFFSET) != 0u);
+  ASSERT(bytesWritten > 0 &&
+         (!hasEndOffset || WriteResult->EndOffset >= (LONG64)bytesWritten));
 
   DokanFCBLockRO(fcb);
-  DokanApplyWriteEndLocked(RequestContext, fcb, WriteEndOffset, bytesWritten);
+  DokanApplyWriteEndLocked(RequestContext, fcb, WriteResult, bytesWritten);
   DokanFCBUnlock(fcb);
 
   const BOOLEAN updateCurrentOffset =
-      (BOOLEAN)((ReadNoFence((LONG const volatile *)&fileObject->Flags) &
+      (BOOLEAN)(hasEndOffset &&
+                (ReadNoFence((LONG const volatile *)&fileObject->Flags) &
                  FO_SYNCHRONOUS_IO) != 0);
   DokanApplyWriteCompletionFlags(RequestContext, fcb, fileObject,
                                  /*UpdateModifiedFlags=*/TRUE,
-                                 updateCurrentOffset, WriteEndOffset);
+                                 updateCurrentOffset, WriteResult->EndOffset);
 }

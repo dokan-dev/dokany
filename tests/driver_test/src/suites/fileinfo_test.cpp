@@ -280,6 +280,18 @@ struct DeferredOpState {
   ULONG create_info = 0;
 };
 
+struct InjectedSetFilePlan {
+  bool armed = false;
+  ULONG info_class = 0;
+  NTSTATUS status = STATUS_SUCCESS;
+  ULONG flags = 0;
+  ULONG outcome = 0;
+  ULONG notify_filter = 0;
+  ULONG reserved0 = 0;
+  LONGLONG end_of_file = 0;
+  LONGLONG allocation_size = 0;
+};
+
 struct RawQueryPumpState {
   UniqueHandle disk;
   UniqueHandle reply_disk;
@@ -303,8 +315,10 @@ struct RawQueryPumpState {
   std::atomic<size_t> root_disp_replies{0};
   std::atomic<size_t> dir_set_size_seen{0};
   std::atomic<size_t> overwrite_creates_seen{0};
+  std::atomic<size_t> setfile_plans_consumed{0};
   std::mutex mu;
   InjectedQueryPlan plan{};
+  InjectedSetFilePlan setfile_plan{};
   DeferredQueryState deferred_query{};
   DeferredWriteState deferred_write{};
   DeferredOpState deferred_op{};
@@ -507,8 +521,10 @@ bool CompleteDeferredWrite(RawQueryPumpState *st, NTSTATUS status) {
   RawReplyBuffer reply_buf;
   EVENT_INFORMATION *reply = reply_buf.Reset(item.serial, item.context);
   if (fstest::nt::NtSuccess(status)) {
-    reply->BufferLength = item.length;
-    reply->Operation.Write.CurrentByteOffset.QuadPart = item.end_offset;
+    reply->BufferLength = 0u;
+    reply->Operation.Write.BytesWritten = item.length;
+    reply->Operation.Write.Flags = DOKAN_WRITE_REPLY_HAS_END_OFFSET;
+    reply->Operation.Write.EndOffset.QuadPart = item.end_offset;
   }
   reply->Status = status;
   const FsctlOutcome res = SendFsctlBounded(
@@ -807,18 +823,17 @@ void HandleRawRead(const RawQueryPumpState *st, const EVENT_CONTEXT *ev,
   }
   EVENT_INFORMATION *reply =
       reply_buf->Reset(ev->SerialNumber, ev->Context, to_read);
-  reply->Operation.Read.CurrentByteOffset.QuadPart =
-      offset + static_cast<LONGLONG>(to_read);
   reply->Status = STATUS_SUCCESS;
 }
 
 bool HandleRawWrite(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
                     RawReplyBuffer *reply_buf) {
-  // IRP_MJ_WRITE replies carry no inline payload: Length stays
-  // sizeof(EVENT_INFORMATION) while BufferLength reports bytes written.
+  // IRP_MJ_WRITE replies carry no inline payload: BufferLength stays 0 and
+  // Operation.Write.BytesWritten reports bytes written.
   const ULONG written = ev->Operation.Write.BufferLength;
   const LONGLONG offset = ev->Operation.Write.ByteOffset.QuadPart;
-  const LONGLONG end_offset = offset + static_cast<LONGLONG>(written);
+  const LONGLONG end_offset =
+      (offset >= 0) ? (offset + static_cast<LONGLONG>(written)) : 0;
   if (TryCaptureDeferredWrite(st, ev, end_offset)) {
     return false;
   }
@@ -833,9 +848,31 @@ bool HandleRawWrite(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
     }
   }
   EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, ev->Context);
-  reply->BufferLength = written;
-  reply->Operation.Write.CurrentByteOffset.QuadPart = end_offset;
+  reply->BufferLength = 0u;
+  reply->Operation.Write.BytesWritten = written;
+  if (offset >= 0) {
+    reply->Operation.Write.Flags = DOKAN_WRITE_REPLY_HAS_END_OFFSET;
+    reply->Operation.Write.EndOffset.QuadPart = end_offset;
+  }
   reply->Status = STATUS_SUCCESS;
+  return true;
+}
+
+void ArmSetFilePlan(RawQueryPumpState *st, InjectedSetFilePlan plan) {
+  plan.armed = true;
+  std::lock_guard<std::mutex> lock(st->mu);
+  st->setfile_plan = plan;
+}
+
+bool TryConsumeSetFilePlan(RawQueryPumpState *st, ULONG info_class,
+                           InjectedSetFilePlan *out) {
+  std::lock_guard<std::mutex> lock(st->mu);
+  if (!st->setfile_plan.armed || st->setfile_plan.info_class != info_class) {
+    return false;
+  }
+  *out = st->setfile_plan;
+  st->setfile_plan = InjectedSetFilePlan{};
+  st->setfile_plans_consumed.fetch_add(1u, std::memory_order_acq_rel);
   return true;
 }
 
@@ -845,12 +882,24 @@ bool HandleRawSetInformation(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
   if (ev->Context == kRootContext && ev->ProcessId == st->self_pid &&
       (info_class == kFileDispositionInfoClass ||
        info_class == kFileDispositionInfoExClass)) {
-    // Reply STATUS_SUCCESS with Operation.Delete.DeletePending left zero to
-    // verify the kernel checks request delete intent on the volume root.
+    // Reply STATUS_SUCCESS with zeroed Operation.SetFile (no DeletePending
+    // echo) to verify the kernel checks request delete intent on volume root.
     st->root_disp_replies.fetch_add(1u, std::memory_order_acq_rel);
     EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, ev->Context);
-    reply->Operation.Delete.DeletePending = FALSE;
     reply->Status = STATUS_SUCCESS;
+    return true;
+  }
+  InjectedSetFilePlan set_plan{};
+  if (ev->Context == kTargetContext && ev->ProcessId == st->self_pid &&
+      TryConsumeSetFilePlan(st, info_class, &set_plan)) {
+    EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, ev->Context);
+    reply->Status = set_plan.status;
+    reply->Operation.SetFile.Flags = set_plan.flags;
+    reply->Operation.SetFile.Outcome = set_plan.outcome;
+    reply->Operation.SetFile.NotifyFilter = set_plan.notify_filter;
+    reply->Operation.SetFile.Reserved0 = set_plan.reserved0;
+    reply->Operation.SetFile.EndOfFile.QuadPart = set_plan.end_of_file;
+    reply->Operation.SetFile.AllocationSize.QuadPart = set_plan.allocation_size;
     return true;
   }
   const bool is_set_size = (info_class == kFileEndOfFileInfoClass ||
@@ -1863,6 +1912,183 @@ TEST(FileInfoSuite, RawRootDeleteWithZeroEchoIsRejected) {
   });
 }
 
+void ExerciseRawSetFileSizeReplyValidation(RawQueryPumpState *st, HANDLE h) {
+  struct SizeReplyCase {
+    const char *name;
+    ULONG flags;
+    ULONG outcome;
+    ULONG notify_filter;
+    ULONG reserved0;
+    LONGLONG eof;
+    LONGLONG alloc;
+    NTSTATUS expected;
+  };
+  constexpr SizeReplyCase kCases[] = {
+      {"zero_fields", 0u, 0u, 0u, 0u, 0, 0, STATUS_SUCCESS},
+      {"has_sizes_valid", DOKAN_SETFILE_REPLY_HAS_SIZES, 0u, 0u, 0u, 8192, 8192,
+       STATUS_SUCCESS},
+      {"has_sizes_zero", DOKAN_SETFILE_REPLY_HAS_SIZES, 0u, 0u, 0u, 0, 0,
+       STATUS_SUCCESS},
+      {"has_sizes_neg_eof", DOKAN_SETFILE_REPLY_HAS_SIZES, 0u, 0u, 0u, -1, 8192,
+       STATUS_INVALID_PARAMETER},
+      {"has_sizes_neg_alloc", DOKAN_SETFILE_REPLY_HAS_SIZES, 0u, 0u, 0u, 8192,
+       -1, STATUS_INVALID_PARAMETER},
+      {"no_flag_nonzero_eof", 0u, 0u, 0u, 0u, 8192, 0,
+       STATUS_INVALID_PARAMETER},
+      {"no_flag_nonzero_alloc", 0u, 0u, 0u, 0u, 0, 8192,
+       STATUS_INVALID_PARAMETER},
+      {"reserved_flag_bit1", 2u, 0u, 0u, 0u, 0, 0, STATUS_INVALID_PARAMETER},
+      {"reserved_flag_bit2", 4u, 0u, 0u, 0u, 0, 0, STATUS_INVALID_PARAMETER},
+      {"outcome_nonzero", 0u, 1u, 0u, 0u, 0, 0, STATUS_INVALID_PARAMETER},
+      {"notify_filter_nonzero", 0u, 0u, 1u, 0u, 0, 0, STATUS_INVALID_PARAMETER},
+      {"reserved0_nonzero", 0u, 0u, 0u, 1u, 0, 0, STATUS_INVALID_PARAMETER},
+  };
+  for (const bool is_alloc : {false, true}) {
+    const ULONG cls =
+        is_alloc ? kFileAllocationInfoClass : kFileEndOfFileInfoClass;
+    for (const auto &tc : kCases) {
+      SCOPED_TRACE(std::string(is_alloc ? "alloc:" : "eof:") + tc.name);
+      const size_t before =
+          st->setfile_plans_consumed.load(std::memory_order_acquire);
+      InjectedSetFilePlan plan{};
+      plan.info_class = cls;
+      plan.flags = tc.flags;
+      plan.outcome = tc.outcome;
+      plan.notify_filter = tc.notify_filter;
+      plan.reserved0 = tc.reserved0;
+      plan.end_of_file = tc.eof;
+      plan.allocation_size = tc.alloc;
+      ArmSetFilePlan(st, plan);
+      const auto res = is_alloc ? SetAllocationSizeNt(h, kSeededFileSize)
+                                : SetEndOfFileNt(h, kSeededFileSize);
+      EXPECT_EQ(res.status, tc.expected) << FormatNtStatus(res.status);
+      EXPECT_EQ(st->setfile_plans_consumed.load(std::memory_order_acquire),
+                before + 1u);
+    }
+  }
+}
+
+TEST(FileInfoSuite, RawDispositionUsesRequestIntentAndValidatesSetFileReply) {
+  RunWithRawQuerySession([](RawQueryPumpState *st, const std::wstring &,
+                            const std::wstring &nt_prefix, DWORD) {
+    constexpr ACCESS_MASK kAccess =
+        DELETE | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    constexpr ULONG kOpts = fstest::nt::kFileNonDirectoryFile |
+                            fstest::nt::kFileSynchronousIoNonalert;
+    const std::wstring path = nt_prefix + L"target.bin";
+    auto h = OpenNtObject(path, kAccess, kShareAll, kOpts);
+    ASSERT_TRUE(h.ok()) << FormatNtStatus(h.status);
+    ExpectDeletePending(h.value->get(), false);
+
+    // Zeroed Operation.SetFile (no DeletePending echo) sets DeletePending from
+    // the validated request intent.
+    InjectedSetFilePlan ok_disp{};
+    ok_disp.info_class = kFileDispositionInfoClass;
+    ArmSetFilePlan(st, ok_disp);
+    ASSERT_EQ(SetDisposition(h.value->get(), true).status, STATUS_SUCCESS);
+    ExpectDeletePending(h.value->get(), true);
+    EXPECT_EQ(
+        OpenNtObject(path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, kOpts)
+            .status,
+        STATUS_DELETE_PENDING);
+
+    // Non-zero Operation.SetFile fields (including HAS_SIZES and error-status
+    // non-zero Flags) are rejected on disposition and preserve DeletePending.
+    struct BadDispCase {
+      const char *name;
+      NTSTATUS status;
+      ULONG flags;
+      ULONG outcome;
+      ULONG notify_filter;
+      ULONG reserved0;
+      LONGLONG eof;
+      LONGLONG alloc;
+    };
+    constexpr BadDispCase kBadDisp[] = {
+        {"flags_has_sizes", STATUS_SUCCESS, DOKAN_SETFILE_REPLY_HAS_SIZES, 0u,
+         0u, 0u, 0, 0},
+        {"flags_bit1", STATUS_SUCCESS, 2u, 0u, 0u, 0u, 0, 0},
+        {"flags_bit2", STATUS_SUCCESS, 4u, 0u, 0u, 0u, 0, 0},
+        {"outcome", STATUS_SUCCESS, 0u, 1u, 0u, 0u, 0, 0},
+        {"notify_filter", STATUS_SUCCESS, 0u, 0u, 1u, 0u, 0, 0},
+        {"reserved0", STATUS_SUCCESS, 0u, 0u, 0u, 1u, 0, 0},
+        {"eof_nonzero", STATUS_SUCCESS, 0u, 0u, 0u, 0u, 1, 0},
+        {"alloc_nonzero", STATUS_SUCCESS, 0u, 0u, 0u, 0u, 0, 1},
+        {"error_with_flags", STATUS_ACCESS_DENIED, 1u, 0u, 0u, 0u, 0, 0},
+    };
+    for (const auto &tc : kBadDisp) {
+      SCOPED_TRACE(tc.name);
+      const size_t before =
+          st->setfile_plans_consumed.load(std::memory_order_acquire);
+      InjectedSetFilePlan bad{};
+      bad.info_class = kFileDispositionInfoClass;
+      bad.status = tc.status;
+      bad.flags = tc.flags;
+      bad.outcome = tc.outcome;
+      bad.notify_filter = tc.notify_filter;
+      bad.reserved0 = tc.reserved0;
+      bad.end_of_file = tc.eof;
+      bad.allocation_size = tc.alloc;
+      ArmSetFilePlan(st, bad);
+      const auto res = SetDisposition(h.value->get(), false);
+      EXPECT_EQ(res.status, STATUS_INVALID_PARAMETER)
+          << FormatNtStatus(res.status);
+      EXPECT_EQ(st->setfile_plans_consumed.load(std::memory_order_acquire),
+                before + 1u);
+      ExpectDeletePending(h.value->get(), true);
+    }
+
+    // Clearing disposition with zeroed Operation.SetFile clears DeletePending.
+    ArmSetFilePlan(st, ok_disp);
+    ASSERT_EQ(SetDisposition(h.value->get(), false).status, STATUS_SUCCESS);
+    ExpectDeletePending(h.value->get(), false);
+    {
+      auto reopen = OpenNtObject(path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                 kShareAll, kOpts);
+      EXPECT_TRUE(reopen.ok()) << FormatNtStatus(reopen.status);
+    }
+
+    // Rejecting non-zero Flags on a set-delete request leaves DeletePending
+    // false.
+    InjectedSetFilePlan bad_set = ok_disp;
+    bad_set.flags = DOKAN_SETFILE_REPLY_HAS_SIZES;
+    ArmSetFilePlan(st, bad_set);
+    EXPECT_EQ(SetDisposition(h.value->get(), true).status,
+              STATUS_INVALID_PARAMETER);
+    ExpectDeletePending(h.value->get(), false);
+
+    if (fstest::core::GetOsInfo().build >= fstest::core::kBuildWin10_1709) {
+      InjectedSetFilePlan ok_ex{};
+      ok_ex.info_class = kFileDispositionInfoExClass;
+      ArmSetFilePlan(st, ok_ex);
+      ASSERT_EQ(
+          SetDispositionEx(h.value->get(), fstest::nt::kFileDispositionDelete)
+              .status,
+          STATUS_SUCCESS);
+      ExpectDeletePending(h.value->get(), true);
+
+      InjectedSetFilePlan bad_ex = ok_ex;
+      bad_ex.flags = DOKAN_SETFILE_REPLY_HAS_SIZES;
+      ArmSetFilePlan(st, bad_ex);
+      EXPECT_EQ(SetDispositionEx(h.value->get(),
+                                 fstest::nt::kFileDispositionDoNotDelete)
+                    .status,
+                STATUS_INVALID_PARAMETER);
+      ExpectDeletePending(h.value->get(), true);
+
+      ArmSetFilePlan(st, ok_ex);
+      ASSERT_EQ(SetDispositionEx(h.value->get(),
+                                 fstest::nt::kFileDispositionDoNotDelete)
+                    .status,
+                STATUS_SUCCESS);
+      ExpectDeletePending(h.value->get(), false);
+    }
+
+    ASSERT_NO_FATAL_FAILURE(
+        ExerciseRawSetFileSizeReplyValidation(st, h.value->get()));
+  });
+}
+
 TEST(FileInfoSuite, NetworkPhysicalNameReportsLengthOnSuccessAndOverflow) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   const auto &ntdll = fstest::core::Ntdll();
@@ -2043,8 +2269,8 @@ TEST(FileInfoSuite, PermissiveBackendCannotMarkVolumeRootDeletePending) {
     ExpectRootCleanupNotDeletePending(*fs);
   }
 
-  // Non-zero NT_SUCCESS callback results leave Operation.Delete.DeletePending
-  // zero in dokan/setfile.c; the kernel must still reject the root delete.
+  // Non-zero NT_SUCCESS callback results must still preserve
+  // STATUS_CANNOT_DELETE precedence on the volume root.
   constexpr NTSTATUS kStatusObjectNameExists =
       static_cast<NTSTATUS>(0x40000000L);
   static_assert(fstest::nt::NtSuccess(kStatusObjectNameExists));
@@ -4180,8 +4406,8 @@ TEST(FileInfoSuite, WriteProtectedMountAllowsOverlappedFilePositionInfo) {
 
 // Verifies non-zero NT_SUCCESS SetFileDisposition replies on non-root files
 // normalize to STATUS_INVALID_PARAMETER without altering
-// DOKAN_FCB_STATE_DELETE_PENDING or DOKAN_DELETE_ON_CLOSE (dokan/setfile.c
-// leaves Operation.Delete.DeletePending zero when status != STATUS_SUCCESS).
+// DOKAN_FCB_STATE_DELETE_PENDING or DOKAN_DELETE_ON_CLOSE (only exact
+// STATUS_SUCCESS commits a disposition transition).
 TEST(FileInfoSuite,
      NonZeroNtSuccessDispositionReplyNormalizedAndPreservesState) {
   constexpr NTSTATUS kStatusObjectNameExists =

@@ -570,12 +570,20 @@ VOID DokanCompleteDirectoryControl(__in PREQUEST_CONTEXT RequestContext,
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p",
                      RequestContext->IrpSp->FileObject);
 
-  buffer = GetOutputBuffer(RequestContext->Irp);
   bufferLen = RequestContext->IrpSp->Parameters.QueryDirectory.Length;
   ccb = (RequestContext->IrpSp->FileObject != NULL)
             ? RequestContext->IrpSp->FileObject->FsContext2
             : NULL;
 
+  if (EventInfo->Operation.Directory.Reserved0 != 0) {
+    DokanRewindCursorOnFailedRestart(RequestContext->IrpSp->Flags, ccb);
+    RequestContext->Irp->IoStatus.Information = 0;
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    DokanFreeAllocatedMdl(RequestContext);
+    return;
+  }
+
+  buffer = GetOutputBuffer(RequestContext->Irp);
   if (bufferLen == 0 || buffer == NULL || bufferLen < EventInfo->BufferLength) {
     DokanRewindCursorOnFailedRestart(RequestContext->IrpSp->Flags, ccb);
     RequestContext->Irp->IoStatus.Information = 0;

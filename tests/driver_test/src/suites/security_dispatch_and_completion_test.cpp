@@ -119,11 +119,10 @@ FsctlOutcome ArmRawSession(HANDLE disk, DWORD timeout_ms) {
                           sizeof(probe), nullptr, 0, timeout_ms);
 }
 
-std::vector<uint8_t> BuildReplyWithPayload(ULONG64 serial, NTSTATUS status,
-                                           ULONG64 context,
-                                           const uint8_t *payload,
-                                           ULONG payload_len,
-                                           ULONG reported_buffer_len) {
+std::vector<uint8_t> BuildReplyWithPayload(
+    ULONG64 serial, NTSTATUS status, ULONG64 context, const uint8_t *payload,
+    ULONG payload_len, ULONG reported_buffer_len, ULONG length_needed = 0u,
+    ULONG reserved0 = 0u) {
   const size_t total = (std::max)(sizeof(EVENT_INFORMATION),
                                   offsetof(EVENT_INFORMATION, Buffer) +
                                       static_cast<size_t>(payload_len));
@@ -134,6 +133,8 @@ std::vector<uint8_t> BuildReplyWithPayload(ULONG64 serial, NTSTATUS status,
   reply->Status = status;
   reply->Context = context;
   reply->BufferLength = reported_buffer_len;
+  reply->Operation.Security.LengthNeeded = length_needed;
+  reply->Operation.Security.Reserved0 = reserved0;
   if (payload != nullptr && payload_len > 0) {
     std::memcpy(buf.data() + offsetof(EVENT_INFORMATION, Buffer), payload,
                 payload_len);
@@ -496,6 +497,137 @@ void CloseHandleWhilePumping(HANDLE disk, RawSessionStopGuard *stop_guard,
   EXPECT_TRUE(joined);
 }
 
+template <typename RunQueryFn>
+void VerifyQuerySecurityOverflowAndArmValidation(
+    const RunQueryFn &run_query, SECURITY_INFORMATION full_info,
+    const std::vector<uint8_t> &valid_sd) {
+  // (b1) Explicit STATUS_BUFFER_OVERFLOW with BufferLength == 0 and valid
+  // Operation.Security.LengthNeeded in [20, DOKAN_MAX_SELF_RELATIVE_SD_BYTES]
+  // (including > 16 KiB) and strictly greater than caller length reports the
+  // required length without modifying the caller buffer.
+  struct ValidOverflowCase {
+    ULONG out_len;
+    ULONG length_needed;
+  };
+  constexpr ValidOverflowCase kValidOverflows[] = {
+      {0u, 20u},
+      {19u, 20u},
+      {64u, 65u},
+      {0u, 128u},
+      {0u, static_cast<ULONG>(VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE) + 1u},
+      {0u, DOKAN_MAX_SELF_RELATIVE_SD_BYTES},
+  };
+  for (const auto &tc : kValidOverflows) {
+    SCOPED_TRACE("out_len=" + std::to_string(tc.out_len) +
+                 " needed=" + std::to_string(tc.length_needed));
+    std::vector<uint8_t> out;
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    ULONG needed = 0;
+    ASSERT_NO_FATAL_FAILURE(run_query(
+        OWNER_SECURITY_INFORMATION, tc.out_len, STATUS_BUFFER_OVERFLOW, nullptr,
+        0u, /*reply_reported_len=*/0u, tc.out_len > 0u ? &out : nullptr, &st,
+        &needed, tc.length_needed));
+    EXPECT_EQ(st, STATUS_BUFFER_TOO_SMALL) << fstest::core::FormatNtStatus(st);
+    EXPECT_EQ(needed, tc.length_needed);
+    if (tc.out_len > 0u) {
+      EXPECT_TRUE(AllBytesEqual(out.data(), out.size(), kSentinelByte));
+    }
+  }
+
+  // (b2) Invalid STATUS_BUFFER_OVERFLOW replies (in-bounds BufferLength > 0,
+  // Reserved0 != 0, LengthNeeded <= caller length, < 20, or > 131220) fail
+  // with STATUS_INVALID_PARAMETER and needed == 0 without unmounting.
+  struct InvalidOverflowCase {
+    const char *name;
+    ULONG out_len;
+    ULONG inline_len;
+    ULONG length_needed;
+    ULONG reserved0;
+  };
+  constexpr InvalidOverflowCase kInvalidOverflows[] = {
+      {"needed_zero", 0u, 0u, 0u, 0u},
+      {"needed_19", 0u, 0u, 19u, 0u},
+      {"needed_131221", 0u, 0u, DOKAN_MAX_SELF_RELATIVE_SD_BYTES + 1u, 0u},
+      {"needed_u32max", 0u, 0u, 0xFFFFFFFFu, 0u},
+      {"needed_eq_caller", 64u, 0u, 64u, 0u},
+      {"needed_lt_caller", 64u, 0u, 32u, 0u},
+      {"inline_buflen_nonzero", 0u, 4u, 128u, 0u},
+      {"reserved0_nonzero", 0u, 0u, 128u, 1u},
+  };
+  constexpr uint8_t kInlineDummy[4] = {1u, 2u, 3u, 4u};
+  for (const auto &tc : kInvalidOverflows) {
+    SCOPED_TRACE(tc.name);
+    std::vector<uint8_t> out;
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    ULONG needed = 0;
+    ASSERT_NO_FATAL_FAILURE(run_query(
+        OWNER_SECURITY_INFORMATION, tc.out_len, STATUS_BUFFER_OVERFLOW,
+        tc.inline_len > 0u ? kInlineDummy : nullptr, tc.inline_len,
+        tc.inline_len, tc.out_len > 0u ? &out : nullptr, &st, &needed,
+        tc.length_needed, tc.reserved0));
+    EXPECT_EQ(st, STATUS_INVALID_PARAMETER) << fstest::core::FormatNtStatus(st);
+    EXPECT_EQ(needed, 0u);
+    if (tc.out_len > 0u) {
+      EXPECT_TRUE(AllBytesEqual(out.data(), out.size(), kSentinelByte));
+    }
+  }
+
+  // (b3) STATUS_SUCCESS with BufferLength > caller buffer length is rejected
+  // with STATUS_INVALID_PARAMETER (dokan/security.c converts short-buffer
+  // results to STATUS_BUFFER_OVERFLOW before sending).
+  {
+    std::vector<uint8_t> small_buf;
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    ULONG needed = 0;
+    ASSERT_NO_FATAL_FAILURE(run_query(
+        full_info, 16u, STATUS_SUCCESS, valid_sd.data(),
+        static_cast<ULONG>(valid_sd.size()),
+        static_cast<ULONG>(valid_sd.size()), &small_buf, &st, &needed));
+    EXPECT_EQ(st, STATUS_INVALID_PARAMETER) << fstest::core::FormatNtStatus(st);
+    EXPECT_EQ(needed, 0u);
+    EXPECT_TRUE(
+        AllBytesEqual(small_buf.data(), small_buf.size(), kSentinelByte));
+  }
+
+  // (b4) STATUS_SUCCESS rejects non-zero LengthNeeded and non-zero Reserved0;
+  // error replies also reject non-zero Reserved0.
+  struct InvalidSuccessArmCase {
+    const char *name;
+    ULONG length_needed;
+    ULONG reserved0;
+  };
+  constexpr InvalidSuccessArmCase kInvalidSuccessArms[] = {
+      {"success_lengthneeded", 1u, 0u},
+      {"success_reserved0", 0u, 1u},
+  };
+  for (const auto &tc : kInvalidSuccessArms) {
+    SCOPED_TRACE(tc.name);
+    std::vector<uint8_t> out;
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    ULONG needed = 0;
+    ASSERT_NO_FATAL_FAILURE(run_query(
+        full_info, static_cast<ULONG>(valid_sd.size() + 16u), STATUS_SUCCESS,
+        valid_sd.data(), static_cast<ULONG>(valid_sd.size()),
+        static_cast<ULONG>(valid_sd.size()), &out, &st, &needed,
+        tc.length_needed, tc.reserved0));
+    EXPECT_EQ(st, STATUS_INVALID_PARAMETER) << fstest::core::FormatNtStatus(st);
+    EXPECT_EQ(needed, 0u);
+    EXPECT_TRUE(AllBytesEqual(out.data(), out.size(), kSentinelByte));
+  }
+  {
+    std::vector<uint8_t> out;
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    ULONG needed = 0;
+    ASSERT_NO_FATAL_FAILURE(run_query(
+        OWNER_SECURITY_INFORMATION, 64u, STATUS_ACCESS_DENIED, nullptr, 0u, 0u,
+        &out, &st, &needed, /*reply_length_needed=*/0u,
+        /*reply_reserved0=*/1u));
+    EXPECT_EQ(st, STATUS_INVALID_PARAMETER) << fstest::core::FormatNtStatus(st);
+    EXPECT_EQ(needed, 0u);
+    EXPECT_TRUE(AllBytesEqual(out.data(), out.size(), kSentinelByte));
+  }
+}
+
 TEST(SecurityDispatchAndCompletionSuite,
      QuerySecurityCompletionReplyValidation) {
   const auto &ntdll = fstest::core::Ntdll();
@@ -534,7 +666,9 @@ TEST(SecurityDispatchAndCompletionSuite,
                          NTSTATUS reply_status, const uint8_t *reply_payload,
                          ULONG reply_payload_len, ULONG reply_reported_len,
                          std::vector<uint8_t> *out_buf,
-                         NTSTATUS *client_status_out, ULONG *needed_out) {
+                         NTSTATUS *client_status_out, ULONG *needed_out,
+                         ULONG reply_length_needed = 0u,
+                         ULONG reply_reserved0 = 0u) {
       struct QueryState {
         HANDLE handle = INVALID_HANDLE_VALUE;
         SECURITY_INFORMATION sec_info = 0;
@@ -570,7 +704,7 @@ TEST(SecurityDispatchAndCompletionSuite,
           &ev));
       const std::vector<uint8_t> reply = BuildReplyWithPayload(
           ev.serial, reply_status, kFileCtx, reply_payload, reply_payload_len,
-          reply_reported_len);
+          reply_reported_len, reply_length_needed, reply_reserved0);
       ASSERT_EQ(
           SendFsctlBounded(session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL,
                            reply.data(), static_cast<ULONG>(reply.size()),
@@ -608,36 +742,8 @@ TEST(SecurityDispatchAndCompletionSuite,
                                 out.size() - valid_sd.size(), kSentinelByte));
     }
 
-    // (b1) Explicit STATUS_BUFFER_OVERFLOW on a 0-byte probe reports required
-    // length without mapping an output MDL.
-    {
-      NTSTATUS st = STATUS_UNSUCCESSFUL;
-      ULONG needed = 0;
-      ASSERT_NO_FATAL_FAILURE(run_query(OWNER_SECURITY_INFORMATION, 0,
-                                        STATUS_BUFFER_OVERFLOW, nullptr, 0,
-                                        128u, nullptr, &st, &needed));
-      EXPECT_EQ(st, STATUS_BUFFER_TOO_SMALL)
-          << fstest::core::FormatNtStatus(st);
-      EXPECT_EQ(needed, 128u);
-    }
-
-    // (b2) STATUS_SUCCESS with BufferLength > caller buffer length converts to
-    // STATUS_BUFFER_OVERFLOW (NtQuerySecurityObject STATUS_BUFFER_TOO_SMALL)
-    // without touching the caller buffer.
-    {
-      std::vector<uint8_t> small_buf;
-      NTSTATUS st = STATUS_UNSUCCESSFUL;
-      ULONG needed = 0;
-      ASSERT_NO_FATAL_FAILURE(run_query(
-          full_info, 16u, STATUS_SUCCESS, valid_sd.data(),
-          static_cast<ULONG>(valid_sd.size()),
-          static_cast<ULONG>(valid_sd.size()), &small_buf, &st, &needed));
-      EXPECT_EQ(st, STATUS_BUFFER_TOO_SMALL)
-          << fstest::core::FormatNtStatus(st);
-      EXPECT_EQ(needed, valid_sd.size());
-      EXPECT_TRUE(
-          AllBytesEqual(small_buf.data(), small_buf.size(), kSentinelByte));
-    }
+    ASSERT_NO_FATAL_FAILURE(VerifyQuerySecurityOverflowAndArmValidation(
+        run_query, full_info, valid_sd));
 
     // (c1) 0-byte STATUS_SUCCESS with non-empty caller buffer must be rejected
     // with STATUS_INVALID_PARAMETER and 0 bytes returned.
@@ -728,6 +834,168 @@ TEST(SecurityDispatchAndCompletionSuite,
     }
 
     CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &h, timeout_ms);
+    stop_guard.ReleaseNow();
+    EXPECT_TRUE(stop_guard.released);
+  }
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
+TEST(SecurityDispatchAndCompletionSuite, QuerySecurityBatchedOverflowReplies) {
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtQuerySecurityObject, nullptr);
+
+  std::vector<uint8_t> valid_sd;
+  ASSERT_TRUE(BuildSampleSelfRelativeSd(&valid_sd));
+  const SECURITY_INFORMATION full_info = OWNER_SECURITY_INFORMATION |
+                                         GROUP_SECURITY_INFORMATION |
+                                         DACL_SECURITY_INFORMATION;
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), DOKAN_EVENT_ALLOW_IPC_BATCHING,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  ASSERT_TRUE(ArmRawSession(session.disk_handle(), timeout_ms).ok());
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, slot.mount_point()[0]) + L":\\";
+  constexpr ULONG64 kCtx1 = 0x201u;
+  constexpr ULONG64 kCtx2 = 0x202u;
+  constexpr ULONG64 kCtx3 = 0x203u;
+
+  fstest::core::UniqueHandle h1;
+  fstest::core::UniqueHandle h2;
+  fstest::core::UniqueHandle h3;
+  {
+    RawSessionStopGuard stop_guard(&session, nullptr, timeout_ms);
+    ASSERT_TRUE(OpenRawTargetHandle(
+        session.disk_handle(), &stop_guard, prefix + L"qsec_b1.txt",
+        L"\\qsec_b1.txt", READ_CONTROL | SYNCHRONIZE, kCtx1, timeout_ms, &h1));
+    ASSERT_TRUE(OpenRawTargetHandle(
+        session.disk_handle(), &stop_guard, prefix + L"qsec_b2.txt",
+        L"\\qsec_b2.txt", READ_CONTROL | SYNCHRONIZE, kCtx2, timeout_ms, &h2));
+    ASSERT_TRUE(OpenRawTargetHandle(
+        session.disk_handle(), &stop_guard, prefix + L"qsec_b3.txt",
+        L"\\qsec_b3.txt", READ_CONTROL | SYNCHRONIZE, kCtx3, timeout_ms, &h3));
+
+    struct BatchQuery {
+      HANDLE handle = INVALID_HANDLE_VALUE;
+      SECURITY_INFORMATION sec_info = 0;
+      std::vector<uint8_t> buf;
+      NTSTATUS status = STATUS_UNSUCCESSFUL;
+      ULONG needed = 0xDEADBEEFu;
+    };
+    auto q1 = std::make_shared<BatchQuery>();
+    q1->handle = h1.get();
+    q1->sec_info = OWNER_SECURITY_INFORMATION;
+    auto q2 = std::make_shared<BatchQuery>();
+    q2->handle = h2.get();
+    q2->sec_info = full_info;
+    q2->buf.assign(valid_sd.size() + 16u, kSentinelByte);
+    auto q3 = std::make_shared<BatchQuery>();
+    q3->handle = h3.get();
+    q3->sec_info = OWNER_SECURITY_INFORMATION;
+
+    const auto query_fn = ntdll.NtQuerySecurityObject;
+    auto start_and_pull = [&](const std::shared_ptr<BatchQuery> &q, ULONG64 ctx,
+                              ScopedWorker *worker, CapturedSecurityEvent *ev) {
+      ASSERT_TRUE(worker->Start([q, query_fn] {
+        void *ptr = q->buf.empty() ? nullptr : q->buf.data();
+        q->status = query_fn(q->handle, q->sec_info, ptr,
+                             static_cast<ULONG>(q->buf.size()), &q->needed);
+      }));
+      ASSERT_TRUE(PullMatchingEvent(
+          session.disk_handle(), timeout_ms,
+          [ctx](const EVENT_CONTEXT *c, ULONG) {
+            return c->MajorFunction == kIrpMjQuerySecurity && c->Context == ctx;
+          },
+          ev));
+    };
+
+    {
+      ScopedWorker w1;
+      ScopedWorker w2;
+      ScopedWorker w3;
+      ReleaseSessionOnAbort abort_guard{&stop_guard};
+      CapturedSecurityEvent ev1{};
+      CapturedSecurityEvent ev2{};
+      CapturedSecurityEvent ev3{};
+      ASSERT_NO_FATAL_FAILURE(start_and_pull(q1, kCtx1, &w1, &ev1));
+      ASSERT_NO_FATAL_FAILURE(start_and_pull(q2, kCtx2, &w2, &ev2));
+      ASSERT_NO_FATAL_FAILURE(start_and_pull(q3, kCtx3, &w3, &ev3));
+      ASSERT_LT(ev1.serial, ev2.serial);
+      ASSERT_LT(ev2.serial, ev3.serial);
+
+      // Pack [128 B overflow (131220), padded inline SD success, 128 B overflow
+      // (20)] into a single FSCTL_EVENT_PROCESS_N_PULL reply batch.
+      constexpr size_t kHdr = DOKAN_EVENT_INFO_HEADER_SIZE;
+      const size_t f2_raw = kHdr + valid_sd.size();
+      const size_t f2_padded = (f2_raw + 7u) & ~size_t{7u};
+      const size_t total = kHdr + f2_padded + kHdr;
+      std::vector<uint64_t> words((total + 7u) / 8u, 0u);
+      auto *raw = reinterpret_cast<uint8_t *>(words.data());
+
+      EVENT_INFORMATION f1{};
+      f1.Length = static_cast<ULONG>(kHdr);
+      f1.SerialNumber = ev1.serial;
+      f1.Status = STATUS_BUFFER_OVERFLOW;
+      f1.Operation.Security.LengthNeeded = DOKAN_MAX_SELF_RELATIVE_SD_BYTES;
+      std::memcpy(raw, &f1, kHdr);
+
+      EVENT_INFORMATION f2{};
+      f2.Length = static_cast<ULONG>(f2_raw);
+      f2.SerialNumber = ev2.serial;
+      f2.Status = STATUS_SUCCESS;
+      f2.BufferLength = static_cast<ULONG>(valid_sd.size());
+      std::memcpy(raw + kHdr, &f2, kHdr);
+      std::memcpy(raw + kHdr + kHdr, valid_sd.data(), valid_sd.size());
+
+      EVENT_INFORMATION f3{};
+      f3.Length = static_cast<ULONG>(kHdr);
+      f3.SerialNumber = ev3.serial;
+      f3.Status = STATUS_BUFFER_OVERFLOW;
+      f3.Operation.Security.LengthNeeded = 20u;
+      std::memcpy(raw + kHdr + f2_padded, &f3, kHdr);
+
+      const FsctlOutcome sent = SendFsctlBounded(
+          session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL, raw,
+          static_cast<ULONG>(total), nullptr, 0, timeout_ms);
+      ASSERT_EQ(sent.status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(sent.status);
+      ASSERT_TRUE(JoinWhilePumping(session.disk_handle(), &w1, timeout_ms));
+      ASSERT_TRUE(JoinWhilePumping(session.disk_handle(), &w2, timeout_ms));
+      ASSERT_TRUE(JoinWhilePumping(session.disk_handle(), &w3, timeout_ms));
+      abort_guard.armed = false;
+    }
+
+    EXPECT_EQ(q1->status, STATUS_BUFFER_TOO_SMALL)
+        << fstest::core::FormatNtStatus(q1->status);
+    EXPECT_EQ(q1->needed, DOKAN_MAX_SELF_RELATIVE_SD_BYTES);
+
+    EXPECT_EQ(q2->status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(q2->status);
+    EXPECT_EQ(q2->needed, valid_sd.size());
+    EXPECT_EQ(std::memcmp(q2->buf.data(), valid_sd.data(), valid_sd.size()), 0);
+    EXPECT_TRUE(
+        AllBytesEqual(q2->buf.data() + valid_sd.size(), 16u, kSentinelByte));
+
+    EXPECT_EQ(q3->status, STATUS_BUFFER_TOO_SMALL)
+        << fstest::core::FormatNtStatus(q3->status);
+    EXPECT_EQ(q3->needed, 20u);
+
+    CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &h3,
+                            timeout_ms);
+    CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &h2,
+                            timeout_ms);
+    CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &h1,
+                            timeout_ms);
     stop_guard.ReleaseNow();
     EXPECT_TRUE(stop_guard.released);
   }

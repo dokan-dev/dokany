@@ -640,6 +640,13 @@ static NTSTATUS DokanParsePullInput(__in PREQUEST_CONTEXT RequestContext,
                                       DOKAN_EVENT_INFO_VALID_FLAGS)) {
     return STATUS_INVALID_PARAMETER;
   }
+  // Standalone SerialNumber == 0 control frames bypass DokanCompleteIrp and
+  // carry no inline payload; live replies (SerialNumber != 0) validate
+  // BufferLength in ValidateReplyBatch so bad-usage logging and deferred
+  // unmount run on out-of-bounds payloads.
+  if (eventInfo->SerialNumber == 0 && eventInfo->BufferLength != 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
   Parsed->WaitTimeoutMs = eventInfo->PullEventTimeoutMs;
   Parsed->Flags = eventInfo->Flags;
   Parsed->SerialNumber = eventInfo->SerialNumber;

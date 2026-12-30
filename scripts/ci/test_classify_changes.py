@@ -266,6 +266,7 @@ def main() -> int:
         'dokan/fileinfo.h',
         'dokan/list.h',
         'dokan/security.c',
+        'dokan/setfile.c',
         'sys/public.h',
         'sys/core/core_types.h',
         'sys/core/path_rules.h',

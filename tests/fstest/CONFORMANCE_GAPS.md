@@ -264,9 +264,10 @@ must strip `FILE_WRITE_DATA` and `FILE_APPEND_DATA` when
 `FileAccessInformation`.
 
 **Observed Dokan Behavior:**
-`EVENT_INFORMATION.Operation.Create` (`sys/public.h:332-335`) carries no
-`GrantedAccess` field and `DokanCompleteCreate` (`sys/create.c`)
-never updates `AccessState->PreviouslyGrantedAccess`, so neither `memfs` nor
+`EVENT_INFORMATION.Operation.Create` (`sys/public.h`) defines `GrantedAccess`
+and `DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS`, but `dokan3.dll` does not yet
+populate them and `DokanCompleteCreate` (`sys/create.c`) does not yet consume
+them or update `AccessState->PreviouslyGrantedAccess`, so neither `memfs` nor
 `mirror` can narrow `MAXIMUM_ALLOWED` granted access to DACL-permitted rights
 or strip write/append bits on read-only files. (All other `FILE_SUPERSEDE`,
 `FILE_DELETE_ON_CLOSE`, read-only `FILE_APPEND_DATA`, and delete-pending parent
@@ -424,8 +425,9 @@ legacy Batch oplock (`FSCTL_REQUEST_BATCH_OPLOCK`), so a conflicting
 `STATUS_SHARING_VIOLATION`, whereas share-compatible opens preserve
 `STATUS_OPLOCK_BREAK_IN_PROGRESS`.) Finally, `DokanInitializeFcb`
 (`sys/util/fcb.c`) initializes `AdvancedFCBHeader.AllocationSize` to `4096`,
-`DokanCompleteWrite` (`sys/write.c`) updates only `FileSize` (never
-`AllocationSize`), and `DokanCheckLockPreconditions` (`sys/lock.c`) gates
+`DokanAdvanceFcbSizesMax` (`sys/write.c`) advances `AllocationSize` only when
+the reply sets `DOKAN_WRITE_REPLY_HAS_SIZES` (not yet supplied by
+`dokan/write.c`), and `DokanCheckLockPreconditions` (`sys/lock.c`) gates
 `DokanCheckOplock` on `DokanLockNeedsOplockCheck`
 (`ByteOffset < AllocationSize`) on kernel-lock mounts, so a byte-range lock
 at offset `>= 4096` on a larger file skips the Read oplock break even while the
@@ -447,7 +449,8 @@ invoking `FsRtlOplockBreakH` likewise fails to break legacy Filter oplocks; and
 `DokanGetOplockRequestCount` (`sys/fscontrol.c`) calls
 `FsRtlCheckLockForOplockRequest` with the same stale
 `AdvancedFCBHeader.AllocationSize` initialized to `4096` (`sys/util/fcb.c`),
-never updated by `DokanCompleteWrite` (`sys/write.c`) or
+not updated by `DokanAdvanceFcbSizesMax` (`sys/write.c`) unless
+`DOKAN_WRITE_REPLY_HAS_SIZES` is set (not yet supplied by `dokan/write.c`) or by
 `FileEndOfFileInformation`, and refreshed only by
 `DokanCompleteQueryInformation` or `FileAllocationInformation` completion in
 `DokanCompleteSetInformation` (`sys/fileinfo.c`), allowing shared oplock
@@ -582,12 +585,14 @@ its `DokanFCBIsPendingDeletion(fcb)` overwrite while
 `DeletePending = FALSE` (tracked in #1411). `dokan3.sys` does not complete
 pending `ReadDirectoryChangesW` watches when the watched directory becomes
 delete-pending, `DokanInitializeFcb` (`sys/util/fcb.c:62`) initializes
-`AdvancedFCBHeader.FileSize` to `4096` so `DokanCompleteWrite`
-(`sys/write.c:335-352`) suppresses `FILE_NOTIFY_CHANGE_SIZE` (and
+`AdvancedFCBHeader.FileSize` to `4096` so `DokanApplyWriteEndLocked`
+(`sys/write.c`) suppresses `FILE_NOTIFY_CHANGE_SIZE` (and
 `FILE_NOTIFY_CHANGE_STREAM_SIZE`, remapped by `DokanNotifyReportChangeForVcb` at
-`sys/dokan.c:540-541`) on sub-4 KiB file and alternate-stream growth unless a
-host minifilter first updates `FileSize` via `FileStandardInformation`
-(`sys/fileinfo.c`, tracked in #1555), `DokanCompleteSetInformation`
+`sys/dokan.c:540-541`) on sub-4 KiB file and alternate-stream growth unless the
+reply sets `DOKAN_WRITE_REPLY_GROWTH_KNOWN` and `DOKAN_WRITE_REPLY_EOF_EXTENDED`
+(not yet supplied by `dokan/write.c`) or a host minifilter first updates
+`FileSize` via `FileStandardInformation` (`sys/fileinfo.c`, tracked in #1555),
+`DokanCompleteSetInformation`
 (`sys/fileinfo.c:977-980, 988-991`) unconditionally emits
 `FILE_NOTIFY_CHANGE_SIZE` on `FileAllocationInformation` and
 `FileEndOfFileInformation` even when the size is unchanged and omits
@@ -1314,11 +1319,12 @@ pointer-relative writes append at the new EOF.
 into `eventContext->Operation.Write.ByteOffset` alongside
 `DOKAN_WRITE_TO_END_OF_FILE`. `DOKAN_OPERATIONS::WriteFile` (`dokan/dokan.h`)
 passes `Offset` by value with no out-parameter for the resolved end offset, so
-`dokan/write.c` sets `Operation.Write.CurrentByteOffset` to
-`ByteOffset + writtenLength` (`-1 + writtenLength`). `DokanCompleteWrite`
-(`sys/write.c`) via `DokanCoreValidateIoReply` (`sys/core/irp_math.c`) keeps
-`0 <= reported < writtenLength` append replies succeeding for compatibility
-while skipping the `fileObject->CurrentByteOffset` and
+`dokan/write.c` reports `Operation.Write.BytesWritten` and leaves
+`Operation.Write.Flags = 0` (`DOKAN_WRITE_REPLY_HAS_END_OFFSET` clear) and
+`Operation.Write.EndOffset = 0` on append writes. `DokanTryCompleteWrite`
+(`sys/write.c`) via `DokanCoreValidateIoReply` (`sys/core/irp_math.c`) accepts
+append replies with `DOKAN_WRITE_REPLY_HAS_END_OFFSET` clear and
+`EndOffset == 0` while skipping the `fileObject->CurrentByteOffset` and
 `AdvancedFCBHeader.FileSize` updates, leaving both stale instead of advancing to
 the new EOF (tracked in #1555). Because cached `FileSize` also starts at `4096`
 (`sys/util/fcb.c`) with no validity flag (#1390), `DokanCheckWriteByteRangeLock`

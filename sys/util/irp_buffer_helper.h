@@ -59,6 +59,20 @@ _Static_assert((((ULONGLONG)(ULONG)(LONG)-1 << 32) |
                "FILE_USE_FILE_POINTER_POSITION with HighPart -1 must equal -2");
 _Static_assert(sizeof(LONGLONG) == sizeof(int64_t),
                "LARGE_INTEGER.QuadPart must match int64_t width");
+_Static_assert(DOKAN_CORE_WRITE_REPLY_HAS_END_OFFSET ==
+                   DOKAN_WRITE_REPLY_HAS_END_OFFSET,
+               "DOKAN_CORE_WRITE_REPLY_HAS_END_OFFSET drift");
+_Static_assert(DOKAN_CORE_WRITE_REPLY_HAS_SIZES == DOKAN_WRITE_REPLY_HAS_SIZES,
+               "DOKAN_CORE_WRITE_REPLY_HAS_SIZES drift");
+_Static_assert(DOKAN_CORE_WRITE_REPLY_GROWTH_KNOWN ==
+                   DOKAN_WRITE_REPLY_GROWTH_KNOWN,
+               "DOKAN_CORE_WRITE_REPLY_GROWTH_KNOWN drift");
+_Static_assert(DOKAN_CORE_WRITE_REPLY_EOF_EXTENDED ==
+                   DOKAN_WRITE_REPLY_EOF_EXTENDED,
+               "DOKAN_CORE_WRITE_REPLY_EOF_EXTENDED drift");
+_Static_assert(DOKAN_CORE_WRITE_REPLY_VALID_FLAGS ==
+                   DOKAN_WRITE_REPLY_VALID_FLAGS,
+               "DOKAN_CORE_WRITE_REPLY_VALID_FLAGS drift");
 
 // Resolves and validates an IRP_MJ_READ or IRP_MJ_WRITE byte range via
 // DokanCoreResolveIoRange without mutating the caller's IO_STACK_LOCATION.
@@ -112,10 +126,13 @@ static inline _Must_inspect_result_ NTSTATUS DokanValidateZeroLengthIoOffset(
 
 // Re-resolves the IRP byte range (only for successful non-zero in-bounds
 // replies) and validates an IRP_MJ_READ or IRP_MJ_WRITE completion reply via
-// DokanCoreValidateIoReply. Re-resolution works without extra REQUEST_CONTEXT
-// state because dispatch leaves IrpSp->Parameters.{Read,Write}.ByteOffset
-// unmodified and restricts FILE_USE_FILE_POINTER_POSITION (-2) to synchronous
-// non-paging I/O (serialized by the I/O Manager file-object lock).
+// DokanCoreValidateIoReply. For writes, requires BufferLength == 0 and valid
+// Operation.Write.{Flags, EndOfFile, AllocationSize} (reading BytesWritten and
+// EndOffset instead of BufferLength); for reads, reads BufferLength.
+// Re-resolution works without extra REQUEST_CONTEXT state because dispatch
+// leaves IrpSp->Parameters.{Read,Write}.ByteOffset unmodified and restricts
+// FILE_USE_FILE_POINTER_POSITION (-2) to synchronous non-paging I/O (serialized
+// by the I/O Manager file-object lock).
 static inline _Must_inspect_result_ DOKAN_CORE_IO_REPLY_ACTION
 DokanValidateIrpIoReply(_In_ const FILE_OBJECT *FileObject,
                         _In_ LARGE_INTEGER RawOffset,
@@ -124,15 +141,30 @@ DokanValidateIrpIoReply(_In_ const FILE_OBJECT *FileObject,
                         _In_ BOOLEAN IsWrite, _In_ BOOLEAN IsPagingIo,
                         _Out_ DOKAN_CORE_IO_REPLY_PLAN *OutPlan) {
   const BOOLEAN isSuccess = (BOOLEAN)NT_SUCCESS(EventInfo->Status);
-  const ULONG replyLength = EventInfo->BufferLength;
+  const ULONG replyLength = IsWrite ? EventInfo->Operation.Write.BytesWritten
+                                    : EventInfo->BufferLength;
   const BOOLEAN isSynchronousIo =
       BooleanFlagOn(FileObject->Flags, FO_SYNCHRONOUS_IO);
   LARGE_INTEGER reportedEndOffset = {0};
   LARGE_INTEGER resolvedStart = {0};
   BOOLEAN isAppend = FALSE;
+  BOOLEAN hasEndOffset = FALSE;
 
   // Initialize OutPlan directly because sys/core/irp_math.h is SAL-free C11.
   RtlZeroMemory(OutPlan, sizeof(*OutPlan));
+
+  if (IsWrite) {
+    if (EventInfo->BufferLength != 0 ||
+        !DokanCoreValidateWriteReplyFlags(
+            (uint32_t)EventInfo->Operation.Write.Flags, isSuccess != FALSE,
+            (int64_t)EventInfo->Operation.Write.EndOfFile.QuadPart,
+            (int64_t)EventInfo->Operation.Write.AllocationSize.QuadPart)) {
+      return DokanCoreIoReplyInvalid;
+    }
+    hasEndOffset = (BOOLEAN)((EventInfo->Operation.Write.Flags &
+                              DOKAN_WRITE_REPLY_HAS_END_OFFSET) != 0u);
+    reportedEndOffset = EventInfo->Operation.Write.EndOffset;
+  }
 
   if (isSuccess && replyLength > 0 && replyLength <= RequestedLength) {
     const DOKAN_CORE_IO_RANGE_STATUS rangeStatus =
@@ -140,7 +172,6 @@ DokanValidateIrpIoReply(_In_ const FILE_OBJECT *FileObject,
                                IsPagingIo, &resolvedStart);
     if (IsWrite && rangeStatus == DokanCoreIoRangeWriteToEof) {
       isAppend = TRUE;
-      reportedEndOffset = EventInfo->Operation.Write.CurrentByteOffset;
     } else if (rangeStatus != DokanCoreIoRangeOk) {
       return DokanCoreIoReplyInvalid;
     }
@@ -154,10 +185,41 @@ DokanValidateIrpIoReply(_In_ const FILE_OBJECT *FileObject,
       .is_success = isSuccess != FALSE,
       .is_write = IsWrite != FALSE,
       .is_append = isAppend != FALSE,
+      .has_end_offset = hasEndOffset != FALSE,
       .is_synchronous_io = isSynchronousIo != FALSE,
       .is_paging_io = IsPagingIo != FALSE,
   };
   return DokanCoreValidateIoReply(&input, OutPlan);
+}
+
+// Validates EVENT_INFORMATION.Operation.SetFile for an IRP_MJ_SET_INFORMATION
+// reply. DOKAN_SETFILE_REPLY_HAS_SIZES is permitted only on
+// FileAllocationInformation and FileEndOfFileInformation; Outcome,
+// NotifyFilter, and Reserved0 must be 0 in 3.0.0. On NT_SUCCESS, EndOfFile and
+// AllocationSize must be non-negative when HAS_SIZES is set and 0 otherwise.
+static inline _Must_inspect_result_ BOOLEAN
+DokanValidateSetFileReply(_In_ FILE_INFORMATION_CLASS InfoClass,
+                          _In_ const EVENT_INFORMATION *EventInfo) {
+  const ULONG allowedFlags = (InfoClass == FileAllocationInformation ||
+                              InfoClass == FileEndOfFileInformation)
+                                 ? DOKAN_SETFILE_REPLY_HAS_SIZES
+                                 : 0u;
+  const ULONG flags = EventInfo->Operation.SetFile.Flags;
+  if ((flags & ~allowedFlags) != 0u ||
+      EventInfo->Operation.SetFile.Outcome != 0u ||
+      EventInfo->Operation.SetFile.NotifyFilter != 0u ||
+      EventInfo->Operation.SetFile.Reserved0 != 0u) {
+    return FALSE;
+  }
+  if (!NT_SUCCESS(EventInfo->Status)) {
+    return TRUE;
+  }
+  if ((flags & DOKAN_SETFILE_REPLY_HAS_SIZES) != 0u) {
+    return (BOOLEAN)(EventInfo->Operation.SetFile.EndOfFile.QuadPart >= 0 &&
+                     EventInfo->Operation.SetFile.AllocationSize.QuadPart >= 0);
+  }
+  return (BOOLEAN)(EventInfo->Operation.SetFile.EndOfFile.QuadPart == 0 &&
+                   EventInfo->Operation.SetFile.AllocationSize.QuadPart == 0);
 }
 
 // Validates EVENT_INFORMATION.Flags against ValidFlags and requires Reserved0,
@@ -173,8 +235,9 @@ static inline BOOLEAN DokanValidateEventInfoReserved(
 // Returns the input EVENT_INFORMATION header for single-frame control FSCTLs
 // (FSCTL_EVENT_WRITE, FSCTL_RESET_TIMEOUT, FSCTL_GET_ACCESS_TOKEN) when the IRP
 // provides at least DOKAN_EVENT_INFO_HEADER_SIZE bytes, Length lies within
-// [DOKAN_EVENT_INFO_HEADER_SIZE, inputSize], Flags and PullEventTimeoutMs are
-// 0, and all reserved/metadata fields are 0; otherwise returns NULL.
+// [DOKAN_EVENT_INFO_HEADER_SIZE, inputSize], Flags, BufferLength, and
+// PullEventTimeoutMs are 0, and all reserved/metadata fields are 0; otherwise
+// returns NULL.
 static inline PEVENT_INFORMATION GetValidatedEventInfoInput(_In_ PIRP Irp) {
   const ULONG minHeaderSize = DOKAN_EVENT_INFO_HEADER_SIZE;
   ULONG inputSize = GetProvidedInputSize(Irp);
@@ -183,7 +246,7 @@ static inline PEVENT_INFORMATION GetValidatedEventInfoInput(_In_ PIRP Irp) {
       eventInfo->Length < minHeaderSize || eventInfo->Length > inputSize) {
     return NULL;
   }
-  if (eventInfo->PullEventTimeoutMs != 0 ||
+  if (eventInfo->BufferLength != 0 || eventInfo->PullEventTimeoutMs != 0 ||
       !DokanValidateEventInfoReserved(eventInfo, /*ValidFlags=*/0u)) {
     return NULL;
   }

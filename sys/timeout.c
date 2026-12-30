@@ -276,7 +276,7 @@ DokanResetPendingIrpTimeout(__in PREQUEST_CONTEXT RequestContext) {
   ULONG timeout; // in milisecond
 
   eventInfo = GetValidatedEventInfoInput(RequestContext->Irp);
-  if (eventInfo == NULL) {
+  if (eventInfo == NULL || eventInfo->Operation.ResetTimeout.Reserved0 != 0) {
     return STATUS_INVALID_PARAMETER;
   }
 

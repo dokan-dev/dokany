@@ -3067,21 +3067,22 @@ ULONG BuildRawWriteOnceOpReply(const EVENT_CONTEXT *ev, ULONG64 bogus_ctx,
       const ULONG total = BuildAlignedRawReply(
           ev->SerialNumber, STATUS_SUCCESS, bogus_ctx, nullptr, 0, out_words);
       auto *reply = reinterpret_cast<PEVENT_INFORMATION>(out_words->data());
-      reply->BufferLength = len;
-      reply->Operation.Write.CurrentByteOffset.QuadPart =
-          ev->Operation.Write.ByteOffset.QuadPart + static_cast<LONGLONG>(len);
+      reply->BufferLength = 0;
+      reply->Operation.Write.BytesWritten = len;
+      if (ev->Operation.Write.ByteOffset.QuadPart >= 0) {
+        reply->Operation.Write.Flags = DOKAN_WRITE_REPLY_HAS_END_OFFSET;
+        reply->Operation.Write.EndOffset.QuadPart =
+            ev->Operation.Write.ByteOffset.QuadPart +
+            static_cast<LONGLONG>(len);
+      }
       return total;
     }
     case kRawIrpMjRead: {
       const ULONG len = (std::min)(ev->Operation.Read.BufferLength, ULONG{64});
       uint8_t data[64];
       std::memset(data, 0x5A, sizeof(data));
-      const ULONG total = BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS,
-                                               bogus_ctx, data, len, out_words);
-      reinterpret_cast<PEVENT_INFORMATION>(out_words->data())
-          ->Operation.Read.CurrentByteOffset.QuadPart =
-          ev->Operation.Read.ByteOffset.QuadPart + static_cast<LONGLONG>(len);
-      return total;
+      return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, bogus_ctx,
+                                  data, len, out_words);
     }
     case kRawIrpMjQueryInformation: {
       if (ev->Operation.File.FileInformationClass !=
@@ -3113,8 +3114,9 @@ ULONG BuildRawWriteOnceOpReply(const EVENT_CONTEXT *ev, ULONG64 bogus_ctx,
         const ULONG total =
             BuildAlignedRawReply(ev->SerialNumber, STATUS_BUFFER_OVERFLOW,
                                  bogus_ctx, nullptr, 0, out_words);
-        reinterpret_cast<PEVENT_INFORMATION>(out_words->data())->BufferLength =
-            sd_len;
+        auto *reply = reinterpret_cast<PEVENT_INFORMATION>(out_words->data());
+        reply->BufferLength = 0;
+        reply->Operation.Security.LengthNeeded = sd_len;
         return total;
       }
       return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, bogus_ctx,

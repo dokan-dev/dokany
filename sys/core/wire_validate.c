@@ -104,13 +104,9 @@ bool DokanCoreValidateEventInfoReserved(
 }
 
 bool DokanCoreValidateReplyPayload(uint32_t struct_size, uint32_t buffer_offset,
-                                   uint32_t buffer_length,
-                                   bool reads_inline_buffer) {
+                                   uint32_t buffer_length) {
   if (struct_size < buffer_offset) {
     return false;
-  }
-  if (!reads_inline_buffer) {
-    return true;
   }
   return buffer_length <= struct_size - buffer_offset;
 }

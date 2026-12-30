@@ -294,6 +294,21 @@ VOID DokanCompleteRead(__in PREQUEST_CONTEXT RequestContext,
   DOKAN_LOG_FINE_IRP(RequestContext, "BufferLen %lu, Event.BufferLen %lu",
                      bufferLen, EventInfo->BufferLength);
 
+  // Operation.Read.{Flags, DirectLength} are reserved (DirectLength for future
+  // 0x815 direct completion, #1403) and must both be 0 on 0x812.
+  if (EventInfo->Operation.Read.Flags != 0 ||
+      EventInfo->Operation.Read.DirectLength != 0) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Rejected read reply with non-zero Flags=0x%08lx "
+                       "DirectLength=%lu",
+                       EventInfo->Operation.Read.Flags,
+                       EventInfo->Operation.Read.DirectLength);
+    RequestContext->Irp->IoStatus.Information = 0;
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    DokanFreeAllocatedMdl(RequestContext);
+    return;
+  }
+
   // Validate the reply before mapping or touching the caller's DO_DIRECT_IO MDL
   // so failed (including STATUS_END_OF_FILE) and malformed replies leave the
   // caller buffer untouched and report Information = 0.
@@ -332,7 +347,7 @@ VOID DokanCompleteRead(__in PREQUEST_CONTEXT RequestContext,
     }
     if (plan.bytes_transferred > 0) {
       // Offset from EventInfo rather than indexing the fixed 8-byte Buffer
-      // member; ValidateMatchedReplyPayloadLocked already verified BufferLength
+      // member; ValidateReplyBatch already verified BufferLength
       // fits inside EventInfo->Length.
       const UCHAR *replyPayload =
           (const UCHAR *)EventInfo + FIELD_OFFSET(EVENT_INFORMATION, Buffer);
