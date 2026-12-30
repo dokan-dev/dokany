@@ -510,8 +510,9 @@ typedef struct _EVENT_INFORMATION {
 #define DOKAN_EVENT_ALTERNATIVE_STREAM_ON 1ULL
 #define DOKAN_EVENT_WRITE_PROTECT (1ULL << 1)
 #define DOKAN_EVENT_REMOVABLE (1ULL << 2)
-// Use Windows Mount Manager; rejected with STATUS_INVALID_PARAMETER when
-// combined with DOKAN_NETWORK_FILE_SYSTEM.
+// Use Windows Mount Manager; rejected with DOKAN_START_FAILED and
+// DetailStatus == STATUS_INVALID_PARAMETER when combined with
+// DOKAN_NETWORK_FILE_SYSTEM or DOKAN_EVENT_CURRENT_SESSION.
 #define DOKAN_EVENT_MOUNT_MANAGER (1ULL << 3)
 #define DOKAN_EVENT_CURRENT_SESSION (1ULL << 4)
 #define DOKAN_EVENT_FILELOCK_USER_MODE (1ULL << 5)
@@ -537,6 +538,18 @@ typedef struct _EVENT_INFORMATION {
 // Per-mount debug flags; require an elevated caller (DokanIsCallerPrivileged).
 #define DOKAN_EVENT_DEBUG_LOCK (1ULL << 11)
 #define DOKAN_EVENT_DEBUG_OPLOCKS (1ULL << 12)
+// Mask of all standard DOKAN_EVENT_* bits currently defined (bits 0..12).
+// Standard bits outside this mask (after masking off DOKAN_EVENT_PRIVATE_MASK)
+// are rejected in FSCTL_EVENT_START with DOKAN_START_FAILED and
+// DetailStatus == STATUS_NOT_SUPPORTED.
+#define DOKAN_EVENT_VALID_STANDARD_MASK                                \
+  (DOKAN_EVENT_ALTERNATIVE_STREAM_ON | DOKAN_EVENT_WRITE_PROTECT |     \
+   DOKAN_EVENT_REMOVABLE | DOKAN_EVENT_MOUNT_MANAGER |                 \
+   DOKAN_EVENT_CURRENT_SESSION | DOKAN_EVENT_FILELOCK_USER_MODE |      \
+   DOKAN_EVENT_CASE_SENSITIVE | DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT |   \
+   DOKAN_EVENT_DISPATCH_DRIVER_LOGS | DOKAN_EVENT_ALLOW_IPC_BATCHING | \
+   DOKAN_EVENT_DRIVE_LETTER_IN_USE | DOKAN_EVENT_DEBUG_LOCK |          \
+   DOKAN_EVENT_DEBUG_OPLOCKS)
 // Bits 0..12 are translated explicitly between wire DOKAN_EVENT_* and SDK
 // DOKAN_OPTION_* (never cast directly); DOKAN_EVENT_* bits 10..12 are
 // wire-only.
@@ -588,6 +601,24 @@ typedef struct _EVENT_INFORMATION {
 // Dokan failed to set the reparse point for the mount point folder provided.
 #define DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED 32
 
+// Dokan failed to register the network volume's UNC provider with MUP.
+// EVENT_DRIVER_INFO.DetailStatus carries the failing NTSTATUS.
+#define DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED 64u
+
+#define DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE 184u
+
+// Output from FSCTL_EVENT_START. Callers must provide at least
+// DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE bytes; the driver writes the largest
+// complete known version prefix that fits in OutputBufferLength, sets
+// StructSize and IoStatus.Information to that copied byte count, and zeroes
+// Reserved0 and Reserved1.
+//
+// On DOKAN_MOUNTED, ActiveFeatures reports the negotiated standard feature bits
+// ((RequestedFeatures & ~DOKAN_FEATURE_PRIVATE_MASK) & SupportedFeatures, with
+// bits 56..63 reserved for implementation-private extensions) and DetailStatus
+// is STATUS_SUCCESS. On DOKAN_START_FAILED, SupportedFeatures is still
+// populated, DetailStatus carries the failing NTSTATUS, and DeviceNumber,
+// MountId, ActualDriveLetter, ActiveFeatures, and DeviceName are all zeroed.
 typedef struct _EVENT_DRIVER_INFO {
   ULONG StructSize;
   ULONG DriverVersion;
@@ -600,13 +631,70 @@ typedef struct _EVENT_DRIVER_INFO {
   USHORT Reserved0;
   ULONG64 SupportedFeatures;
   WCHAR DeviceName[64];
+  ULONG64 ActiveFeatures;
+  NTSTATUS DetailStatus;
+  ULONG Reserved1;
 } EVENT_DRIVER_INFO, *PEVENT_DRIVER_INFO;
 
-// Fixed header for FSCTL_EVENT_START. StructSize is the byte size of the fixed
-// header (>= sizeof(EVENT_START)); trailing variable-length slices must start
-// at or after StructSize. MountPoint and UNCName lengths are UTF-16 byte counts
-// excluding any trailing NUL (even byte length, no embedded NULs). When a slice
-// length is 0, its offset must also be 0.
+#define DOKAN_EVENT_START_V3_0_SIZE 96u
+
+// Fixed header for FSCTL_EVENT_START (METHOD_BUFFERED).
+//
+// Framing:
+// - StructSize is the byte size of the fixed header and must satisfy
+//   DOKAN_EVENT_START_V3_0_SIZE <= StructSize <= InputBufferLength and
+//   (StructSize & 7u) == 0. Unknown fixed-header tail bytes in
+//   [sizeof(EVENT_START), StructSize) must be zero.
+// - Trailing variable-length slices must start at or after StructSize, fit
+//   within InputBufferLength, and not overlap one another. Unreferenced gap
+//   bytes in [StructSize, InputBufferLength) are ignored.
+// - MountPoint and UNCName lengths are UTF-16 byte counts excluding any
+//   trailing NUL (even byte length, no embedded NULs). When a slice length is
+//   0, its offset must also be 0.
+// - MinorVersion is informational and never used to reject a mount.
+// - Empty MountPoint is rejected for both disk and network mounts until
+//   DRIVELESS_UNC (feature bit 14, #879) is implemented.
+// - SectorSize and AllocationUnitSize are currently reserved-zero slots and
+//   must be 0 until per-mount geometry validation and propagation land (#1638).
+// - Private-mask rule: bits 56..63 (0xFF00000000000000ULL,
+//   DOKAN_EVENT_PRIVATE_MASK / DOKAN_FEATURE_PRIVATE_MASK) are masked off
+//   before standard Flags, RequestedFeatures, and RequiredFeatures checks and
+//   are never assigned or rejected by standard upstream code.
+// - VolumeSecurityDescriptor, when non-empty, must be a valid self-relative
+//   SECURITY_DESCRIPTOR (at most VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE bytes)
+//   with a present, non-NULL DACL (SE_DACL_PRESENT set and non-NULL DACL;
+//   callers wanting permissive access must pass an explicit DACL such as
+//   D:(A;;GA;;;WD)). Only the DACL (DACL_SECURITY_INFORMATION) is applied to
+//   the volume device object; Owner, Group, and SACL are accepted and ignored.
+//
+// Two-tier failure channel:
+// - Tier 1 (direct IRP failure, IoStatus.Information == 0): undersized input or
+//   output buffer (STATUS_BUFFER_TOO_SMALL); NULL SystemBuffer or malformed
+//   framing such as invalid/misaligned/out-of-bounds StructSize,
+//   malformed/out-of-bounds/overlapping slices, odd UTF-16 length, or embedded
+//   NUL (STATUS_INVALID_PARAMETER); invalid VolumeSecurityDescriptor including
+//   !SE_DACL_PRESENT or NULL DACL (STATUS_INVALID_SECURITY_DESCR);
+//   authorization failures (STATUS_ACCESS_DENIED); and runtime resource,
+//   unload, or pre-publication device-creation/volume-mount failures (for
+//   example STATUS_INSUFFICIENT_RESOURCES, STATUS_DELETE_PENDING,
+//   STATUS_DEVICE_REMOVED, or STATUS_NAME_TOO_LONG).
+// - Tier 2 (STATUS_SUCCESS IRP carrying EVENT_DRIVER_INFO with
+//   Status == DOKAN_START_FAILED, DetailStatus, and SupportedFeatures):
+//   well-formed negotiation and semantic failures, including UserVersion !=
+//   DOKAN_DRIVER_VERSION (unsigned !=, STATUS_REVISION_MISMATCH), non-zero
+//   unknown header tail (STATUS_NOT_SUPPORTED), MountPoint/UNCName exceeding
+//   internal storage capacity (STATUS_NAME_TOO_LONG), disabled
+//   DOKAN_NETWORK_FILE_SYSTEM (STATUS_NOT_SUPPORTED), unknown DeviceType
+//   (STATUS_INVALID_PARAMETER), unknown standard Flags (STATUS_NOT_SUPPORTED),
+//   RequiredFeatures not a subset of RequestedFeatures
+//   (STATUS_INVALID_PARAMETER), unmet RequiredFeatures (STATUS_NOT_SUPPORTED),
+//   non-zero SectorSize/AllocationUnitSize (STATUS_INVALID_PARAMETER), invalid
+//   or empty MountPoint (STATUS_INVALID_PARAMETER), DOKAN_NETWORK_FILE_SYSTEM
+//   or DOKAN_EVENT_CURRENT_SESSION combined with DOKAN_EVENT_MOUNT_MANAGER
+//   (STATUS_INVALID_PARAMETER), non-empty UNCName on a non-network mount
+//   (STATUS_INVALID_PARAMETER), mount-point conflict, assignment, or UNC
+//   provider registration failures, and an unclaimed or raced mount trigger
+//   that publishes no volume without recording a Tier 1 error.
 typedef struct _EVENT_START {
   ULONG StructSize;
   ULONG UserVersion;
@@ -623,6 +711,9 @@ typedef struct _EVENT_START {
   ULONG UNCNameLength;
   ULONG VolumeSecurityDescriptorOffset;
   ULONG VolumeSecurityDescriptorLength;
+  ULONG SectorSize;
+  ULONG AllocationUnitSize;
+  ULONG64 RequiredFeatures;
 } EVENT_START, *PEVENT_START;
 
 #ifdef _MSC_VER

@@ -2610,14 +2610,15 @@ static VOID EnsureDriveLetterMountPoint(__in PDokanDCB Dcb,
                   L"Forced DokanCreateMountPoint failed.");
   }
   if (!IsDcbMountPointDetermined(Dcb)) {
-    // This is not believed to be possible. We have historical evidence that
-    // DokanCreateMountPoint always works, but we don't have proof that it
-    // always updates MountPointDetermined synchronously, so we still report
-    // success in this case.
+    // If MountPointDetermined is still clear after forcing, fail the mount via
+    // Tier 2 DOKAN_START_FAILED so DokanEventStart unwinds the volume (only the
+    // FSCTL_EVENT_START IRP transport status remains STATUS_SUCCESS).
     DokanLogError(Logger, 0,
                   L"Mount point was still not assigned after forcing.");
     DriverInfo->Status = DOKAN_START_FAILED;
     DriverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED;
+    DriverInfo->DetailStatus =
+        NT_SUCCESS(createStatus) ? STATUS_UNSUCCESSFUL : createStatus;
   }
 }
 
@@ -2660,6 +2661,7 @@ static VOID SetupDirectoryReparseMountPoint(
     DriverInfo->Status = DOKAN_START_FAILED;
     DriverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED |
                          DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED;
+    DriverInfo->DetailStatus = STATUS_UNSUCCESSFUL;
     return;
   }
   if (!NT_SUCCESS(snapshotStatus)) {
@@ -2668,6 +2670,7 @@ static VOID SetupDirectoryReparseMountPoint(
     DriverInfo->Status = DOKAN_START_FAILED;
     DriverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED |
                          DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED;
+    DriverInfo->DetailStatus = snapshotStatus;
     if (setReparseInput != NULL) {
       DokanFree(setReparseInput);
     }
@@ -2692,6 +2695,7 @@ static VOID SetupDirectoryReparseMountPoint(
     DriverInfo->Status = DOKAN_START_FAILED;
     DriverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED |
                          DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED;
+    DriverInfo->DetailStatus = status;
   }
   DokanFreeUnicodeString(mountPointCopy);
 }
@@ -2736,6 +2740,7 @@ static VOID FinalizePostMountPointSetup(__in PREQUEST_CONTEXT RequestContext,
         L"Mount point symbolic link was not created for legacy drive mount.");
     DriverInfo->Status = DOKAN_START_FAILED;
     DriverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED;
+    DriverInfo->DetailStatus = STATUS_UNSUCCESSFUL;
   }
 
   if (isNetworkFs) {
@@ -2748,12 +2753,15 @@ static VOID FinalizePostMountPointSetup(__in PREQUEST_CONTEXT RequestContext,
       DokanLogError(Logger, mupStatus,
                     L"UNC provider registration failed; unwinding mount.");
       DriverInfo->Status = DOKAN_START_FAILED;
+      DriverInfo->Flags |= DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED;
+      DriverInfo->DetailStatus = mupStatus;
     }
   }
 }
 
 typedef struct _PARSED_EVENT_START {
   EVENT_START Header;
+  DOKAN_CORE_EVENT_START_CHECK HeaderCheck;
   PWCHAR MountPoint;
   PWCHAR UNCName;
   PWCHAR NormalizedMountPoint;
@@ -2785,22 +2793,47 @@ static BOOLEAN IsZeroGuid(__in const GUID *Guid) {
   return RtlCompareMemory(Guid, &kZeroGuid, sizeof(GUID)) == sizeof(GUID);
 }
 
-static VOID FillEventDriverInfoHeader(__out PEVENT_DRIVER_INFO DriverInfo,
-                                      __in ULONG Status) {
-  RtlZeroMemory(DriverInfo, sizeof(*DriverInfo));
-  DriverInfo->StructSize = sizeof(EVENT_DRIVER_INFO);
-  DriverInfo->DriverVersion = DOKAN_DRIVER_VERSION;
-  DriverInfo->MinorVersion = DOKAN_DRIVER_MINOR_VERSION;
-  DriverInfo->Status = Status;
-  DriverInfo->SupportedFeatures = DokanGetSupportedFeatures();
+static ULONG GetEventDriverInfoPrefixSize(_In_ ULONG OutputBufferLength) {
+  _Static_assert(sizeof(EVENT_DRIVER_INFO) == DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE,
+                 "Update GetEventDriverInfoPrefixSize for new "
+                 "EVENT_DRIVER_INFO version");
+  // Round down to the largest complete known EVENT_DRIVER_INFO version prefix.
+  if (OutputBufferLength >= DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE) {
+    return DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE;
+  }
+  return 0u;
 }
 
-static NTSTATUS CompleteEventStartFailed(__in PREQUEST_CONTEXT RequestContext) {
+static ULONG FillEventDriverInfoHeader(
+    _Out_writes_bytes_to_(OutBufferLen, return) PEVENT_DRIVER_INFO DriverInfo,
+    _In_ ULONG OutBufferLen, _In_ ULONG Status, _In_ NTSTATUS DetailStatus) {
+  const ULONG copyLen = GetEventDriverInfoPrefixSize(OutBufferLen);
+  if (copyLen == 0u) {
+    return 0u;
+  }
+  EVENT_DRIVER_INFO header;
+  RtlZeroMemory(&header, sizeof(header));
+  header.StructSize = copyLen;
+  header.DriverVersion = DOKAN_DRIVER_VERSION;
+  header.MinorVersion = DOKAN_DRIVER_MINOR_VERSION;
+  header.Status = Status;
+  header.SupportedFeatures = DokanGetSupportedFeatures();
+  header.ActiveFeatures = 0ULL;
+  header.DetailStatus = DetailStatus;
+  header.Reserved1 = 0u;
+  RtlCopyMemory(DriverInfo, &header, copyLen);
+  return copyLen;
+}
+
+static NTSTATUS CompleteEventStartFailed(__in PREQUEST_CONTEXT RequestContext,
+                                         __in NTSTATUS DetailStatus,
+                                         __in ULONG OutBufferLen) {
   PEVENT_DRIVER_INFO driverInfo =
       (PEVENT_DRIVER_INFO)RequestContext->Irp->AssociatedIrp.SystemBuffer;
-  FillEventDriverInfoHeader(driverInfo, DOKAN_START_FAILED);
+  const ULONG copyLen = FillEventDriverInfoHeader(
+      driverInfo, OutBufferLen, DOKAN_START_FAILED, DetailStatus);
   RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
-  RequestContext->Irp->IoStatus.Information = sizeof(EVENT_DRIVER_INFO);
+  RequestContext->Irp->IoStatus.Information = copyLen;
   return STATUS_SUCCESS;
 }
 
@@ -2817,13 +2850,13 @@ static NTSTATUS CopyValidatedStartWideSlice(
   if ((Length % sizeof(WCHAR)) != 0) {
     return STATUS_INVALID_PARAMETER;
   }
-  if (Length > MaxCapacityBytes) {
-    *CapacityExceeded = TRUE;
-    return STATUS_SUCCESS;
-  }
   if (!DokanCoreValidateCountedUtf16LE(Length > 0 ? Raw + Offset : NULL, Length,
                                        /*allow_empty=*/true)) {
     return STATUS_INVALID_PARAMETER;
+  }
+  if (Length > MaxCapacityBytes) {
+    *CapacityExceeded = TRUE;
+    return STATUS_SUCCESS;
   }
   PWCHAR buf = DokanAllocZero((SIZE_T)Length + sizeof(WCHAR));
   if (buf == NULL) {
@@ -2858,7 +2891,19 @@ static NTSTATUS CopyValidatedStartSecurityDescriptor(
   }
   RtlCopyMemory(sd, Raw + Offset, Length);
   if (!RtlValidRelativeSecurityDescriptor(sd, Length,
-                                          /*RequiredInformation=*/0)) {
+                                          DACL_SECURITY_INFORMATION)) {
+    DokanFree(sd);
+    return STATUS_INVALID_SECURITY_DESCR;
+  }
+  // Reject both !SE_DACL_PRESENT and a NULL DACL (Dacl == 0) directly as a
+  // Tier 1 IRP failure; Owner, Group, and SACL remain accepted and ignored by
+  // DokanSetVolumeSecurity.
+  BOOLEAN daclPresent = FALSE;
+  BOOLEAN daclDefaulted = FALSE;
+  PACL dacl = NULL;
+  NTSTATUS daclStatus =
+      RtlGetDaclSecurityDescriptor(sd, &daclPresent, &dacl, &daclDefaulted);
+  if (!NT_SUCCESS(daclStatus) || !daclPresent || dacl == NULL) {
     DokanFree(sd);
     return STATUS_INVALID_SECURITY_DESCR;
   }
@@ -2866,13 +2911,43 @@ static NTSTATUS CopyValidatedStartSecurityDescriptor(
   return STATUS_SUCCESS;
 }
 
+static BOOLEAN ValidateEventStartSliceLayout(_In_ const EVENT_START *Header,
+                                             _In_ ULONG InBufferLen) {
+  const ULONG hdrSize = Header->StructSize;
+  if (!DokanCoreValidateTrailingSlice(hdrSize, InBufferLen,
+                                      Header->MountPointOffset,
+                                      Header->MountPointLength, InBufferLen) ||
+      !DokanCoreValidateTrailingSlice(hdrSize, InBufferLen,
+                                      Header->UNCNameOffset,
+                                      Header->UNCNameLength, InBufferLen) ||
+      !DokanCoreValidateTrailingSlice(
+          hdrSize, InBufferLen, Header->VolumeSecurityDescriptorOffset,
+          Header->VolumeSecurityDescriptorLength, InBufferLen)) {
+    return FALSE;
+  }
+  return (BOOLEAN)(!DokanCoreSlicesOverlap(
+                       Header->MountPointOffset, Header->MountPointLength,
+                       Header->UNCNameOffset, Header->UNCNameLength) &&
+                   !DokanCoreSlicesOverlap(
+                       Header->MountPointOffset, Header->MountPointLength,
+                       Header->VolumeSecurityDescriptorOffset,
+                       Header->VolumeSecurityDescriptorLength) &&
+                   !DokanCoreSlicesOverlap(
+                       Header->UNCNameOffset, Header->UNCNameLength,
+                       Header->VolumeSecurityDescriptorOffset,
+                       Header->VolumeSecurityDescriptorLength));
+}
+
 static NTSTATUS ParseEventStartRequest(__in PREQUEST_CONTEXT RequestContext,
                                        __out PPARSED_EVENT_START Parsed) {
   // The EVENT_START wire format is variable-length; internal DOKAN_CONTROL and
   // mount-point storage currently caps the accepted string length without
-  // silent truncation.
+  // silent truncation. Reserve headroom for the "\DosDevices\" prefix prepended
+  // by DokanNormalizeMountPoint so 244..255-WCHAR directory mount points report
+  // STATUS_NAME_TOO_LONG rather than STATUS_INVALID_PARAMETER.
   const ULONG maxMountPointBytes =
-      (MAXIMUM_FILENAME_LENGTH - 1) * sizeof(WCHAR);
+      (ULONG)((MAXIMUM_FILENAME_LENGTH - 1u) * sizeof(WCHAR)) -
+      (ULONG)g_DosDevicesPrefix.Length;
   const ULONG maxUncNameBytes =
       (RTL_FIELD_SIZE(DOKAN_CONTROL, UNCName) / sizeof(WCHAR) - 1) *
       sizeof(WCHAR);
@@ -2880,9 +2955,35 @@ static NTSTATUS ParseEventStartRequest(__in PREQUEST_CONTEXT RequestContext,
   ULONG inBufferLen = GetProvidedInputSize(RequestContext->Irp);
   const UCHAR *raw =
       (const UCHAR *)RequestContext->Irp->AssociatedIrp.SystemBuffer;
-  RtlCopyMemory(&Parsed->Header, raw, sizeof(EVENT_START));
-  if (Parsed->Header.StructSize < sizeof(EVENT_START) ||
-      Parsed->Header.StructSize > inBufferLen) {
+  if (raw == NULL || inBufferLen < DOKAN_EVENT_START_V3_0_SIZE) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  // Copy the guaranteed 3.0 prefix first so StructSize and the 3.0 flag/feature
+  // masks are read strictly within inBufferLen.
+  RtlCopyMemory(&Parsed->Header, raw, DOKAN_EVENT_START_V3_0_SIZE);
+  DOKAN_CORE_EVENT_START_PARAMS hdrParams;
+  hdrParams.struct_size = Parsed->Header.StructSize;
+  hdrParams.v3_0_size = DOKAN_EVENT_START_V3_0_SIZE;
+  hdrParams.known_size = (uint32_t)sizeof(EVENT_START);
+  hdrParams.flags = Parsed->Header.Flags;
+  hdrParams.valid_std_flags = DOKAN_EVENT_VALID_STANDARD_MASK;
+  hdrParams.requested_features = Parsed->Header.RequestedFeatures;
+  hdrParams.required_features = Parsed->Header.RequiredFeatures;
+  hdrParams.supported_features = DokanGetSupportedFeatures();
+
+  const DOKAN_CORE_EVENT_START_STATUS hdrStatus =
+      DokanCoreValidateEventStartHeader(raw, inBufferLen, &hdrParams,
+                                        &Parsed->HeaderCheck);
+  if (hdrStatus == DokanCoreEventStartInvalidArg ||
+      hdrStatus == DokanCoreEventStartInvalidStructSize) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  const ULONG copySize = Parsed->HeaderCheck.copy_size;
+  ASSERT(copySize >= DOKAN_EVENT_START_V3_0_SIZE &&
+         copySize <= sizeof(EVENT_START) && copySize <= inBufferLen);
+  RtlCopyMemory(&Parsed->Header, raw, copySize);
+
+  if (!ValidateEventStartSliceLayout(&Parsed->Header, inBufferLen)) {
     return STATUS_INVALID_PARAMETER;
   }
 
@@ -2938,6 +3039,7 @@ static NTSTATUS ResolveBaseVolumeGuid(__in PREQUEST_CONTEXT RequestContext,
 typedef struct _DOKAN_TRIGGER_MOUNT_PARAMS {
   PDokanDCB Dcb;
   BOOLEAN IsNetworkFileSystem;
+  NTSTATUS TriggerStatus;
 } DOKAN_TRIGGER_MOUNT_PARAMS, *PDOKAN_TRIGGER_MOUNT_PARAMS;
 
 // Triggers IopMountVolume on a newly created disk device using the standard
@@ -2957,6 +3059,7 @@ static VOID NTAPI DokanTriggerVolumeMountCallout(_In_opt_ PVOID Parameter) {
   PDOKAN_TRIGGER_MOUNT_PARAMS params = (PDOKAN_TRIGGER_MOUNT_PARAMS)Parameter;
   PDokanDCB dcb = params->Dcb;
   if (ReadAcquire(&dcb->Condition) >= DcbDismounting) {
+    params->TriggerStatus = STATUS_DEVICE_REMOVED;
     return;
   }
 
@@ -2965,6 +3068,7 @@ static VOID NTAPI DokanTriggerVolumeMountCallout(_In_opt_ PVOID Parameter) {
         (dcb->DiskDeviceName->Length % sizeof(WCHAR)) != 0 ||
         dcb->DiskDeviceName->Length >
             RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) - sizeof(WCHAR)) {
+      params->TriggerStatus = STATUS_NAME_TOO_LONG;
       return;
     }
     // Append a trailing backslash so RemainingName is non-empty and
@@ -3014,6 +3118,7 @@ static VOID NTAPI DokanTriggerVolumeMountCallout(_In_opt_ PVOID Parameter) {
       }
     }
 
+    params->TriggerStatus = status;
     if (NT_SUCCESS(status)) {
       WriteRelease8((CHAR volatile *)&dcb->MountTriggerSerialized, (CHAR)TRUE);
     }
@@ -3026,15 +3131,18 @@ static VOID NTAPI DokanTriggerVolumeMountCallout(_In_opt_ PVOID Parameter) {
   }
 
   ClearLongFlag(dcb->DeviceObject->Flags, DO_DEVICE_INITIALIZING);
-  IoVerifyVolume(dcb->DeviceObject, FALSE);
+  params->TriggerStatus = IoVerifyVolume(dcb->DeviceObject, FALSE);
   WriteRelease8((CHAR volatile *)&dcb->MountTriggerSerialized, (CHAR)TRUE);
 }
 
-static VOID DokanTriggerVolumeMount(__in PDokanDCB Dcb,
-                                    __in BOOLEAN IsNetworkFileSystem) {
+static NTSTATUS DokanTriggerVolumeMount(_In_ PDokanDCB Dcb,
+                                        _In_ BOOLEAN IsNetworkFileSystem,
+                                        _Out_ NTSTATUS *OutTriggerStatus) {
   DOKAN_TRIGGER_MOUNT_PARAMS params;
   params.Dcb = Dcb;
   params.IsNetworkFileSystem = IsNetworkFileSystem;
+  params.TriggerStatus = STATUS_SUCCESS;
+  *OutTriggerStatus = STATUS_SUCCESS;
 
   // Expand onto a fresh kernel stack segment in the caller's thread/session
   // context so re-entrant ZwCreateFile -> IopMountVolume -> filter stack stays
@@ -3051,7 +3159,140 @@ static VOID DokanTriggerVolumeMount(__in PDokanDCB Dcb,
   if (!NT_SUCCESS(expandStatus)) {
     DOKAN_LOG_("KeExpandKernelStackAndCalloutEx failed (0x%x %s)", expandStatus,
                DokanGetNTSTATUSStr(expandStatus));
+    return expandStatus;
   }
+  *OutTriggerStatus = params.TriggerStatus;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS ResolvePrePublishMountFailureStatus(
+    _In_ NTSTATUS ExpandStatus, _In_ NTSTATUS MountAttemptStatus,
+    _In_ NTSTATUS TriggerStatus) {
+  if (!NT_SUCCESS(ExpandStatus)) {
+    return ExpandStatus;
+  }
+  if (!NT_SUCCESS(MountAttemptStatus)) {
+    return MountAttemptStatus;
+  }
+  if (TriggerStatus == STATUS_INSUFFICIENT_RESOURCES ||
+      TriggerStatus == STATUS_NO_MEMORY ||
+      TriggerStatus == STATUS_DEVICE_REMOVED ||
+      TriggerStatus == STATUS_NAME_TOO_LONG) {
+    return TriggerStatus;
+  }
+  return STATUS_SUCCESS;
+}
+
+// Validates Tier 2 EVENT_START version, unknown header tail, string capacity,
+// device type, standard flag/feature negotiation, reserved geometry fields, and
+// mount-point normalization before capturing caller authorization context.
+static NTSTATUS ValidateEventStartNegotiation(
+    _Inout_ PPARSED_EVENT_START Parsed, _Out_ DEVICE_TYPE *OutDeviceType,
+    _Out_ PULONG OutDeviceCharacteristics, _In_ PDOKAN_LOGGER Logger) {
+  *OutDeviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
+  *OutDeviceCharacteristics = 0;
+
+  if (Parsed->Header.UserVersion != (ULONG)DOKAN_DRIVER_VERSION) {
+    DokanLogInfo(Logger, L"Driver version check in event start failed.");
+    return STATUS_REVISION_MISMATCH;
+  }
+  if (Parsed->HeaderCheck.has_nonzero_tail) {
+    DokanLogInfo(Logger,
+                 L"Non-zero unknown EVENT_START header tail in event start.");
+    return STATUS_NOT_SUPPORTED;
+  }
+  if (Parsed->CapacityExceeded) {
+    DokanLogInfo(Logger,
+                 L"MountPoint or UNCName exceeded internal storage capacity.");
+    return STATUS_NAME_TOO_LONG;
+  }
+  if (!DokanValidateNetworkMountRequest(&Parsed->Header, Logger)) {
+    return STATUS_NOT_SUPPORTED;
+  }
+  switch (Parsed->Header.DeviceType) {
+    case DOKAN_DISK_FILE_SYSTEM:
+      *OutDeviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
+      break;
+#if DOKAN_ENABLE_NETWORK_FS
+    case DOKAN_NETWORK_FILE_SYSTEM:
+      *OutDeviceType = FILE_DEVICE_NETWORK_FILE_SYSTEM;
+      *OutDeviceCharacteristics |= FILE_REMOTE_DEVICE;
+      break;
+#endif  // DOKAN_ENABLE_NETWORK_FS
+    default:
+      DokanLogInfo(Logger, L"Unknown EVENT_START DeviceType: %lu.",
+                   Parsed->Header.DeviceType);
+      return STATUS_INVALID_PARAMETER;
+  }
+  if (Parsed->HeaderCheck.has_unknown_flags) {
+    DokanLogInfo(Logger, L"Unknown standard EVENT_START.Flags bit set.");
+    return STATUS_NOT_SUPPORTED;
+  }
+  if (Parsed->HeaderCheck.required_not_requested) {
+    DokanLogInfo(Logger,
+                 L"EVENT_START.RequiredFeatures is not a subset of "
+                 L"RequestedFeatures.");
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (Parsed->HeaderCheck.has_unsupported_feature) {
+    DokanLogInfo(Logger,
+                 L"EVENT_START.RequiredFeatures requests unsupported feature.");
+    return STATUS_NOT_SUPPORTED;
+  }
+  // Per-mount geometry validation and propagation is tracked by #1638; reject
+  // non-zero values until then rather than silently ignoring them.
+  if (Parsed->Header.SectorSize != 0u ||
+      Parsed->Header.AllocationUnitSize != 0u) {
+    DokanLogInfo(Logger,
+                 L"Non-zero EVENT_START SectorSize or AllocationUnitSize is "
+                 L"not yet supported.");
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (!DokanNormalizeMountPoint(Parsed->MountPoint,
+                                Parsed->NormalizedMountPoint,
+                                MAXIMUM_FILENAME_LENGTH)) {
+    DokanLogInfo(Logger, L"MountPoint normalization failed in event start.");
+    return STATUS_INVALID_PARAMETER;
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS ResolveEventStartMountScope(
+    _In_ PREQUEST_CONTEXT RequestContext, _In_ const PARSED_EVENT_START *Parsed,
+    _In_ DEVICE_TYPE DeviceType, _In_ BOOLEAN UseMountManager,
+    _Out_ PBOOLEAN OutMountGlobally, _Out_ PULONG OutSessionId,
+    _In_ PDOKAN_LOGGER Logger) {
+  *OutMountGlobally = TRUE;
+  *OutSessionId = DOKAN_GLOBAL_SESSION_ID;
+  const BOOLEAN isNetwork = DokanIsNetworkFileSystem(DeviceType);
+  if (isNetwork && UseMountManager) {
+    DokanLogInfo(Logger,
+                 L"Mount Manager cannot be used with a network file system.");
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (!isNetwork && Parsed->UNCName != NULL && Parsed->UNCName[0] != L'\0') {
+    DokanLogInfo(Logger,
+                 L"UNCName cannot be specified for a non-network file system.");
+    return STATUS_INVALID_PARAMETER;
+  }
+  if ((Parsed->Header.Flags & DOKAN_EVENT_CURRENT_SESSION) == 0ULL) {
+    return STATUS_SUCCESS;
+  }
+  if (UseMountManager) {
+    DokanLogInfo(Logger,
+                 L"DOKAN_EVENT_CURRENT_SESSION cannot be combined with "
+                 L"DOKAN_EVENT_MOUNT_MANAGER.");
+    return STATUS_INVALID_PARAMETER;
+  }
+  ULONG callerSessionId = GetCurrentSessionId(RequestContext);
+  if (callerSessionId == DOKAN_GLOBAL_SESSION_ID) {
+    DokanLogInfo(Logger, L"Failed to resolve caller session ID.");
+    return STATUS_UNSUCCESSFUL;
+  }
+  DOKAN_LOG_FINE_IRP(RequestContext, "Mounting on current session only");
+  *OutMountGlobally = FALSE;
+  *OutSessionId = callerSessionId;
+  return STATUS_SUCCESS;
 }
 
 // Releases the newly created DCB and temporary buffers on DokanEventStart
@@ -3061,7 +3302,6 @@ static VOID DokanTriggerVolumeMount(__in PDokanDCB Dcb,
 // pinned across the call.
 static VOID CleanupFailedEventStartAfterDcb(
     __in_opt PDOKAN_GLOBAL DokanGlobalLocked, __in PDokanDCB Dcb,
-    __inout_opt PEVENT_DRIVER_INFO DriverInfoToReset,
     __inout PARSED_EVENT_START *Parsed, __in PWCHAR BaseGuidString,
     __in PDOKAN_CONTROL DokanControl) {
   PDEVICE_OBJECT pinnedDiskDevice = NULL;
@@ -3074,9 +3314,6 @@ static VOID CleanupFailedEventStartAfterDcb(
   DokanReleaseUnmountedDcb(Dcb);
   if (pinnedDiskDevice != NULL) {
     ObDereferenceObject(pinnedDiskDevice);
-  }
-  if (DriverInfoToReset != NULL) {
-    FillEventDriverInfoHeader(DriverInfoToReset, DOKAN_START_FAILED);
   }
   FreeParsedEventStart(Parsed);
   DokanFree(BaseGuidString);
@@ -3103,7 +3340,6 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   BOOLEAN fileLockUserMode = FALSE;
   ULONG sessionId = DOKAN_GLOBAL_SESSION_ID;
   PSECURITY_DESCRIPTOR volumeSecurityDescriptor = NULL;
-  BOOLEAN startFailure = FALSE;
   BOOLEAN isMountPointDriveLetter = FALSE;
 
   DOKAN_INIT_LOGGER(logger, RequestContext->DeviceObject->DriverObject, 0);
@@ -3111,15 +3347,21 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   DokanLogInfo(&logger, L"Entered event start.");
   DOKAN_LOG_FINE_IRP(RequestContext, "Event start");
 
+  // DokanBuildRequestContext zeroes Irp->IoStatus.Information on entry, and
+  // nothing sets it non-zero until CompleteEventStartFailed or final
+  // STATUS_SUCCESS completion, so all Tier 1 error returns keep Information ==
+  // 0.
   inBufferLen = GetProvidedInputSize(RequestContext->Irp);
-  outBufferLen =
-      RequestContext->IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
-  if (inBufferLen < sizeof(EVENT_START) ||
-      outBufferLen < sizeof(EVENT_DRIVER_INFO) ||
-      RequestContext->Irp->AssociatedIrp.SystemBuffer == NULL) {
+  outBufferLen = GetProvidedOutputSize(RequestContext->Irp);
+  const ULONG driverInfoCopyLen = GetEventDriverInfoPrefixSize(outBufferLen);
+  if (inBufferLen < DOKAN_EVENT_START_V3_0_SIZE || driverInfoCopyLen == 0u) {
     return DokanLogError(
-        &logger, STATUS_INSUFFICIENT_RESOURCES,
+        &logger, STATUS_BUFFER_TOO_SMALL,
         L"Buffer IN/OUT received do not match the expected size.");
+  }
+  if (RequestContext->Irp->AssociatedIrp.SystemBuffer == NULL) {
+    return DokanLogError(&logger, STATUS_INVALID_PARAMETER,
+                         L"Missing SystemBuffer in event start.");
   }
 
   status = ParseEventStartRequest(RequestContext, &parsed);
@@ -3127,36 +3369,20 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     return DokanLogError(&logger, status,
                          L"Invalid EVENT_START payload in event start.");
   }
+
+  status = ValidateEventStartNegotiation(&parsed, &deviceType,
+                                         &deviceCharacteristics, &logger);
+  if (!NT_SUCCESS(status)) {
+    FreeParsedEventStart(&parsed);
+    return CompleteEventStartFailed(RequestContext, status, outBufferLen);
+  }
+  const ULONG64 activeFeatures = parsed.HeaderCheck.active_features;
+
   baseGuidString = DokanAllocZero(64 * sizeof(WCHAR));
   if (baseGuidString == NULL) {
     FreeParsedEventStart(&parsed);
     return DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
                          L"Failed to allocate buffers in event start.");
-  }
-
-  if (parsed.Header.UserVersion != DOKAN_DRIVER_VERSION) {
-    DokanLogInfo(&logger, L"Driver version check in event start failed.");
-    startFailure = TRUE;
-  }
-  if (parsed.CapacityExceeded) {
-    DokanLogInfo(&logger,
-                 L"MountPoint or UNCName exceeded internal storage capacity.");
-    startFailure = TRUE;
-  }
-  if (!DokanValidateNetworkMountRequest(&parsed.Header, &logger)) {
-    startFailure = TRUE;
-  }
-  if (!parsed.CapacityExceeded &&
-      !DokanNormalizeMountPoint(parsed.MountPoint, parsed.NormalizedMountPoint,
-                                MAXIMUM_FILENAME_LENGTH)) {
-    DokanLogInfo(&logger, L"MountPoint normalization failed in event start.");
-    startFailure = TRUE;
-  }
-
-  if (startFailure) {
-    FreeParsedEventStart(&parsed);
-    DokanFree(baseGuidString);
-    return CompleteEventStartFailed(RequestContext);
   }
 
   UNICODE_STRING normalizedMountUnicode;
@@ -3199,25 +3425,6 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   }
 
   parsed.Header.Flags &= ~DOKAN_EVENT_PRIVATE_MASK;
-  // Standard builds advertise DokanGetSupportedFeatures() from compile-time
-  // build gates and currently ignore RequestedFeatures;
-  // DOKAN_FEATURE_PRIVATE_MASK stays reserved for extensions.
-
-  switch (parsed.Header.DeviceType) {
-    case DOKAN_DISK_FILE_SYSTEM:
-      deviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
-      break;
-#if DOKAN_ENABLE_NETWORK_FS
-    case DOKAN_NETWORK_FILE_SYSTEM:
-      deviceType = FILE_DEVICE_NETWORK_FILE_SYSTEM;
-      deviceCharacteristics |= FILE_REMOTE_DEVICE;
-      break;
-#endif  // DOKAN_ENABLE_NETWORK_FS
-    default:
-      DOKAN_LOG_FINE_IRP(RequestContext, "Unknown device type: %d",
-                         parsed.Header.DeviceType);
-      deviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
-  }
 
   if (parsed.Header.Flags & DOKAN_EVENT_REMOVABLE) {
     DOKAN_LOG_FINE_IRP(RequestContext, "DeviceCharacteristics |= FILE_REMOVABLE_MEDIA");
@@ -3234,35 +3441,16 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     useMountManager = TRUE;
   }
 
-  if (DokanIsNetworkFileSystem(deviceType) && useMountManager) {
+  // Reject contradictory mount-option combinations before deriving
+  // mountGlobally and the global-mount / UNC-provider privilege requirements.
+  status = ResolveEventStartMountScope(RequestContext, &parsed, deviceType,
+                                       useMountManager, &mountGlobally,
+                                       &sessionId, &logger);
+  if (!NT_SUCCESS(status)) {
     DokanReleaseAuthContext(&authContext);
     FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
-    return DokanLogError(
-        &logger, STATUS_INVALID_PARAMETER,
-        L"Mount Manager cannot be used with a network file system.");
-  }
-
-  if (parsed.Header.Flags & DOKAN_EVENT_CURRENT_SESSION) {
-    if (useMountManager) {
-      // Mount Manager drive letters and directory reparse points are always
-      // globally visible, so keep SessionId as DOKAN_GLOBAL_SESSION_ID to
-      // avoid mislabeling a global mount as per-session.
-      DokanLogInfo(&logger,
-                   L"Ignoring DOKAN_EVENT_CURRENT_SESSION because Mount "
-                   L"Manager mounts are always global.");
-    } else {
-      ULONG callerSessionId = GetCurrentSessionId(RequestContext);
-      if (callerSessionId == DOKAN_GLOBAL_SESSION_ID) {
-        DokanReleaseAuthContext(&authContext);
-        FreeParsedEventStart(&parsed);
-        DokanFree(baseGuidString);
-        return CompleteEventStartFailed(RequestContext);
-      }
-      DOKAN_LOG_FINE_IRP(RequestContext, "Mounting on current session only");
-      mountGlobally = FALSE;
-      sessionId = callerSessionId;
-    }
+    return CompleteEventStartFailed(RequestContext, status, outBufferLen);
   }
 
   BOOLEAN requiresGlobalMountPrivilege =
@@ -3287,6 +3475,20 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     return DokanLogError(
         &logger, STATUS_ACCESS_DENIED,
         L"Caller is not authorized to register a global UNC provider.");
+  }
+
+  // Empty MountPoint is rejected for both disk and network mounts until
+  // DRIVELESS_UNC (feature bit 14, #879) ships. Check after the privilege gate
+  // above so unauthorized global/UNC mount attempts still fail with
+  // STATUS_ACCESS_DENIED, and before allocating DOKAN_CONTROL or taking
+  // DokanGlobal->Resource.
+  if (parsed.NormalizedMountPoint[0] == L'\0') {
+    DokanLogInfo(&logger, L"Empty MountPoint is not supported in event start.");
+    DokanReleaseAuthContext(&authContext);
+    FreeParsedEventStart(&parsed);
+    DokanFree(baseGuidString);
+    return CompleteEventStartFailed(RequestContext, STATUS_INVALID_PARAMETER,
+                                    outBufferLen);
   }
 
   if (parsed.Header.Flags & DOKAN_EVENT_FILELOCK_USER_MODE) {
@@ -3334,11 +3536,8 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 
   DOKAN_LOG_FINE_IRP(RequestContext, "Checking for MountPoint %ls",
                      dokanControl->MountPoint);
-  PMOUNT_ENTRY foundPrevEntry = NULL;
-  if (parsed.NormalizedMountPoint[0] != L'\0') {
-    foundPrevEntry = FindMountEntry(RequestContext->DokanGlobal, dokanControl,
-                                    /*ExclusiveLock=*/FALSE);
-  }
+  PMOUNT_ENTRY foundPrevEntry = FindMountEntry(
+      RequestContext->DokanGlobal, dokanControl, /*ExclusiveLock=*/FALSE);
   if (foundPrevEntry != NULL && !useMountManager) {
     // Legacy behavior: fail on existing mount entry with the same mount point.
     // Note: there are edge cases where this entry (which is internal to dokan)
@@ -3352,7 +3551,8 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
     DokanFree(dokanControl);
-    return CompleteEventStartFailed(RequestContext);
+    return CompleteEventStartFailed(RequestContext,
+                                    STATUS_OBJECT_NAME_COLLISION, outBufferLen);
   }
 
   // This has 2 effects that differ from legacy behavior: (1) try to get rid of
@@ -3457,7 +3657,8 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 
   driverInfo =
       (PEVENT_DRIVER_INFO)RequestContext->Irp->AssociatedIrp.SystemBuffer;
-  FillEventDriverInfoHeader(driverInfo, DOKAN_START_FAILED);
+  (VOID) FillEventDriverInfoHeader(driverInfo, outBufferLen, DOKAN_START_FAILED,
+                                   STATUS_SUCCESS);
 
   dcb = dokanControl->Dcb;
   DokanCommitDcbAuthContext(dcb, &authContext);
@@ -3509,9 +3710,8 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     driverInfo->Flags |= DOKAN_DRIVER_INFO_AUTO_ASSIGN_REQUESTED;
   }
   if (!InsertMountEntry(RequestContext->DokanGlobal, dokanControl)) {
-    CleanupFailedEventStartAfterDcb(RequestContext->DokanGlobal, dcb,
-                                    driverInfo, &parsed, baseGuidString,
-                                    dokanControl);
+    CleanupFailedEventStartAfterDcb(RequestContext->DokanGlobal, dcb, &parsed,
+                                    baseGuidString, dokanControl);
     return DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
                          L"Failed to allocate new mount entry.");
   }
@@ -3533,9 +3733,18 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
       dcb->SymbolicLinkName->Length, (uint16_t)'\\',
       symLinkChars > 0u ? symLinkChars - 1u : 0u, /*after_match=*/false);
 
-  RtlStringCchCopyW(driverInfo->DeviceName,
-                    sizeof(driverInfo->DeviceName) / sizeof(WCHAR),
-                    &(dcb->SymbolicLinkName->Buffer[deviceNamePos]));
+  status = RtlStringCchCopyW(driverInfo->DeviceName,
+                             sizeof(driverInfo->DeviceName) / sizeof(WCHAR),
+                             &(dcb->SymbolicLinkName->Buffer[deviceNamePos]));
+  if (!NT_SUCCESS(status)) {
+    DokanLogError(&logger, status,
+                  L"Symbolic link suffix exceeds "
+                  L"EVENT_DRIVER_INFO.DeviceName capacity.");
+    CleanupFailedEventStartAfterDcb(RequestContext->DokanGlobal, dcb, &parsed,
+                                    baseGuidString, dokanControl);
+    return CompleteEventStartFailed(RequestContext, STATUS_NAME_TOO_LONG,
+                                    outBufferLen);
+  }
 
   // Set the irp timeout in milliseconds.
   // If the IrpTimeout is 0, we assume that the value was not changed.
@@ -3575,9 +3784,8 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 
   status = DokanStartEventNotificationThread(dcb);
   if (!NT_SUCCESS(status)) {
-    CleanupFailedEventStartAfterDcb(RequestContext->DokanGlobal, dcb,
-                                    driverInfo, &parsed, baseGuidString,
-                                    dokanControl);
+    CleanupFailedEventStartAfterDcb(RequestContext->DokanGlobal, dcb, &parsed,
+                                    baseGuidString, dokanControl);
     return DokanLogError(&logger, status,
                          L"Failed to start event notification thread.");
   }
@@ -3595,8 +3803,11 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   KeLeaveCriticalRegion();
 
   BOOLEAN unmountPending = !NT_SUCCESS(removeLockStatus);
+  NTSTATUS expandStatus = STATUS_SUCCESS;
+  NTSTATUS triggerStatus = STATUS_SUCCESS;
   if (NT_SUCCESS(removeLockStatus)) {
-    DokanTriggerVolumeMount(dcb, DokanIsNetworkFileSystem(deviceType));
+    expandStatus = DokanTriggerVolumeMount(
+        dcb, DokanIsNetworkFileSystem(deviceType), &triggerStatus);
     unmountPending = IsUnmountPending(diskDeviceObject);
     if (!unmountPending &&
         ReadPointerAcquire((PVOID const volatile *)&dcb->Vcb) != NULL) {
@@ -3613,8 +3824,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   }
 
   if (unmountPending) {
-    CleanupFailedEventStartAfterDcb(/*DokanGlobalLocked=*/NULL, dcb,
-                                    /*DriverInfoToReset=*/NULL, &parsed,
+    CleanupFailedEventStartAfterDcb(/*DokanGlobalLocked=*/NULL, dcb, &parsed,
                                     baseGuidString, dokanControl);
     ObDereferenceObject(diskDeviceObject);
     return DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
@@ -3630,8 +3840,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   PMOUNT_ENTRY mountEntry = FindMountEntry(
       RequestContext->DokanGlobal, dokanControl, /*ExclusiveLock=*/FALSE);
   if (!mountEntry) {
-    CleanupFailedEventStartAfterDcb(/*DokanGlobalLocked=*/NULL, dcb,
-                                    /*DriverInfoToReset=*/NULL, &parsed,
+    CleanupFailedEventStartAfterDcb(/*DokanGlobalLocked=*/NULL, dcb, &parsed,
                                     baseGuidString, dokanControl);
     ObDereferenceObject(diskDeviceObject);
     return DokanLogError(
@@ -3667,22 +3876,48 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   }
   ExReleaseResourceLite(&mountEntry->Resource);
 
-  RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
-  RequestContext->Irp->IoStatus.Information = sizeof(EVENT_DRIVER_INFO);
-
   FreeParsedEventStart(&parsed);
   DokanFree(baseGuidString);
   DokanFree(dokanControl);
 
   if (volumeDeviceObject == NULL) {
-    FillEventDriverInfoHeader(driverInfo, DOKAN_START_FAILED);
     DokanReleaseUnmountedDcb(dcb);
+    // diskDeviceObject remains pinned until ObDereferenceObject below;
+    // DokanReleaseUnmountedDcb waits on MountAttemptDoneEvent for any claimed
+    // DokanMountVolume in flight, and DokanDeleteDcb keeps MountAttemptStatus
+    // intact (same lifetime invariant as its ActiveRefCount decrement).
+    const NTSTATUS mountAttemptStatus =
+        (NTSTATUS)ReadAcquire((LONG const volatile *)&dcb->MountAttemptStatus);
+    const NTSTATUS prePublishStatus = ResolvePrePublishMountFailureStatus(
+        expandStatus, mountAttemptStatus, triggerStatus);
+    if (!NT_SUCCESS(prePublishStatus)) {
+      ObDereferenceObject(diskDeviceObject);
+      return DokanLogError(&logger, prePublishStatus,
+                           L"Volume mount failed before VCB publication.");
+    }
+    const NTSTATUS fallbackDetail =
+        NT_SUCCESS(triggerStatus) ? STATUS_UNSUCCESSFUL : triggerStatus;
+    (VOID) FillEventDriverInfoHeader(driverInfo, outBufferLen,
+                                     DOKAN_START_FAILED, fallbackDetail);
   } else if ((driverInfo->Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED) ||
              driverInfo->Status == DOKAN_START_FAILED) {
     DokanEventRelease(RequestContext, volumeDeviceObject);
+    driverInfo->Status = DOKAN_START_FAILED;
     driverInfo->DeviceNumber = 0;
     driverInfo->MountId = 0;
+    driverInfo->ActualDriveLetter = L'\0';
+    driverInfo->ActiveFeatures = 0ULL;
+    RtlZeroMemory(driverInfo->DeviceName, sizeof(driverInfo->DeviceName));
+    if (NT_SUCCESS(driverInfo->DetailStatus)) {
+      driverInfo->DetailStatus = STATUS_UNSUCCESSFUL;
+    }
+  } else {
+    driverInfo->ActiveFeatures = activeFeatures;
+    driverInfo->DetailStatus = STATUS_SUCCESS;
   }
+
+  RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
+  RequestContext->Irp->IoStatus.Information = driverInfoCopyLen;
 
   if (volumeDeviceObject != NULL) {
     ObDereferenceObject(volumeDeviceObject);

@@ -79,6 +79,8 @@ struct RawMountInfo {
   ULONG device_number = 0;
   ULONG mount_id = 0;
   ULONG64 supported_features = 0;
+  ULONG64 active_features = 0;
+  NTSTATUS detail_status = STATUS_SUCCESS;
   std::wstring device_name;
   wchar_t actual_drive_letter = L'\0';
 };
@@ -91,8 +93,11 @@ struct RawEventStartParams {
   ULONG device_type = 0;
   ULONG64 flags = 0;
   ULONG64 requested_features = 0;
+  ULONG64 required_features = 0;
   ULONG irp_timeout = 0;
   ULONG gc_interval_ms = 0;
+  ULONG sector_size = 0;
+  ULONG allocation_unit_size = 0;
   GUID base_volume_guid{};
   std::wstring mount_point;
   std::wstring unc_name;

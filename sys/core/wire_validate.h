@@ -81,6 +81,76 @@ bool DokanCoreValidateTrailingSlice(uint32_t header_size, uint32_t total_bytes,
                                     uint32_t offset, uint32_t length,
                                     uint32_t max_length);
 
+// Returns true if two half-open byte slices `[offset_a, offset_a + length_a)`
+// and `[offset_b, offset_b + length_b)` overlap, using overflow-free
+// arithmetic. Empty slices (`length == 0`) never overlap any slice.
+bool DokanCoreSlicesOverlap(uint32_t offset_a, uint32_t length_a,
+                            uint32_t offset_b, uint32_t length_b);
+
+// Upper byte (bits 56..63) permanently reserved for implementation-private
+// flags and feature bits; pinned to DOKAN_EVENT_PRIVATE_MASK and
+// DOKAN_FEATURE_PRIVATE_MASK in sys/abi_static_asserts.c.
+#define DOKAN_CORE_PRIVATE_MASK 0xFF00000000000000ULL
+
+typedef enum _DOKAN_CORE_EVENT_START_STATUS {
+  DokanCoreEventStartOk = 0,
+  // Tier 1 invalid-argument or framing errors (fail IRP directly).
+  DokanCoreEventStartInvalidArg = 1,
+  DokanCoreEventStartInvalidStructSize = 2,
+  // Tier 2 well-formed negotiation errors (DOKAN_START_FAILED + DetailStatus).
+  DokanCoreEventStartNonZeroTail = 3,
+  DokanCoreEventStartUnknownFlags = 4,
+  DokanCoreEventStartRequiredNotRequested = 5,
+  DokanCoreEventStartUnsupportedFeature = 6,
+} DOKAN_CORE_EVENT_START_STATUS;
+
+typedef struct _DOKAN_CORE_EVENT_START_PARAMS {
+  uint32_t struct_size;
+  uint32_t v3_0_size;
+  uint32_t known_size;
+  uint64_t flags;
+  uint64_t valid_std_flags;
+  uint64_t requested_features;
+  uint64_t required_features;
+  uint64_t supported_features;
+} DOKAN_CORE_EVENT_START_PARAMS;
+
+typedef struct _DOKAN_CORE_EVENT_START_CHECK {
+  uint32_t copy_size;
+  bool has_nonzero_tail;
+  bool has_unknown_flags;
+  bool required_not_requested;
+  bool has_unsupported_feature;
+  uint64_t std_flags;
+  uint64_t std_requested_features;
+  uint64_t std_required_features;
+  uint64_t active_features;
+} DOKAN_CORE_EVENT_START_CHECK;
+
+// Validates EVENT_START fixed-header framing, unknown-tail zeroing, and
+// standard flag/feature-mask negotiation in `raw[0, in_len)`.
+// - Zeroes `*out` on entry when non-NULL.
+// - Rejects NULL pointers or invalid `v3_0_size`/`known_size` (zero, not
+//   8-byte aligned, or `known_size < v3_0_size`) with InvalidArg.
+// - Rejects `in_len < v3_0_size`, `struct_size < v3_0_size`,
+//   `struct_size > in_len`, or `(struct_size & 7u) != 0u` with
+//   InvalidStructSize.
+// - Sets `out->copy_size = min(struct_size, known_size)` and scans
+//   `raw[known_size, struct_size)` for any non-zero byte (ignoring bytes in
+//   `[struct_size, in_len)`).
+// - Masks `DOKAN_CORE_PRIVATE_MASK` (bits 56..63) off `flags`,
+//   `valid_std_flags`, `requested_features`, `required_features`, and
+//   `supported_features` before all checks; private bits are never rejected or
+//   copied into `out->std_*` or `out->active_features`.
+// - Populates all boolean mismatch fields on `*out` when framing succeeds,
+//   returns the first failing Tier 2 status (NonZeroTail, UnknownFlags,
+//   RequiredNotRequested, UnsupportedFeature) with `out->active_features = 0`,
+//   or sets `out->active_features = std_req & std_supported` and returns Ok.
+DOKAN_CORE_EVENT_START_STATUS DokanCoreValidateEventStartHeader(
+    const uint8_t *raw, uint32_t in_len,
+    const DOKAN_CORE_EVENT_START_PARAMS *params,
+    DOKAN_CORE_EVENT_START_CHECK *out);
+
 // Computes the total EVENT_INFORMATION byte length for a payload of
 // `buffer_size` bytes starting at `buffer_offset`, clamped up to
 // `min_struct_size`. On failure (`out_length == NULL`,

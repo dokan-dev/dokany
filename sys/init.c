@@ -1688,6 +1688,23 @@ DokanSetVolumeSecurity(__in PDEVICE_OBJECT DeviceObject,
   NTSTATUS status = STATUS_SUCCESS;
   HANDLE deviceHandle = 0;
 
+  if (DeviceObject == NULL || SecurityDescriptor == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  // Only the DACL is applied (Owner, Group, and SACL are accepted and ignored).
+  // Defensively enforce the present, non-NULL DACL invariant validated by
+  // CopyValidatedStartSecurityDescriptor so a NULL DACL is never applied.
+  BOOLEAN daclPresent = FALSE;
+  BOOLEAN daclDefaulted = FALSE;
+  PACL dacl = NULL;
+  status = RtlGetDaclSecurityDescriptor(SecurityDescriptor, &daclPresent, &dacl,
+                                        &daclDefaulted);
+  if (!NT_SUCCESS(status) || !daclPresent || dacl == NULL) {
+    ASSERT(FALSE);
+    return STATUS_INVALID_SECURITY_DESCR;
+  }
+
   __try {
     status = ObOpenObjectByPointer(DeviceObject, OBJ_KERNEL_HANDLE, NULL,
                                    WRITE_DAC, 0, KernelMode, &deviceHandle);
@@ -1712,6 +1729,70 @@ DokanSetVolumeSecurity(__in PDEVICE_OBJECT DeviceObject,
   }
 
   return status;
+}
+
+_When_(Status < 0, _Post_satisfies_(return < 0)) static NTSTATUS
+    MapStringCopyStatus(_In_ NTSTATUS Status) {
+  return (Status == STATUS_BUFFER_OVERFLOW) ? STATUS_NAME_TOO_LONG : Status;
+}
+
+static NTSTATUS BuildDiskDeviceNames(_In_ BOOLEAN IsNetworkFileSystem,
+                                     _In_z_ PCWSTR BaseGuid,
+                                     _Out_writes_z_(BufChars)
+                                         PWCHAR DiskDeviceNameBuf,
+                                     _Out_writes_z_(BufChars)
+                                         PWCHAR SymbolicLinkNameBuf,
+                                     _In_ _In_range_(>=, 1) SIZE_T BufChars) {
+  DiskDeviceNameBuf[0] = L'\0';
+  SymbolicLinkNameBuf[0] = L'\0';
+  PCWSTR devicePrefix =
+      IsNetworkFileSystem ? DOKAN_NET_DEVICE_NAME : DOKAN_DISK_DEVICE_NAME;
+  PCWSTR linkPrefix = IsNetworkFileSystem ? DOKAN_NET_SYMBOLIC_LINK_NAME
+                                          : DOKAN_SYMBOLIC_LINK_NAME;
+  NTSTATUS status =
+      RtlStringCchCopyW(DiskDeviceNameBuf, BufChars, devicePrefix);
+  if (!NT_SUCCESS(status)) {
+    return MapStringCopyStatus(status);
+  }
+  status = RtlStringCchCopyW(SymbolicLinkNameBuf, BufChars, linkPrefix);
+  if (!NT_SUCCESS(status)) {
+    return MapStringCopyStatus(status);
+  }
+#ifdef DOKAN_NET_PROVIDER
+  if (IsNetworkFileSystem) {
+    return STATUS_SUCCESS;
+  }
+#endif
+  status = RtlStringCchCatW(DiskDeviceNameBuf, BufChars, BaseGuid);
+  if (!NT_SUCCESS(status)) {
+    return MapStringCopyStatus(status);
+  }
+  status = RtlStringCchCatW(SymbolicLinkNameBuf, BufChars, BaseGuid);
+  return MapStringCopyStatus(status);
+}
+
+static NTSTATUS PopulateDokanControlNames(_Out_ PDOKAN_CONTROL DokanControl,
+                                          _In_z_ PCWSTR DiskDeviceName,
+                                          _In_z_ PCWSTR MountPoint,
+                                          _In_opt_z_ PCWSTR UNCName) {
+  RtlZeroMemory(DokanControl, sizeof(DOKAN_CONTROL));
+  NTSTATUS status = RtlStringCchCopyW(DokanControl->DeviceName,
+                                      RTL_NUMBER_OF(DokanControl->DeviceName),
+                                      DiskDeviceName);
+  if (NT_SUCCESS(status)) {
+    status =
+        RtlStringCchCopyW(DokanControl->MountPoint,
+                          RTL_NUMBER_OF(DokanControl->MountPoint), MountPoint);
+  }
+  if (NT_SUCCESS(status) && UNCName != NULL) {
+    status = RtlStringCchCopyW(DokanControl->UNCName,
+                               RTL_NUMBER_OF(DokanControl->UNCName), UNCName);
+  }
+  if (!NT_SUCCESS(status)) {
+    RtlZeroMemory(DokanControl, sizeof(DOKAN_CONTROL));
+    return MapStringCopyStatus(status);
+  }
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -1759,29 +1840,27 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
       __leave;
     }
 
-    // make DeviceName and SymboliLink
-    if (isNetworkFileSystem) {
-#ifdef DOKAN_NET_PROVIDER
-      RtlStringCchCopyW(diskDeviceNameBuf, MAXIMUM_FILENAME_LENGTH,
-                        DOKAN_NET_DEVICE_NAME);
-      RtlStringCchCopyW(symbolicLinkNameBuf, MAXIMUM_FILENAME_LENGTH,
-                        DOKAN_NET_SYMBOLIC_LINK_NAME);
-#else
-      RtlStringCchCopyW(diskDeviceNameBuf, MAXIMUM_FILENAME_LENGTH,
-                        DOKAN_NET_DEVICE_NAME);
-      RtlStringCchCatW(diskDeviceNameBuf, MAXIMUM_FILENAME_LENGTH, BaseGuid);
-      RtlStringCchCopyW(symbolicLinkNameBuf, MAXIMUM_FILENAME_LENGTH,
-                        DOKAN_NET_SYMBOLIC_LINK_NAME);
-      RtlStringCchCatW(symbolicLinkNameBuf, MAXIMUM_FILENAME_LENGTH, BaseGuid);
-#endif
+    // Build DeviceName and SymbolicLinkName and verify they fit without
+    // truncation before creating the device object or symbolic link.
+    status =
+        BuildDiskDeviceNames(isNetworkFileSystem, BaseGuid, diskDeviceNameBuf,
+                             symbolicLinkNameBuf, MAXIMUM_FILENAME_LENGTH);
+    if (!NT_SUCCESS(status)) {
+      DokanLogError(&logger, status,
+                    L"Device or symbolic link name exceeded buffer capacity.");
+      __leave;
+    }
 
-    } else {
-      RtlStringCchCopyW(diskDeviceNameBuf, MAXIMUM_FILENAME_LENGTH,
-                        DOKAN_DISK_DEVICE_NAME);
-      RtlStringCchCatW(diskDeviceNameBuf, MAXIMUM_FILENAME_LENGTH, BaseGuid);
-      RtlStringCchCopyW(symbolicLinkNameBuf, MAXIMUM_FILENAME_LENGTH,
-                        DOKAN_SYMBOLIC_LINK_NAME);
-      RtlStringCchCatW(symbolicLinkNameBuf, MAXIMUM_FILENAME_LENGTH, BaseGuid);
+    // Populate and bounds-check DOKAN_CONTROL strings (notably DeviceName[64],
+    // which custom DOKAN_DEVICE_PREFIX_NAME overrides of 7+ WCHARs can exceed
+    // on network mounts) before IoCreateSymbolicLink, created = TRUE, and
+    // ActiveDiskDevices++ so a truncated name can never strand a MOUNT_ENTRY.
+    status = PopulateDokanControlNames(DokanControl, diskDeviceNameBuf,
+                                       mountPointBuf, UNCName);
+    if (!NT_SUCCESS(status)) {
+      DokanLogError(&logger, status,
+                    L"Mount control name exceeded DOKAN_CONTROL capacity.");
+      __leave;
     }
 
     RtlInitUnicodeString(&diskDeviceName, diskDeviceNameBuf);
@@ -1848,6 +1927,7 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
     dcb->DeviceCharacteristics = DeviceCharacteristics;
     dcb->SessionId = SessionId;
     dcb->MupRegisterStatus = STATUS_SUCCESS;
+    dcb->MountAttemptStatus = STATUS_SUCCESS;
     KeInitializeEvent(&dcb->KillEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&dcb->ForceTimeoutEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&dcb->MountAttemptDoneEvent, NotificationEvent, FALSE);
@@ -1941,19 +2021,8 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
     // mount entry, starting the event notification thread, acquiring
     // RemoveLock, and expanding the kernel stack.
 
-    // Prepare the DOKAN_CONTROL struct that the caller will add to the mount
-    // list.
-    RtlZeroMemory(DokanControl, sizeof(DOKAN_CONTROL));
-    RtlStringCchCopyW(DokanControl->DeviceName,
-                      sizeof(DokanControl->DeviceName) / sizeof(WCHAR),
-                      diskDeviceNameBuf);
-    RtlStringCchCopyW(DokanControl->MountPoint,
-                      sizeof(DokanControl->MountPoint) / sizeof(WCHAR),
-                      mountPointBuf);
-    if (UNCName != NULL) {
-      RtlStringCchCopyW(DokanControl->UNCName,
-                        sizeof(DokanControl->UNCName) / sizeof(WCHAR), UNCName);
-    }
+    // Finish the DOKAN_CONTROL struct (strings were already zero-initialized
+    // and bounds-checked by PopulateDokanControlNames above).
     DokanControl->Dcb = dcb;
     DokanControl->DiskDeviceObject = diskDeviceObject;
     DokanControl->Type = DeviceType;

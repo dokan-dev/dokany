@@ -41,6 +41,7 @@ typedef LONG NTSTATUS;
 #pragma pack(pop)
 #include "core/create_rules.h"
 #include "core/fileinfo_rules.h"
+#include "core/wire_validate.h"
 
 #define DOKAN_STATIC_ASSERT(expr, msg) _Static_assert((expr), msg)
 #define DOKAN_CTL_FUNCTION(code) (((ULONG)(code) >> 2) & 0xFFFu)
@@ -162,9 +163,14 @@ DOKAN_STATIC_ASSERT(sizeof(SECURITY_CONTEXT) == 8,
 DOKAN_STATIC_ASSERT(sizeof(SET_SECURITY_CONTEXT) == 12,
                     "SET_SECURITY_CONTEXT size changed");
 
-DOKAN_STATIC_ASSERT(sizeof(EVENT_START) == 80, "EVENT_START size changed");
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_START_V3_0_SIZE == 96u,
+                    "DOKAN_EVENT_START_V3_0_SIZE changed");
+DOKAN_STATIC_ASSERT(sizeof(EVENT_START) == DOKAN_EVENT_START_V3_0_SIZE,
+                    "EVENT_START size changed");
 DOKAN_STATIC_ASSERT(_Alignof(EVENT_START) == 8,
                     "EVENT_START alignment changed");
+DOKAN_STATIC_ASSERT((sizeof(EVENT_START) % 8u) == 0u,
+                    "EVENT_START size must be 8-byte aligned");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_START, StructSize) == 0,
                     "EVENT_START.StructSize offset changed");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_START, UserVersion) == 4,
@@ -195,11 +201,24 @@ DOKAN_STATIC_ASSERT(offsetof(EVENT_START, VolumeSecurityDescriptorOffset) == 72,
                     "EVENT_START.VolumeSecurityDescriptorOffset offset drift");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_START, VolumeSecurityDescriptorLength) == 76,
                     "EVENT_START.VolumeSecurityDescriptorLength offset drift");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, SectorSize) == 80,
+                    "EVENT_START.SectorSize offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, AllocationUnitSize) == 84,
+                    "EVENT_START.AllocationUnitSize offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_START, RequiredFeatures) == 88,
+                    "EVENT_START.RequiredFeatures offset changed");
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_START *)0)->RequiredFeatures) == 8,
+                    "EVENT_START.RequiredFeatures must be 64-bit");
 
-DOKAN_STATIC_ASSERT(sizeof(EVENT_DRIVER_INFO) == 168,
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE == 184u,
+                    "DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE changed");
+DOKAN_STATIC_ASSERT(sizeof(EVENT_DRIVER_INFO) ==
+                        DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE,
                     "EVENT_DRIVER_INFO size changed");
 DOKAN_STATIC_ASSERT(_Alignof(EVENT_DRIVER_INFO) == 8,
                     "EVENT_DRIVER_INFO alignment changed");
+DOKAN_STATIC_ASSERT((sizeof(EVENT_DRIVER_INFO) % 8u) == 0u,
+                    "EVENT_DRIVER_INFO size must be 8-byte aligned");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, StructSize) == 0,
                     "EVENT_DRIVER_INFO.StructSize offset changed");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, DriverVersion) == 4,
@@ -222,6 +241,31 @@ DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, SupportedFeatures) == 32,
                     "EVENT_DRIVER_INFO.SupportedFeatures offset changed");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, DeviceName) == 40,
                     "EVENT_DRIVER_INFO.DeviceName offset changed");
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_DRIVER_INFO *)0)->DeviceName) == 128,
+                    "EVENT_DRIVER_INFO.DeviceName size changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, ActiveFeatures) == 168,
+                    "EVENT_DRIVER_INFO.ActiveFeatures offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, DetailStatus) == 176,
+                    "EVENT_DRIVER_INFO.DetailStatus offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, Reserved1) == 180,
+                    "EVENT_DRIVER_INFO.Reserved1 offset changed");
+DOKAN_STATIC_ASSERT(DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED == 64u,
+                    "DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED value drift");
+DOKAN_STATIC_ASSERT((DOKAN_DRIVER_INFO_MOUNT_FORCED +
+                     DOKAN_DRIVER_INFO_AUTO_ASSIGN_REQUESTED +
+                     DOKAN_DRIVER_INFO_OLD_DRIVE_UNMOUNTED +
+                     DOKAN_DRIVER_INFO_OLD_DRIVE_LEFT_MOUNTED +
+                     DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED +
+                     DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED +
+                     DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED) ==
+                        (DOKAN_DRIVER_INFO_MOUNT_FORCED |
+                         DOKAN_DRIVER_INFO_AUTO_ASSIGN_REQUESTED |
+                         DOKAN_DRIVER_INFO_OLD_DRIVE_UNMOUNTED |
+                         DOKAN_DRIVER_INFO_OLD_DRIVE_LEFT_MOUNTED |
+                         DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED |
+                         DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED |
+                         DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED),
+                    "DOKAN_DRIVER_INFO_* flag bits overlap");
 
 DOKAN_STATIC_ASSERT(DOKAN_VOLUME_METRICS_V3_0_SIZE == 72u,
                     "DOKAN_VOLUME_METRICS_V3_0_SIZE changed");
@@ -382,6 +426,17 @@ DOKAN_STATIC_ASSERT(
 DOKAN_STATIC_ASSERT(
     (DOKAN_ALL_STANDARD_EVENT_FLAGS_OR & DOKAN_EVENT_PRIVATE_MASK) == 0ULL,
     "DOKAN_EVENT_* standard bits overlap DOKAN_EVENT_PRIVATE_MASK");
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_VALID_STANDARD_MASK ==
+                        DOKAN_ALL_STANDARD_EVENT_FLAGS_OR,
+                    "DOKAN_EVENT_VALID_STANDARD_MASK drift");
+DOKAN_STATIC_ASSERT(
+    (DOKAN_EVENT_VALID_STANDARD_MASK & DOKAN_EVENT_PRIVATE_MASK) == 0ULL,
+    "DOKAN_EVENT_VALID_STANDARD_MASK overlaps DOKAN_EVENT_PRIVATE_MASK");
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_EVENT_VALID_STANDARD_MASK) == sizeof(ULONG64),
+                    "DOKAN_EVENT_VALID_STANDARD_MASK must be 64-bit unsigned");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_PRIVATE_MASK == DOKAN_EVENT_PRIVATE_MASK &&
+                        DOKAN_CORE_PRIVATE_MASK == DOKAN_FEATURE_PRIVATE_MASK,
+                    "DOKAN_CORE_PRIVATE_MASK drift");
 DOKAN_STATIC_ASSERT(sizeof(DOKAN_EVENT_ALTERNATIVE_STREAM_ON) ==
                             sizeof(ULONG64) &&
                         sizeof(DOKAN_EVENT_DEBUG_OPLOCKS) == sizeof(ULONG64),

@@ -834,6 +834,64 @@ static BOOL ArmEventDispatch(_In_ PDOKAN_INSTANCE DokanInstance) {
   return TRUE;
 }
 
+static int ValidateCreateFileSystemMountOptions(
+    _In_ const DOKAN_OPTIONS *DokanOptions) {
+  if (DokanOptions->MountPoint == NULL ||
+      DokanOptions->MountPoint[0] == L'\0') {
+    DokanDbgPrintW(L"Dokan Error: MountPoint cannot be empty.\n");
+    return DOKAN_MOUNT_POINT_ERROR;
+  }
+
+  const BOOL isValidDriveLetter =
+      IsMountPointDriveLetter(DokanOptions->MountPoint) &&
+      IsValidDriveLetter(DokanOptions->MountPoint[0]);
+  const BOOL isNetwork = (DokanOptions->Options & DOKAN_OPTION_NETWORK) != 0;
+  const BOOL useMountManager =
+      (DokanOptions->Options & DOKAN_OPTION_MOUNT_MANAGER) != 0;
+  const BOOL currentSession =
+      (DokanOptions->Options & DOKAN_OPTION_CURRENT_SESSION) != 0;
+
+  if (currentSession && useMountManager) {
+    DokanDbgPrintW(
+        L"Dokan Error: DOKAN_OPTION_CURRENT_SESSION cannot be used with "
+        L"DOKAN_OPTION_MOUNT_MANAGER.\n");
+    return DOKAN_MOUNT_POINT_ERROR;
+  }
+  if (currentSession && !isValidDriveLetter) {
+    DokanDbgPrintW(
+        L"Dokan Error: DOKAN_OPTION_CURRENT_SESSION can only be used with a "
+        L"drive letter mount point (\"%s\").\n",
+        DokanOptions->MountPoint);
+    return DOKAN_MOUNT_POINT_ERROR;
+  }
+  if (isNetwork && useMountManager) {
+    DokanDbgPrintW(
+        L"Dokan Error: DOKAN_OPTION_MOUNT_MANAGER cannot be used with "
+        L"DOKAN_OPTION_NETWORK.\n");
+    return DOKAN_MOUNT_POINT_ERROR;
+  }
+  if (isNetwork && !isValidDriveLetter) {
+    DokanDbgPrintW(
+        L"Dokan Error: DOKAN_OPTION_NETWORK requires a drive letter mount "
+        L"point (\"%s\").\n",
+        DokanOptions->MountPoint);
+    return DOKAN_MOUNT_POINT_ERROR;
+  }
+  if (isNetwork && DokanOptions->UNCName == NULL) {
+    DokanDbgPrintW(
+        L"Dokan Error: Network filesystem is enabled without UNC name.\n");
+    return DOKAN_MOUNT_POINT_ERROR;
+  }
+  if (!isNetwork && DokanOptions->UNCName != NULL &&
+      DokanOptions->UNCName[0] != L'\0') {
+    DokanDbgPrintW(
+        L"Dokan Error: UNCName cannot be specified without "
+        L"DOKAN_OPTION_NETWORK.\n");
+    return DOKAN_MOUNT_POINT_ERROR;
+  }
+  return DOKAN_SUCCESS;
+}
+
 int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
                                    _In_ PDOKAN_OPERATIONS DokanOperations,
                                    _Out_ DOKAN_HANDLE *DokanInstance) {
@@ -860,39 +918,10 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
     g_DebugMode = TRUE;
   }
 
-  if ((DokanOptions->Options & DOKAN_OPTION_CURRENT_SESSION) &&
-      (DokanOptions->MountPoint == NULL ||
-       !IsMountPointDriveLetter(DokanOptions->MountPoint) ||
-       !IsValidDriveLetter(DokanOptions->MountPoint[0]))) {
-    DokanDbgPrintW(
-        L"Dokan Error: DOKAN_OPTION_CURRENT_SESSION can only be used with a "
-        L"drive letter mount point (\"%s\").\n",
-        DokanOptions->MountPoint ? DokanOptions->MountPoint : L"");
-    return DOKAN_MOUNT_POINT_ERROR;
-  }
-
-  // Reject before the non-drive-letter branch below strips DOKAN_OPTION_NETWORK
-  // so empty and directory mount points cannot silently downgrade to a disk
-  // Mount Manager mount or mutate caller options on error.
-  if ((DokanOptions->Options & DOKAN_OPTION_NETWORK) &&
-      (DokanOptions->Options & DOKAN_OPTION_MOUNT_MANAGER)) {
-    DokanDbgPrintW(
-        L"Dokan Error: DOKAN_OPTION_MOUNT_MANAGER cannot be used with "
-        L"DOKAN_OPTION_NETWORK.\n");
-    return DOKAN_MOUNT_POINT_ERROR;
-  }
-
-  if ((DokanOptions->Options & DOKAN_OPTION_NETWORK) &&
-      !IsMountPointDriveLetter(DokanOptions->MountPoint)) {
-    DokanOptions->Options &= ~DOKAN_OPTION_NETWORK;
-    DbgPrintW(L"Dokan: Mount point folder is specified with network device "
-              L"option. Disable network device.\n");
-  }
-
-  if ((DokanOptions->Options & DOKAN_OPTION_NETWORK) &&
-      DokanOptions->UNCName == NULL) {
-    DbgPrintW(L"Dokan: Network filesystem is enabled without UNC name.\n");
-    return DOKAN_MOUNT_POINT_ERROR;
+  int optionStatus = ValidateCreateFileSystemMountOptions(DokanOptions);
+  if (optionStatus != DOKAN_SUCCESS) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return optionStatus;
   }
 
   if (DokanOptions->Version < DOKAN_MINIMUM_COMPATIBLE_VERSION) {
@@ -946,6 +975,7 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
             L"A-Z).\n",
             dokanInstance->MountPoint);
         DeleteDokanInstance(dokanInstance);
+        SetLastError(ERROR_INVALID_PARAMETER);
         return DOKAN_MOUNT_POINT_ERROR;
       }
       // When mount manager is enabled we will try to release the busy letter if
@@ -968,6 +998,7 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
           L"letter or a directory path).\n",
           dokanInstance->MountPoint);
       DeleteDokanInstance(dokanInstance);
+      SetLastError(ERROR_INVALID_PARAMETER);
       return DOKAN_MOUNT_POINT_ERROR;
     }
   }
@@ -987,7 +1018,9 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
 
   int result = DokanStart(dokanInstance);
   if (result != DOKAN_SUCCESS) {
+    DWORD lastError = GetLastError();
     DeleteDokanInstance(dokanInstance);
+    SetLastError(lastError);
     return result;
   }
 
@@ -1277,6 +1310,159 @@ BOOL SendGlobalReleaseIRP(LPCWSTR MountPoint) {
   return TRUE;
 }
 
+typedef ULONG(NTAPI *DOKAN_RTL_NTSTATUS_TO_DOS_ERROR_FN)(NTSTATUS Status);
+
+// Resolve RtlNtStatusToDosError dynamically from ntdll.dll (since dokan3.dll
+// does not link ntdll.lib), matching DokanGetUpcaseUnicodeCharFn in
+// directory.c.
+static DWORD DokanNtStatusToDosError(NTSTATUS Status) {
+  static INIT_ONCE initOnce = INIT_ONCE_STATIC_INIT;
+  static DOKAN_RTL_NTSTATUS_TO_DOS_ERROR_FN convertFn = NULL;
+
+  BOOL pending = FALSE;
+  if (InitOnceBeginInitialize(&initOnce, 0, &pending, NULL) && pending) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll != NULL) {
+      FARPROC proc = GetProcAddress(ntdll, "RtlNtStatusToDosError");
+      if (proc != NULL) {
+        memcpy(&convertFn, &proc, sizeof(convertFn));
+      }
+    }
+    InitOnceComplete(&initOnce, 0, NULL);
+  }
+  if (convertFn != NULL) {
+    return (DWORD)convertFn(Status);
+  }
+  return ERROR_MR_MID_NOT_FOUND;
+}
+
+static int HandleDokanStartFailure(_In_ const DOKAN_INSTANCE *DokanInstance,
+                                   _In_ const EVENT_DRIVER_INFO *DriverInfo,
+                                   _In_ ULONG UserVersion,
+                                   _Out_ DWORD *LastErrorOut,
+                                   _Out_ BOOL *HasLastErrorOut) {
+  *LastErrorOut = ERROR_SUCCESS;
+  *HasLastErrorOut = FALSE;
+  if (DriverInfo->DetailStatus != 0) {
+    *LastErrorOut = DokanNtStatusToDosError(DriverInfo->DetailStatus);
+    *HasLastErrorOut = TRUE;
+  }
+  if (DriverInfo->DriverVersion != UserVersion) {
+    DokanDbgPrint(
+        "Dokan Error: driver version mismatch, driver %lX, dll %lX "
+        "(detail 0x%08lX)\n",
+        DriverInfo->DriverVersion, UserVersion,
+        (ULONG)DriverInfo->DetailStatus);
+    return DOKAN_VERSION_ERROR;
+  }
+  const BOOL uncFailed =
+      (DriverInfo->Flags & DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED) != 0;
+  if (uncFailed) {
+    DokanDbgPrintW(
+        L"Dokan Error: Driver failed to register UNC provider \"%s\" "
+        L"(detail 0x%08lX).\n",
+        DokanInstance->UNCName, (ULONG)DriverInfo->DetailStatus);
+  }
+  if (DriverInfo->Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED) {
+    if (DriverInfo->Flags & DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED) {
+      DokanDbgPrintW(
+          L"Dokan Error: Driver failed to set reparse point on mount point "
+          L"\"%s\" (detail 0x%08lX; ensure it is an existing writable empty "
+          L"directory on an NTFS volume without an existing reparse point; "
+          L"remove stale junctions with rmdir or fsutil reparsepoint "
+          L"delete).\n",
+          DokanInstance->MountPoint, (ULONG)DriverInfo->DetailStatus);
+    } else {
+      DokanDbgPrintW(
+          L"Dokan Error: Driver failed to assign mount point \"%s\" "
+          L"(detail 0x%08lX).\n",
+          DokanInstance->MountPoint, (ULONG)DriverInfo->DetailStatus);
+    }
+    return DOKAN_MOUNT_ERROR;
+  }
+  if (!uncFailed) {
+    DokanDbgPrint(
+        "Dokan Error: driver start error (flags 0x%lX, detail 0x%08lX)\n",
+        DriverInfo->Flags, (ULONG)DriverInfo->DetailStatus);
+  }
+  return DOKAN_START_ERROR;
+}
+
+static int ApplyDokanStartResponse(_Inout_ PDOKAN_INSTANCE DokanInstance,
+                                   _In_ const EVENT_DRIVER_INFO *DriverInfo,
+                                   _In_ ULONG ReturnedLength,
+                                   _In_ ULONG UserVersion,
+                                   _In_ BOOL UpdateDriveLetter,
+                                   _Out_ DWORD *LastErrorOut,
+                                   _Out_ BOOL *HasLastErrorOut) {
+  _Static_assert(
+      sizeof(DokanInstance->DeviceName) >= sizeof(DriverInfo->DeviceName),
+      "DOKAN_INSTANCE.DeviceName must hold "
+      "EVENT_DRIVER_INFO.DeviceName");
+  *LastErrorOut = ERROR_SUCCESS;
+  *HasLastErrorOut = FALSE;
+
+  if (ReturnedLength < DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE ||
+      ReturnedLength > sizeof(EVENT_DRIVER_INFO) ||
+      DriverInfo->StructSize < DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE ||
+      DriverInfo->StructSize > ReturnedLength) {
+    DokanDbgPrint(
+        "Dokan Error: invalid EVENT_DRIVER_INFO size (returned %lu, "
+        "StructSize %lu)\n",
+        ReturnedLength, DriverInfo->StructSize);
+    *LastErrorOut = ERROR_INVALID_DATA;
+    *HasLastErrorOut = TRUE;
+    return DOKAN_START_ERROR;
+  }
+  if (DriverInfo->Status == DOKAN_START_FAILED) {
+    return HandleDokanStartFailure(DokanInstance, DriverInfo, UserVersion,
+                                   LastErrorOut, HasLastErrorOut);
+  }
+  if (DriverInfo->DriverVersion != UserVersion) {
+    DokanDbgPrint("Dokan Error: driver version mismatch, driver %lX, dll %lX\n",
+                  DriverInfo->DriverVersion, UserVersion);
+    *LastErrorOut = ERROR_REVISION_MISMATCH;
+    *HasLastErrorOut = TRUE;
+    return DOKAN_VERSION_ERROR;
+  }
+  if (DriverInfo->Status != DOKAN_MOUNTED) {
+    DokanDbgPrint("Dokan Error: driver didn't mount (status %lu)\n",
+                  DriverInfo->Status);
+    *LastErrorOut = ERROR_INVALID_DATA;
+    *HasLastErrorOut = TRUE;
+    return DOKAN_START_ERROR;
+  }
+  const size_t maxDevChars = sizeof(DriverInfo->DeviceName) / sizeof(WCHAR);
+  const size_t devLen = wcsnlen(DriverInfo->DeviceName, maxDevChars);
+  if (devLen == 0 || devLen >= maxDevChars) {
+    DokanDbgPrint(
+        "Dokan Error: empty or unterminated DeviceName in EVENT_DRIVER_INFO\n");
+    *LastErrorOut = ERROR_INVALID_DATA;
+    *HasLastErrorOut = TRUE;
+    return DOKAN_START_ERROR;
+  }
+  DokanInstance->MountId = DriverInfo->MountId;
+  DokanInstance->DeviceNumber = DriverInfo->DeviceNumber;
+  memcpy(DokanInstance->DeviceName, DriverInfo->DeviceName,
+         devLen * sizeof(WCHAR));
+  DokanInstance->DeviceName[devLen] = L'\0';
+  if (UpdateDriveLetter) {
+    if (!IsValidDriveLetter(DriverInfo->ActualDriveLetter)) {
+      DokanDbgPrint(
+          "Dokan Error: invalid ActualDriveLetter (0x%04X) in "
+          "EVENT_DRIVER_INFO\n",
+          (unsigned int)DriverInfo->ActualDriveLetter);
+      // Release the already-mounted kernel volume (no keepalive handle yet).
+      SendReleaseIRP(DokanInstance->DeviceName);
+      *LastErrorOut = ERROR_INVALID_DATA;
+      *HasLastErrorOut = TRUE;
+      return DOKAN_START_ERROR;
+    }
+    DokanInstance->MountPoint[0] = DriverInfo->ActualDriveLetter;
+  }
+  return DOKAN_SUCCESS;
+}
+
 int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance) {
   PEVENT_START eventStart;
   PEVENT_DRIVER_INFO driverInfo;
@@ -1400,54 +1586,27 @@ int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance) {
   eventStart->IrpTimeout = DokanInstance->DokanOptions->Timeout;
   eventStart->FcbGarbageCollectionIntervalMs = 2000;
 
-  SendToDevice(DOKAN_GLOBAL_DEVICE_NAME, FSCTL_EVENT_START, eventStart,
-               (ULONG)totalSize, driverInfo, sizeof(EVENT_DRIVER_INFO),
-               &returnedLength);
-
-  if (driverInfo->Status == DOKAN_START_FAILED) {
-    if (driverInfo->DriverVersion != eventStart->UserVersion) {
-      DokanDbgPrint("Dokan Error: driver version mismatch, driver %X, dll %X\n",
-                    driverInfo->DriverVersion, eventStart->UserVersion);
-      status = DOKAN_VERSION_ERROR;
-    } else if (driverInfo->Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED) {
-      if (driverInfo->Flags & DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED) {
-        DokanDbgPrintW(
-            L"Dokan Error: Driver failed to set reparse point on mount point "
-            L"\"%s\" (ensure it is an existing writable empty directory on an "
-            L"NTFS volume without an existing reparse point; remove stale "
-            L"junctions with rmdir or fsutil reparsepoint delete).\n",
-            DokanInstance->MountPoint);
-      } else {
-        DokanDbgPrintW(
-            L"Dokan Error: Driver failed to assign mount point \"%s\".\n",
-            DokanInstance->MountPoint);
-      }
-      status = DOKAN_MOUNT_ERROR;
-    } else {
-      DokanDbgPrint("Dokan Error: driver start error\n");
-      status = DOKAN_START_ERROR;
-    }
-    goto Cleanup;
-  }
-  if (driverInfo->Status != DOKAN_MOUNTED) {
-    DokanDbgPrint("Dokan Error: driver didn't mount\n");
+  DWORD lastError = ERROR_SUCCESS;
+  BOOL hasLastError = FALSE;
+  if (!SendToDevice(DOKAN_GLOBAL_DEVICE_NAME, FSCTL_EVENT_START, eventStart,
+                    (ULONG)totalSize, driverInfo, sizeof(EVENT_DRIVER_INFO),
+                    &returnedLength)) {
+    lastError = GetLastError();
+    hasLastError = TRUE;
+    DokanDbgPrint("Dokan Error: FSCTL_EVENT_START failed (error %lu)\n",
+                  lastError);
     status = DOKAN_START_ERROR;
-    goto Cleanup;
+  } else {
+    status = ApplyDokanStartResponse(
+        DokanInstance, driverInfo, returnedLength, eventStart->UserVersion,
+        driverLetter && mountManager, &lastError, &hasLastError);
   }
-  DokanInstance->MountId = driverInfo->MountId;
-  DokanInstance->DeviceNumber = driverInfo->DeviceNumber;
-  wcscpy_s(DokanInstance->DeviceName,
-           sizeof(DokanInstance->DeviceName) / sizeof(WCHAR),
-           driverInfo->DeviceName);
-  if (driverLetter && mountManager) {
-    DokanInstance->MountPoint[0] = driverInfo->ActualDriveLetter;
-  }
-  
-  status = DOKAN_SUCCESS;
 
-Cleanup:
   free(driverInfo);
   free(eventStart);
+  if (hasLastError) {
+    SetLastError(lastError);
+  }
   return status;
 }
 

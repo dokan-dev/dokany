@@ -106,8 +106,9 @@ extern BOOLEAN g_SupportsMountMgrVolumeRemoval;
 // emptied.
 extern PDEVICE_OBJECT g_DokanGlobalDeviceObject;
 
+#define DOKAN_GLOBAL_DOS_DEVICES_PREFIX L"\\DosDevices\\Global"
 #define DOKAN_DISK_DEVICE_NAME L"\\Device\\Volume"
-#define DOKAN_SYMBOLIC_LINK_NAME L"\\DosDevices\\Global\\Volume"
+#define DOKAN_SYMBOLIC_LINK_NAME DOKAN_GLOBAL_DOS_DEVICES_PREFIX L"\\Volume"
 
 #ifndef DOKAN_DEVICE_PREFIX_NAME
 #define DOKAN_DEVICE_PREFIX_NAME L"Dokan"
@@ -134,10 +135,38 @@ extern PDEVICE_OBJECT g_DokanGlobalDeviceObject;
   L"\\Device\\" DOKAN_DEVICE_PREFIX_NAME L"Redirector" DOKAN_MAJOR_API_VERSION
 #endif
 #ifndef DOKAN_NET_SYMBOLIC_LINK_NAME
-#define DOKAN_NET_SYMBOLIC_LINK_NAME                                           \
-  L"\\DosDevices\\Global\\" \
+#define DOKAN_NET_SYMBOLIC_LINK_NAME \
+  DOKAN_GLOBAL_DOS_DEVICES_PREFIX L"\\" \
     DOKAN_DEVICE_PREFIX_NAME L"Redirector" DOKAN_MAJOR_API_VERSION
 #endif
+
+// Braced GUID string length produced by RtlStringFromGUID (excluding NUL):
+// "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}".
+#define DOKAN_GUID_STRING_CHARS 38u
+
+// DokanEventStart copies the leaf starting at the final '\' of
+// SymbolicLinkName (for example "\Volume{GUID}", 46 WCHARs including NUL) into
+// EVENT_DRIVER_INFO.DeviceName[64].
+_Static_assert(sizeof(DOKAN_SYMBOLIC_LINK_NAME) >
+                       sizeof(DOKAN_GLOBAL_DOS_DEVICES_PREFIX) &&
+                   (sizeof(DOKAN_SYMBOLIC_LINK_NAME) -
+                    sizeof(DOKAN_GLOBAL_DOS_DEVICES_PREFIX) +
+                    (DOKAN_GUID_STRING_CHARS + 1u) * sizeof(WCHAR)) <=
+                       RTL_FIELD_SIZE(EVENT_DRIVER_INFO, DeviceName),
+               "Disk symbolic link suffix exceeds "
+               "EVENT_DRIVER_INFO.DeviceName capacity");
+#if DOKAN_ENABLE_NETWORK_FS
+// Default "Dokan" prefix yields 56/64 WCHARs including NUL (at most a 13-WCHAR
+// DOKAN_DEVICE_PREFIX_NAME for a 1-digit DOKAN_MAJOR_API_VERSION).
+_Static_assert(sizeof(DOKAN_NET_SYMBOLIC_LINK_NAME) >
+                       sizeof(DOKAN_GLOBAL_DOS_DEVICES_PREFIX) &&
+                   (sizeof(DOKAN_NET_SYMBOLIC_LINK_NAME) -
+                    sizeof(DOKAN_GLOBAL_DOS_DEVICES_PREFIX) +
+                    (DOKAN_GUID_STRING_CHARS + 1u) * sizeof(WCHAR)) <=
+                       RTL_FIELD_SIZE(EVENT_DRIVER_INFO, DeviceName),
+               "Network symbolic link suffix exceeds "
+               "EVENT_DRIVER_INFO.DeviceName capacity");
+#endif  // DOKAN_ENABLE_NETWORK_FS
 
 #ifndef VOLUME_LABEL
 #define VOLUME_LABEL L"DOKAN"
@@ -464,6 +493,11 @@ typedef struct _DokanDiskControlBlock {
   // Monotonic DOKAN_DCB_MOUNT_STATE coordinating DokanMountVolume and
   // DokanReleaseUnmountedDcb.
   volatile LONG MountState;
+  // Failing NTSTATUS from a claimed DokanMountVolume attempt that exited before
+  // publishing dcb->Vcb; initialized to STATUS_SUCCESS and written via
+  // WriteRelease strictly before MountState becomes DcbMountFailed and
+  // MountAttemptDoneEvent is signaled.
+  NTSTATUS MountAttemptStatus;
   // Atomic once-flag claiming standalone unmounted DCB teardown.
   volatile LONG UnmountedReleaseStarted;
   // Signaled once DokanMountVolume's claimed attempt finishes (Mounted or
