@@ -2049,18 +2049,22 @@ VOID DokanDrainPullIrpQueue(__inout PDokanDCB Dcb);
 VOID DokanCancelPullIrpsForFileObject(__inout PDokanDCB Dcb,
                                       __in PFILE_OBJECT FileObject);
 
-// Copies queued DRIVER_EVENT_CONTEXT items from Dcb->NotifyEvent into Irp's
-// SystemBuffer (up to OutputBufferLength bytes, or one item when
-// !Dcb->AllowIpcBatching), updating Irp->IoStatus.Information. Caller must
-// zero Irp->IoStatus.Information before entry and hold
+// Copies queued DRIVER_EVENT_CONTEXT items in strict FIFO order from
+// Dcb->NotifyEvent into Irp's SystemBuffer (up to OutputBufferLength bytes, or
+// one item when !Dcb->AllowIpcBatching), stopping at the first item that does
+// not fit (leaving it at the head) and updating Irp->IoStatus.Information.
+// Caller must zero Irp->IoStatus.Information before entry and hold
 // Dcb->NotifyEvent.ListLock at DISPATCH_LEVEL.
 VOID DokanPullEventsLocked(__in PDokanDCB Dcb, __inout PIRP Irp,
                            __in ULONG OutputBufferLength);
 
-// Atomically verifies unmount state, marks Vcb->HasEventWait, pulls immediately
-// if NotifyEvent is non-empty (STATUS_SUCCESS or STATUS_BUFFER_TOO_SMALL), or
-// pends Irp LIFO in PullIrpCsq (returning STATUS_PENDING) with an optional
-// monotonic WaitTimeoutMs (0 = infinite).
+// Requires OutputBufferLength >= EVENT_CONTEXT_MAX_SIZE (else returns
+// STATUS_BUFFER_TOO_SMALL) and a non-NULL SystemBuffer (else returns
+// STATUS_INVALID_PARAMETER). Atomically verifies unmount state, marks
+// Vcb->HasEventWait, pulls immediately if NotifyEvent is non-empty
+// (STATUS_SUCCESS, or defensive STATUS_BUFFER_TOO_SMALL if the head frame does
+// not fit), or pends Irp LIFO in PullIrpCsq (returning STATUS_PENDING) with an
+// optional monotonic WaitTimeoutMs (0 = infinite).
 NTSTATUS DokanEnqueueOrPullEvents(__inout PDokanDCB Dcb, __in_opt PDokanVCB Vcb,
                                   __inout PIRP Irp,
                                   __in ULONG OutputBufferLength,

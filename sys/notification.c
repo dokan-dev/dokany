@@ -212,6 +212,7 @@ static NTSTATUS DokanPullCsqInsertIrpEx(_In_ PIO_CSQ Csq, _In_ PIRP Irp,
     Irp->IoStatus.Information = 0;
     return STATUS_FILE_CLOSED;
   }
+  ASSERT(ctx->OutputBufferLength >= EVENT_CONTEXT_MAX_SIZE);
   WriteRelease8((CHAR volatile *)&ctx->Vcb->HasEventWait, (CHAR)TRUE);
   if (!IsListEmpty(&dcb->NotifyEvent.ListHead)) {
     Irp->IoStatus.Information = 0;
@@ -222,6 +223,9 @@ static NTSTATUS DokanPullCsqInsertIrpEx(_In_ PIO_CSQ Csq, _In_ PIRP Irp,
       // pending marking and cancel-routine installation.
       return STATUS_MORE_PROCESSING_REQUIRED;
     }
+    // Defensive fallback if a queued frame ever violates the
+    // EVENT_CONTEXT_MAX_SIZE invariant.
+    ASSERT(FALSE);
     return STATUS_BUFFER_TOO_SMALL;
   }
   ULONGLONG deadline = 0;
@@ -244,6 +248,7 @@ static VOID DokanPullCsqRemoveIrp(_In_ PIO_CSQ Csq, _In_ PIRP Irp) {
       dcb->ActivePullPeek->Mode == DokanPullPeekDeliver) {
     ULONG outLen = IoGetCurrentIrpStackLocation(Irp)
                        ->Parameters.DeviceIoControl.OutputBufferLength;
+    ASSERT(outLen >= EVENT_CONTEXT_MAX_SIZE);
     Irp->IoStatus.Information = 0;
     DokanPullEventsLocked(dcb, Irp, outLen);
     dcb->ActivePullPeek->Delivered = Irp->IoStatus.Information > 0;
@@ -475,6 +480,17 @@ NTSTATUS DokanEnqueueOrPullEvents(__inout PDokanDCB Dcb, __in_opt PDokanVCB Vcb,
                                   __inout PIRP Irp,
                                   __in ULONG OutputBufferLength,
                                   __in ULONG WaitTimeoutMs) {
+  ASSERT(OutputBufferLength >= EVENT_CONTEXT_MAX_SIZE);
+  if (OutputBufferLength < EVENT_CONTEXT_MAX_SIZE) {
+    Irp->IoStatus.Information = 0;
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+  ASSERT(Irp->AssociatedIrp.SystemBuffer != NULL);
+  if (Irp->AssociatedIrp.SystemBuffer == NULL) {
+    Irp->IoStatus.Information = 0;
+    return STATUS_INVALID_PARAMETER;
+  }
+
   DOKAN_PULL_INSERT_CONTEXT insertCtx;
   RtlZeroMemory(&insertCtx, sizeof(insertCtx));
   insertCtx.Vcb = Vcb;
@@ -499,6 +515,7 @@ VOID DokanEventNotification(__inout PDokanDCB Dcb,
 
   InitializeListHead(&driverEventContext->ListEntry);
   ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
+  ASSERT(EventContext->Length <= EVENT_CONTEXT_MAX_SIZE);
 
   LIST_ENTRY deliveredList;
   LIST_ENTRY undersizedList;
@@ -523,6 +540,11 @@ VOID DokanEventNotification(__inout PDokanDCB Dcb,
         break;
       }
     } else {
+      // Defensive fallback only: every parked IRP has OutputBufferLength >=
+      // EVENT_CONTEXT_MAX_SIZE and every queued inline frame fits within it.
+      // Complete the removed IRP with STATUS_BUFFER_TOO_SMALL and continue so
+      // any larger parked IRP is not stranded behind a non-empty NotifyEvent.
+      ASSERT(FALSE);
       InsertTailList(&undersizedList, &irp->Tail.Overlay.ListEntry);
     }
   }

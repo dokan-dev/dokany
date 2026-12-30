@@ -10115,15 +10115,19 @@ TEST(IoctlSecurityAndBoundsSuite,
   EXPECT_EQ(arm.information, 0u);
 
   const EVENT_INFORMATION probe = MakeNonBlockingProbe();
-  std::vector<uint8_t> small_out(sizeof(EVENT_CONTEXT), 0);
+  std::vector<uint8_t> small_out(EVENT_CONTEXT_MAX_SIZE - 1u, 0);
   for (const ULONG out_len :
-       {ULONG{1}, static_cast<ULONG>(sizeof(EVENT_CONTEXT) - 1u)}) {
+       {ULONG{1}, static_cast<ULONG>(sizeof(EVENT_CONTEXT) - 1u),
+        static_cast<ULONG>(sizeof(EVENT_CONTEXT)),
+        static_cast<ULONG>(EVENT_CONTEXT_MAX_SIZE - 1u)}) {
     const FsctlOutcome res =
         SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &probe,
                          sizeof(probe), small_out.data(), out_len, timeout_ms);
-    EXPECT_FALSE(res.timed_out);
+    EXPECT_FALSE(res.timed_out) << "out_len=" << out_len;
     EXPECT_EQ(res.status, STATUS_BUFFER_TOO_SMALL)
+        << "out_len=" << out_len << " "
         << fstest::core::FormatNtStatus(res.status);
+    EXPECT_EQ(res.information, 0u) << "out_len=" << out_len;
   }
 
   std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
@@ -10199,6 +10203,7 @@ TEST(IoctlSecurityAndBoundsSuite,
       EXPECT_FALSE(bad_nb.timed_out);
       EXPECT_EQ(bad_nb.status, STATUS_BUFFER_TOO_SMALL)
           << fstest::core::FormatNtStatus(bad_nb.status);
+      EXPECT_EQ(bad_nb.information, 0u);
     }
     const EVENT_INFORMATION reply =
         MakeSimpleReply(drained.serial, STATUS_SUCCESS, 1, kFileOpened);
@@ -10557,202 +10562,305 @@ void StartProbeOpenWorker(const std::wstring &probe_nt,
   });
 }
 
-// Subcase A: Already-queued oversized CREATE returns STATUS_BUFFER_TOO_SMALL
-// directly on both non-blocking and blocking pulls without pending or returning
-// 0-byte STATUS_SUCCESS.
-void RunUndersizedQueuedPullSubcase(RawDriverSession *session,
-                                    const std::wstring &probe_nt,
-                                    ULONG tiny_size, DWORD timeout_ms,
-                                    std::vector<SharedHandle> *opened_handles) {
-  HANDLE disk = session->disk_handle();
-  auto stop = std::make_shared<std::atomic<bool>>(false);
-  ScopedWorker probe_worker(timeout_ms);
-  RawSessionStopGuard stop_guard(session, stop, timeout_ms);
-  bool started = false;
-  StartProbeOpenWorker(probe_nt, opened_handles, &probe_worker, &started);
-  ASSERT_TRUE(started);
+bool OpenPreStartVolumeRoot(const std::wstring &device_nt_path,
+                            fstest::core::UniqueHandle *handle_out,
+                            std::string *error_out);
 
-  const EVENT_INFORMATION nb = MakeNonBlockingProbe();
-  std::vector<uint8_t> tiny_buf(tiny_size, 0);
-  bool saw_nb_too_small = false;
-  const ULONGLONG wait_deadline = ::GetTickCount64() + timeout_ms;
-  while (::GetTickCount64() < wait_deadline) {
-    const FsctlOutcome res =
-        SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &nb, sizeof(nb),
-                         tiny_buf.data(), tiny_size, timeout_ms);
-    ASSERT_FALSE(res.timed_out);
-    if (res.status == STATUS_BUFFER_TOO_SMALL) {
-      EXPECT_EQ(res.information, 0u);
-      saw_nb_too_small = true;
-      break;
-    }
-    ASSERT_EQ(res.status, STATUS_SUCCESS)
-        << fstest::core::FormatNtStatus(res.status);
-    if (res.information > 0) {
-      ReplyBatchRejectingCreate(disk, tiny_buf.data(), res.information,
-                                timeout_ms);
-    } else {
-      WaitBoundedMs(10);
-    }
-  }
-  ASSERT_TRUE(saw_nb_too_small);
+constexpr std::array<ULONG, 3> kUndersizedPullLengths = {
+    ULONG{1},
+    static_cast<ULONG>(sizeof(EVENT_CONTEXT)),
+    static_cast<ULONG>(EVENT_CONTEXT_MAX_SIZE - 1u),
+};
 
-  EVENT_INFORMATION block_in{};
-  block_in.StructSize = sizeof(block_in);
-  block_in.PullEventTimeoutMs = 5000;
-  const ULONGLONG t0 = ::GetTickCount64();
-  const FsctlOutcome block_res =
-      SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &block_in,
-                       sizeof(block_in), tiny_buf.data(), tiny_size, 2000);
-  EXPECT_FALSE(block_res.timed_out);
-  EXPECT_LT(::GetTickCount64() - t0, 1500u);
-  EXPECT_EQ(block_res.status, STATUS_BUFFER_TOO_SMALL)
-      << fstest::core::FormatNtStatus(block_res.status);
-  EXPECT_EQ(block_res.information, 0u);
-
-  // A fitting pull must still receive the queued event and unblock the open.
-  std::vector<uint8_t> fit_buf(EVENT_CONTEXT_MAX_SIZE, 0);
-  const FsctlOutcome fit_res = SendFsctlBounded(
-      disk, FSCTL_EVENT_PROCESS_N_PULL, nullptr, 0, fit_buf.data(),
-      static_cast<ULONG>(fit_buf.size()), timeout_ms);
-  ASSERT_TRUE(fit_res.ok()) << fstest::core::FormatNtStatus(fit_res.status);
-  EXPECT_GT(fit_res.information, tiny_size);
-  ReplyBatchRejectingCreate(disk, fit_buf.data(), fit_res.information,
-                            timeout_ms);
-  ASSERT_TRUE(JoinWhilePumping(disk, &probe_worker, timeout_ms));
-  stop_guard.released = true;  // Keep session open for Subcase B.
+bool IsFilledWithByte(const std::vector<uint8_t> &buf, size_t len,
+                      uint8_t expected) {
+  return std::all_of(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(len),
+                     [expected](uint8_t b) { return b == expected; });
 }
 
-enum class LifoSkipOutcome { kVerified, kRetry, kFailed };
+void ExpectUndersizedPullCallRejected(HANDLE disk, const void *in_buf,
+                                      ULONG in_len, ULONG out_len,
+                                      const char *label, DWORD timeout_ms,
+                                      std::vector<uint8_t> *scratch_out) {
+  std::fill_n(scratch_out->begin(), out_len, kRejectPoisonByte);
+  const FsctlOutcome res =
+      SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, in_buf, in_len,
+                       scratch_out->data(), out_len, timeout_ms);
+  EXPECT_FALSE(res.timed_out) << label << " out_len=" << out_len;
+  EXPECT_EQ(res.status, STATUS_BUFFER_TOO_SMALL)
+      << label << " out_len=" << out_len << " "
+      << fstest::core::FormatNtStatus(res.status);
+  EXPECT_EQ(res.information, 0u) << label << " out_len=" << out_len;
+  EXPECT_TRUE(IsFilledWithByte(*scratch_out, out_len, kRejectPoisonByte))
+      << label << " out_len=" << out_len << " modified output buffer";
+}
 
-// Subcase B: Undersized IRP parked at LIFO head above a fitting parked IRP
-// receives ERROR_INSUFFICIENT_BUFFER while the fitting IRP claims the event.
-LifoSkipOutcome RunUndersizedLifoSkipAttempt(
-    RawDriverSession *session, HANDLE h_fit, HANDLE h_tiny,
-    const std::wstring &probe_nt, ULONG tiny_size, DWORD timeout_ms,
-    std::vector<SharedHandle> *opened_handles) {
-  HANDLE disk = session->disk_handle();
-  DrainIncidentalRejectingCreate(disk, timeout_ms);
+// Verifies every representative non-zero OutputBufferLength below
+// EVENT_CONTEXT_MAX_SIZE fails with STATUS_BUFFER_TOO_SMALL (Information == 0)
+// without waiting in non-blocking, blocking header-only, and blocking 0-byte
+// input forms.
+void ExpectUndersizedPurePullsRejected(HANDLE disk, DWORD timeout_ms) {
+  const EVENT_INFORMATION nb = MakeNonBlockingProbe();
+  EVENT_INFORMATION block_in{};
+  block_in.StructSize = sizeof(block_in);
+  block_in.PullEventTimeoutMs = 0u;  // Infinite; parking would time out.
+  std::vector<uint8_t> small_out(EVENT_CONTEXT_MAX_SIZE - 1u,
+                                 kRejectPoisonByte);
+  for (const ULONG out_len : kUndersizedPullLengths) {
+    ExpectUndersizedPullCallRejected(disk, &nb, static_cast<ULONG>(sizeof(nb)),
+                                     out_len, "nonblocking_probe", timeout_ms,
+                                     &small_out);
+    ExpectUndersizedPullCallRejected(
+        disk, &block_in, static_cast<ULONG>(sizeof(block_in)), out_len,
+        "blocking_header", timeout_ms, &small_out);
+    ExpectUndersizedPullCallRejected(disk, nullptr, 0u, out_len,
+                                     "blocking_empty_in", timeout_ms,
+                                     &small_out);
+  }
+}
+
+struct FileFsSizeQueryState {
+  SharedHandle vol;
+  std::atomic<bool> done{false};
+  std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
+  std::atomic<LONGLONG> total_units{0};
+  std::atomic<ULONG> bytes_per_sector{0};
+};
+
+bool StartFileFsSizeQueryWorker(
+    const std::shared_ptr<FileFsSizeQueryState> &state, ScopedWorker *worker) {
+  return worker->Start([state] {
+    fstest::nt::IoStatusBlock iosb{};
+    fstest::nt::FileFsSizeInfo size_info{};
+    const NTSTATUS st = fstest::core::Ntdll().NtQueryVolumeInformationFile(
+        state->vol->get(), &iosb, &size_info,
+        static_cast<ULONG>(sizeof(size_info)),
+        fstest::nt::FsInfoClass::FileFsSizeInformation);
+    state->total_units.store(size_info.total_allocation_units.QuadPart,
+                             std::memory_order_release);
+    state->bytes_per_sector.store(size_info.bytes_per_sector,
+                                  std::memory_order_release);
+    state->status.store(st, std::memory_order_release);
+    state->done.store(true, std::memory_order_release);
+  });
+}
+
+std::vector<uint8_t> BuildFileFsSizeReply(
+    ULONG serial, const fstest::nt::FileFsSizeInfo &info, bool non_blocking) {
+  constexpr size_t kHeaderBytes = offsetof(EVENT_INFORMATION, Buffer);
+  std::vector<uint8_t> buf(kHeaderBytes + sizeof(info), 0u);
+  EVENT_INFORMATION hdr{};
+  hdr.StructSize = static_cast<ULONG>(buf.size());
+  hdr.SerialNumber = serial;
+  hdr.Status = STATUS_SUCCESS;
+  hdr.Flags = non_blocking ? DOKAN_EVENT_INFO_NONBLOCKING : 0u;
+  hdr.Context = 0u;
+  hdr.BufferLength = static_cast<ULONG>(sizeof(info));
+  std::memcpy(buf.data(), &hdr, kHeaderBytes);
+  std::memcpy(buf.data() + kHeaderBytes, &info, sizeof(info));
+  return buf;
+}
+
+// Subcase A: Non-zero OutputBufferLength below EVENT_CONTEXT_MAX_SIZE fails
+// with STATUS_BUFFER_TOO_SMALL (Information == 0) before applying an attached
+// non-create reply in both blocking and non-blocking modes; OutputBufferLength
+// == 0 then applies the non-create reply and returns STATUS_SUCCESS.
+void RunUndersizedReplyRejectionSubcase(RawDriverSession *session,
+                                        const SharedHandle &vol_handle,
+                                        bool final_non_blocking,
+                                        LONGLONG sentinel_units,
+                                        DWORD timeout_ms) {
+  const HANDLE disk = session->disk_handle();
+  auto state = std::make_shared<FileFsSizeQueryState>();
+  state->vol = vol_handle;
+  ScopedWorker worker(timeout_ms);
+  RawSessionStopGuard stop_guard(session, /*stop_flag=*/nullptr, timeout_ms);
+  ASSERT_TRUE(StartFileFsSizeQueryWorker(state, &worker));
+
+  const ULONG self_pid = ::GetCurrentProcessId();
+  constexpr ULONG kSizeClass =
+      static_cast<ULONG>(fstest::nt::FsInfoClass::FileFsSizeInformation);
+  CapturedEvent captured{};
+  std::string trace;
+  ASSERT_TRUE(PullUntilMatchingEvent(
+      disk, timeout_ms,
+      [self_pid](const EVENT_CONTEXT *ev, ULONG) {
+        return ev->MajorFunction == kIrpMjQueryVolumeInformation &&
+               ev->Operation.Volume.FsInformationClass == kSizeClass &&
+               ev->ProcessId == self_pid;
+      },
+      &captured, &trace))
+      << trace;
+
+  std::vector<uint8_t> small_out(EVENT_CONTEXT_MAX_SIZE - 1u,
+                                 kRejectPoisonByte);
+  for (const bool non_blocking : {false, true}) {
+    EVENT_INFORMATION bad_reply =
+        MakeSimpleReply(captured.serial, STATUS_ACCESS_DENIED, /*context=*/0u);
+    bad_reply.Flags = non_blocking ? DOKAN_EVENT_INFO_NONBLOCKING : 0u;
+    bad_reply.PullEventTimeoutMs = 0u;
+    const char *label = non_blocking ? "nonblocking_reply" : "blocking_reply";
+    for (const ULONG out_len : kUndersizedPullLengths) {
+      ExpectUndersizedPullCallRejected(disk, &bad_reply,
+                                       static_cast<ULONG>(sizeof(bad_reply)),
+                                       out_len, label, timeout_ms, &small_out);
+    }
+  }
+  EXPECT_FALSE(state->done.load(std::memory_order_acquire));
+
+  fstest::nt::FileFsSizeInfo expected{};
+  expected.total_allocation_units.QuadPart = sentinel_units;
+  expected.available_allocation_units.QuadPart = sentinel_units / 2;
+  expected.sectors_per_allocation_unit = 8u;
+  expected.bytes_per_sector = 512u;
+  const std::vector<uint8_t> good_reply =
+      BuildFileFsSizeReply(captured.serial, expected, final_non_blocking);
+  const FsctlOutcome good_res = SendFsctlBounded(
+      disk, FSCTL_EVENT_PROCESS_N_PULL, good_reply.data(),
+      static_cast<ULONG>(good_reply.size()), nullptr, 0u, timeout_ms);
+  ASSERT_TRUE(good_res.succeeded_strict())
+      << "final_non_blocking=" << final_non_blocking << " "
+      << fstest::core::FormatNtStatus(good_res.status);
+  EXPECT_EQ(good_res.information, 0u);
+
+  std::string join_trace;
+  ASSERT_TRUE(JoinWhilePumping(disk, &worker, timeout_ms, &join_trace))
+      << join_trace;
+  EXPECT_EQ(state->status.load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             state->status.load(std::memory_order_acquire));
+  EXPECT_EQ(state->total_units.load(std::memory_order_acquire), sentinel_units);
+  EXPECT_EQ(state->bytes_per_sector.load(std::memory_order_acquire), 512u);
+  stop_guard.released = true;
+}
+
+// Subcase B: Undersized overlapped pulls are rejected with
+// ERROR_INSUFFICIENT_BUFFER without parking ahead of an already-parked exact
+// EVENT_CONTEXT_MAX_SIZE pull, which still receives the next queued event.
+void RunUndersizedDoesNotParkOverFittingPull(RawDriverSession *session,
+                                             HANDLE h_fit, HANDLE h_tiny,
+                                             const SharedHandle &vol_handle,
+                                             DWORD timeout_ms) {
+  const HANDLE disk = session->disk_handle();
   AsyncRequestGuard fit_guard;
-  AsyncRequestGuard tiny_guard;
-  DWORD park_err = ERROR_SUCCESS;
-  if (!ParkOrReplyOverlappedPull(h_fit, EVENT_CONTEXT_MAX_SIZE, disk,
-                                 timeout_ms, &fit_guard, &park_err)) {
-    if (park_err == ERROR_SUCCESS) {
-      return LifoSkipOutcome::kRetry;
+  bool parked_fit = false;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    DrainIncidentalRejectingCreate(disk, timeout_ms);
+    DWORD park_err = ERROR_SUCCESS;
+    if (ParkOrReplyOverlappedPull(h_fit, EVENT_CONTEXT_MAX_SIZE, disk,
+                                  timeout_ms, &fit_guard, &park_err)) {
+      parked_fit = true;
+      break;
     }
-    ADD_FAILURE() << "Failed to park fitting pull: "
-                  << fstest::core::FormatWin32Error(park_err);
-    return LifoSkipOutcome::kFailed;
+    ASSERT_EQ(park_err, static_cast<DWORD>(ERROR_SUCCESS))
+        << "Failed to park fitting pull: "
+        << fstest::core::FormatWin32Error(park_err);
   }
-  if (!ParkOrReplyOverlappedPull(h_tiny, tiny_size, disk, timeout_ms,
-                                 &tiny_guard, &park_err)) {
-    CancelDrainAndReply(&fit_guard, disk, timeout_ms);
-    if (park_err == ERROR_SUCCESS || park_err == ERROR_INSUFFICIENT_BUFFER) {
-      return LifoSkipOutcome::kRetry;
+  ASSERT_TRUE(parked_fit);
+
+  for (const ULONG out_len : kUndersizedPullLengths) {
+    AsyncRequestGuard tiny_guard;
+    DWORD tiny_err = ERROR_SUCCESS;
+    DWORD tiny_bytes = 0;
+    if (ParkInfiniteOverlappedPull(h_tiny, out_len, &tiny_guard, &tiny_err)) {
+      // Driver Verifier Force Pending I/O (0x200) can return ERROR_IO_PENDING
+      // on a synchronously rejected IRP; it must still complete immediately
+      // without waiting for an outbound event.
+      const auto wait_res = WaitOverlappedError(
+          h_tiny, tiny_guard.req.get(), timeout_ms, &tiny_err, &tiny_bytes);
+      if (!wait_res) {
+        CancelDrainAndReply(&tiny_guard, disk, timeout_ms);
+        CancelDrainAndReply(&fit_guard, disk, timeout_ms);
+        FAIL() << "out_len=" << out_len << ": " << wait_res.message();
+      }
     }
-    ADD_FAILURE() << "Failed to park tiny pull: "
-                  << fstest::core::FormatWin32Error(park_err);
-    return LifoSkipOutcome::kFailed;
+    EXPECT_EQ(tiny_err, static_cast<DWORD>(ERROR_INSUFFICIENT_BUFFER))
+        << "out_len=" << out_len;
+    EXPECT_EQ(tiny_bytes, 0u) << "out_len=" << out_len;
   }
 
-  auto stop = std::make_shared<std::atomic<bool>>(false);
+  auto state = std::make_shared<FileFsSizeQueryState>();
+  state->vol = vol_handle;
   ScopedWorker probe_worker(timeout_ms);
-  RawSessionStopGuard stop_guard(session, stop, timeout_ms);
-  bool started = false;
-  StartProbeOpenWorker(probe_nt, opened_handles, &probe_worker, &started);
-  if (!started) {
-    ADD_FAILURE() << "Failed to start probe worker";
-    CancelDrainAndReply(&tiny_guard, disk, timeout_ms);
+  RawSessionStopGuard stop_guard(session, /*stop_flag=*/nullptr, timeout_ms);
+  if (!StartFileFsSizeQueryWorker(state, &probe_worker)) {
     CancelDrainAndReply(&fit_guard, disk, timeout_ms);
-    return LifoSkipOutcome::kFailed;
+    FAIL() << "Failed to start FileFsSizeInformation probe worker";
   }
-
-  DWORD tiny_err = ERROR_SUCCESS;
-  DWORD tiny_bytes = 0;
-  const auto tiny_wait = WaitOverlappedError(h_tiny, tiny_guard.req.get(), 2000,
-                                             &tiny_err, &tiny_bytes);
-  if (!tiny_wait) {
-    ADD_FAILURE() << tiny_wait.message();
-    return LifoSkipOutcome::kFailed;
-  }
-  if (tiny_err == ERROR_SUCCESS) {
-    // A small incidental event (<= tiny_size, e.g. CLEANUP/CLOSE) arrived ahead
-    // of CREATE; reply to both guards (in case h_fit already claimed CREATE)
-    // before joining and retrying.
-    if (tiny_bytes > 0) {
-      ReplyBatchRejectingCreate(disk, tiny_guard.req->bytes(), tiny_bytes,
-                                timeout_ms);
-    }
-    CancelDrainAndReply(&fit_guard, disk, timeout_ms);
-    if (!JoinWhilePumping(disk, &probe_worker, timeout_ms)) {
-      ADD_FAILURE() << "Probe worker did not exit during LIFO skip retry";
-      return LifoSkipOutcome::kFailed;
-    }
-    stop_guard.released = true;
-    return LifoSkipOutcome::kRetry;
-  }
-  EXPECT_EQ(tiny_err, static_cast<DWORD>(ERROR_INSUFFICIENT_BUFFER));
-  EXPECT_EQ(tiny_bytes, 0u);
 
   DWORD fit_err = ERROR_SUCCESS;
   DWORD fit_bytes = 0;
-  const auto fit_wait = WaitOverlappedError(h_fit, fit_guard.req.get(), 2000,
-                                            &fit_err, &fit_bytes);
+  const auto fit_wait = WaitOverlappedError(h_fit, fit_guard.req.get(),
+                                            timeout_ms, &fit_err, &fit_bytes);
   if (!fit_wait) {
-    ADD_FAILURE() << fit_wait.message();
-    return LifoSkipOutcome::kFailed;
+    CancelDrainAndReply(&fit_guard, disk, timeout_ms);
+    FAIL() << fit_wait.message();
   }
   EXPECT_EQ(fit_err, static_cast<DWORD>(ERROR_SUCCESS));
-  EXPECT_GT(fit_bytes, tiny_size);
+  EXPECT_GE(fit_bytes, static_cast<DWORD>(sizeof(EVENT_CONTEXT)));
   if (fit_bytes > 0) {
     ReplyBatchRejectingCreate(disk, fit_guard.req->bytes(), fit_bytes,
                               timeout_ms);
   }
-  if (!JoinWhilePumping(disk, &probe_worker, timeout_ms)) {
-    ADD_FAILURE() << "Probe worker did not exit after fitting pull reply";
-    return LifoSkipOutcome::kFailed;
-  }
+  ASSERT_TRUE(JoinWhilePumping(disk, &probe_worker, timeout_ms));
+  EXPECT_EQ(state->status.load(std::memory_order_acquire),
+            STATUS_NOT_IMPLEMENTED);
   stop_guard.released = true;
-  return LifoSkipOutcome::kVerified;
 }
 
 TEST(IoctlSecurityAndBoundsSuite,
      PullUndersizedBufferReturnsTooSmallWithoutStarving) {
+  ASSERT_NE(fstest::core::Ntdll().NtQueryVolumeInformationFile, nullptr);
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   MountSlot slot;
   std::string error;
   ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
   SlotAbandonGuard slot_guard(&slot);
 
-  // Declared before session so any handle opened if JoinWhilePumping answers an
-  // incidental CREATE closes only after session.Release() (avoiding synchronous
-  // IRP_MJ_CLEANUP blocking without a puller).
-  std::vector<SharedHandle> opened_handles;
-
+  SharedHandle vol_handle = std::make_shared<fstest::core::UniqueHandle>();
   RawDriverSession session;
   ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
                             /*gc_interval_ms=*/2000, timeout_ms, &error))
       << error;
   ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
-  const FsctlOutcome arm = ArmRawSession(session.disk_handle(), timeout_ms);
-  ASSERT_TRUE(arm.ok()) << fstest::core::FormatNtStatus(arm.status);
+  const HANDLE disk = session.disk_handle();
+  const std::wstring dev_nt = KernelDeviceToNtPath(session.info().device_name);
+  ASSERT_TRUE(OpenPreStartVolumeRoot(dev_nt, vol_handle.get(), &error))
+      << error;
 
-  // sizeof(EVENT_CONTEXT) passes the minimum output check yet is strictly
-  // smaller than any IRP_MJ_CREATE carrying a filename suffix.
-  constexpr ULONG kTinySize = sizeof(EVENT_CONTEXT);
-  const std::wstring probe_nt = L"\\??\\" +
-                                std::wstring(1, slot.drive_letter()) +
-                                L":\\undersized_pull_probe_file.txt";
-
-  RunUndersizedQueuedPullSubcase(&session, probe_nt, kTinySize, timeout_ms,
-                                 &opened_handles);
-  if (HasFatalFailure()) {
-    return;
+  // Before arming, rejected undersized pulls (blocking and non-blocking) and a
+  // 0-byte blocking call must not arm Vcb->HasEventWait.
+  ExpectUndersizedPurePullsRejected(disk, timeout_ms);
+  const FsctlOutcome noop = SendFsctlBounded(
+      disk, FSCTL_EVENT_PROCESS_N_PULL, nullptr, 0u, nullptr, 0u, timeout_ms);
+  EXPECT_TRUE(noop.succeeded_strict())
+      << fstest::core::FormatNtStatus(noop.status);
+  EXPECT_EQ(noop.information, 0u);
+  {
+    auto pre_arm_state = std::make_shared<FileFsSizeQueryState>();
+    pre_arm_state->vol = vol_handle;
+    ScopedWorker pre_arm_worker(timeout_ms);
+    RawSessionStopGuard stop_guard(&session, /*stop_flag=*/nullptr, timeout_ms);
+    ASSERT_TRUE(StartFileFsSizeQueryWorker(pre_arm_state, &pre_arm_worker));
+    ASSERT_TRUE(pre_arm_worker.Join(timeout_ms))
+        << "Pre-arm FileFsSizeInformation blocked; undersized pull armed "
+           "HasEventWait";
+    EXPECT_EQ(pre_arm_state->status.load(std::memory_order_acquire),
+              STATUS_SUCCESS);
+    stop_guard.released = true;
   }
 
-  const std::wstring disk_win32 =
-      L"\\\\?\\GLOBALROOT" + KernelDeviceToNtPath(session.info().device_name);
+  const FsctlOutcome arm = ArmRawSession(disk, timeout_ms);
+  ASSERT_TRUE(arm.succeeded_strict())
+      << fstest::core::FormatNtStatus(arm.status);
+  EXPECT_EQ(arm.information, 0u);
+
+  ASSERT_NO_FATAL_FAILURE(RunUndersizedReplyRejectionSubcase(
+      &session, vol_handle, /*final_non_blocking=*/false, 0x1234, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunUndersizedReplyRejectionSubcase(
+      &session, vol_handle, /*final_non_blocking=*/true, 0x5678, timeout_ms));
+
+  const std::wstring disk_win32 = L"\\\\?\\GLOBALROOT" + dev_nt;
   fstest::core::UniqueHandle h_fit(
       ::CreateFileW(disk_win32.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
                     nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
@@ -10761,26 +10869,13 @@ TEST(IoctlSecurityAndBoundsSuite,
                     nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
   ASSERT_TRUE(h_fit.valid());
   ASSERT_TRUE(h_tiny.valid());
-
-  bool verified_lifo_skip = false;
-  for (int attempt = 0; attempt < 8; ++attempt) {
-    const LifoSkipOutcome outcome = RunUndersizedLifoSkipAttempt(
-        &session, h_fit.get(), h_tiny.get(), probe_nt, kTinySize, timeout_ms,
-        &opened_handles);
-    if (outcome == LifoSkipOutcome::kVerified) {
-      verified_lifo_skip = true;
-      break;
-    }
-    if (outcome == LifoSkipOutcome::kFailed) {
-      break;
-    }
-  }
-  EXPECT_TRUE(verified_lifo_skip);
+  ASSERT_NO_FATAL_FAILURE(RunUndersizedDoesNotParkOverFittingPull(
+      &session, h_fit.get(), h_tiny.get(), vol_handle, timeout_ms));
 
   h_tiny.reset();
   h_fit.reset();
+  vol_handle->reset();
   ASSERT_TRUE(session.Release(timeout_ms));
-  opened_handles.clear();
   ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
   slot_guard.Disarm();
 }
@@ -10877,14 +10972,26 @@ bool MeasureCreateFrameLength(RawDriverSession *session,
   return true;
 }
 
+std::wstring MakeSegmentedCreatePath(size_t segments, wchar_t fill) {
+  constexpr size_t kComponentChars = 255u;
+  std::wstring path;
+  path.reserve(segments * (kComponentChars + 1u));
+  for (size_t i = 0; i < segments; ++i) {
+    path.push_back(L'\\');
+    path.append(kComponentChars, fill);
+  }
+  return path;
+}
+
 enum class BatchFairnessOutcome { kVerified, kRetry, kFailed };
 
 BatchFairnessOutcome EvaluateBatchFairness(
     const std::vector<PulledCreateSummary> &first_events,
+    ULONG_PTR first_pull_bytes,
     const std::vector<PulledCreateSummary> &second_events,
-    const std::wstring &short_a, const std::wstring &long_mid,
+    const std::wstring &lead_a, const std::wstring &long_mid,
     const std::wstring &short_b, ULONG bounded_size) {
-  const auto *ev_a = FindCreateByName(first_events, short_a);
+  const auto *ev_a = FindCreateByName(first_events, lead_a);
   const auto *ev_b_first = FindCreateByName(first_events, short_b);
   size_t mid_idx = 0;
   size_t b_idx = 0;
@@ -10900,6 +11007,11 @@ BatchFairnessOutcome EvaluateBatchFairness(
   }
   if (ev_a != nullptr && ev_mid != nullptr && ev_b_second != nullptr &&
       ev_a->serial < ev_mid->serial && ev_mid->serial < ev_b_second->serial) {
+    if (first_pull_bytes > bounded_size ||
+        ev_b_second->frame_length > bounded_size - first_pull_bytes) {
+      // Incidental events consumed the slack that short_b would have used.
+      return BatchFairnessOutcome::kRetry;
+    }
     EXPECT_LE(ev_a->frame_length + ev_b_second->frame_length, bounded_size);
     EXPECT_GT(ev_a->frame_length + ev_mid->frame_length, bounded_size);
     EXPECT_LT(mid_idx, b_idx)
@@ -10911,7 +11023,7 @@ BatchFairnessOutcome EvaluateBatchFairness(
 
 BatchFairnessOutcome RunBatchFairnessAttempt(
     RawDriverSession *session, const std::wstring &prefix,
-    const std::wstring &short_a, const std::wstring &long_mid,
+    const std::wstring &lead_a, const std::wstring &long_mid,
     const std::wstring &short_b, ULONG bounded_size, DWORD timeout_ms,
     std::vector<SharedHandle> *opened_handles) {
   HANDLE disk = session->disk_handle();
@@ -10924,9 +11036,9 @@ BatchFairnessOutcome RunBatchFairnessAttempt(
   bool s1 = false;
   bool s2 = false;
   bool s3 = false;
-  StartProbeOpenWorker(prefix + short_a, opened_handles, &w1, &s1);
+  StartProbeOpenWorker(prefix + lead_a, opened_handles, &w1, &s1);
   if (!s1) {
-    ADD_FAILURE() << "Failed to start short_a probe worker";
+    ADD_FAILURE() << "Failed to start lead_a probe worker";
     return BatchFairnessOutcome::kFailed;
   }
   WaitBoundedMs(40);
@@ -10950,17 +11062,21 @@ BatchFairnessOutcome RunBatchFairnessAttempt(
       SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &nb, sizeof(nb),
                        small_buf.data(), bounded_size, timeout_ms);
   EXPECT_FALSE(first_pull.timed_out);
+  EXPECT_EQ(first_pull.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(first_pull.status);
   if (first_pull.status == STATUS_SUCCESS && first_pull.information > 0) {
     const auto first_events =
         ExtractCreateEventsFromBatch(small_buf.data(), first_pull.information);
     ReplyBatchRejectingCreate(disk, small_buf.data(), first_pull.information,
                               timeout_ms);
 
-    std::vector<uint8_t> full_buf(EVENT_CONTEXT_MAX_SIZE, 0);
+    std::vector<uint8_t> full_buf(EVENT_CONTEXT_MAX_SIZE * 2u, 0);
     const FsctlOutcome second_pull = SendFsctlBounded(
         disk, FSCTL_EVENT_PROCESS_N_PULL, &nb, sizeof(nb), full_buf.data(),
         static_cast<ULONG>(full_buf.size()), timeout_ms);
     EXPECT_FALSE(second_pull.timed_out);
+    EXPECT_EQ(second_pull.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(second_pull.status);
     std::vector<PulledCreateSummary> second_events;
     if (second_pull.status == STATUS_SUCCESS && second_pull.information > 0) {
       second_events = ExtractCreateEventsFromBatch(full_buf.data(),
@@ -10968,8 +11084,9 @@ BatchFairnessOutcome RunBatchFairnessAttempt(
       ReplyBatchRejectingCreate(disk, full_buf.data(), second_pull.information,
                                 timeout_ms);
     }
-    outcome = EvaluateBatchFairness(first_events, second_events, short_a,
-                                    long_mid, short_b, bounded_size);
+    outcome = EvaluateBatchFairness(first_events, first_pull.information,
+                                    second_events, lead_a, long_mid, short_b,
+                                    bounded_size);
   }
 
   const bool j1 = JoinWhilePumping(disk, &w1, timeout_ms);
@@ -11004,30 +11121,54 @@ TEST(IoctlSecurityAndBoundsSuite,
 
   const std::wstring prefix =
       L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":";
-  const std::wstring short_a = L"\\fair_a.txt";
-  const std::wstring long_mid = L"\\" + std::wstring(400, L'm') + L".txt";
   const std::wstring short_b = L"\\fair_b.txt";
-
-  ULONG short_len = 0;
-  ULONG long_len = 0;
-  ASSERT_TRUE(MeasureCreateFrameLength(&session, prefix + short_a, short_a,
+  // Measure per-segment CREATE frame growth (256 WCHARs per segment, staying
+  // within the 255-WCHAR component limit) so lead_a (~18 KiB) and long_mid
+  // (~22 KiB) each fit in EVENT_CONTEXT_MAX_SIZE even if AccessState.ObjectName
+  // also carries the path, while lead_a + long_mid exceeds it.
+  const std::wstring probe_1 = MakeSegmentedCreatePath(1u, L'p');
+  const std::wstring probe_5 = MakeSegmentedCreatePath(5u, L'p');
+  ULONG short_b_len = 0;
+  ULONG probe_1_len = 0;
+  ULONG probe_5_len = 0;
+  ASSERT_TRUE(MeasureCreateFrameLength(&session, prefix + short_b, short_b,
                                        timeout_ms, &opened_handles,
-                                       &short_len));
+                                       &short_b_len));
+  ASSERT_TRUE(MeasureCreateFrameLength(&session, prefix + probe_1, probe_1,
+                                       timeout_ms, &opened_handles,
+                                       &probe_1_len));
+  ASSERT_TRUE(MeasureCreateFrameLength(&session, prefix + probe_5, probe_5,
+                                       timeout_ms, &opened_handles,
+                                       &probe_5_len));
+  ASSERT_GT(probe_5_len, probe_1_len);
+  const size_t seg_bytes = static_cast<size_t>(probe_5_len - probe_1_len) / 4u;
+  ASSERT_GE(seg_bytes, 512u);
+
+  const std::wstring lead_a = MakeSegmentedCreatePath(18000u / seg_bytes, L'a');
+  const std::wstring long_mid =
+      MakeSegmentedCreatePath(22000u / seg_bytes, L'm');
+  ULONG lead_len = 0;
+  ULONG long_len = 0;
+  ASSERT_TRUE(MeasureCreateFrameLength(&session, prefix + lead_a, lead_a,
+                                       timeout_ms, &opened_handles, &lead_len));
   ASSERT_TRUE(MeasureCreateFrameLength(&session, prefix + long_mid, long_mid,
                                        timeout_ms, &opened_handles, &long_len));
-  ASSERT_GT(long_len, short_len + 64u);
 
-  // Exact measured capacity: fits two short CREATE events (short_a + short_b)
-  // yet strictly smaller than short_a + long_mid, so tail rotation would pack
-  // short_b ahead of long_mid while bounded fairness stops at long_mid.
-  const ULONG bounded_size = short_len * 2u + 32u;
-  ASSERT_LT(bounded_size, short_len + long_len);
+  // Minimum legal non-zero pull buffer: fits lead_a + short_b with headroom,
+  // yet is strictly smaller than lead_a + long_mid, so tail rotation would pack
+  // short_b ahead of long_mid while strict FIFO stops at long_mid.
+  constexpr ULONG kBoundedSize = static_cast<ULONG>(EVENT_CONTEXT_MAX_SIZE);
+  ASSERT_LE(lead_len, kBoundedSize);
+  ASSERT_LE(long_len, kBoundedSize);
+  ASSERT_GT(long_len, short_b_len + 64u);
+  ASSERT_LE(lead_len + short_b_len, kBoundedSize);
+  ASSERT_GT(lead_len + long_len, kBoundedSize);
 
   bool verified = false;
   for (int attempt = 0; attempt < 6; ++attempt) {
     const BatchFairnessOutcome outcome =
-        RunBatchFairnessAttempt(&session, prefix, short_a, long_mid, short_b,
-                                bounded_size, timeout_ms, &opened_handles);
+        RunBatchFairnessAttempt(&session, prefix, lead_a, long_mid, short_b,
+                                kBoundedSize, timeout_ms, &opened_handles);
     if (outcome == BatchFairnessOutcome::kVerified) {
       verified = true;
       break;
@@ -17162,9 +17303,9 @@ void RecordRawLogFrame(const uint8_t *frame, size_t frame_len,
   }
 }
 
-bool ParseRawEventBatch(const uint8_t *raw, size_t total_bytes,
-                        bool keep_messages, DrainedRawEvents *out,
-                        std::string *error_out) {
+template <typename Fn>
+bool ForEachRawEventFrame(const uint8_t *raw, size_t total_bytes, Fn &&on_frame,
+                          std::string *error_out) {
   size_t offset = 0;
   while (offset < total_bytes) {
     if (total_bytes - offset < sizeof(EVENT_CONTEXT)) {
@@ -17178,14 +17319,26 @@ bool ParseRawEventBatch(const uint8_t *raw, size_t total_bytes,
       *error_out = "Invalid EVENT_CONTEXT.Length: " + std::to_string(ev.Length);
       return false;
     }
-    if (ev.MajorFunction == DOKAN_IRP_LOG_MESSAGE) {
-      RecordRawLogFrame(raw + offset, frame_len, keep_messages, out);
-    } else {
-      out->other_events.push_back(ev);
-    }
+    on_frame(raw + offset, ev, frame_len);
     offset += frame_len;
   }
   return true;
+}
+
+bool ParseRawEventBatch(const uint8_t *raw, size_t total_bytes,
+                        bool keep_messages, DrainedRawEvents *out,
+                        std::string *error_out) {
+  return ForEachRawEventFrame(
+      raw, total_bytes,
+      [keep_messages, out](const uint8_t *frame, const EVENT_CONTEXT &ev,
+                           size_t frame_len) {
+        if (ev.MajorFunction == DOKAN_IRP_LOG_MESSAGE) {
+          RecordRawLogFrame(frame, frame_len, keep_messages, out);
+        } else {
+          out->other_events.push_back(ev);
+        }
+      },
+      error_out);
 }
 
 bool DrainRawEventsNonBlocking(HANDLE disk_handle, size_t buffer_bytes,
@@ -17274,66 +17427,97 @@ void ReplyToUnexpectedRawEvents(HANDLE disk_handle,
 }
 
 struct SizeQueryProbeState {
-  fstest::core::UniqueHandle vol;
+  SharedHandle vol;
+  fstest::core::UniqueHandle entered;
   std::atomic<bool> done{false};
   std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
 };
 
-// Issues a non-blocking pull sized to exact sizeof(EVENT_CONTEXT). Every
-// DOKAN_IRP_LOG_MESSAGE is strictly larger (header + MessageLength + timestamp
-// prefix), so DokanPullEventsLocked rotates all queued log events without
-// removing them and returns STATUS_BUFFER_TOO_SMALL until a fixed-size
-// EVENT_CONTEXT (such as FileFsSizeInformation) is queued.
-bool PullExactEventContextOnce(HANDLE disk_handle, DWORD timeout_ms,
-                               FsctlOutcome *outcome_out,
-                               EVENT_CONTEXT *ev_out) {
-  static_assert((sizeof(EVENT_CONTEXT) % sizeof(uint64_t)) == 0u);
-  const EVENT_INFORMATION pull_in = MakeNonBlockingProbe();
-  alignas(8) EVENT_CONTEXT out_ev{};
-  *outcome_out =
-      SendFsctlBounded(disk_handle, FSCTL_EVENT_PROCESS_N_PULL, &pull_in,
-                       static_cast<ULONG>(sizeof(pull_in)), &out_ev,
-                       static_cast<ULONG>(sizeof(out_ev)), timeout_ms);
-  if (outcome_out->succeeded_strict() &&
-      outcome_out->information == sizeof(EVENT_CONTEXT)) {
-    *ev_out = out_ev;
-    return true;
-  }
-  return false;
+struct CappedFifoDrainResult {
+  DrainedRawEvents before_probe;
+  DrainedRawEvents after_probe;
+  bool probe_found = false;
+  bool probe_in_initial_drain = false;
+  size_t nonempty_pulls_through_probe = 0;
+  EVENT_CONTEXT probe_ev{};
+  std::vector<EVENT_CONTEXT> other_events;
+};
+
+bool ScanCappedFifoBatch(const uint8_t *raw, size_t total_bytes, ULONG self_pid,
+                         bool initial_drain_done, CappedFifoDrainResult *out,
+                         std::string *error_out) {
+  constexpr ULONG kSizeClass =
+      static_cast<ULONG>(fstest::nt::FsInfoClass::FileFsSizeInformation);
+  return ForEachRawEventFrame(
+      raw, total_bytes,
+      [self_pid, initial_drain_done, out](
+          const uint8_t *frame, const EVENT_CONTEXT &ev, size_t frame_len) {
+        if (ev.MajorFunction == DOKAN_IRP_LOG_MESSAGE) {
+          DrainedRawEvents *bucket =
+              out->probe_found ? &out->after_probe : &out->before_probe;
+          RecordRawLogFrame(frame, frame_len,
+                            /*keep_messages=*/out->probe_found, bucket);
+        } else if (!out->probe_found &&
+                   ev.MajorFunction == kIrpMjQueryVolumeInformation &&
+                   ev.Operation.Volume.FsInformationClass == kSizeClass &&
+                   ev.ProcessId == self_pid) {
+          out->probe_found = true;
+          out->probe_in_initial_drain = !initial_drain_done;
+          out->probe_ev = ev;
+        } else {
+          out->other_events.push_back(ev);
+        }
+      },
+      error_out);
 }
 
-bool WaitForExactSizeQueryWhileLogsCapped(
+// Drains NotifyEvent using exact EVENT_CONTEXT_MAX_SIZE non-blocking pulls in
+// strict FIFO order until the queue empties and the probe's
+// FileFsSizeInformation frame has been observed.
+bool DrainCappedQueueForSizeQuery(
     HANDLE disk_handle, const std::shared_ptr<SizeQueryProbeState> &probe,
-    DWORD timeout_ms, EVENT_CONTEXT *matched_out,
-    std::vector<EVENT_CONTEXT> *deferred_other, std::string *error_out) {
+    DWORD timeout_ms, CappedFifoDrainResult *out, std::string *error_out) {
+  static_assert((EVENT_CONTEXT_MAX_SIZE % sizeof(uint64_t)) == 0u);
+  constexpr size_t kMaxNonEmptyPulls = 4096u;
+  *out = CappedFifoDrainResult{};
+  std::vector<uint64_t> out_buf(EVENT_CONTEXT_MAX_SIZE / sizeof(uint64_t), 0u);
+  const auto *raw = reinterpret_cast<const uint8_t *>(out_buf.data());
+  const EVENT_INFORMATION pull_in = MakeNonBlockingProbe();
   const ULONG self_pid = ::GetCurrentProcessId();
-  const ULONG kSizeClass =
-      static_cast<ULONG>(fstest::nt::FsInfoClass::FileFsSizeInformation);
   const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
-  for (;;) {
-    FsctlOutcome out;
-    EVENT_CONTEXT ev{};
-    if (PullExactEventContextOnce(disk_handle, timeout_ms, &out, &ev)) {
-      if (ev.MajorFunction == DOKAN_IRP_LOG_MESSAGE) {
-        *error_out = "Unexpected DOKAN_IRP_LOG_MESSAGE fit in EVENT_CONTEXT";
-        return false;
-      }
-      if (ev.MajorFunction == kIrpMjQueryVolumeInformation &&
-          ev.Operation.Volume.FsInformationClass == kSizeClass &&
-          ev.ProcessId == self_pid) {
-        *matched_out = ev;
-        return true;
-      }
-      deferred_other->push_back(ev);
-      continue;
-    }
-    if (out.timed_out || out.status != STATUS_BUFFER_TOO_SMALL) {
-      *error_out = "Exact-size pull returned timed_out=" +
-                   std::to_string(out.timed_out) +
-                   " status=" + fstest::core::FormatNtStatus(out.status) +
-                   " info=" + std::to_string(out.information);
+  bool initial_drain_done = false;
+  size_t nonempty_pulls = 0;
+
+  while (nonempty_pulls < kMaxNonEmptyPulls) {
+    const FsctlOutcome pull = SendFsctlBounded(
+        disk_handle, FSCTL_EVENT_PROCESS_N_PULL, &pull_in,
+        static_cast<ULONG>(sizeof(pull_in)), out_buf.data(),
+        static_cast<ULONG>(EVENT_CONTEXT_MAX_SIZE), timeout_ms);
+    if (!pull.succeeded_strict()) {
+      *error_out = "EVENT_CONTEXT_MAX_SIZE pull failed: timed_out=" +
+                   std::to_string(pull.timed_out) +
+                   " status=" + fstest::core::FormatNtStatus(pull.status);
       return false;
     }
+    if (pull.information > static_cast<ULONG_PTR>(EVENT_CONTEXT_MAX_SIZE)) {
+      *error_out = "EVENT_CONTEXT_MAX_SIZE pull exceeded output buffer";
+      return false;
+    }
+    if (pull.information > 0u) {
+      ++nonempty_pulls;
+      if (!out->probe_found) {
+        ++out->nonempty_pulls_through_probe;
+      }
+      if (!ScanCappedFifoBatch(raw, static_cast<size_t>(pull.information),
+                               self_pid, initial_drain_done, out, error_out)) {
+        return false;
+      }
+      continue;
+    }
+    if (out->probe_found) {
+      return true;
+    }
+    initial_drain_done = true;
     if (probe->done.load(std::memory_order_acquire)) {
       *error_out = "FileFsSizeInformation completed before delivery: " +
                    fstest::core::FormatNtStatus(
@@ -17346,33 +17530,117 @@ bool WaitForExactSizeQueryWhileLogsCapped(
     }
     WaitBoundedMs(5u);
   }
+  *error_out = "Exceeded max non-empty pulls while draining capped NotifyEvent";
+  return false;
 }
 
-bool RotateCappedLogsExpectTooSmall(HANDLE disk_handle, DWORD timeout_ms,
-                                    std::vector<EVENT_CONTEXT> *deferred_other,
-                                    std::string *error_out) {
-  for (size_t attempt = 0; attempt < 64u; ++attempt) {
-    FsctlOutcome out;
-    EVENT_CONTEXT ev{};
-    if (PullExactEventContextOnce(disk_handle, timeout_ms, &out, &ev)) {
-      if (ev.MajorFunction == DOKAN_IRP_LOG_MESSAGE) {
-        *error_out = "Unexpected DOKAN_IRP_LOG_MESSAGE fit in EVENT_CONTEXT";
-        return false;
-      }
-      deferred_other->push_back(ev);
-      continue;
-    }
-    if (!out.timed_out && out.status == STATUS_BUFFER_TOO_SMALL &&
-        out.information == 0u) {
-      return true;
-    }
-    *error_out = "Expected STATUS_BUFFER_TOO_SMALL on rotation probe, got " +
-                 fstest::core::FormatNtStatus(out.status) +
-                 " info=" + std::to_string(out.information);
-    return false;
+bool AnyLogContains(const std::vector<std::string> &logs,
+                    std::string_view needle);
+
+enum class CappedFifoOutcome { kVerified, kRetry, kFailed };
+
+// Re-saturates NotifyEvent to DOKAN_LOG_MAX_ENTRY_CACHED, enqueues a
+// FileFsSizeInformation query while capped, and drains with
+// EVENT_CONTEXT_MAX_SIZE pulls. Because DokanRegisterPendingIrp logs both
+// before and after ("Pending Registration") DokanEventNotification at
+// PASSIVE_LEVEL, observing exactly kExpectedMaxQueuedLogEvents logs ahead of
+// the probe in the initial drain with no "Pending Registration" log after it
+// confirms the query was queued while the cap was full and delivered in strict
+// FIFO order behind all 1,024 logs.
+CappedFifoOutcome RunCappedSizeQueryFifoAttempt(
+    RawDriverSession *session, HANDLE vol_handle, const SharedHandle &probe_vol,
+    DWORD settle_ms, DWORD timeout_ms, std::string *detail_out) {
+  const HANDLE disk = session->disk_handle();
+  const auto flood = IssueVolumeLabelQueries(vol_handle, 1200u);
+  if (!flood) {
+    *detail_out = flood.message();
+    return CappedFifoOutcome::kFailed;
   }
-  *error_out = "Too many non-log events drained during rotation probe";
-  return false;
+
+  auto probe = std::make_shared<SizeQueryProbeState>();
+  probe->vol = probe_vol;
+  probe->entered.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                      /*bInitialState=*/FALSE, nullptr));
+  if (!probe->entered.valid()) {
+    *detail_out = "CreateEventW failed for probe entered event";
+    return CappedFifoOutcome::kFailed;
+  }
+
+  ScopedWorker probe_worker(timeout_ms);
+  RawSessionStopGuard stop_guard(session, /*stop_flag=*/nullptr, timeout_ms);
+  if (!probe_worker.Start([probe] {
+        ::SetEvent(probe->entered.get());
+        fstest::nt::IoStatusBlock iosb{};
+        fstest::nt::FileFsSizeInfo size_info{};
+        const NTSTATUS st = fstest::core::Ntdll().NtQueryVolumeInformationFile(
+            probe->vol->get(), &iosb, &size_info,
+            static_cast<ULONG>(sizeof(size_info)),
+            fstest::nt::FsInfoClass::FileFsSizeInformation);
+        probe->status.store(st, std::memory_order_release);
+        probe->done.store(true, std::memory_order_release);
+      })) {
+    *detail_out = "Failed to start FileFsSizeInformation probe worker";
+    return CappedFifoOutcome::kFailed;
+  }
+  if (::WaitForSingleObject(probe->entered.get(), timeout_ms) !=
+      WAIT_OBJECT_0) {
+    *detail_out = "Probe worker did not reach NtQueryVolumeInformationFile";
+    return CappedFifoOutcome::kFailed;
+  }
+  WaitBoundedMs(settle_ms);
+
+  CappedFifoDrainResult res;
+  const bool drained_ok =
+      DrainCappedQueueForSizeQuery(disk, probe, timeout_ms, &res, detail_out);
+  if (res.probe_found) {
+    ReplyToRawEventStatus(disk, res.probe_ev, STATUS_NOT_IMPLEMENTED,
+                          timeout_ms);
+  }
+  ReplyToUnexpectedRawEvents(disk, res.other_events, timeout_ms);
+  if (!drained_ok) {
+    return CappedFifoOutcome::kFailed;
+  }
+  if (!probe_worker.Join(timeout_ms)) {
+    *detail_out = "Probe worker did not exit after replying to probe";
+    return CappedFifoOutcome::kFailed;
+  }
+  stop_guard.released = true;
+
+  EXPECT_EQ(probe->status.load(std::memory_order_acquire),
+            STATUS_NOT_IMPLEMENTED);
+  if (res.before_probe.malformed_logs != 0u ||
+      res.after_probe.malformed_logs != 0u) {
+    *detail_out = "Malformed DOKAN_IRP_LOG_MESSAGE frame during FIFO drain";
+    return CappedFifoOutcome::kFailed;
+  }
+  if (res.before_probe.log_count < kExpectedMaxQueuedLogEvents) {
+    *detail_out = "FileFsSizeInformation overtook queued logs: before=" +
+                  std::to_string(res.before_probe.log_count) +
+                  " expected=" + std::to_string(kExpectedMaxQueuedLogEvents);
+    return CappedFifoOutcome::kFailed;
+  }
+  const bool saw_pending_reg_after =
+      AnyLogContains(res.after_probe.log_messages, "Pending Registration");
+  if (res.probe_in_initial_drain &&
+      res.before_probe.log_count == kExpectedMaxQueuedLogEvents &&
+      !saw_pending_reg_after) {
+    EXPECT_GE(res.nonempty_pulls_through_probe, 2u);
+    ::testing::Test::RecordProperty("fifo_logs_before_probe",
+                                    std::to_string(res.before_probe.log_count));
+    ::testing::Test::RecordProperty("fifo_logs_after_probe",
+                                    std::to_string(res.after_probe.log_count));
+    ::testing::Test::RecordProperty(
+        "fifo_pulls_through_probe",
+        std::to_string(res.nonempty_pulls_through_probe));
+    return CappedFifoOutcome::kVerified;
+  }
+  *detail_out =
+      "Probe raced initial drain: in_initial=" +
+      std::to_string(res.probe_in_initial_drain ? 1 : 0) +
+      " logs_before=" + std::to_string(res.before_probe.log_count) +
+      " logs_after=" + std::to_string(res.after_probe.log_count) +
+      " pending_reg_after=" + std::to_string(saw_pending_reg_after ? 1 : 0);
+  return CappedFifoOutcome::kRetry;
 }
 
 #if defined(_WIN64)
@@ -17733,9 +18001,10 @@ bool FlushAndDrainRawVolumeLogs(HANDLE disk_handle, HANDLE vol_handle,
 
 // Verifies per-DCB DOKAN_IRP_LOG_MESSAGE events queued in Dcb->NotifyEvent are
 // capped at DOKAN_LOG_MAX_ENTRY_CACHED (1,024) when a logging mount stops
-// pulling, undersized-pull rotation preserves QueuedLogEventCount, normal IRP
-// events queued while capped are still delivered, DOKA NonPagedPoolNx stays
-// bounded, and draining/unmounting restores and releases queued log entries.
+// pulling, rejected undersized pulls preserve QueuedLogEventCount, normal IRP
+// events queued while capped are still delivered in strict FIFO order across
+// EVENT_CONTEXT_MAX_SIZE pulls, DOKA NonPagedPoolNx stays bounded, and
+// draining/unmounting restores and releases queued log entries.
 // Post-test FSCTL_UNLOAD with zero leaks is verified by UnloadSuite (which runs
 // after this suite in full runs, keeping driver reloads confined there) and
 // the end-of-run dokanctl.exe /s gate.
@@ -17770,13 +18039,9 @@ TEST(IoctlSecurityAndBoundsSuite,
 
   fstest::core::UniqueHandle vol_h;
   ASSERT_TRUE(OpenPreStartVolumeRoot(dev_nt, &vol_h, &error)) << error;
-  auto probe_state = std::make_shared<SizeQueryProbeState>();
-  ASSERT_TRUE(OpenPreStartVolumeRoot(dev_nt, &probe_state->vol, &error))
-      << error;
+  SharedHandle probe_vol = std::make_shared<fstest::core::UniqueHandle>();
+  ASSERT_TRUE(OpenPreStartVolumeRoot(dev_nt, probe_vol.get(), &error)) << error;
 
-  // Declare ScopedWorker before RawSessionStopGuard so early ASSERT returns
-  // release the session and cancel any pended probe IRP before joining.
-  ScopedWorker probe_worker(timeout_ms);
   RawSessionStopGuard session_guard(&session, /*stop_flag=*/nullptr,
                                     timeout_ms);
 
@@ -17816,33 +18081,9 @@ TEST(IoctlSecurityAndBoundsSuite,
   const DokaPoolCheckMode pool_mode =
       CheckDokaPoolBounded(pool_before, pool_mid, pool_after);
 
-  // Rotate all queued log events via an exact sizeof(EVENT_CONTEXT) pull, then
-  // enqueue a normal FileFsSizeInformation IRP while the log queue is capped
-  // and retrieve it via the same exact-size pull without draining any logs.
-  std::vector<EVENT_CONTEXT> deferred_other;
-  ASSERT_TRUE(RotateCappedLogsExpectTooSmall(session.disk_handle(), timeout_ms,
-                                             &deferred_other, &error))
-      << error;
-
-  ASSERT_TRUE(probe_worker.Start([probe_state] {
-    fstest::nt::IoStatusBlock iosb{};
-    fstest::nt::FileFsSizeInfo size_info{};
-    const NTSTATUS st = fstest::core::Ntdll().NtQueryVolumeInformationFile(
-        probe_state->vol.get(), &iosb, &size_info,
-        static_cast<ULONG>(sizeof(size_info)),
-        fstest::nt::FsInfoClass::FileFsSizeInformation);
-    probe_state->status.store(st, std::memory_order_release);
-    probe_state->done.store(true, std::memory_order_release);
-  }));
-
-  EVENT_CONTEXT probe_ev{};
-  ASSERT_TRUE(WaitForExactSizeQueryWhileLogsCapped(
-      session.disk_handle(), probe_state, timeout_ms, &probe_ev,
-      &deferred_other, &error))
-      << error;
-
-  // Flood again after rotation to verify rotation did not decrement
-  // Dcb->QueuedLogEventCount below the cap.
+  // Reject undersized pulls while capped, then flood again to verify rejected
+  // pulls neither drained queued logs nor decremented QueuedLogEventCount.
+  ExpectUndersizedPurePullsRejected(session.disk_handle(), timeout_ms);
   ASSERT_TRUE(IssueVolumeLabelQueries(vol_h.get(), 500u));
 
   DrainedRawEvents drained;
@@ -17855,9 +18096,8 @@ TEST(IoctlSecurityAndBoundsSuite,
                                   std::to_string(drained.log_count));
   ::testing::Test::RecordProperty("single_pull_emptied",
                                   drained.single_pull_emptied ? "1" : "0");
-  ::testing::Test::RecordProperty(
-      "pending_other_at_drain",
-      std::to_string(deferred_other.size() + drained.other_events.size()));
+  ::testing::Test::RecordProperty("pending_other_at_drain",
+                                  std::to_string(drained.other_events.size()));
   EXPECT_EQ(drained.malformed_logs, 0u);
   EXPECT_TRUE(drained.single_pull_emptied);
   EXPECT_EQ(drained.log_count, kExpectedMaxQueuedLogEvents);
@@ -17866,15 +18106,28 @@ TEST(IoctlSecurityAndBoundsSuite,
       QueryDokaPoolSample(track_verifier, timeout_ms);
   CheckDokaPoolReturnedToBaseline(pool_before, pool_drained, pool_mode,
                                   "drained");
-
-  ReplyToRawEventStatus(session.disk_handle(), probe_ev, STATUS_NOT_IMPLEMENTED,
-                        timeout_ms);
-  ReplyToUnexpectedRawEvents(session.disk_handle(), deferred_other, timeout_ms);
   ReplyToUnexpectedRawEvents(session.disk_handle(), drained.other_events,
                              timeout_ms);
-  ASSERT_TRUE(probe_worker.Join(timeout_ms));
-  EXPECT_EQ(probe_state->status.load(std::memory_order_acquire),
-            STATUS_NOT_IMPLEMENTED);
+
+  // Re-saturate, enqueue FileFsSizeInformation while capped, and drain using
+  // EVENT_CONTEXT_MAX_SIZE pulls to confirm strict FIFO delivery without
+  // dropping the normal IRP or exceeding the log cap.
+  bool verified_fifo = false;
+  std::string fifo_detail;
+  for (DWORD attempt = 0; attempt < 6u; ++attempt) {
+    fifo_detail.clear();
+    const CappedFifoOutcome outcome = RunCappedSizeQueryFifoAttempt(
+        &session, vol_h.get(), probe_vol, /*settle_ms=*/50u * (attempt + 1u),
+        timeout_ms, &fifo_detail);
+    if (outcome == CappedFifoOutcome::kVerified) {
+      verified_fifo = true;
+      break;
+    }
+    if (outcome == CappedFifoOutcome::kFailed) {
+      break;
+    }
+  }
+  ASSERT_TRUE(verified_fifo) << fifo_detail;
 
   // Confirm draining decremented QueuedLogEventCount so new logs resume.
   ASSERT_TRUE(IssueVolumeLabelQueries(vol_h.get(), 5u));
@@ -17893,7 +18146,7 @@ TEST(IoctlSecurityAndBoundsSuite,
   // Re-saturate NotifyEvent and unmount without draining to exercise
   // ReleaseNotifyEvent freeing queued log events and resetting the counter.
   ASSERT_TRUE(IssueVolumeLabelQueries(vol_h.get(), 1200u));
-  probe_state->vol.reset();
+  probe_vol->reset();
   vol_h.reset();
 
   session_guard.released = true;

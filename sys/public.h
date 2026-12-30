@@ -139,6 +139,14 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #define FSCTL_GET_VOLUME_METRICS \
   CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0x811, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
+// DeviceIoControl code sent on a direct disk control handle (or network
+// redirector volume control handle) to submit optional EVENT_INFORMATION reply
+// frame(s) and pull queued outbound EVENT_CONTEXT frame(s) in strict FIFO
+// order. OutputBufferLength must be 0 or at least EVENT_CONTEXT_MAX_SIZE (the
+// 3.0.0 maximum inline frame size, or a future negotiated maximum inline frame
+// size; #1403); any non-zero value below EVENT_CONTEXT_MAX_SIZE fails with
+// STATUS_BUFFER_TOO_SMALL (IoStatus.Information == 0) before applying any
+// reply or arming event dispatch in both blocking and non-blocking modes.
 #define FSCTL_EVENT_PROCESS_N_PULL                                                     \
   CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0x812, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
@@ -449,14 +457,18 @@ typedef struct _VOLUME_METRICS {
 // Flags for EVENT_INFORMATION.Flags.
 // Performs a non-blocking pull (or arm-only probe when OutputBufferLength == 0)
 // in FSCTL_EVENT_PROCESS_N_PULL without waiting on the kernel event queue.
-// Non-zero OutputBufferLength below sizeof(EVENT_CONTEXT) fails with
-// STATUS_BUFFER_TOO_SMALL before completing any reply; without this flag,
-// OutputBufferLength below sizeof(EVENT_CONTEXT) skips waiting and returns
-// STATUS_SUCCESS with 0 bytes after completing any reply. When
-// OutputBufferLength >= sizeof(EVENT_CONTEXT) is smaller than every queued
-// event (on either non-blocking or blocking pulls, including parked IRPs), the
-// IRP completes with STATUS_BUFFER_TOO_SMALL and 0 bytes after any reply frame
-// has already been applied, leaving the events queued for a larger pull.
+// In both blocking and non-blocking modes, OutputBufferLength must be 0 or at
+// least EVENT_CONTEXT_MAX_SIZE (or a future negotiated maximum inline frame
+// size; #1403). Any non-zero OutputBufferLength below EVENT_CONTEXT_MAX_SIZE
+// fails with STATUS_BUFFER_TOO_SMALL and IoStatus.Information == 0 before
+// applying any attached reply or arming event dispatch. When
+// OutputBufferLength == 0, after any attached reply succeeds, a non-blocking
+// call arms event dispatch and returns STATUS_SUCCESS with 0 bytes (or
+// STATUS_NO_SUCH_DEVICE once teardown reaches delete-pending), while a
+// blocking call returns STATUS_SUCCESS with 0 bytes without arming or waiting.
+// Queued events are delivered in strict FIFO order: a batched pull stops at
+// the first queued frame that does not fit in the remaining output buffer and
+// leaves it at the head of the queue.
 #define DOKAN_EVENT_INFO_NONBLOCKING 1u
 
 // Reply frame sent to the driver (and returned by FSCTL_GET_ACCESS_TOKEN).

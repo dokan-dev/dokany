@@ -560,7 +560,6 @@ VOID DokanPullEventsLocked(__in PDokanDCB Dcb, __inout PIRP Irp,
                            __in ULONG OutputBufferLength) {
   PIRP_LIST notifyEvent = &Dcb->NotifyEvent;
   PDRIVER_EVENT_CONTEXT workItem = NULL;
-  PDRIVER_EVENT_CONTEXT alreadySeenWorkItem = NULL;
   PLIST_ENTRY workItemListEntry = NULL;
   ULONG workItemBytes = 0;
   ULONG currentIoctlBufferBytesRemaining = OutputBufferLength;
@@ -575,23 +574,16 @@ VOID DokanPullEventsLocked(__in PDokanDCB Dcb, __inout PIRP Irp,
     workItem =
         CONTAINING_RECORD(workItemListEntry, DRIVER_EVENT_CONTEXT, ListEntry);
     workItemBytes = workItem->EventContext.Length;
-    // Buffer is too short for this item. Once the batch already carries at
-    // least one event, preserve FIFO order by returning the item to the head
-    // and stopping so smaller events cannot overtake it or force an O(N) scan
-    // under NotifyEvent.ListLock. When the buffer is still empty, rotate
-    // non-fitting items once so an undersized pull can still claim a smaller
-    // queued event, restoring the first seen item to the head on wrap.
+    ASSERT(workItemBytes <= EVENT_CONTEXT_MAX_SIZE);
+    // Strict FIFO: return the first non-fitting item to the head and stop
+    // without rotating so smaller events cannot overtake it or force an O(N)
+    // scan under NotifyEvent.ListLock. Callers require OutputBufferLength >=
+    // EVENT_CONTEXT_MAX_SIZE and every queued inline frame fits within it, so
+    // a first-item miss (Information == 0) is only a defensive fallback that
+    // callers report as STATUS_BUFFER_TOO_SMALL.
     if (currentIoctlBufferBytesRemaining < workItemBytes) {
-      if (Irp->IoStatus.Information > 0 || alreadySeenWorkItem == workItem ||
-          IsListEmpty(&notifyEvent->ListHead)) {
-        InsertHeadList(&notifyEvent->ListHead, &workItem->ListEntry);
-        break;
-      }
-      if (alreadySeenWorkItem == NULL) {
-        alreadySeenWorkItem = workItem;
-      }
-      InsertTailList(&notifyEvent->ListHead, &workItem->ListEntry);
-      continue;
+      InsertHeadList(&notifyEvent->ListHead, &workItem->ListEntry);
+      break;
     }
     RtlCopyMemory(currentIoctlBuffer, &workItem->EventContext, workItemBytes);
     currentIoctlBufferBytesRemaining -= workItemBytes;
@@ -664,8 +656,8 @@ static NTSTATUS DokanPullEventsNonBlocking(__in PREQUEST_CONTEXT RequestContext,
     WriteRelease8((CHAR volatile *)&RequestContext->Vcb->HasEventWait,
                   (CHAR)TRUE);
     RequestContext->Irp->IoStatus.Information = 0;
-    if (OutputBufferLength >= sizeof(EVENT_CONTEXT) &&
-        !IsListEmpty(&Dcb->NotifyEvent.ListHead)) {
+    if (OutputBufferLength != 0 && !IsListEmpty(&Dcb->NotifyEvent.ListHead)) {
+      ASSERT(OutputBufferLength >= EVENT_CONTEXT_MAX_SIZE);
       DokanPullEventsLocked(Dcb, RequestContext->Irp, OutputBufferLength);
       pullStatus = (RequestContext->Irp->IoStatus.Information > 0)
                        ? STATUS_SUCCESS
@@ -693,9 +685,17 @@ NTSTATUS DokanProcessAndPullEvents(__in PREQUEST_CONTEXT RequestContext) {
   const BOOLEAN nonBlocking = (input.Flags & DOKAN_EVENT_INFO_NONBLOCKING) != 0;
   ULONG outputBufferLength =
       RequestContext->IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
-  if (nonBlocking && outputBufferLength != 0 &&
-      outputBufferLength < sizeof(EVENT_CONTEXT)) {
+  // Reject non-zero undersized pull buffers before applying any reply or arming
+  // event dispatch in both blocking and non-blocking modes so every pull (and
+  // every IRP parked in PullIrpCsq) fits any inline EVENT_CONTEXT frame.
+  if (outputBufferLength != 0 && outputBufferLength < EVENT_CONTEXT_MAX_SIZE) {
+    RequestContext->Irp->IoStatus.Information = 0;
     return STATUS_BUFFER_TOO_SMALL;
+  }
+  if (outputBufferLength != 0 &&
+      RequestContext->Irp->AssociatedIrp.SystemBuffer == NULL) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    return STATUS_INVALID_PARAMETER;
   }
 
   if (input.HasReply) {
@@ -711,8 +711,9 @@ NTSTATUS DokanProcessAndPullEvents(__in PREQUEST_CONTEXT RequestContext) {
     return DokanPullEventsNonBlocking(RequestContext, dcb, outputBufferLength);
   }
 
-  // 2 - Ensure we have enough space to at least store an event before waiting.
-  if (outputBufferLength < sizeof(EVENT_CONTEXT)) {
+  // 2 - A 0-byte output buffer is a send-only reply (or no-op); return without
+  // arming HasEventWait or waiting.
+  if (outputBufferLength == 0) {
     DOKAN_LOG_FINE_IRP(RequestContext, "No output buffer provided");
     return status;
   }
