@@ -87,9 +87,12 @@ struct AsyncRequestGuard {
                                                DWORD *bytes_out = nullptr);
 
 // Issues an overlapped FSCTL_REQUEST_OPLOCK request for `level` on `handle` and
-// arms `guard` to own and drain the pending request on unwind.
+// arms `guard` to own and drain the pending request on unwind. When `err_out`
+// is non-null, writes ERROR_IO_PENDING on success, ERROR_SUCCESS on unexpected
+// synchronous completion, or the failing Win32 error code.
 ::testing::AssertionResult StartPendingOplockRequest(HANDLE handle, DWORD level,
-                                                     AsyncRequestGuard *guard);
+                                                     AsyncRequestGuard *guard,
+                                                     DWORD *err_out = nullptr);
 
 // Issues an overlapped exclusive immediate LockFileEx (or UnlockFileEx when
 // `lock` is false) on `handle` and waits up to `timeout_ms` for completion.
