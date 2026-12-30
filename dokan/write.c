@@ -47,10 +47,32 @@ DWORD SendWriteRequest(PDOKAN_IO_EVENT IoEvent, ULONG WriteEventContextLength,
   }
   *WriteIoBatch = buffer;
 
-  return SendOverlappedDeviceIoControl(
+  assert(IoEvent->EventResult != NULL &&
+         IoEvent->EventResultSize >= DOKAN_EVENT_INFO_HEADER_SIZE);
+  IoEvent->EventResult->Length = DOKAN_EVENT_INFO_HEADER_SIZE;
+  IoEvent->EventResult->Flags = 0;
+  IoEvent->EventResult->PullEventTimeoutMs = 0;
+  DWORD bytesReturned = 0;
+  DWORD lastError = SendOverlappedDeviceIoControl(
       IoEvent->DokanInstance->Device, FSCTL_EVENT_WRITE, IoEvent->EventResult,
-      IoEvent->EventResultSize, &buffer->EventContext[0],
-      WriteEventContextLength, buffer, NULL);
+      DOKAN_EVENT_INFO_HEADER_SIZE, &buffer->EventContext[0],
+      WriteEventContextLength, buffer, &bytesReturned);
+  if (lastError != ERROR_SUCCESS) {
+    return lastError;
+  }
+  size_t frameLength = 0u;
+  if (!DokanValidateEventContextFrame(&buffer->EventContext[0],
+                                      (size_t)bytesReturned, &frameLength) ||
+      frameLength != (size_t)bytesReturned) {
+    DokanDbgPrintW(
+        L"Dokan Error: Invalid FSCTL_EVENT_WRITE frame "
+        L"(returned=%lu, frame=%Iu).\n",
+        bytesReturned, frameLength);
+    // ERROR_BAD_LENGTH maps to STATUS_INFO_LENGTH_MISMATCH in ntstatus.i.
+    return ERROR_BAD_LENGTH;
+  }
+  buffer->NumberOfBytesTransferred = bytesReturned;
+  return ERROR_SUCCESS;
 }
 
 static VOID ReleaseExtraWriteIoBatch(PDOKAN_IO_BATCH WriteIoBatch,

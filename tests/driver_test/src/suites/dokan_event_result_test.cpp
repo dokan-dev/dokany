@@ -448,7 +448,6 @@ TEST(DokanEventResultSuite, PrepareDispatchResultOomAndExtraPoolFallback) {
     EXPECT_FALSE(io_event.PoolAllocated);
     EXPECT_TRUE(io_event.HasFallbackStatus);
     EXPECT_EQ(io_event.FallbackStatus, STATUS_INSUFFICIENT_RESOURCES);
-    EXPECT_EQ(io_event.FallbackContext, 0u);
   }
 
   // Non-pool OOM replies with STATUS_INSUFFICIENT_RESOURCES from default pool.
@@ -473,7 +472,7 @@ TEST(DokanEventResultSuite, PrepareDispatchResultOomAndExtraPoolFallback) {
   {
     ScopedStubState stub_guard;
     EVENT_CONTEXT context{};
-    context.SerialNumber = 7u;
+    context.SerialNumber = 0x100000007ULL;
     context.Context = 99u;
     DOKAN_IO_EVENT io_event{};
     io_event.EventContext = &context;
@@ -487,8 +486,12 @@ TEST(DokanEventResultSuite, PrepareDispatchResultOomAndExtraPoolFallback) {
     ASSERT_NE(io_event.EventResult, nullptr);
     EXPECT_EQ(io_event.EventResultSize, kExpected);
     EXPECT_FALSE(io_event.PoolAllocated);
-    EXPECT_EQ(io_event.EventResult->SerialNumber, 7u);
-    EXPECT_EQ(io_event.EventResult->Context, 99u);
+    EXPECT_EQ(io_event.EventResult->SerialNumber, 0x100000007ULL);
+    EXPECT_EQ(io_event.EventResult->Context, 0u);
+    EXPECT_TRUE(DokanCoreValidateEventInfoReserved(
+        io_event.EventResult->Flags, /*valid_flags=*/0u,
+        io_event.EventResult->Reserved0, io_event.EventResult->MetadataOffset,
+        io_event.EventResult->MetadataBytes, io_event.EventResult->Reserved));
     FreeResult(&io_event);
 
     // Extra pool hit sets PoolAllocated TRUE and skips aligned alloc.
@@ -573,7 +576,6 @@ TEST(DokanEventResultSuite, DispatchQuerySecurityHandlesAllocationFailure) {
     EXPECT_EQ(harness.io_event().EventResultSize, 0u);
     EXPECT_TRUE(harness.io_event().HasFallbackStatus);
     EXPECT_EQ(harness.io_event().FallbackStatus, STATUS_INSUFFICIENT_RESOURCES);
-    EXPECT_EQ(harness.io_event().FallbackContext, 0x1234u);
   }
 
   // Default-pool OOM on a small request releases open info without retrying
@@ -592,7 +594,6 @@ TEST(DokanEventResultSuite, DispatchQuerySecurityHandlesAllocationFailure) {
     EXPECT_EQ(harness.io_event().EventResult, nullptr);
     EXPECT_TRUE(harness.io_event().HasFallbackStatus);
     EXPECT_EQ(harness.io_event().FallbackStatus, STATUS_INSUFFICIENT_RESOURCES);
-    EXPECT_EQ(harness.io_event().FallbackContext, 0x1234u);
   }
 }
 
@@ -676,7 +677,6 @@ TEST(DokanEventResultSuite,
     EXPECT_TRUE(DokanHasPendingEventReply(&harness.io_event()));
     EXPECT_TRUE(harness.io_event().HasFallbackStatus);
     EXPECT_EQ(harness.io_event().FallbackStatus, STATUS_INVALID_PARAMETER);
-    EXPECT_EQ(harness.io_event().FallbackContext, 0x1234u);
   }
 
   // Direct DokanCompleteDispatchError (as called by
@@ -698,11 +698,10 @@ TEST(DokanEventResultSuite,
     EXPECT_EQ(io_event.EventResult, nullptr);
     EXPECT_TRUE(io_event.HasFallbackStatus);
     EXPECT_EQ(io_event.FallbackStatus, STATUS_INVALID_PARAMETER);
-    EXPECT_EQ(io_event.FallbackContext, 0x2222u);
   }
 
-  // Dropping the last DOKAN_OPEN_INFO reference clears FallbackContext so a
-  // closed OpenId is never echoed back to the kernel.
+  // Dropping the last DOKAN_OPEN_INFO reference clears DokanOpenInfo while
+  // recording the fallback error (fallback replies always send Context == 0).
   {
     ScopedStubState stub_guard;
     EVENT_CONTEXT context{};
@@ -722,10 +721,9 @@ TEST(DokanEventResultSuite,
     EXPECT_EQ(io_event.DokanOpenInfo, nullptr);
     EXPECT_TRUE(io_event.HasFallbackStatus);
     EXPECT_EQ(io_event.FallbackStatus, STATUS_INSUFFICIENT_RESOURCES);
-    EXPECT_EQ(io_event.FallbackContext, 0u);
   }
 
-  // Failed IRP_MJ_CREATE always clears FallbackContext.
+  // Failed IRP_MJ_CREATE records the fallback error (Context is always 0).
   {
     ScopedStubState stub_guard;
     EVENT_CONTEXT context{};
@@ -741,7 +739,6 @@ TEST(DokanEventResultSuite,
                                    /*ClearNonPoolBuffer=*/TRUE, nullptr));
     EXPECT_TRUE(io_event.HasFallbackStatus);
     EXPECT_EQ(io_event.FallbackStatus, STATUS_INSUFFICIENT_RESOURCES);
-    EXPECT_EQ(io_event.FallbackContext, 0u);
   }
 
   // Both staged large IRP_MJ_WRITE (RequestLength > 0, whose staged
@@ -765,7 +762,6 @@ TEST(DokanEventResultSuite,
     EXPECT_TRUE(DokanHasPendingEventReply(&io_event));
     EXPECT_TRUE(io_event.HasFallbackStatus);
     EXPECT_EQ(io_event.FallbackStatus, STATUS_INSUFFICIENT_RESOURCES);
-    EXPECT_EQ(io_event.FallbackContext, 0x5555u);
     EXPECT_EQ(io_event.EventResult, nullptr);
   }
   {
@@ -785,7 +781,6 @@ TEST(DokanEventResultSuite,
     EXPECT_EQ(g_stub.release_open_info_calls, 1);
     EXPECT_TRUE(io_event.HasFallbackStatus);
     EXPECT_EQ(io_event.FallbackStatus, STATUS_INSUFFICIENT_RESOURCES);
-    EXPECT_EQ(io_event.FallbackContext, 0x5555u);
   }
 
   // IRP_MJ_CLEANUP preserves the fallback OOM status so kernel
@@ -807,7 +802,6 @@ TEST(DokanEventResultSuite,
     EXPECT_EQ(g_stub.release_open_info_calls, 1);
     EXPECT_TRUE(io_event.HasFallbackStatus);
     EXPECT_EQ(io_event.FallbackStatus, STATUS_INSUFFICIENT_RESOURCES);
-    EXPECT_EQ(io_event.FallbackContext, 0x6666u);
   }
 }
 
@@ -858,7 +852,6 @@ void ExpectRejectedOpenId(PDOKAN_INSTANCE instance, UCHAR major,
       EXPECT_EQ(g_stub.release_open_info_calls, 1);
       EXPECT_EQ(io_event.HasFallbackStatus, TRUE);
       EXPECT_EQ(io_event.FallbackStatus, expected_status);
-      EXPECT_EQ(io_event.FallbackContext, 0u);
     }
   }
 }
@@ -1018,7 +1011,7 @@ TEST(DokanEventResultSuite, SetupIoEventForProcessingAndRejectInvalidOpenId) {
 }
 
 void ExpectIgnoredNoReplyReject(PDOKAN_INSTANCE instance, UCHAR major,
-                                ULONG64 open_id, ULONG serial) {
+                                ULONG64 open_id, ULONG64 serial) {
   ScopedStubState stub_guard;
   EVENT_CONTEXT context{};
   context.MajorFunction = major;
@@ -1128,6 +1121,7 @@ TEST(DokanEventResultSuite, UnknownAndZeroSerialEventsEmitNoReply) {
     if (!fail_pool) {
       ASSERT_NE(io_event.EventResult, nullptr);
       EXPECT_EQ(io_event.EventResult->SerialNumber, 77u);
+      EXPECT_EQ(io_event.EventResult->Context, 0u);
       EXPECT_EQ(g_stub.event_completion_calls, 1);
       EXPECT_EQ(g_stub.completed_status, STATUS_INVALID_PARAMETER);
       EXPECT_EQ(g_stub.completed_buffer_length, 0u);
@@ -1158,6 +1152,73 @@ TEST(DokanEventResultSuite, UnknownAndZeroSerialEventsEmitNoReply) {
 }
 
 TEST(DokanEventResultSuite,
+     ValidateEventContextFrameChecksLengthAndHeaderSize) {
+  constexpr size_t kMinHdr = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+  constexpr size_t kBufBytes = 256u;
+  // Heap-allocate uint64_t words so EVENT_CONTEXT is 8-byte aligned on Win32.
+  std::vector<uint64_t> words(kBufBytes / sizeof(uint64_t), 0u);
+  auto *ctx = reinterpret_cast<EVENT_CONTEXT *>(words.data());
+  size_t advance = 99u;
+
+  EXPECT_FALSE(DokanValidateEventContextFrame(nullptr, kMinHdr, &advance));
+  EXPECT_EQ(advance, 0u);
+
+  ctx->Length = static_cast<ULONG>(kMinHdr);
+  ctx->HeaderSize = static_cast<USHORT>(kMinHdr);
+  for (const size_t short_rem : {size_t{0u}, kMinHdr - 1u}) {
+    advance = 99u;
+    EXPECT_FALSE(DokanValidateEventContextFrame(ctx, short_rem, &advance));
+    EXPECT_EQ(advance, 0u);
+  }
+
+  // Exact v3.0 header-only frame and a forward-compatible larger HeaderSize.
+  EXPECT_TRUE(DokanValidateEventContextFrame(ctx, kMinHdr, &advance));
+  EXPECT_EQ(advance, kMinHdr);
+  EXPECT_TRUE(DokanValidateEventContextFrame(ctx, kBufBytes, &advance));
+  EXPECT_EQ(advance, kMinHdr);
+
+  ctx->Length = 144u;
+  ctx->HeaderSize = 136u;
+  EXPECT_TRUE(DokanValidateEventContextFrame(ctx, 144u, &advance));
+  EXPECT_EQ(advance, 144u);
+  ctx->HeaderSize = 144u;
+  EXPECT_TRUE(DokanValidateEventContextFrame(ctx, 144u, &advance));
+  EXPECT_EQ(advance, 144u);
+
+  // Invalid HeaderSize values (< 128 or > Length) fail and zero OutAdvance.
+  const USHORT kBadHeaderSizes[] = {0u, static_cast<USHORT>(kMinHdr - 1u), 145u,
+                                    UINT16_MAX};
+  for (const USHORT bad_hdr : kBadHeaderSizes) {
+    SCOPED_TRACE(bad_hdr);
+    ctx->Length = 144u;
+    ctx->HeaderSize = bad_hdr;
+    advance = 99u;
+    EXPECT_FALSE(DokanValidateEventContextFrame(ctx, kBufBytes, &advance));
+    EXPECT_EQ(advance, 0u);
+  }
+
+  // Unaligned, undersized, or overrun Length values fail and zero OutAdvance.
+  ctx->HeaderSize = static_cast<USHORT>(kMinHdr);
+  for (const ULONG bad_len : {ULONG{0u}, static_cast<ULONG>(kMinHdr - 8u),
+                              static_cast<ULONG>(kMinHdr + 4u), ULONG{152u}}) {
+    SCOPED_TRACE(bad_len);
+    ctx->Length = bad_len;
+    advance = 99u;
+    EXPECT_FALSE(DokanValidateEventContextFrame(ctx, 144u, &advance));
+    EXPECT_EQ(advance, 0u);
+  }
+
+  // Staged FSCTL_EVENT_WRITE frames may exceed EVENT_CONTEXT_MAX_SIZE.
+  constexpr size_t kLargeBytes = EVENT_CONTEXT_MAX_SIZE + 4096u;
+  std::vector<uint64_t> large_words(kLargeBytes / sizeof(uint64_t), 0u);
+  auto *large_ctx = reinterpret_cast<EVENT_CONTEXT *>(large_words.data());
+  large_ctx->Length = static_cast<ULONG>(kLargeBytes);
+  large_ctx->HeaderSize = static_cast<USHORT>(kMinHdr);
+  EXPECT_TRUE(DokanValidateEventContextFrame(large_ctx, kLargeBytes, &advance));
+  EXPECT_EQ(advance, kLargeBytes);
+}
+
+TEST(DokanEventResultSuite,
      SendAndPullSendsFallbackReplyOnNonMainThreadAndReleasesBeforeIoctl) {
   const HANDLE kFakeDevice =
       reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0xCAFEu));
@@ -1167,7 +1228,7 @@ TEST(DokanEventResultSuite,
     instance.Device = kFakeDevice;
     DOKAN_IO_BATCH prev_batch{};
     prev_batch.EventContext[0].MajorFunction = IRP_MJ_QUERY_SECURITY;
-    prev_batch.EventContext[0].SerialNumber = 42u;
+    prev_batch.EventContext[0].SerialNumber = 0x10000002AULL;
     prev_batch.EventContext[0].Context = 0x123456789ABCDEF0ULL;
 
     DOKAN_IO_EVENT io_event{};
@@ -1219,10 +1280,10 @@ TEST(DokanEventResultSuite,
 
     ASSERT_TRUE(g_stub.has_captured_reply);
     EVENT_INFORMATION expected{};
-    expected.StructSize = static_cast<ULONG>(sizeof(EVENT_INFORMATION));
-    expected.SerialNumber = 42u;
+    expected.Length = static_cast<ULONG>(sizeof(EVENT_INFORMATION));
+    expected.SerialNumber = 0x10000002AULL;
     expected.Status = STATUS_INVALID_PARAMETER;
-    expected.Context = 0x123456789ABCDEF0ULL;
+    expected.Context = 0u;
     expected.BufferLength = 0u;
     expected.PullEventTimeoutMs = DOKAN_PULL_EVENT_TIMEOUT_MS;
     EXPECT_EQ(std::memcmp(&g_stub.captured_reply, &expected, sizeof(expected)),
@@ -1231,13 +1292,17 @@ TEST(DokanEventResultSuite,
     uint32_t advance = 0;
     const uint32_t min_header =
         static_cast<uint32_t>(offsetof(EVENT_INFORMATION, Buffer));
-    EXPECT_TRUE(DokanCoreValidateReplyFrame(
-        g_stub.captured_reply.StructSize, min_header,
-        g_stub.last_ioctl_input_length, &advance));
+    EXPECT_TRUE(
+        DokanCoreValidateReplyFrame(g_stub.captured_reply.Length, min_header,
+                                    g_stub.last_ioctl_input_length, &advance));
     EXPECT_EQ(advance, static_cast<uint32_t>(sizeof(EVENT_INFORMATION)));
     EXPECT_TRUE(DokanCoreValidateReplyPayload(
-        g_stub.captured_reply.StructSize, min_header,
+        g_stub.captured_reply.Length, min_header,
         g_stub.captured_reply.BufferLength, /*reads_inline_buffer=*/true));
+    EXPECT_TRUE(DokanCoreValidateEventInfoReserved(
+        g_stub.captured_reply.Flags, DOKAN_EVENT_INFO_VALID_FLAGS,
+        g_stub.captured_reply.Reserved0, g_stub.captured_reply.MetadataOffset,
+        g_stub.captured_reply.MetadataBytes, g_stub.captured_reply.Reserved));
   }
 
   // IOCTL failure on a fallback reply propagates the error without freeing the
@@ -1304,11 +1369,11 @@ TEST(DokanEventResultSuite, SendAndPullFallbackReplyDedicatedThreadAliases) {
   EXPECT_EQ(g_stub.steps, kExpectedSteps);
   EXPECT_NE(g_stub.last_ioctl_input, g_stub.last_ioctl_output);
   ASSERT_TRUE(g_stub.has_captured_reply);
-  EXPECT_EQ(g_stub.captured_reply.StructSize,
+  EXPECT_EQ(g_stub.captured_reply.Length,
             static_cast<ULONG>(sizeof(EVENT_INFORMATION)));
   EXPECT_EQ(g_stub.captured_reply.SerialNumber, 99u);
   EXPECT_EQ(g_stub.captured_reply.Status, STATUS_INSUFFICIENT_RESOURCES);
-  EXPECT_EQ(g_stub.captured_reply.Context, 0x5678u);
+  EXPECT_EQ(g_stub.captured_reply.Context, 0u);
   EXPECT_EQ(g_stub.captured_reply.BufferLength, 0u);
   EXPECT_EQ(g_stub.captured_reply.PullEventTimeoutMs, 0u);
   EXPECT_EQ(io_batch.NumberOfBytesTransferred,
@@ -1318,7 +1383,6 @@ TEST(DokanEventResultSuite, SendAndPullFallbackReplyDedicatedThreadAliases) {
   EXPECT_FALSE(DokanHasPendingEventReply(&io_event));
   EXPECT_FALSE(io_event.HasFallbackStatus);
   EXPECT_EQ(io_event.FallbackStatus, STATUS_SUCCESS);
-  EXPECT_EQ(io_event.FallbackContext, 0u);
   EXPECT_EQ(io_event.IoBatch, &io_batch);
   EXPECT_EQ(io_event.EventContext, &io_batch.EventContext[0]);
 
@@ -1524,7 +1588,7 @@ TEST(DokanEventResultSuite, SendAndPullReplyOnlyWithoutOutputBatch) {
     ASSERT_TRUE(g_stub.has_captured_reply);
     EXPECT_EQ(g_stub.captured_reply.SerialNumber, 55u);
     EXPECT_EQ(g_stub.captured_reply.Status, STATUS_INVALID_PARAMETER);
-    EXPECT_EQ(g_stub.captured_reply.Context, 0xAAu);
+    EXPECT_EQ(g_stub.captured_reply.Context, 0u);
     EXPECT_EQ(g_stub.captured_reply.PullEventTimeoutMs,
               static_cast<ULONG>(DOKAN_PULL_EVENT_TIMEOUT_MS));
   }
@@ -1646,7 +1710,7 @@ TEST(DokanEventResultSuite, SendAndPullNormalReplySizingAndOrdering) {
     EXPECT_EQ(g_stub.last_ioctl_input, expected_ptr);
     EXPECT_EQ(g_stub.last_ioctl_input_length, tc.expected_input_length);
     ASSERT_TRUE(g_stub.has_captured_reply);
-    EXPECT_EQ(g_stub.captured_reply.StructSize, tc.expected_input_length);
+    EXPECT_EQ(g_stub.captured_reply.Length, tc.expected_input_length);
     EXPECT_EQ(g_stub.captured_reply.PullEventTimeoutMs,
               static_cast<ULONG>(DOKAN_PULL_EVENT_TIMEOUT_MS));
     EXPECT_EQ(g_stub.last_freed_result, expected_ptr);
@@ -2012,7 +2076,7 @@ void AppendReplyBatchFrame(std::vector<uint8_t> *out,
   out->resize(start + stored_size, 0u);
 
   EVENT_INFORMATION copy = header;
-  copy.StructSize = static_cast<ULONG>(raw_size);
+  copy.Length = static_cast<ULONG>(raw_size);
   std::memcpy(out->data() + start, &copy, kBatchReplyHeaderBytes);
   if (payload != nullptr && payload_bytes > 0u) {
     std::memcpy(out->data() + start + kBatchReplyHeaderBytes, payload,
@@ -2020,7 +2084,7 @@ void AppendReplyBatchFrame(std::vector<uint8_t> *out,
   }
 }
 
-std::vector<uint8_t> MakeStatusReplyFrame(ULONG serial, ULONG64 context,
+std::vector<uint8_t> MakeStatusReplyFrame(ULONG64 serial, ULONG64 context,
                                           NTSTATUS status) {
   EVENT_INFORMATION hdr{};
   hdr.SerialNumber = serial;
@@ -2049,7 +2113,7 @@ std::vector<uint8_t> MakeFixedQueryReplyFrame(const EVENT_CONTEXT &ev,
   return frame;
 }
 
-void AppendStdInfoReplyFrame(std::vector<uint8_t> *out, ULONG serial,
+void AppendStdInfoReplyFrame(std::vector<uint8_t> *out, ULONG64 serial,
                              ULONG64 context, LONGLONG end_of_file,
                              bool pad_to_8) {
   fstest::nt::FileStandardInfo info{};
@@ -2068,7 +2132,7 @@ void AppendStdInfoReplyFrame(std::vector<uint8_t> *out, ULONG serial,
                         pad_to_8);
 }
 
-void AppendNetworkOpenInfoReplyFrame(std::vector<uint8_t> *out, ULONG serial,
+void AppendNetworkOpenInfoReplyFrame(std::vector<uint8_t> *out, ULONG64 serial,
                                      ULONG64 context, LONGLONG end_of_file,
                                      bool pad_to_8) {
   fstest::nt::FileNetworkOpenInfo info{};
@@ -2085,7 +2149,7 @@ void AppendNetworkOpenInfoReplyFrame(std::vector<uint8_t> *out, ULONG serial,
                         pad_to_8);
 }
 
-void AppendFileAllSizeReplyFrame(std::vector<uint8_t> *out, ULONG serial,
+void AppendFileAllSizeReplyFrame(std::vector<uint8_t> *out, ULONG64 serial,
                                  ULONG64 context, LONGLONG end_of_file,
                                  bool pad_to_8) {
   fstest::nt::FileAllInfo info{};
@@ -2105,7 +2169,7 @@ void AppendFileAllSizeReplyFrame(std::vector<uint8_t> *out, ULONG serial,
 
 void AppendSizeQueryReplyFrame(std::vector<uint8_t> *out,
                                fstest::nt::FileInfoClass info_class,
-                               ULONG serial, ULONG64 context,
+                               ULONG64 serial, ULONG64 context,
                                LONGLONG end_of_file, bool pad_to_8) {
   if (info_class == fstest::nt::FileInfoClass::FileNetworkOpenInformation) {
     AppendNetworkOpenInfoReplyFrame(out, serial, context, end_of_file,
@@ -2129,7 +2193,7 @@ FsctlOutcome SendReplyBatchBuffer(HANDLE disk,
 
 FsctlOutcome ArmReplyBatchSession(HANDLE disk, DWORD timeout_ms) {
   EVENT_INFORMATION probe{};
-  probe.StructSize = static_cast<ULONG>(sizeof(probe));
+  probe.Length = static_cast<ULONG>(sizeof(probe));
   probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
   return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &probe,
                           static_cast<ULONG>(sizeof(probe)), nullptr, 0u,
@@ -2162,7 +2226,7 @@ bool ExtractBatchCreatePath(const uint8_t *frame, size_t frame_len,
 }
 
 struct HeldBatchEvent {
-  ULONG serial = 0u;
+  ULONG64 serial = 0u;
   ULONG64 context = 0u;
 };
 
@@ -2248,7 +2312,7 @@ void RecordReplyBatchPumpFailure(ReplyBatchPumpState *st,
 }
 
 bool TryHoldFirstEvent(ReplyBatchPumpState *st, HoldFirstKind expected,
-                       ULONG serial, ULONG64 context) {
+                       ULONG64 serial, ULONG64 context) {
   {
     std::lock_guard<std::mutex> lock(st->mu);
     if (st->hold_first != expected) {
@@ -2632,7 +2696,7 @@ void RunReplyBatchPump(const std::shared_ptr<ReplyBatchPumpState> &st) {
   // System Event Log fence) return STATUS_SUCCESS with Information == 0 instead
   // of hitting SendFsctlBounded's hang timeout and exiting the pump.
   EVENT_INFORMATION pull_in{};
-  pull_in.StructSize = static_cast<ULONG>(sizeof(pull_in));
+  pull_in.Length = static_cast<ULONG>(sizeof(pull_in));
   pull_in.PullEventTimeoutMs = 200u;
   std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE * 2u, 0u);
   ::SetEvent(st->pump_ready.get());
@@ -4380,8 +4444,9 @@ void RunUnmatchedMalformedBatchLogCase(const char *label, ULONG64 event_flags,
       << fstest::core::FormatNtStatus(res.status);
   EXPECT_EQ(res.information, 0u);
 
-  // DokanCompleteIrp queues a deferred unmount on badUsageByCaller, so Release
-  // may lose the race and return false once the mount point is already gone.
+  // DokanCompleteIrp's pre-lock ValidateReplyBatch queues a deferred unmount,
+  // so Release may lose the race and return false once the mount point is
+  // already gone.
   static_cast<void>(session.Release(timeout_ms));
   ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
   slot_guard.Disarm();
@@ -4443,7 +4508,7 @@ void RunOversizedMatchedPayloadLogCase(DWORD timeout_ms) {
     // (8) on a matched IRP_MJ_CREATE, which ValidateMatchedReplyPayloadLocked
     // validates as carrying inline Buffer bytes.
     EVENT_INFORMATION bad{};
-    bad.StructSize = static_cast<ULONG>(sizeof(bad));
+    bad.Length = static_cast<ULONG>(sizeof(bad));
     bad.SerialNumber = guard.first_ev->serial;
     bad.Context = guard.first_ev->context;
     bad.Status = STATUS_SUCCESS;
@@ -4476,48 +4541,69 @@ void RunOversizedMatchedPayloadLogCase(DWORD timeout_ms) {
 TEST(DokanEventResultSuite,
      MalformedReplyBatchLogsSpecificReasonAtPassiveLevel) {
   const DWORD timeout_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
-  constexpr ULONG kUnmatchedSerial1 = 0x7FFFFF01u;
-  constexpr ULONG kUnmatchedSerial2 = 0x7FFFFF02u;
+  constexpr ULONG64 kUnmatchedSerial1 = 0x100000001ULL;
+  constexpr ULONG64 kUnmatchedSerial2 = 0x100000002ULL;
   constexpr ULONG kFrameSize = static_cast<ULONG>(sizeof(EVENT_INFORMATION));
 
   EVENT_INFORMATION valid1{};
-  valid1.StructSize = kFrameSize;
+  valid1.Length = kFrameSize;
   valid1.SerialNumber = kUnmatchedSerial1;
 
   EVENT_INFORMATION valid2{};
-  valid2.StructSize = kFrameSize;
+  valid2.Length = kFrameSize;
   valid2.SerialNumber = kUnmatchedSerial2;
 
-  // Frame 0 has a valid StructSize and non-zero SerialNumber, so
+  // Frame 0 has a valid Length and non-zero SerialNumber, so
   // DokanParsePullInput either accepts it (for frame-1 violations) or forwards
   // its Truncated/BatchDisabled step status (sys/fscontrol.c) to
-  // CollectReplyBatchLocked. Note that truncated_trailing_entry hits
-  // DokanCoreReplyStepTruncated on frame 0 rather than the defensive
-  // remaining < MinHeaderSize guard in CollectReplyBatchLocked.
+  // DokanCompleteIrp's pre-lock ValidateReplyBatch. Note that
+  // truncated_trailing_entry hits DokanCoreReplyStepTruncated on frame 0 rather
+  // than the defensive remaining < MinHeaderSize guard in ValidateReplyBatch.
   std::vector<uint8_t> truncated(sizeof(valid1) + 4u, 0u);
   std::memcpy(truncated.data(), &valid1, sizeof(valid1));
 
   EVENT_INFORMATION bad_size = valid2;
-  bad_size.StructSize = static_cast<ULONG>(kBatchReplyHeaderBytes - 1u);
+  bad_size.Length = static_cast<ULONG>(kBatchReplyHeaderBytes - 1u);
 
   EVENT_INFORMATION zero_serial = valid2;
   zero_serial.SerialNumber = 0u;
+
+  EVENT_INFORMATION trailing_nonblocking = valid2;
+  trailing_nonblocking.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
+
+  EVENT_INFORMATION trailing_timeout = valid2;
+  trailing_timeout.PullEventTimeoutMs = 1u;
 
   ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
       "truncated_trailing_entry", DOKAN_EVENT_ALLOW_IPC_BATCHING, truncated,
       L"Truncated EVENT_INFORMATION entry in batch.", timeout_ms));
   ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
-      "invalid_struct_size", DOKAN_EVENT_ALLOW_IPC_BATCHING,
+      "invalid_length", DOKAN_EVENT_ALLOW_IPC_BATCHING,
       PackTwoRawReplyHeaders(valid1, bad_size),
-      L"Invalid EVENT_INFORMATION StructSize in batch.", timeout_ms));
+      L"Invalid EVENT_INFORMATION Length in batch.", timeout_ms));
   ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
       "zero_serial", DOKAN_EVENT_ALLOW_IPC_BATCHING,
       PackTwoRawReplyHeaders(valid1, zero_serial),
-      L"Reply batch has zero or unsorted serial number.", timeout_ms));
+      L"Reply batch has zero, duplicate, or unsorted serial number.",
+      timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
+      "duplicate_serial", DOKAN_EVENT_ALLOW_IPC_BATCHING,
+      PackTwoRawReplyHeaders(valid1, valid1),
+      L"Reply batch has zero, duplicate, or unsorted serial number.",
+      timeout_ms));
   ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
       "unsorted_serial", DOKAN_EVENT_ALLOW_IPC_BATCHING,
       PackTwoRawReplyHeaders(valid2, valid1),
-      L"Reply batch has zero or unsorted serial number.", timeout_ms));
+      L"Reply batch has zero, duplicate, or unsorted serial number.",
+      timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
+      "trailing_nonblocking", DOKAN_EVENT_ALLOW_IPC_BATCHING,
+      PackTwoRawReplyHeaders(valid1, trailing_nonblocking),
+      L"Invalid EVENT_INFORMATION flags or reserved fields.", timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
+      "trailing_pull_timeout", DOKAN_EVENT_ALLOW_IPC_BATCHING,
+      PackTwoRawReplyHeaders(valid1, trailing_timeout),
+      L"Invalid EVENT_INFORMATION flags or reserved fields.", timeout_ms));
   ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
       "batch_disabled", /*event_flags=*/0u,
       PackTwoRawReplyHeaders(valid1, valid2),
@@ -4569,7 +4655,7 @@ struct RawVolumeReplyBuffer {
 
   // Heap-allocate uint64_t words so EVENT_INFORMATION stays 8-byte aligned on
   // both x64 and Win32 (MSVC x86 guarantees only 4-byte stack alignment).
-  EVENT_INFORMATION *Reset(ULONG serial_number, ULONG64 context,
+  EVENT_INFORMATION *Reset(ULONG64 serial_number, ULONG64 context,
                            ULONG payload_bytes = 0) {
     constexpr size_t kBufOffset = offsetof(EVENT_INFORMATION, Buffer);
     const size_t total =
@@ -4580,7 +4666,7 @@ struct RawVolumeReplyBuffer {
     words.assign(word_count, 0u);
     byte_size = static_cast<ULONG>(total);
     auto *info = reinterpret_cast<EVENT_INFORMATION *>(words.data());
-    info->StructSize = byte_size;
+    info->Length = byte_size;
     info->SerialNumber = serial_number;
     info->Context = context;
     info->BufferLength = payload_bytes;

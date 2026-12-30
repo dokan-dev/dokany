@@ -48,24 +48,30 @@ typedef LONG NTSTATUS;
 
 // Wire struct sizes, alignments, and field offsets across Win32, x64, and
 // ARM64 (zero implicit padding on frozen v3 wire structures).
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_INFO_HEADER_SIZE == 128u,
+                    "DOKAN_EVENT_INFO_HEADER_SIZE changed");
+DOKAN_STATIC_ASSERT((DOKAN_EVENT_INFO_HEADER_SIZE % 64u) == 0u,
+                    "DOKAN_EVENT_INFO_HEADER_SIZE must be 64-byte aligned");
 DOKAN_STATIC_ASSERT(sizeof(EVENT_INFORMATION) == 136,
                     "EVENT_INFORMATION size changed");
 DOKAN_STATIC_ASSERT(_Alignof(EVENT_INFORMATION) == 8,
                     "EVENT_INFORMATION alignment changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, StructSize) == 0,
-                    "EVENT_INFORMATION.StructSize offset changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, SerialNumber) == 4,
-                    "EVENT_INFORMATION.SerialNumber offset changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Status) == 8,
-                    "EVENT_INFORMATION.Status offset changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Flags) == 12,
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Length) == 0,
+                    "EVENT_INFORMATION.Length offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Flags) == 4,
                     "EVENT_INFORMATION.Flags offset changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Context) == 16,
-                    "EVENT_INFORMATION.Context offset changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, BufferLength) == 24,
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, SerialNumber) == 8,
+                    "EVENT_INFORMATION.SerialNumber offset changed");
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->SerialNumber) == 8,
+                    "EVENT_INFORMATION.SerialNumber must be 64-bit");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Status) == 16,
+                    "EVENT_INFORMATION.Status offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, BufferLength) == 20,
                     "EVENT_INFORMATION.BufferLength offset changed");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, PullEventTimeoutMs) == 28,
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, PullEventTimeoutMs) == 24,
                     "EVENT_INFORMATION.PullEventTimeoutMs offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Reserved0) == 28,
+                    "EVENT_INFORMATION.Reserved0 offset changed");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation) == 32,
                     "EVENT_INFORMATION.Operation offset changed");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Operation.AccessToken.Handle) ==
@@ -76,18 +82,66 @@ DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Operation) == 32,
 DOKAN_STATIC_ASSERT(
     sizeof(((EVENT_INFORMATION *)0)->Operation.AccessToken.Handle) == 8,
     "EVENT_INFORMATION.Operation.AccessToken.Handle must be 64-bit");
-DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Reserved) == 64,
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Context) == 64,
+                    "EVENT_INFORMATION.Context offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, MetadataOffset) == 72,
+                    "EVENT_INFORMATION.MetadataOffset offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, MetadataBytes) == 76,
+                    "EVENT_INFORMATION.MetadataBytes offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Reserved) == 80,
                     "EVENT_INFORMATION.Reserved offset changed");
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Reserved) == 48,
+                    "EVENT_INFORMATION.Reserved size changed");
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Reserved) ==
+                        DOKAN_CORE_EVENT_INFO_RESERVED_COUNT * sizeof(uint64_t),
+                    "DOKAN_CORE_EVENT_INFO_RESERVED_COUNT drift");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Buffer) == 128,
                     "EVENT_INFORMATION.Buffer offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Buffer) ==
+                        DOKAN_EVENT_INFO_HEADER_SIZE,
+                    "EVENT_INFORMATION.Buffer must match header size");
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_INFO_NONBLOCKING == 1u,
+                    "DOKAN_EVENT_INFO_NONBLOCKING value drift");
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_INFO_VALID_FLAGS ==
+                        DOKAN_EVENT_INFO_NONBLOCKING,
+                    "DOKAN_EVENT_INFO_VALID_FLAGS value drift");
 
-DOKAN_STATIC_ASSERT(sizeof(EVENT_CONTEXT) == 176, "EVENT_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_CONTEXT_V3_0_SIZE == 128u,
+                    "DOKAN_EVENT_CONTEXT_V3_0_SIZE changed");
+DOKAN_STATIC_ASSERT(sizeof(EVENT_CONTEXT) == DOKAN_EVENT_CONTEXT_V3_0_SIZE,
+                    "EVENT_CONTEXT size changed");
 DOKAN_STATIC_ASSERT(_Alignof(EVENT_CONTEXT) == 8,
                     "EVENT_CONTEXT alignment changed");
-DOKAN_STATIC_ASSERT((sizeof(EVENT_CONTEXT) % 8u) == 0u,
-                    "EVENT_CONTEXT size must be 8-byte aligned");
+DOKAN_STATIC_ASSERT((sizeof(EVENT_CONTEXT) % 64u) == 0u,
+                    "EVENT_CONTEXT size must be 64-byte aligned");
 DOKAN_STATIC_ASSERT((EVENT_CONTEXT_MAX_SIZE % 8u) == 0u,
                     "EVENT_CONTEXT_MAX_SIZE must be 8-byte aligned");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Length) == 0,
+                    "EVENT_CONTEXT.Length offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, MountId) == 4,
+                    "EVENT_CONTEXT.MountId offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, SerialNumber) == 8,
+                    "EVENT_CONTEXT.SerialNumber offset changed");
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_CONTEXT *)0)->SerialNumber) == 8,
+                    "EVENT_CONTEXT.SerialNumber must be 64-bit");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, ProcessId) == 16,
+                    "EVENT_CONTEXT.ProcessId offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, MajorFunction) == 20,
+                    "EVENT_CONTEXT.MajorFunction offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, MinorFunction) == 21,
+                    "EVENT_CONTEXT.MinorFunction offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, HeaderSize) == 22,
+                    "EVENT_CONTEXT.HeaderSize offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Flags) == 24,
+                    "EVENT_CONTEXT.Flags offset changed");
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_CONTEXT *)0)->Flags) == 1,
+                    "EVENT_CONTEXT.Flags must be 8-bit");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Reserved0) == 25,
+                    "EVENT_CONTEXT.Reserved0 offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, EventFlags) == 26,
+                    "EVENT_CONTEXT.EventFlags offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, FileFlags) == 28,
+                    "EVENT_CONTEXT.FileFlags offset changed");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Context) == 32,
                     "EVENT_CONTEXT.Context offset changed");
 DOKAN_STATIC_ASSERT((offsetof(EVENT_CONTEXT, Context) % 8u) == 0u,
@@ -96,6 +150,8 @@ DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation) == 40,
                     "EVENT_CONTEXT.Operation offset changed");
 DOKAN_STATIC_ASSERT((offsetof(EVENT_CONTEXT, Operation) % 8u) == 0u,
                     "EVENT_CONTEXT.Operation must be 8-byte aligned");
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_CONTEXT *)0)->Operation) == 88,
+                    "EVENT_CONTEXT.Operation size changed");
 DOKAN_STATIC_ASSERT((offsetof(EVENT_CONTEXT, Operation.Read.ByteOffset) % 8u) ==
                         0u,
                     "EVENT_CONTEXT.Operation.Read.ByteOffset must be 8-byte "
@@ -156,8 +212,6 @@ DOKAN_STATIC_ASSERT(sizeof(SETFILE_CONTEXT) == 12,
 DOKAN_STATIC_ASSERT(sizeof(VOLUME_CONTEXT) == 8, "VOLUME_CONTEXT size changed");
 DOKAN_STATIC_ASSERT(sizeof(LOCK_CONTEXT) == 24, "LOCK_CONTEXT size changed");
 DOKAN_STATIC_ASSERT(sizeof(FLUSH_CONTEXT) == 4, "FLUSH_CONTEXT size changed");
-DOKAN_STATIC_ASSERT(sizeof(UNMOUNT_CONTEXT) == 132,
-                    "UNMOUNT_CONTEXT size changed");
 DOKAN_STATIC_ASSERT(sizeof(SECURITY_CONTEXT) == 8,
                     "SECURITY_CONTEXT size changed");
 DOKAN_STATIC_ASSERT(sizeof(SET_SECURITY_CONTEXT) == 12,
@@ -519,6 +573,9 @@ DOKAN_STATIC_ASSERT((DOKAN_CORE_FILE_READ_ATTRIBUTES +
 DOKAN_STATIC_ASSERT(DOKAN_CORE_ATTRIBUTE_ONLY_ACCESS_MASK == 0x00100180u,
                     "DOKAN_CORE_ATTRIBUTE_ONLY_ACCESS_MASK drift");
 #ifdef _KERNEL_MODE
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_CONTEXT *)0)->Flags) ==
+                        sizeof(((IO_STACK_LOCATION *)0)->Flags),
+                    "EVENT_CONTEXT.Flags must match IO_STACK_LOCATION::Flags");
 DOKAN_STATIC_ASSERT(sizeof(((DEVICE_OBJECT *)0)->SectorSize) == sizeof(USHORT),
                     "DEVICE_OBJECT::SectorSize width drift");
 DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_SUPERSEDE == FILE_SUPERSEDE,

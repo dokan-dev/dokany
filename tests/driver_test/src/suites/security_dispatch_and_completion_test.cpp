@@ -82,7 +82,7 @@ struct ReleaseSessionOnAbort {
 };
 
 struct CapturedSecurityEvent {
-  ULONG serial = 0;
+  ULONG64 serial = 0;
   ULONG64 context = 0;
   SECURITY_INFORMATION security_info = 0;
   ULONG buffer_length = 0;
@@ -90,10 +90,10 @@ struct CapturedSecurityEvent {
   std::vector<uint8_t> payload;
 };
 
-EVENT_INFORMATION MakeSimpleReply(ULONG serial, NTSTATUS status,
+EVENT_INFORMATION MakeSimpleReply(ULONG64 serial, NTSTATUS status,
                                   ULONG64 context = 1, ULONG create_info = 0) {
   EVENT_INFORMATION reply{};
-  reply.StructSize = sizeof(reply);
+  reply.Length = sizeof(reply);
   reply.SerialNumber = serial;
   reply.Status = status;
   reply.Context = context;
@@ -103,7 +103,7 @@ EVENT_INFORMATION MakeSimpleReply(ULONG serial, NTSTATUS status,
 
 EVENT_INFORMATION MakeNonBlockingProbe() {
   EVENT_INFORMATION probe{};
-  probe.StructSize = sizeof(probe);
+  probe.Length = sizeof(probe);
   probe.SerialNumber = 0;
   probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
   return probe;
@@ -115,7 +115,7 @@ FsctlOutcome ArmRawSession(HANDLE disk, DWORD timeout_ms) {
                           sizeof(probe), nullptr, 0, timeout_ms);
 }
 
-std::vector<uint8_t> BuildReplyWithPayload(ULONG serial, NTSTATUS status,
+std::vector<uint8_t> BuildReplyWithPayload(ULONG64 serial, NTSTATUS status,
                                            ULONG64 context,
                                            const uint8_t *payload,
                                            ULONG payload_len,
@@ -125,7 +125,7 @@ std::vector<uint8_t> BuildReplyWithPayload(ULONG serial, NTSTATUS status,
                                       static_cast<size_t>(payload_len));
   std::vector<uint8_t> buf(total, 0u);
   auto *reply = reinterpret_cast<PEVENT_INFORMATION>(buf.data());
-  reply->StructSize = static_cast<ULONG>(total);
+  reply->Length = static_cast<ULONG>(total);
   reply->SerialNumber = serial;
   reply->Status = status;
   reply->Context = context;

@@ -38,7 +38,7 @@ HANDLE DokanOpenRequestorTokenForEvent(_In_ PDOKAN_IO_EVENT IoEvent) {
 
   EVENT_INFORMATION tokenEvent;
   ZeroMemory(&tokenEvent, sizeof(tokenEvent));
-  tokenEvent.StructSize = sizeof(EVENT_INFORMATION);
+  tokenEvent.Length = sizeof(EVENT_INFORMATION);
   tokenEvent.SerialNumber = IoEvent->EventContext->SerialNumber;
 
   HANDLE token = INVALID_HANDLE_VALUE;
@@ -92,8 +92,8 @@ HANDLE DOKANAPI DokanOpenRequestorToken(const DOKAN_FILE_INFO *DokanFileInfo) {
   handle = DokanOpenRequestorTokenForEvent(ioEvent);
   if (handle == INVALID_HANDLE_VALUE) {
     DWORD err = GetLastError();
-    DbgPrintW(L"Failed to OpenRequestorToken for %04d\n",
-              ioEvent->EventContext->SerialNumber);
+    DbgPrintW(L"Failed to OpenRequestorToken for %llu\n",
+              (unsigned long long)ioEvent->EventContext->SerialNumber);
     SetLastError(err);
   }
   return handle;

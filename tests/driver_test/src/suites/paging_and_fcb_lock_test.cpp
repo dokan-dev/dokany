@@ -1820,7 +1820,7 @@ void RunRawCleanupPump(const std::shared_ptr<RawCleanupPumpState> &st) {
     constexpr ULONG64 kLockCleanupContext = 3;
     const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data());
     reply = EVENT_INFORMATION{};
-    reply.StructSize = sizeof(reply);
+    reply.Length = sizeof(reply);
     reply.SerialNumber = ev->SerialNumber;
     reply.Context = ev->Context;
     if (ev->MajorFunction == kIrpMjClose) {
@@ -5537,7 +5537,7 @@ struct RawFcbReplyBuffer {
   std::vector<uint64_t> words;
   ULONG byte_size = 0;
 
-  EVENT_INFORMATION *Reset(ULONG serial_number, ULONG64 context,
+  EVENT_INFORMATION *Reset(ULONG64 serial_number, ULONG64 context,
                            ULONG payload_bytes = 0) {
     constexpr size_t kBufOffset = offsetof(EVENT_INFORMATION, Buffer);
     const size_t total =
@@ -5548,7 +5548,7 @@ struct RawFcbReplyBuffer {
     words.assign(word_count, 0u);
     byte_size = static_cast<ULONG>(total);
     auto *reply = reinterpret_cast<EVENT_INFORMATION *>(words.data());
-    reply->StructSize = byte_size;
+    reply->Length = byte_size;
     reply->SerialNumber = serial_number;
     reply->Context = context;
     reply->BufferLength = payload_bytes;
@@ -5565,7 +5565,7 @@ struct RawFcbReplyBuffer {
 
 struct HeldRawEvent {
   bool valid = false;
-  ULONG serial = 0;
+  ULONG64 serial = 0;
   ULONG64 context = 0;
   std::vector<uint8_t> payload;
 };
@@ -5990,7 +5990,7 @@ ULONG ClampRawPagingWriteLength(LONGLONG base, ULONG req_len,
 bool HandleRawFcbWrite(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
                        RawFcbReplyBuffer *reply_buf) {
   // For IRP_MJ_WRITE, BufferLength reports bytes written rather than inline
-  // reply payload bytes (StructSize stays sizeof(EVENT_INFORMATION)).
+  // reply payload bytes (Length stays sizeof(EVENT_INFORMATION)).
   const LONGLONG raw_offset = ev->Operation.Write.ByteOffset.QuadPart;
   const LONGLONG base = (raw_offset >= 0) ? raw_offset : 0;
   const ULONG req_len = ev->Operation.Write.BufferLength;

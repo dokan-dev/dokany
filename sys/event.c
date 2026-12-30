@@ -907,11 +907,11 @@ RegisterPendingIrpMain(__in PREQUEST_CONTEXT RequestContext,
   }
 
   if (EventContext) {
-    ULONG serialNumber =
-        (ULONG)InterlockedIncrement((LONG *)&RequestContext->Dcb->SerialNumber);
+    ULONG64 serialNumber =
+        (ULONG64)InterlockedIncrement64(&RequestContext->Dcb->SerialNumber);
     if (serialNumber == 0) {
-      serialNumber = (ULONG)InterlockedIncrement(
-          (LONG *)&RequestContext->Dcb->SerialNumber);
+      serialNumber =
+          (ULONG64)InterlockedIncrement64(&RequestContext->Dcb->SerialNumber);
     }
     EventContext->SerialNumber = serialNumber;
     irpEntry->SerialNumber = serialNumber;
@@ -1527,77 +1527,26 @@ static BOOLEAN ValidateMatchedReplyPayloadLocked(
                               !(majorFunction == IRP_MJ_QUERY_SECURITY &&
                                 EventInfo->Status == STATUS_BUFFER_OVERFLOW);
   return (BOOLEAN)DokanCoreValidateReplyPayload(
-      EventInfo->StructSize, MinHeaderSize, EventInfo->BufferLength,
+      EventInfo->Length, MinHeaderSize, EventInfo->BufferLength,
       readsInlineBuffer != FALSE);
 }
 
 typedef struct _PENDING_IRP_SCAN {
   PLIST_ENTRY Cursor;
-  PLIST_ENTRY Stop;
-  BOOLEAN WrappedOnce;
-  BOOLEAN Exhausted;
 } PENDING_IRP_SCAN, *PPENDING_IRP_SCAN;
 
-// PendingIrp.ListHead is ordered cyclically ascending by unsigned SerialNumber
-// (with 0 skipped), so start at the minimum serial once per batch to walk in
-// strictly O(frames + pending) time under PendingIrp.ListLock.
+// PendingIrp.ListHead is ordered strictly ascending by monotonic non-zero
+// 64-bit SerialNumber, so a single forward cursor matches a strictly increasing
+// reply batch in O(frames + pending) time under PendingIrp.ListLock.
 static VOID InitPendingIrpScanLocked(__in PLIST_ENTRY ListHead,
                                      __out PPENDING_IRP_SCAN Scan) {
-  RtlZeroMemory(Scan, sizeof(*Scan));
-  if (IsListEmpty(ListHead)) {
-    Scan->Exhausted = TRUE;
-    return;
-  }
-  ULONG headSerial =
-      CONTAINING_RECORD(ListHead->Flink, IRP_ENTRY, ListEntry)->SerialNumber;
-  ULONG tailSerial =
-      CONTAINING_RECORD(ListHead->Blink, IRP_ENTRY, ListEntry)->SerialNumber;
-  if (headSerial <= tailSerial) {
-    Scan->Cursor = ListHead->Flink;
-    Scan->Stop = ListHead;
-    Scan->WrappedOnce = TRUE;
-    return;
-  }
-  ULONG prevSerial = headSerial;
-  PLIST_ENTRY entry = ListHead->Flink->Flink;
-  while (entry != ListHead) {
-    ULONG currentSerial =
-        CONTAINING_RECORD(entry, IRP_ENTRY, ListEntry)->SerialNumber;
-    if (currentSerial < prevSerial) {
-      break;
-    }
-    prevSerial = currentSerial;
-    entry = entry->Flink;
-  }
-  if (entry == ListHead) {
-    Scan->Exhausted = TRUE;
-    return;
-  }
-  Scan->Cursor = entry;
-  Scan->Stop = entry;
-}
-
-static VOID AdvancePendingIrpScanLocked(__in PLIST_ENTRY ListHead,
-                                        __inout PPENDING_IRP_SCAN Scan,
-                                        __in PLIST_ENTRY Next) {
-  Scan->Cursor = Next;
-  if (Scan->Cursor == ListHead) {
-    if (Scan->WrappedOnce) {
-      Scan->Exhausted = TRUE;
-      return;
-    }
-    Scan->WrappedOnce = TRUE;
-    Scan->Cursor = ListHead->Flink;
-  }
-  if (Scan->WrappedOnce && Scan->Cursor == Scan->Stop) {
-    Scan->Exhausted = TRUE;
-  }
+  Scan->Cursor = ListHead->Flink;
 }
 
 static PIRP_ENTRY FindPendingIrpBySerialLocked(__in PLIST_ENTRY ListHead,
                                                __inout PPENDING_IRP_SCAN Scan,
-                                               __in ULONG SerialNumber) {
-  while (!Scan->Exhausted) {
+                                               __in ULONG64 SerialNumber) {
+  while (Scan->Cursor != ListHead) {
     PIRP_ENTRY candidate =
         CONTAINING_RECORD(Scan->Cursor, IRP_ENTRY, ListEntry);
     if (candidate->SerialNumber == SerialNumber) {
@@ -1606,7 +1555,7 @@ static PIRP_ENTRY FindPendingIrpBySerialLocked(__in PLIST_ENTRY ListHead,
     if (candidate->SerialNumber > SerialNumber) {
       return NULL;
     }
-    AdvancePendingIrpScanLocked(ListHead, Scan, Scan->Cursor->Flink);
+    Scan->Cursor = Scan->Cursor->Flink;
   }
   return NULL;
 }
@@ -1619,7 +1568,7 @@ typedef struct _DOKAN_REPLY_BATCH_LISTS {
   LIST_ENTRY OrphanCommitList;
   LIST_ENTRY OrphanDiscardList;
   BOOLEAN HasSizePublishingQuery;
-  ULONG LastSizeQuerySerial;
+  ULONG64 LastSizeQuerySerial;
 } DOKAN_REPLY_BATCH_LISTS, *PDOKAN_REPLY_BATCH_LISTS;
 
 // Matches DokanConsumePendingRenameContext and dokan/setfile.c: only exact
@@ -1725,15 +1674,16 @@ static BOOLEAN DokanIsSizePublishingQueryReply(
 
 // Tracks the highest serial number of a promoted, successful query reply whose
 // completion invokes DokanPublishQueryFileSizes (sys/fileinfo.c). Because
-// CollectReplyBatchLocked walks frames in non-decreasing unsigned SerialNumber
-// order, overwriting LastSizeQuerySerial records the batch maximum.
+// CollectReplyBatchLocked walks frames in strictly increasing unsigned
+// SerialNumber order, overwriting LastSizeQuerySerial records the batch
+// maximum.
 static VOID RecordSizePublishingQueryLocked(
-    __in FILE_INFORMATION_CLASS InfoClass, __in ULONG SerialNumber,
+    __in FILE_INFORMATION_CLASS InfoClass, __in ULONG64 SerialNumber,
     __in const EVENT_INFORMATION *EventInfo,
     __inout PDOKAN_REPLY_BATCH_LISTS Lists) {
   if (DokanIsSizePublishingQueryReply(InfoClass, EventInfo)) {
     ASSERT(!Lists->HasSizePublishingQuery ||
-           SerialNumber >= Lists->LastSizeQuerySerial);
+           SerialNumber > Lists->LastSizeQuerySerial);
     Lists->HasSizePublishingQuery = TRUE;
     Lists->LastSizeQuerySerial = SerialNumber;
   }
@@ -1786,6 +1736,7 @@ typedef enum _DOKAN_REPLY_BATCH_ERROR {
   DokanReplyBatchErrorInvalidSize,
   DokanReplyBatchErrorBatchDisabled,
   DokanReplyBatchErrorInvalidSerial,
+  DokanReplyBatchErrorInvalidHeader,
   DokanReplyBatchErrorInvalidEntry,
   DokanReplyBatchErrorPayloadTooLarge,
 } DOKAN_REPLY_BATCH_ERROR,
@@ -1818,7 +1769,7 @@ static VOID LogReplyBatchError(__in PDOKAN_LOGGER Logger,
       return;
     case DokanReplyBatchErrorInvalidSize:
       DokanLogError(Logger, STATUS_INVALID_PARAMETER,
-                    L"Invalid EVENT_INFORMATION StructSize in batch.");
+                    L"Invalid EVENT_INFORMATION Length in batch.");
       return;
     case DokanReplyBatchErrorBatchDisabled:
       DokanLogError(Logger, STATUS_INVALID_PARAMETER,
@@ -1826,7 +1777,12 @@ static VOID LogReplyBatchError(__in PDOKAN_LOGGER Logger,
       return;
     case DokanReplyBatchErrorInvalidSerial:
       DokanLogError(Logger, STATUS_INVALID_PARAMETER,
-                    L"Reply batch has zero or unsorted serial number.");
+                    L"Reply batch has zero, duplicate, or unsorted serial "
+                    L"number.");
+      return;
+    case DokanReplyBatchErrorInvalidHeader:
+      DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                    L"Invalid EVENT_INFORMATION flags or reserved fields.");
       return;
     case DokanReplyBatchErrorInvalidEntry:
       DokanLogError(Logger, STATUS_INVALID_PARAMETER,
@@ -1843,6 +1799,62 @@ static VOID LogReplyBatchError(__in PDOKAN_LOGGER Logger,
   }
 }
 
+static VOID DokanQueueBadUsageRelease(__in PDOKAN_LOGGER Logger,
+                                      __in PDokanDCB Dcb) {
+  // This path should only run if there is a coding error in the caller.
+  DokanLogInfo(Logger,
+               L"Unmounting to avoid hanging requests due to incorrect usage.");
+  // Defer off-thread because DokanDiskUserFsRequest holds Dcb->RemoveLock
+  // across DokanCompleteIrp.
+  DokanQueueDeferredRelease(Dcb);
+}
+
+// Validates framing, strictly increasing non-zero SerialNumber order, allowed
+// Flags, trailing-frame PullEventTimeoutMs == 0, and must-be-zero
+// reserved/metadata fields for every frame in the kernel-private
+// METHOD_BUFFERED SystemBuffer at PASSIVE_LEVEL before acquiring
+// PendingIrp.ListLock or detaching any IRP.
+static NTSTATUS ValidateReplyBatch(__in const DokanDCB *Dcb,
+                                   __in const CHAR *Buffer,
+                                   __in ULONG BufferLength,
+                                   __in ULONG MinHeaderSize,
+                                   __out PDOKAN_REPLY_BATCH_ERROR BatchError) {
+  ULONG offset = 0;
+  ULONG64 lastSerialNumber = 0;
+  *BatchError = DokanReplyBatchErrorNone;
+
+  while (offset < BufferLength) {
+    const ULONG remaining = BufferLength - offset;
+    if (remaining < MinHeaderSize) {
+      *BatchError = DokanReplyBatchErrorTruncated;
+      return STATUS_INVALID_PARAMETER;
+    }
+    const EVENT_INFORMATION *eventInfo =
+        (const EVENT_INFORMATION *)(Buffer + offset);
+    uint32_t nextOffset = offset;
+    const DOKAN_CORE_REPLY_STEP_STATUS stepStatus = DokanCoreStepReplyBatch(
+        BufferLength, offset, MinHeaderSize, eventInfo->Length,
+        eventInfo->SerialNumber, lastSerialNumber, Dcb->AllowIpcBatching != 0,
+        /*allow_zero_sentinel=*/false, &nextOffset);
+    if (stepStatus != DokanCoreReplyStepOk) {
+      *BatchError = MapReplyStepError(stepStatus);
+      return STATUS_INVALID_PARAMETER;
+    }
+    const BOOLEAN isFirstFrame = (BOOLEAN)(offset == 0);
+    const ULONG validFlags = isFirstFrame ? DOKAN_EVENT_INFO_VALID_FLAGS : 0u;
+    if ((!isFirstFrame && eventInfo->PullEventTimeoutMs != 0) ||
+        !DokanValidateEventInfoReserved(eventInfo, validFlags)) {
+      *BatchError = DokanReplyBatchErrorInvalidHeader;
+      return STATUS_INVALID_PARAMETER;
+    }
+    lastSerialNumber = eventInfo->SerialNumber;
+    offset = nextOffset;
+  }
+  return STATUS_SUCCESS;
+}
+
+// Caller must have validated the kernel-private METHOD_BUFFERED reply batch via
+// ValidateReplyBatch before acquiring Dcb->PendingIrp.ListLock.
 static NTSTATUS CollectReplyBatchLocked(
     __in PDokanDCB Dcb, __in PCHAR Buffer, __in ULONG BufferLength,
     __in ULONG MinHeaderSize, __inout PDOKAN_REPLY_BATCH_LISTS Lists,
@@ -1852,29 +1864,26 @@ static NTSTATUS CollectReplyBatchLocked(
   PENDING_IRP_SCAN scan;
   InitPendingIrpScanLocked(listHead, &scan);
   ULONG offset = 0;
-  ULONG lastSerialNumber = 0;
   *BadUsageByCaller = FALSE;
   *BatchError = DokanReplyBatchErrorNone;
 
   while (offset < BufferLength) {
-    ULONG remaining = BufferLength - offset;
+    const ULONG remaining = BufferLength - offset;
     if (remaining < MinHeaderSize) {
+      ASSERT(FALSE);
       *BadUsageByCaller = TRUE;
       *BatchError = DokanReplyBatchErrorTruncated;
       return STATUS_INVALID_PARAMETER;
     }
     PEVENT_INFORMATION eventInfo = (PEVENT_INFORMATION)(Buffer + offset);
-    uint32_t nextOffset = offset;
-    DOKAN_CORE_REPLY_STEP_STATUS stepStatus = DokanCoreStepReplyBatch(
-        BufferLength, offset, MinHeaderSize, eventInfo->StructSize,
-        eventInfo->SerialNumber, lastSerialNumber, Dcb->AllowIpcBatching != 0,
-        /*allow_zero_sentinel=*/false, &nextOffset);
-    if (stepStatus != DokanCoreReplyStepOk) {
+    uint32_t advance = 0u;
+    if (!DokanCoreValidateReplyFrame(eventInfo->Length, MinHeaderSize,
+                                     remaining, &advance)) {
+      ASSERT(FALSE);
       *BadUsageByCaller = TRUE;
-      *BatchError = MapReplyStepError(stepStatus);
+      *BatchError = DokanReplyBatchErrorInvalidSize;
       return STATUS_INVALID_PARAMETER;
     }
-    lastSerialNumber = eventInfo->SerialNumber;
 
     PIRP_ENTRY irpEntry =
         FindPendingIrpBySerialLocked(listHead, &scan, eventInfo->SerialNumber);
@@ -1885,18 +1894,12 @@ static NTSTATUS CollectReplyBatchLocked(
         *BatchError = DokanReplyBatchErrorPayloadTooLarge;
         return STATUS_INVALID_PARAMETER;
       }
-      PLIST_ENTRY next = irpEntry->ListEntry.Flink;
-      if (scan.Stop == &irpEntry->ListEntry) {
-        scan.Stop = next;
-      }
-      if (scan.Cursor == &irpEntry->ListEntry) {
-        AdvancePendingIrpScanLocked(listHead, &scan, next);
-      }
+      scan.Cursor = irpEntry->ListEntry.Flink;
       DetachMatchedIrpLocked(irpEntry, eventInfo, Lists);
     } else if (!IsListEmpty(&Dcb->OrphanedPosixRenames)) {
       DokanMatchOrphanPosixRenameLocked(Dcb, eventInfo, Lists);
     }
-    offset = nextOffset;
+    offset += (ULONG)advance;
   }
   return STATUS_SUCCESS;
 }
@@ -1921,11 +1924,12 @@ static VOID DrainLockFreeReplyList(__in PREQUEST_CONTEXT RequestContext,
 
 #define DOKAN_SIZE_BARRIER_STACK_SLOTS 32u
 #define DOKAN_SIZE_BARRIER_STACK_MAX (DOKAN_SIZE_BARRIER_STACK_SLOTS / 2u)
-#define DOKAN_SIZE_BARRIER_MAX_CAPACITY (1u << 20)
+// 512K slots * 24 bytes = 12 MiB cap for the grown size-barrier hash table.
+#define DOKAN_SIZE_BARRIER_MAX_CAPACITY (1u << 19)
 // PendingOverwriteCount is a signed LONG (at most MAXLONG == 0x7FFFFFFF), so
-// bit 31 of OverwriteState records an earlier successful IRP_MJ_CREATE in the
-// same batch that sets DOKAN_FILE_DIRECTORY (sys/create.c) while keeping
-// DOKAN_SIZE_BARRIER_SLOT 16 bytes on 64-bit targets.
+// bit 31 of OverwriteState is free and records an earlier successful
+// IRP_MJ_CREATE in the same batch that sets DOKAN_FILE_DIRECTORY
+// (sys/create.c).
 #define DOKAN_SIZE_BARRIER_RELEASE_MASK 0x7FFFFFFFu
 #define DOKAN_SIZE_BARRIER_DIR_FLAG 0x80000000u
 
@@ -1938,12 +1942,12 @@ typedef struct _DOKAN_SIZE_BARRIER_SLOT {
   const DokanFCB *Fcb;
   // 0 means no SizeEpoch-bumping barrier seen yet (valid batch serials are
   // strictly non-zero per DokanCoreStepReplyBatch).
-  ULONG MinSerial;
+  ULONG64 MinSerial;
   ULONG OverwriteState;
 } DOKAN_SIZE_BARRIER_SLOT, *PDOKAN_SIZE_BARRIER_SLOT;
 
-_Static_assert(sizeof(DOKAN_SIZE_BARRIER_SLOT) == 16u,
-               "DOKAN_SIZE_BARRIER_SLOT must stay 16 bytes on 64-bit targets");
+_Static_assert(sizeof(DOKAN_SIZE_BARRIER_SLOT) == 24u,
+               "DOKAN_SIZE_BARRIER_SLOT must stay 24 bytes on 64-bit targets");
 
 static const DokanCCB *DokanGetIrpEntryCcb(__in const IRP_ENTRY *IrpEntry) {
   const IO_STACK_LOCATION *irpSp = IrpEntry->RequestContext.IrpSp;
@@ -1975,7 +1979,7 @@ static BOOLEAN DokanFileAllReplyMayBumpSizeEpoch(__in const IRP_ENTRY *IrpEntry,
     return FALSE;
   }
   // ValidateMatchedReplyPayloadLocked already verified BufferLength fits within
-  // StructSize - FIELD_OFFSET(EVENT_INFORMATION, Buffer).
+  // Length - FIELD_OFFSET(EVENT_INFORMATION, Buffer).
   FILE_STANDARD_INFORMATION stdInfo;
   const UCHAR *replyPayload =
       (const UCHAR *)eventInfo + FIELD_OFFSET(EVENT_INFORMATION, Buffer);
@@ -2160,7 +2164,7 @@ static PDOKAN_SIZE_BARRIER_SLOT DokanInsertNewSizeBarrierSlot(
   return NULL;
 }
 
-// Applies one CompleteList entry (walked in non-decreasing unsigned
+// Applies one CompleteList entry (walked in strictly increasing unsigned
 // SerialNumber order) to Slots. Returns FALSE without mutating Slots when a new
 // distinct FCB would exceed MaxUsed.
 static BOOLEAN DokanApplySizeBarrierEntry(__in const IRP_ENTRY *IrpEntry,
@@ -2181,8 +2185,8 @@ static BOOLEAN DokanApplySizeBarrierEntry(__in const IRP_ENTRY *IrpEntry,
   PDOKAN_SIZE_BARRIER_SLOT slot =
       DokanFindSizeBarrierSlot(Slots, Capacity, fcb);
   if (slot != NULL && slot->MinSerial != 0) {
-    // CompleteList is ordered by non-decreasing unsigned SerialNumber, so the
-    // first recorded barrier on this FCB already holds its minimum serial.
+    // CompleteList is ordered by strictly increasing unsigned SerialNumber, so
+    // the first recorded barrier on this FCB already holds its minimum serial.
     return TRUE;
   }
   const ULONG prevState = slot != NULL ? slot->OverwriteState : 0u;
@@ -2195,7 +2199,7 @@ static BOOLEAN DokanApplySizeBarrierEntry(__in const IRP_ENTRY *IrpEntry,
     if (*UsedCount >= MaxUsed) {
       return FALSE;
     }
-    const DOKAN_SIZE_BARRIER_SLOT fresh = {fcb, 0u, 0u};
+    const DOKAN_SIZE_BARRIER_SLOT fresh = {fcb, 0ULL, 0u};
     slot = DokanInsertNewSizeBarrierSlot(Slots, Capacity, &fresh, UsedCount);
     if (slot == NULL) {
       return FALSE;
@@ -2212,7 +2216,7 @@ static BOOLEAN DokanApplySizeBarrierEntry(__in const IRP_ENTRY *IrpEntry,
 }
 
 static PLIST_ENTRY DokanCollectStackSizeBarriers(
-    __in const LIST_ENTRY *CompleteList, __in ULONG LastSizeQuerySerial,
+    __in const LIST_ENTRY *CompleteList, __in ULONG64 LastSizeQuerySerial,
     _Inout_updates_(DOKAN_SIZE_BARRIER_STACK_SLOTS)
         PDOKAN_SIZE_BARRIER_SLOT StackSlots,
     __out PULONG UsedCount) {
@@ -2241,7 +2245,7 @@ static PLIST_ENTRY DokanCollectStackSizeBarriers(
 // PASSIVE_LEVEL scan).
 static PDOKAN_SIZE_BARRIER_SLOT DokanGrowSizeBarrierTable(
     __in const LIST_ENTRY *CompleteList, __in PLIST_ENTRY OverflowEntry,
-    __in ULONG LastSizeQuerySerial,
+    __in ULONG64 LastSizeQuerySerial,
     _In_reads_(DOKAN_SIZE_BARRIER_STACK_SLOTS)
         const DOKAN_SIZE_BARRIER_SLOT *StackSlots,
     __out PULONG CapacityOut) {
@@ -2297,7 +2301,7 @@ static PDOKAN_SIZE_BARRIER_SLOT DokanGrowSizeBarrierTable(
 
 static BOOLEAN DokanHasEarlierSizeBarrierScan(
     __in const LIST_ENTRY *CompleteList, __in const DokanFCB *TargetFcb,
-    __in ULONG QuerySerial) {
+    __in ULONG64 QuerySerial) {
   ULONG overwriteState = 0u;
   for (PLIST_ENTRY entry = CompleteList->Flink; entry != CompleteList;
        entry = entry->Flink) {
@@ -2334,9 +2338,10 @@ static BOOLEAN DokanHasEarlierSizeBarrierScan(
 // FCBs still publish normally, while [W_A(8192), Q_A(8192)] still advances
 // FileSize and emits FILE_NOTIFY_CHANGE_SIZE. Separate cross-IOCTL races remain
 // outside single-batch ordering.
-static DECLSPEC_NOINLINE VOID DokanSuppressOvertakingSizeQueries(
-    __in const LIST_ENTRY *CompleteList,
-    __in const LIST_ENTRY *LockFreeQueryList, __in ULONG LastSizeQuerySerial) {
+static DECLSPEC_NOINLINE VOID
+DokanSuppressOvertakingSizeQueries(__in const LIST_ENTRY *CompleteList,
+                                   __in const LIST_ENTRY *LockFreeQueryList,
+                                   __in ULONG64 LastSizeQuerySerial) {
   DOKAN_SIZE_BARRIER_SLOT stackSlots[DOKAN_SIZE_BARRIER_STACK_SLOTS];
   RtlZeroMemory(stackSlots, sizeof(stackSlots));
   ULONG stackUsed = 0;
@@ -2416,13 +2421,22 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
     return STATUS_NO_SUCH_DEVICE;
   }
 
-  const ULONG minHeaderSize = (ULONG)FIELD_OFFSET(EVENT_INFORMATION, Buffer);
+  const ULONG minHeaderSize = DOKAN_EVENT_INFO_HEADER_SIZE;
   bufferLength =
       RequestContext->IrpSp->Parameters.DeviceIoControl.InputBufferLength;
   buffer = (PCHAR)RequestContext->Irp->AssociatedIrp.SystemBuffer;
   if (bufferLength < minHeaderSize || buffer == NULL) {
     DOKAN_LOG_FINE_IRP(RequestContext, "Wrong input buffer length");
     return STATUS_INVALID_PARAMETER;
+  }
+
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+  result = ValidateReplyBatch(RequestContext->Dcb, buffer, bufferLength,
+                              minHeaderSize, &batchError);
+  if (!NT_SUCCESS(result)) {
+    LogReplyBatchError(&logger, batchError);
+    DokanQueueBadUsageRelease(&logger, RequestContext->Dcb);
+    return result;
   }
 
   InitializeListHead(&lists.PagingList);
@@ -2434,7 +2448,6 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   lists.HasSizePublishingQuery = FALSE;
   lists.LastSizeQuerySerial = 0;
 
-  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
   KeAcquireSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, &oldIrql);
   result = CollectReplyBatchLocked(RequestContext->Dcb, buffer, bufferLength,
                                    minHeaderSize, &lists, &badUsageByCaller,
@@ -2515,13 +2528,7 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
     irpEntry = NULL;
   }
   if (badUsageByCaller && result != STATUS_NO_SUCH_DEVICE) {
-    // This flag should only be set if there is a coding error in the DLL.
-    DokanLogInfo(
-        &logger,
-        L"Unmounting to avoid hanging requests due to incorrect usage.");
-    // Defer off-thread because DokanDiskUserFsRequest holds Dcb->RemoveLock
-    // across DokanCompleteIrp.
-    DokanQueueDeferredRelease(RequestContext->Dcb);
+    DokanQueueBadUsageRelease(&logger, RequestContext->Dcb);
   }
   return result;
 }
@@ -3967,7 +3974,7 @@ static BOOLEAN ReclaimWriteIrpIfCanceledLocked(__in PIRP_ENTRY IrpEntry,
 
 static NTSTATUS CopyPendingWriteEvent(__in PREQUEST_CONTEXT RequestContext,
                                       __in PEVENT_CONTEXT EventContext,
-                                      __in ULONG SerialNumber,
+                                      __in ULONG64 SerialNumber,
                                       __out PULONG BytesWritten) {
   PIO_STACK_LOCATION eventIrpSp =
       IoGetCurrentIrpStackLocation(RequestContext->Irp);
@@ -4023,7 +4030,8 @@ DokanEventWrite(__in PREQUEST_CONTEXT RequestContext) {
     return STATUS_INVALID_PARAMETER;
   }
 
-  DOKAN_LOG_FINE_IRP(RequestContext, "EventInfo #%X", eventInfo->SerialNumber);
+  DOKAN_LOG_FINE_IRP(RequestContext, "EventInfo #%llX",
+                     eventInfo->SerialNumber);
 
   ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
   KeAcquireSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, &oldIrql);

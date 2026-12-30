@@ -47,7 +47,7 @@ bool DokanCoreValidateReplyFrame(uint32_t struct_size, uint32_t min_header_size,
 
 DOKAN_CORE_REPLY_STEP_STATUS DokanCoreStepReplyBatch(
     uint32_t buffer_length, uint32_t offset, uint32_t min_header_size,
-    uint32_t struct_size, uint32_t serial_number, uint32_t last_serial_number,
+    uint32_t struct_size, uint64_t serial_number, uint64_t last_serial_number,
     bool allow_batching, bool allow_zero_sentinel, uint32_t *out_next_offset) {
   if (out_next_offset == NULL) {
     return DokanCoreReplyStepInvalidArg;
@@ -80,11 +80,27 @@ DOKAN_CORE_REPLY_STEP_STATUS DokanCoreStepReplyBatch(
     if (!allow_zero_sentinel || offset != 0u || struct_size != buffer_length) {
       return DokanCoreReplyStepInvalidSerial;
     }
-  } else if (serial_number < last_serial_number) {
+  } else if (serial_number <= last_serial_number) {
     return DokanCoreReplyStepInvalidSerial;
   }
   *out_next_offset = offset + advance;
   return DokanCoreReplyStepOk;
+}
+
+bool DokanCoreValidateEventInfoReserved(
+    uint32_t flags, uint32_t valid_flags, uint32_t reserved0, uint32_t meta_off,
+    uint32_t meta_bytes,
+    const uint64_t reserved6[DOKAN_CORE_EVENT_INFO_RESERVED_COUNT]) {
+  if (reserved6 == NULL || (flags & ~valid_flags) != 0u || reserved0 != 0u ||
+      meta_off != 0u || meta_bytes != 0u) {
+    return false;
+  }
+  for (uint32_t i = 0u; i < DOKAN_CORE_EVENT_INFO_RESERVED_COUNT; ++i) {
+    if (reserved6[i] != 0ULL) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool DokanCoreValidateReplyPayload(uint32_t struct_size, uint32_t buffer_offset,

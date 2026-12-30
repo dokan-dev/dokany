@@ -331,7 +331,7 @@ VOID DokanCompleteRead(__in PREQUEST_CONTEXT RequestContext,
     if (plan.bytes_transferred > 0) {
       // Offset from EventInfo rather than indexing the fixed 8-byte Buffer
       // member; ValidateMatchedReplyPayloadLocked already verified BufferLength
-      // fits inside EventInfo->StructSize.
+      // fits inside EventInfo->Length.
       const UCHAR *replyPayload =
           (const UCHAR *)EventInfo + FIELD_OFFSET(EVENT_INFORMATION, Buffer);
       RtlCopyMemory(buffer, replyPayload, plan.bytes_transferred);

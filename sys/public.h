@@ -373,11 +373,6 @@ typedef struct _FLUSH_CONTEXT {
   ULONG Reserved;
 } FLUSH_CONTEXT, *PFLUSH_CONTEXT;
 
-typedef struct _UNMOUNT_CONTEXT {
-  WCHAR DeviceName[64];
-  ULONG Option;
-} UNMOUNT_CONTEXT, *PUNMOUNT_CONTEXT;
-
 typedef struct _SECURITY_CONTEXT {
   SECURITY_INFORMATION SecurityInformation;
   ULONG BufferLength;
@@ -389,21 +384,30 @@ typedef struct _SET_SECURITY_CONTEXT {
   ULONG BufferOffset;
 } SET_SECURITY_CONTEXT, *PSET_SECURITY_CONTEXT;
 
+#define DOKAN_EVENT_CONTEXT_V3_0_SIZE 128u
+
 // Outbound event frame delivered to userland via FSCTL_EVENT_PROCESS_N_PULL
-// (and FSCTL_EVENT_WRITE for large writes). Length is always >=
-// sizeof(EVENT_CONTEXT) and rounded up to an 8-byte boundary (with trailing
-// padding bytes zeroed) so consecutive batched frames in a pull buffer are
-// naturally 8-byte aligned. Per-operation payload length fields (such as
-// Operation.Write.BufferLength and Operation.Create.FileNameLength) carry the
-// exact unpadded byte counts.
+// (and FSCTL_EVENT_WRITE for large writes). HeaderSize holds the fixed header
+// byte count (DOKAN_EVENT_CONTEXT_V3_0_SIZE == 128 in 3.0.0; decoders must
+// validate DOKAN_EVENT_CONTEXT_V3_0_SIZE <= HeaderSize <= Length rather than
+// comparing against sizeof(EVENT_CONTEXT)). Length is always >= HeaderSize and
+// rounded up to an 8-byte boundary (with trailing padding bytes zeroed) so
+// consecutive batched frames in a pull buffer are naturally 8-byte aligned.
+// Flags carries IO_STACK_LOCATION::Flags; Reserved0 and EventFlags are zero in
+// 3.0.0 (EventFlags bit 0 is reserved for 3.x STAGED_EVENTS via 0x817).
+// Per-operation payload length fields (such as Operation.Write.BufferLength and
+// Operation.Create.FileNameLength) carry the exact unpadded byte counts.
 typedef struct _EVENT_CONTEXT {
   ULONG Length;
   ULONG MountId;
-  ULONG SerialNumber;
+  ULONG64 SerialNumber;
   ULONG ProcessId;
   UCHAR MajorFunction;
   UCHAR MinorFunction;
-  ULONG Flags;
+  USHORT HeaderSize;
+  UCHAR Flags;
+  UCHAR Reserved0;
+  USHORT EventFlags;
   ULONG FileFlags;
   ULONG64 Context;
   union {
@@ -418,9 +422,9 @@ typedef struct _EVENT_CONTEXT {
     LOCK_CONTEXT Lock;
     VOLUME_CONTEXT Volume;
     FLUSH_CONTEXT Flush;
-    UNMOUNT_CONTEXT Unmount;
     SECURITY_CONTEXT Security;
     SET_SECURITY_CONTEXT SetSecurity;
+    ULONG64 Reserved[11];
   } Operation;
 } EVENT_CONTEXT, *PEVENT_CONTEXT;
 
@@ -448,13 +452,13 @@ typedef struct _VOLUME_METRICS {
   ULONG64 FsctlVolumeLabelCount;
 } VOLUME_METRICS, *PVOLUME_METRICS;
 
-#define WRITE_MAX_SIZE                                                         \
-  (EVENT_CONTEXT_MAX_SIZE - sizeof(EVENT_CONTEXT) - 256 * sizeof(WCHAR))
-
+#define DOKAN_EVENT_INFO_HEADER_SIZE 128u
 #define DOKAN_EVENT_INFO_MIN_BUFFER_SIZE 8
 #define DOKAN_EVENT_INFO_DEFAULT_BUFFER_SIZE (1024 * 4)
 
-// Flags for EVENT_INFORMATION.Flags.
+// Flags for EVENT_INFORMATION.Flags (valid on FSCTL_EVENT_PROCESS_N_PULL frame
+// 0 only; must be 0 on trailing batch frames and on FSCTL_EVENT_WRITE,
+// FSCTL_RESET_TIMEOUT, and FSCTL_GET_ACCESS_TOKEN).
 // Performs a non-blocking pull (or arm-only probe when OutputBufferLength == 0)
 // in FSCTL_EVENT_PROCESS_N_PULL without waiting on the kernel event queue.
 // In both blocking and non-blocking modes, OutputBufferLength must be 0 or at
@@ -470,26 +474,54 @@ typedef struct _VOLUME_METRICS {
 // the first queued frame that does not fit in the remaining output buffer and
 // leaves it at the head of the queue.
 #define DOKAN_EVENT_INFO_NONBLOCKING 1u
+#define DOKAN_EVENT_INFO_VALID_FLAGS DOKAN_EVENT_INFO_NONBLOCKING
 
 // Reply frame sent to the driver (and returned by FSCTL_GET_ACCESS_TOKEN).
-// StructSize covers the fixed header plus any inline payload (minimum
-// FIELD_OFFSET(EVENT_INFORMATION, Buffer)). In batched replies, non-final
-// frames advance to the next 8-byte boundary, entries must have non-decreasing
-// non-zero SerialNumber, and SerialNumber == 0 denotes a header-only control
-// message with no reply. Context is consumed only on IRP_MJ_CREATE replies:
+// Length is the total frame size in bytes, covering the fixed header
+// (DOKAN_EVENT_INFO_HEADER_SIZE == 128, FIELD_OFFSET(EVENT_INFORMATION,
+// Buffer)) plus any inline payload. In batched FSCTL_EVENT_PROCESS_N_PULL
+// (0x812) replies, non-final frames advance to the next 8-byte boundary,
+// entries must have strictly increasing non-zero SerialNumber (duplicate or
+// unsorted serials fail the entire batch with STATUS_INVALID_PARAMETER before
+// applying any frame), and SerialNumber == 0 denotes a standalone header-only
+// control message (Length == InputBufferLength) with no reply.
+//
+// Reserved0, MetadataOffset, MetadataBytes (reserved for a future 3.x trailing
+// metadata slice; #1390, #1391), and Reserved[0..5] must all be 0 in 3.0.0.
+// On FSCTL_EVENT_WRITE (0x806), FSCTL_RESET_TIMEOUT (0x80B), and
+// FSCTL_GET_ACCESS_TOKEN (0x80C), Flags and PullEventTimeoutMs must both be 0.
+// On FSCTL_EVENT_PROCESS_N_PULL (0x812), DOKAN_EVENT_INFO_NONBLOCKING and
+// non-zero PullEventTimeoutMs are allowed on frame 0 only; trailing frames
+// (index >= 1) must set Flags == 0 and PullEventTimeoutMs == 0. Unknown Flags
+// bits or non-zero reserved/disallowed fields fail with
+// STATUS_INVALID_PARAMETER (before applying any frame in a batch). On 0x812,
+// frame-0 Length, Flags, and reserved-field rejections leave the mount active,
+// whereas multi-frame/trailing-frame validation failures on a non-zero frame-0
+// SerialNumber (including batching disabled, truncated trailing entries,
+// zero/duplicate/unsorted serials, and invalid trailing Flags,
+// PullEventTimeoutMs, or reserved fields) also log the error and queue a
+// deferred unmount to avoid hanging pending requests.
+//
+// FSCTL_GET_ACCESS_TOKEN requires OutputBufferLength >=
+// DOKAN_EVENT_INFO_HEADER_SIZE (smaller fails with STATUS_BUFFER_TOO_SMALL);
+// on success the driver zeroes and returns the 128-byte header with
+// Length == IoStatus.Information == DOKAN_EVENT_INFO_HEADER_SIZE.
+//
+// Context is create-only: it is consumed only on IRP_MJ_CREATE replies, where
 // the driver stores it once on the open's CCB and echoes it in subsequent
-// EVENT_CONTEXT.Context frames until IRP_MJ_CLOSE. All other replies ignore
-// Context (callers may echo EVENT_CONTEXT.Context or set 0). BufferLength must
-// fit in StructSize - Buffer offset except for IRP_MJ_WRITE (bytes written) and
+// EVENT_CONTEXT.Context frames until IRP_MJ_CLOSE. Callers must set Context to
+// 0 on all non-create replies (the driver does not store Context from
+// non-create replies). BufferLength must fit in Length -
+// DOKAN_EVENT_INFO_HEADER_SIZE except for IRP_MJ_WRITE (bytes written) and
 // IRP_MJ_QUERY_SECURITY with STATUS_BUFFER_OVERFLOW (required descriptor size).
 typedef struct _EVENT_INFORMATION {
-  ULONG StructSize;
-  ULONG SerialNumber;
-  NTSTATUS Status;
+  ULONG Length;
   ULONG Flags;
-  ULONG64 Context;
+  ULONG64 SerialNumber;
+  NTSTATUS Status;
   ULONG BufferLength;
   ULONG PullEventTimeoutMs;
+  ULONG Reserved0;
   union {
     struct {
       ULONG Index;
@@ -515,9 +547,13 @@ typedef struct _EVENT_INFORMATION {
     } AccessToken;
     ULONG64 Reserved[4];
   } Operation;
-  // Reserved for future 3.x reply fields; ignored by 3.0.0, callers should
-  // zero-initialize.
-  ULONG64 Reserved[8];
+  ULONG64 Context;
+  // Reserved for a future 3.x trailing metadata slice (#1390, #1391); must be
+  // 0 in 3.0.0.
+  ULONG MetadataOffset;
+  ULONG MetadataBytes;
+  // Reserved for future 3.x reply fields; must be 0 in 3.0.0.
+  ULONG64 Reserved[6];
   UCHAR Buffer[DOKAN_EVENT_INFO_MIN_BUFFER_SIZE];
 } EVENT_INFORMATION, *PEVENT_INFORMATION;
 

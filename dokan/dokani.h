@@ -248,12 +248,6 @@ typedef struct _DOKAN_IO_EVENT {
    * after checking whether user-mode Cleanup ran).
    */
   NTSTATUS FallbackStatus;
-  /**
-   * Context sent when HasFallbackStatus is TRUE (0 for IRP_MJ_CREATE, rejected
-   * invalid or closed OpenIds, or when ReleaseDokanOpenInfo released the last
-   * reference to DokanOpenInfo).
-   */
-  ULONG64 FallbackContext;
 } DOKAN_IO_EVENT, *PDOKAN_IO_EVENT;
 
 #define IOEVENT_RESULT_BUFFER_SIZE(ioEvent)                                    \
@@ -274,6 +268,14 @@ DWORD SendOverlappedDeviceIoControl(
     _Out_writes_bytes_opt_(OutputLength) PVOID OutputBuffer,
     _In_ DWORD OutputLength, _Inout_opt_ PDOKAN_IO_BATCH IoBatch,
     _Out_opt_ PDWORD BytesReturned);
+
+// Validates a single outbound EVENT_CONTEXT frame inside RemainingBytes
+// (8-byte-aligned Length in [DOKAN_EVENT_CONTEXT_V3_0_SIZE, RemainingBytes] and
+// DOKAN_EVENT_CONTEXT_V3_0_SIZE <= HeaderSize <= Length).
+BOOL DokanValidateEventContextFrame(_In_reads_bytes_opt_(RemainingBytes)
+                                        const EVENT_CONTEXT *Context,
+                                    _In_ size_t RemainingBytes,
+                                    _Out_ size_t *OutAdvance);
 
 VOID
 GetRawDeviceName(LPCWSTR DeviceName, LPWSTR DestinationBuffer,
@@ -370,8 +372,9 @@ BOOL DokanSetupIoEventForProcessing(PDOKAN_IO_EVENT IoEvent);
 // Handles an event for which DokanSetupIoEventForProcessing returned FALSE.
 // Logs and ignores IRP_MJ_CLOSE and any SerialNumber == 0 notification without
 // replying; otherwise replies with STATUS_INVALID_PARAMETER for IRP_MJ_CREATE
-// or STATUS_INVALID_HANDLE for all other IRPs, clearing reply Context before
-// completion (or in FallbackContext on default-pool allocation failure).
+// or STATUS_INVALID_HANDLE for all other IRPs, with reply Context set to 0
+// (including stack-allocated fallback replies on default-pool allocation
+// failure).
 VOID DokanRejectInvalidOpenId(PDOKAN_IO_EVENT IoEvent);
 
 // Handles an unsupported EVENT_CONTEXT.MajorFunction. Logs and releases any

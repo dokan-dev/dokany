@@ -56,14 +56,27 @@ typedef enum _DOKAN_CORE_REPLY_STEP_STATUS {
 // - When more bytes follow (`advance < remaining`): rejects if
 //   `!allow_batching` (BatchDisabled) or if the remaining tail is smaller than
 //   `min_header_size` (Truncated).
-// - Enforces non-zero non-decreasing serial numbers (`serial_number >=
-//   last_serial_number`, preserving equal-serial acceptance) unless
-//   `allow_zero_sentinel` is true and `serial_number == 0 && offset == 0 &&
-//   struct_size == buffer_length` (first-frame no-reply control sentinel).
+// - Enforces non-zero strictly increasing serial numbers (`serial_number >
+//   last_serial_number`, rejecting duplicates) unless `allow_zero_sentinel` is
+//   true and `serial_number == 0 && offset == 0 && struct_size ==
+//   buffer_length` (first-frame no-reply control sentinel).
 DOKAN_CORE_REPLY_STEP_STATUS DokanCoreStepReplyBatch(
     uint32_t buffer_length, uint32_t offset, uint32_t min_header_size,
-    uint32_t struct_size, uint32_t serial_number, uint32_t last_serial_number,
+    uint32_t struct_size, uint64_t serial_number, uint64_t last_serial_number,
     bool allow_batching, bool allow_zero_sentinel, uint32_t *out_next_offset);
+
+// Element count of EVENT_INFORMATION.Reserved; pinned in
+// sys/abi_static_asserts.c.
+#define DOKAN_CORE_EVENT_INFO_RESERVED_COUNT 6u
+
+// Validates EVENT_INFORMATION flags and must-be-zero reserved/metadata fields.
+// Returns false if `reserved6 == NULL`, any bit in `flags` lies outside
+// `valid_flags`, or any of `reserved0`, `meta_off`, `meta_bytes`, or
+// `reserved6[0..DOKAN_CORE_EVENT_INFO_RESERVED_COUNT - 1]` is non-zero.
+bool DokanCoreValidateEventInfoReserved(
+    uint32_t flags, uint32_t valid_flags, uint32_t reserved0, uint32_t meta_off,
+    uint32_t meta_bytes,
+    const uint64_t reserved6[DOKAN_CORE_EVENT_INFO_RESERVED_COUNT]);
 
 // Validates that an inline reply payload of `buffer_length` bytes fits within
 // `[buffer_offset, struct_size)` when `reads_inline_buffer` is true, and always

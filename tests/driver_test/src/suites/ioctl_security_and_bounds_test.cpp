@@ -386,7 +386,7 @@ bool VerifyVolumeControlFsctlsDeniedOnHandles(HANDLE disk, HANDLE volume_file,
 
     // Use SerialNumber = 0xFFFFFFFF so none of these touch a live pending IRP.
     EVENT_INFORMATION probe_in{};
-    probe_in.StructSize = sizeof(probe_in);
+    probe_in.Length = sizeof(probe_in);
     probe_in.SerialNumber = 0xFFFFFFFFu;
     const FsctlOutcome write_out = SendFsctlBounded(
         disk, FSCTL_EVENT_WRITE, &probe_in,
@@ -941,7 +941,7 @@ struct MalformedReplyState {
 void SendMalformedEventReply(const std::shared_ptr<MalformedReplyState> &st,
                              const EVENT_CONTEXT *ev, UCHAR want_mj) {
   EVENT_INFORMATION reply{};
-  reply.StructSize = sizeof(reply);
+  reply.Length = sizeof(reply);
   reply.SerialNumber = ev->SerialNumber;
   reply.Context = 1;
   reply.Status = st->reply_status;
@@ -964,7 +964,7 @@ void SendMalformedEventReply(const std::shared_ptr<MalformedReplyState> &st,
 EVENT_INFORMATION BuildPassThroughReply(const EVENT_CONTEXT *ev,
                                         MalformedReplyTarget target_kind) {
   EVENT_INFORMATION reply{};
-  reply.StructSize = sizeof(reply);
+  reply.Length = sizeof(reply);
   reply.SerialNumber = ev->SerialNumber;
   reply.Context = 1;
   reply.Status = STATUS_SUCCESS;
@@ -1020,7 +1020,7 @@ bool ProcessPulledEventBatch(const std::shared_ptr<MalformedReplyState> &st,
 void RunMalformedReplyPump(const std::shared_ptr<MalformedReplyState> &st) {
   std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
   EVENT_INFORMATION reply{};
-  reply.StructSize = sizeof(reply);
+  reply.Length = sizeof(reply);
   reply.PullEventTimeoutMs = 1;
   bool has_reply = true;
   const UCHAR want_mj = TargetToMajorFunction(st->target_kind);
@@ -2262,10 +2262,12 @@ TEST(IoctlSecurityAndBoundsSuite,
     }
 
     EVENT_INFORMATION token_req{};
-    token_req.StructSize = sizeof(token_req);
+    token_req.Length = sizeof(token_req);
     token_req.SerialNumber = 0xFFFFFFFFu;
     for (const ULONG tok_out_len :
-         {ULONG{0}, static_cast<ULONG>(sizeof(EVENT_INFORMATION) - 1),
+         {ULONG{0}, static_cast<ULONG>(DOKAN_EVENT_INFO_HEADER_SIZE - 1u),
+          static_cast<ULONG>(DOKAN_EVENT_INFO_HEADER_SIZE),
+          static_cast<ULONG>(sizeof(EVENT_INFORMATION) - 1),
           static_cast<ULONG>(sizeof(EVENT_INFORMATION)),
           static_cast<ULONG>(sizeof(EVENT_INFORMATION) + 1)}) {
       SCOPED_TRACE("get_access_token_out_len=" + std::to_string(tok_out_len));
@@ -2276,8 +2278,11 @@ TEST(IoctlSecurityAndBoundsSuite,
           disk, FSCTL_GET_ACCESS_TOKEN, &token_req,
           static_cast<ULONG>(sizeof(token_req)),
           tok_out_len > 0 ? out_buf.data() : nullptr, tok_out_len, timeout_ms);
+      const NTSTATUS expected_status =
+          tok_out_len < DOKAN_EVENT_INFO_HEADER_SIZE ? STATUS_BUFFER_TOO_SMALL
+                                                     : STATUS_INVALID_PARAMETER;
       EXPECT_FALSE(tok_out.timed_out);
-      EXPECT_EQ(tok_out.status, STATUS_INVALID_PARAMETER)
+      EXPECT_EQ(tok_out.status, expected_status)
           << fstest::core::FormatNtStatus(tok_out.status);
       EXPECT_EQ(tok_out.information, 0u);
       if (tok_out_len > 0) {
@@ -4976,7 +4981,7 @@ int RunSandboxedPrimaryTokenProbeHelper(const std::vector<std::wstring> &args) {
   shared->observed_imp_level = static_cast<DWORD>(level);
 
   EVENT_INFORMATION req{};
-  req.StructSize = sizeof(req);
+  req.Length = sizeof(req);
   req.SerialNumber = 0xFFFFFFFFu;
   EVENT_INFORMATION out{};
   const FsctlOutcome res = SendFsctlBounded(
@@ -5015,7 +5020,7 @@ TEST(IoctlSecurityAndBoundsSuite,
   // Positive control: unsandboxed caller reaches pending-IRP lookup and gets
   // STATUS_INVALID_PARAMETER for serial 0xFFFFFFFF.
   EVENT_INFORMATION ctrl_req{};
-  ctrl_req.StructSize = sizeof(ctrl_req);
+  ctrl_req.Length = sizeof(ctrl_req);
   ctrl_req.SerialNumber = 0xFFFFFFFFu;
   EVENT_INFORMATION ctrl_out{};
   const FsctlOutcome ctrl =
@@ -5311,7 +5316,7 @@ struct DuplicateEventWriteState {
 };
 
 bool ValidateLargeWritePayload(const std::vector<uint8_t> &buf,
-                               ULONG expected_serial,
+                               ULONG64 expected_serial,
                                ULONG expected_length) noexcept {
   if (buf.size() < expected_length || expected_length < sizeof(EVENT_CONTEXT)) {
     return false;
@@ -5320,6 +5325,8 @@ bool ValidateLargeWritePayload(const std::vector<uint8_t> &buf,
   const ULONG offset = full_ev->Operation.Write.BufferOffset;
   if (full_ev->SerialNumber != expected_serial ||
       full_ev->Length != expected_length ||
+      full_ev->HeaderSize != DOKAN_EVENT_CONTEXT_V3_0_SIZE ||
+      full_ev->Reserved0 != 0u || full_ev->EventFlags != 0u ||
       full_ev->Operation.Write.BufferLength != kLargeWriteSize ||
       offset > full_ev->Length || full_ev->Length - offset < kLargeWriteSize) {
     return false;
@@ -5337,7 +5344,7 @@ void HandleLargeWriteEvent(const std::shared_ptr<DuplicateEventWriteState> &st,
   if (req_len >= sizeof(EVENT_CONTEXT) &&
       req_len <= kMaxExpectedRequestLength) {
     EVENT_INFORMATION req{};
-    req.StructSize = sizeof(req);
+    req.Length = sizeof(req);
     req.SerialNumber = ev->SerialNumber;
     std::vector<uint8_t> first_buf(req_len, 0);
     const FsctlOutcome first =
@@ -5391,9 +5398,10 @@ bool CreateEventMatchesSuffix(const EVENT_CONTEXT *ev, ULONG_PTR info_bytes,
 }
 
 void HandleNonWriteEventWriteProbe(
-    const std::shared_ptr<DuplicateEventWriteState> &st, ULONG serial_number) {
+    const std::shared_ptr<DuplicateEventWriteState> &st,
+    ULONG64 serial_number) {
   EVENT_INFORMATION req{};
-  req.StructSize = sizeof(req);
+  req.Length = sizeof(req);
   req.SerialNumber = serial_number;
   std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, kRejectPoisonByte);
   const FsctlOutcome res = SendFsctlBounded(
@@ -5416,7 +5424,7 @@ void HandleShortOrNullWriteOutput(
   const ULONG req_len = ev->Operation.Write.RequestLength;
   st->request_length.store(req_len, std::memory_order_release);
   EVENT_INFORMATION req{};
-  req.StructSize = sizeof(req);
+  req.Length = sizeof(req);
   req.SerialNumber = ev->SerialNumber;
   std::vector<uint8_t> short_buf;
   void *out_ptr = nullptr;
@@ -5519,7 +5527,7 @@ void RunDuplicateEventWritePump(
       continue;
     }
     reply = EVENT_INFORMATION{};
-    reply.StructSize = sizeof(reply);
+    reply.Length = sizeof(reply);
     reply.SerialNumber = ev->SerialNumber;
     reply.Context = 1;
     reply.Status = STATUS_SUCCESS;
@@ -5995,7 +6003,7 @@ void RunGetAccessTokenOnReadPump(
       continue;
     }
     reply = EVENT_INFORMATION{};
-    reply.StructSize = sizeof(reply);
+    reply.Length = sizeof(reply);
     reply.SerialNumber = ev->SerialNumber;
     reply.Context = 1;
     reply.Status = STATUS_SUCCESS;
@@ -6004,7 +6012,7 @@ void RunGetAccessTokenOnReadPump(
     } else if (ev->MajorFunction == kIrpMjRead &&
                !probe->observed.load(std::memory_order_relaxed)) {
       EVENT_INFORMATION req{};
-      req.StructSize = sizeof(req);
+      req.Length = sizeof(req);
       req.SerialNumber = ev->SerialNumber;
       EVENT_INFORMATION tok_out{};
       const FsctlOutcome tok =
@@ -7593,7 +7601,7 @@ struct IncidentalPumpState {
 void RunIncidentalEventPump(const std::shared_ptr<IncidentalPumpState> &st) {
   std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
   EVENT_INFORMATION pull_in{};
-  pull_in.StructSize = sizeof(pull_in);
+  pull_in.Length = sizeof(pull_in);
   pull_in.PullEventTimeoutMs = 100;
   while (!st->stop.load(std::memory_order_acquire)) {
     const FsctlOutcome res = SendFsctlBounded(
@@ -8597,10 +8605,10 @@ void ExpectEventStartFailedInfo(const char *label, HANDLE global,
       << fstest::core::FormatNtStatus(info.DetailStatus);
 }
 
-EVENT_INFORMATION MakeSimpleReply(ULONG serial, NTSTATUS status,
+EVENT_INFORMATION MakeSimpleReply(ULONG64 serial, NTSTATUS status,
                                   ULONG64 context = 1, ULONG create_info = 0) {
   EVENT_INFORMATION reply{};
-  reply.StructSize = sizeof(reply);
+  reply.Length = sizeof(reply);
   reply.SerialNumber = serial;
   reply.Status = status;
   reply.Context = context;
@@ -8610,7 +8618,7 @@ EVENT_INFORMATION MakeSimpleReply(ULONG serial, NTSTATUS status,
 
 EVENT_INFORMATION MakeNonBlockingProbe() {
   EVENT_INFORMATION probe{};
-  probe.StructSize = sizeof(probe);
+  probe.Length = sizeof(probe);
   probe.SerialNumber = 0;
   probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
   return probe;
@@ -8648,9 +8656,9 @@ void AppendEventTrace(std::string *trace_out, size_t *logged_count,
   }
   ++(*logged_count);
   char hdr[96]{};
-  std::snprintf(hdr, sizeof(hdr), "[mj=0x%02x ser=%lu len=%lu",
+  std::snprintf(hdr, sizeof(hdr), "[mj=0x%02x ser=%llu len=%lu",
                 static_cast<unsigned int>(ev->MajorFunction),
-                static_cast<unsigned long>(ev->SerialNumber),
+                static_cast<unsigned long long>(ev->SerialNumber),
                 static_cast<unsigned long>(ev_len));
   *trace_out += hdr;
   if (ev->MajorFunction == kIrpMjCreate) {
@@ -8694,7 +8702,10 @@ void ForEachPulledEvent(
 }
 
 struct CapturedEvent {
-  ULONG serial = 0;
+  ULONG64 serial = 0;
+  USHORT header_size = 0;
+  UCHAR reserved0 = 0xFFu;
+  USHORT event_flags = 0xFFFFu;
 };
 
 bool PullUntilMatchingEvent(
@@ -8736,6 +8747,9 @@ bool PullUntilMatchingEvent(
                            &logged, ev, ev_len);
           if (!found && predicate(ev, ev_len)) {
             captured_out->serial = ev->SerialNumber;
+            captured_out->header_size = ev->HeaderSize;
+            captured_out->reserved0 = ev->Reserved0;
+            captured_out->event_flags = ev->EventFlags;
             found = true;
             return;
           }
@@ -8800,13 +8814,13 @@ void RunInvalidReplyHeaderChecks(HANDLE disk, DWORD timeout_ms) {
   struct FrameCase {
     const char *name;
     size_t buf_size;
-    ULONG struct_size;
-    ULONG serial;
+    ULONG length;
+    ULONG64 serial;
   };
   const std::array<FrameCase, 6> cases = {{
-      {"struct_size_zero", sizeof(EVENT_INFORMATION), 0u, 1u},
-      {"struct_size_below_min", sizeof(EVENT_INFORMATION), kMinHdr - 1u, 1u},
-      {"struct_size_past_remaining", sizeof(EVENT_INFORMATION),
+      {"length_zero", sizeof(EVENT_INFORMATION), 0u, 1u},
+      {"length_below_min", sizeof(EVENT_INFORMATION), kMinHdr - 1u, 1u},
+      {"length_past_remaining", sizeof(EVENT_INFORMATION),
        static_cast<ULONG>(sizeof(EVENT_INFORMATION) + 8u), 1u},
       {"unaligned_batch_overflow", 135u, 131u, 1u},
       {"serial_zero_trailing_min", sizeof(EVENT_INFORMATION), kMinHdr, 0u},
@@ -8817,7 +8831,7 @@ void RunInvalidReplyHeaderChecks(HANDLE disk, DWORD timeout_ms) {
     SCOPED_TRACE(tc.name);
     std::vector<uint8_t> buf(tc.buf_size, 0);
     auto *hdr = reinterpret_cast<PEVENT_INFORMATION>(buf.data());
-    hdr->StructSize = tc.struct_size;
+    hdr->Length = tc.length;
     hdr->SerialNumber = tc.serial;
     const FsctlOutcome out = SendFsctlBounded(
         disk, FSCTL_EVENT_PROCESS_N_PULL, buf.data(),
@@ -8831,7 +8845,7 @@ void RunInvalidReplyHeaderChecks(HANDLE disk, DWORD timeout_ms) {
        {ULONG{0}, kMinHdr - 1u,
         static_cast<ULONG>(sizeof(EVENT_INFORMATION) + 8u)}) {
     EVENT_INFORMATION req{};
-    req.StructSize = bad_size;
+    req.Length = bad_size;
     req.SerialNumber = 0xFFFFFFFFu;
     EVENT_INFORMATION tok_out{};
     const std::array<std::pair<const char *, ULONG>, 3> codes = {{
@@ -8881,6 +8895,332 @@ void RunNonBatchingRejectionCheck(DWORD timeout_ms) {
     slot_guard.Disarm();
   }
   EXPECT_FALSE(slot_guard.is_armed());
+}
+
+void ExpectCapturedEventContextHeader(const CapturedEvent &ev) {
+  EXPECT_EQ(ev.header_size, DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  EXPECT_EQ(ev.reserved0, 0u);
+  EXPECT_EQ(ev.event_flags, 0u);
+}
+
+void CloseRawTokenHandleIfValid(ULONG64 raw_handle) {
+  if (raw_handle == 0ULL || raw_handle == ~ULONG64{0}) {
+    return;
+  }
+#ifndef _WIN64
+  if (raw_handle > static_cast<ULONG64>(MAXULONG_PTR)) {
+    return;
+  }
+#endif
+  const HANDLE handle =
+      reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(raw_handle));
+  if (handle != nullptr && handle != INVALID_HANDLE_VALUE) {
+    ::CloseHandle(handle);
+  }
+}
+
+struct EventInfoMutation {
+  const char *name;
+  void (*apply)(EVENT_INFORMATION *);
+};
+
+std::vector<EventInfoMutation> BuildInvalidEventInfoMutations(
+    bool include_frame0_only_fields) {
+  std::vector<EventInfoMutation> mutations = {
+      {"flags_bit1", [](EVENT_INFORMATION *e) { e->Flags = 2u; }},
+      {"flags_nonblocking_and_bit1",
+       [](EVENT_INFORMATION *e) {
+         e->Flags = DOKAN_EVENT_INFO_NONBLOCKING | 2u;
+       }},
+      {"flags_high_bit", [](EVENT_INFORMATION *e) { e->Flags = 0x80000000u; }},
+      {"reserved0", [](EVENT_INFORMATION *e) { e->Reserved0 = 1u; }},
+      {"metadata_offset",
+       [](EVENT_INFORMATION *e) {
+         e->MetadataOffset = DOKAN_EVENT_INFO_HEADER_SIZE;
+       }},
+      {"metadata_bytes", [](EVENT_INFORMATION *e) { e->MetadataBytes = 8u; }},
+      {"reserved_0", [](EVENT_INFORMATION *e) { e->Reserved[0] = 1ULL; }},
+      {"reserved_1", [](EVENT_INFORMATION *e) { e->Reserved[1] = 1ULL; }},
+      {"reserved_2", [](EVENT_INFORMATION *e) { e->Reserved[2] = 1ULL; }},
+      {"reserved_3", [](EVENT_INFORMATION *e) { e->Reserved[3] = 1ULL; }},
+      {"reserved_4", [](EVENT_INFORMATION *e) { e->Reserved[4] = 1ULL; }},
+      {"reserved_5", [](EVENT_INFORMATION *e) { e->Reserved[5] = 1ULL; }},
+      {"reserved_5_high_bit",
+       [](EVENT_INFORMATION *e) { e->Reserved[5] = 1ULL << 63; }},
+  };
+  if (include_frame0_only_fields) {
+    mutations.push_back({"flags_nonblocking", [](EVENT_INFORMATION *e) {
+                           e->Flags = DOKAN_EVENT_INFO_NONBLOCKING;
+                         }});
+    mutations.push_back({"pull_timeout_1", [](EVENT_INFORMATION *e) {
+                           e->PullEventTimeoutMs = 1u;
+                         }});
+    mutations.push_back({"pull_timeout_max", [](EVENT_INFORMATION *e) {
+                           e->PullEventTimeoutMs = 0xFFFFFFFFu;
+                         }});
+  }
+  return mutations;
+}
+
+void ExpectAccessTokenOutputLengths(HANDLE disk, ULONG64 live_serial,
+                                    DWORD timeout_ms) {
+  constexpr ULONG kHdr = DOKAN_EVENT_INFO_HEADER_SIZE;
+  EVENT_INFORMATION tok_req{};
+  tok_req.Length = kHdr;
+  tok_req.SerialNumber = live_serial;
+  // Seed an ignored input field so METHOD_BUFFERED output checks verify the
+  // driver zeroes the shared 128-byte header in place.
+  tok_req.Status = STATUS_UNSUCCESSFUL;
+
+  // 127-byte output buffer must fail with STATUS_BUFFER_TOO_SMALL untouched.
+  std::vector<uint8_t> short_out(kHdr - 1u, kRejectPoisonByte);
+  const FsctlOutcome short_res = SendFsctlBounded(
+      disk, FSCTL_GET_ACCESS_TOKEN, &tok_req, kHdr, short_out.data(),
+      static_cast<ULONG>(short_out.size()), timeout_ms);
+  EXPECT_FALSE(short_res.timed_out);
+  EXPECT_EQ(short_res.status, STATUS_BUFFER_TOO_SMALL)
+      << fstest::core::FormatNtStatus(short_res.status);
+  EXPECT_EQ(short_res.information, 0u);
+  EXPECT_TRUE(
+      AllBytesEqual(short_out.data(), 0, short_out.size(), kRejectPoisonByte));
+
+  // 128-byte, 136-byte, and larger output buffers return the exact zeroed
+  // 128-byte header (Length == Information == 128) and leave trailing bytes
+  // untouched.
+  for (const ULONG out_len :
+       {kHdr, static_cast<ULONG>(sizeof(EVENT_INFORMATION)), ULONG{256}}) {
+    SCOPED_TRACE("access_token_out_len=" + std::to_string(out_len));
+    std::vector<uint8_t> out(out_len, kRejectPoisonByte);
+    const FsctlOutcome res =
+        SendFsctlBounded(disk, FSCTL_GET_ACCESS_TOKEN, &tok_req, kHdr,
+                         out.data(), out_len, timeout_ms);
+    EXPECT_FALSE(res.timed_out);
+    EXPECT_EQ(res.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(res.status);
+    if (!res.ok()) {
+      continue;
+    }
+    EXPECT_EQ(res.information, kHdr);
+    EVENT_INFORMATION parsed{};
+    std::memcpy(&parsed, out.data(), kHdr);
+    EXPECT_NE(parsed.Operation.AccessToken.Handle, 0ULL);
+    EVENT_INFORMATION expected{};
+    expected.Length = kHdr;
+    expected.SerialNumber = live_serial;
+    expected.Operation.AccessToken.Handle = parsed.Operation.AccessToken.Handle;
+    EXPECT_EQ(std::memcmp(out.data(), &expected, kHdr), 0);
+    EXPECT_TRUE(AllBytesEqual(out.data(), kHdr, out_len, kRejectPoisonByte));
+    if (res.information >= kHdr) {
+      CloseRawTokenHandleIfValid(parsed.Operation.AccessToken.Handle);
+    }
+  }
+}
+
+void ExpectControlFsctlHeaderRejections(HANDLE disk, ULONG64 live_serial,
+                                        DWORD timeout_ms) {
+  constexpr ULONG kHdr = DOKAN_EVENT_INFO_HEADER_SIZE;
+  // Shares the low 32 bits of the live pending IRP_MJ_CREATE to prove 64-bit
+  // serial matching does not truncate to ULONG (a truncated 0x806 lookup would
+  // hit IRP_MJ_CREATE and return STATUS_INVALID_PARAMETER instead of
+  // STATUS_CANCELLED; a truncated 0x80C lookup would succeed).
+  const ULONG64 high_alias_serial = live_serial | (1ULL << 32);
+
+  EVENT_INFORMATION valid_req{};
+  valid_req.Length = kHdr;
+  valid_req.SerialNumber = high_alias_serial;
+  const FsctlOutcome write_ctrl = SendFsctlBounded(
+      disk, FSCTL_EVENT_WRITE, &valid_req, kHdr, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(write_ctrl.timed_out);
+  EXPECT_EQ(write_ctrl.status, STATUS_CANCELLED)
+      << fstest::core::FormatNtStatus(write_ctrl.status);
+
+  const FsctlOutcome reset_ctrl = SendFsctlBounded(
+      disk, FSCTL_RESET_TIMEOUT, &valid_req, kHdr, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(reset_ctrl.timed_out);
+  EXPECT_EQ(reset_ctrl.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(reset_ctrl.status);
+
+  EVENT_INFORMATION alias_tok_out{};
+  const FsctlOutcome tok_alias = SendFsctlBounded(
+      disk, FSCTL_GET_ACCESS_TOKEN, &valid_req, kHdr, &alias_tok_out,
+      static_cast<ULONG>(sizeof(alias_tok_out)), timeout_ms);
+  EXPECT_FALSE(tok_alias.timed_out);
+  EXPECT_EQ(tok_alias.status, STATUS_INVALID_PARAMETER)
+      << fstest::core::FormatNtStatus(tok_alias.status);
+  if (tok_alias.ok()) {
+    CloseRawTokenHandleIfValid(alias_tok_out.Operation.AccessToken.Handle);
+  }
+
+  const auto mutations =
+      BuildInvalidEventInfoMutations(/*include_frame0_only_fields=*/true);
+  for (const auto &m : mutations) {
+    SCOPED_TRACE(m.name);
+    EVENT_INFORMATION req{};
+    req.Length = kHdr;
+    req.SerialNumber = high_alias_serial;
+    m.apply(&req);
+
+    const FsctlOutcome w_res = SendFsctlBounded(disk, FSCTL_EVENT_WRITE, &req,
+                                                kHdr, nullptr, 0, timeout_ms);
+    EXPECT_FALSE(w_res.timed_out);
+    EXPECT_EQ(w_res.status, STATUS_INVALID_PARAMETER)
+        << "FSCTL_EVENT_WRITE " << fstest::core::FormatNtStatus(w_res.status);
+    EXPECT_EQ(w_res.information, 0u);
+
+    const FsctlOutcome r_res = SendFsctlBounded(disk, FSCTL_RESET_TIMEOUT, &req,
+                                                kHdr, nullptr, 0, timeout_ms);
+    EXPECT_FALSE(r_res.timed_out);
+    EXPECT_EQ(r_res.status, STATUS_INVALID_PARAMETER)
+        << "FSCTL_RESET_TIMEOUT " << fstest::core::FormatNtStatus(r_res.status);
+    EXPECT_EQ(r_res.information, 0u);
+
+    // Probe FSCTL_GET_ACCESS_TOKEN against the live create serial so
+    // STATUS_INVALID_PARAMETER proves header rejection, not a serial miss.
+    req.SerialNumber = live_serial;
+    std::vector<uint8_t> tok_out(sizeof(EVENT_INFORMATION), kRejectPoisonByte);
+    const FsctlOutcome t_res = SendFsctlBounded(
+        disk, FSCTL_GET_ACCESS_TOKEN, &req, kHdr, tok_out.data(),
+        static_cast<ULONG>(tok_out.size()), timeout_ms);
+    EXPECT_FALSE(t_res.timed_out);
+    EXPECT_EQ(t_res.status, STATUS_INVALID_PARAMETER)
+        << "FSCTL_GET_ACCESS_TOKEN "
+        << fstest::core::FormatNtStatus(t_res.status);
+    EXPECT_EQ(t_res.information, 0u);
+    if (t_res.ok() && t_res.information >= kHdr) {
+      EVENT_INFORMATION leaked{};
+      std::memcpy(&leaked, tok_out.data(), kHdr);
+      CloseRawTokenHandleIfValid(leaked.Operation.AccessToken.Handle);
+    } else {
+      EXPECT_TRUE(
+          AllBytesEqual(tok_out.data(), 0, tok_out.size(), kRejectPoisonByte));
+    }
+  }
+}
+
+void ExpectPullFrame0HeaderRejections(HANDLE disk, ULONG64 live_serial,
+                                      DWORD timeout_ms) {
+  constexpr ULONG kHdr = DOKAN_EVENT_INFO_HEADER_SIZE;
+  // Frame 0 permits DOKAN_EVENT_INFO_NONBLOCKING and non-zero
+  // PullEventTimeoutMs, including on a 128-byte header-only control frame.
+  EVENT_INFORMATION valid_probe{};
+  valid_probe.Length = kHdr;
+  valid_probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
+  valid_probe.PullEventTimeoutMs = 1u;
+  const FsctlOutcome probe_res =
+      SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &valid_probe, kHdr,
+                       nullptr, 0, timeout_ms);
+  EXPECT_FALSE(probe_res.timed_out);
+  EXPECT_EQ(probe_res.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(probe_res.status);
+  EXPECT_EQ(probe_res.information, 0u);
+
+  // Unmatched 64-bit serial sharing live_serial's low 32 bits must not match
+  // or complete live_serial.
+  EVENT_INFORMATION alias_reply = MakeSimpleReply(
+      live_serial | (1ULL << 32), STATUS_ACCESS_DENIED, /*context=*/0u);
+  alias_reply.Length = kHdr;
+  const FsctlOutcome alias_res =
+      SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &alias_reply, kHdr,
+                       nullptr, 0, timeout_ms);
+  EXPECT_FALSE(alias_res.timed_out);
+  EXPECT_EQ(alias_res.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(alias_res.status);
+
+  const auto mutations =
+      BuildInvalidEventInfoMutations(/*include_frame0_only_fields=*/false);
+  const ULONG64 kSerials[] = {0ULL, live_serial};
+  for (const ULONG64 serial : kSerials) {
+    for (const auto &m : mutations) {
+      SCOPED_TRACE(std::string(m.name) + " serial=" + std::to_string(serial));
+      EVENT_INFORMATION req =
+          MakeSimpleReply(serial, STATUS_ACCESS_DENIED, /*context=*/0u);
+      m.apply(&req);
+      const FsctlOutcome res = SendFsctlBounded(
+          disk, FSCTL_EVENT_PROCESS_N_PULL, &req,
+          static_cast<ULONG>(sizeof(req)), nullptr, 0, timeout_ms);
+      EXPECT_FALSE(res.timed_out);
+      EXPECT_EQ(res.status, STATUS_INVALID_PARAMETER)
+          << fstest::core::FormatNtStatus(res.status);
+      EXPECT_EQ(res.information, 0u);
+    }
+  }
+}
+
+void RunRejectedReplyBatchLeavesFrame0Pending(
+    const char *label,
+    const std::function<std::vector<EVENT_INFORMATION>(ULONG64)> &build_batch,
+    DWORD timeout_ms) {
+  SCOPED_TRACE(label);
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  auto opened = std::make_shared<fstest::core::UniqueHandle>();
+  auto open_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto open_ok = std::make_shared<std::atomic<bool>>(false);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), DOKAN_EVENT_ALLOW_IPC_BATCHING,
+                            /*gc_interval_ms=*/0u, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  ASSERT_EQ(ArmRawSession(session.disk_handle(), timeout_ms).status,
+            STATUS_SUCCESS);
+
+  const std::wstring target =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\atomic_batch.txt";
+  {
+    ScopedWorker worker(timeout_ms);
+    RawSessionStopGuard stop_guard(&session, nullptr, timeout_ms);
+    ASSERT_TRUE(worker.Start([target, opened, open_status, open_ok] {
+      auto r = OpenNtObject(target, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                            kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+      open_status->store(r.status, std::memory_order_release);
+      if (r.ok()) {
+        *opened = std::move(*r.value);
+        open_ok->store(true, std::memory_order_release);
+      }
+    }));
+
+    CapturedEvent ev{};
+    std::string trace;
+    ASSERT_TRUE(PullUntilMatchingEvent(
+        session.disk_handle(), timeout_ms,
+        [](const EVENT_CONTEXT *ctx, ULONG len) {
+          return ctx->MajorFunction == kIrpMjCreate &&
+                 CreateEventMatchesSuffix(ctx, len, L"\\atomic_batch.txt");
+        },
+        &ev, &trace))
+        << trace;
+    ExpectCapturedEventContextHeader(ev);
+    ASSERT_NE(ev.serial, 0ULL);
+
+    const std::vector<EVENT_INFORMATION> batch = build_batch(ev.serial);
+    ASSERT_GE(batch.size(), 2u);
+    const FsctlOutcome res = SendFsctlBounded(
+        session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL, batch.data(),
+        static_cast<ULONG>(batch.size() * sizeof(EVENT_INFORMATION)), nullptr,
+        0, timeout_ms);
+    EXPECT_FALSE(res.timed_out);
+    EXPECT_EQ(res.status, STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(res.status);
+    EXPECT_EQ(res.information, 0u);
+
+    // Pre-lock batch rejection leaves frame 0's IRP queued and schedules a
+    // deferred unmount; releasing the session (which may lose the race to the
+    // deferred unmount) cancels the still-pending IRP with STATUS_CANCELLED
+    // rather than frame 0's STATUS_ACCESS_DENIED.
+    stop_guard.ReleaseNow();
+    ASSERT_TRUE(worker.Join(timeout_ms));
+  }
+  opened->reset();
+  EXPECT_FALSE(open_ok->load(std::memory_order_acquire));
+  const NTSTATUS final_status = open_status->load(std::memory_order_acquire);
+  EXPECT_EQ(final_status, STATUS_CANCELLED)
+      << fstest::core::FormatNtStatus(final_status);
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
 }
 
 std::wstring FormatGuidWithMountId(GUID base, ULONG mount_id) {
@@ -8938,7 +9278,7 @@ struct FcbIdPumpState {
 void RunFcbIdPump(const std::shared_ptr<FcbIdPumpState> &st) {
   std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0);
   EVENT_INFORMATION pull_in{};
-  pull_in.StructSize = sizeof(pull_in);
+  pull_in.Length = sizeof(pull_in);
   pull_in.PullEventTimeoutMs = 100;
   while (!st->stop.load(std::memory_order_acquire)) {
     const FsctlOutcome res = SendFsctlBounded(
@@ -9927,37 +10267,13 @@ TEST(IoctlSecurityAndBoundsSuite, PackedReplyBatchFramingAndValidation) {
                  CreateEventMatchesSuffix(ev, len, L"\\batch_1.txt");
         },
         &ev1));
-    // Header-only (128-byte) FSCTL_GET_ACCESS_TOKEN input must return a
-    // fully initialized 136-byte EVENT_INFORMATION with zeroed Buffer[0..7].
-    {
-      constexpr ULONG kHeaderOnlySize =
-          static_cast<ULONG>(offsetof(EVENT_INFORMATION, Buffer));
-      EVENT_INFORMATION tok_req{};
-      tok_req.StructSize = kHeaderOnlySize;
-      tok_req.SerialNumber = ev1.serial;
-      EVENT_INFORMATION tok_out{};
-      std::memset(&tok_out, 0xCC, sizeof(tok_out));
-      const FsctlOutcome tok_res =
-          SendFsctlBounded(session.disk_handle(), FSCTL_GET_ACCESS_TOKEN,
-                           &tok_req, kHeaderOnlySize, &tok_out,
-                           static_cast<ULONG>(sizeof(tok_out)), timeout_ms);
-      EXPECT_FALSE(tok_res.timed_out);
-      EXPECT_EQ(tok_res.status, STATUS_SUCCESS)
-          << fstest::core::FormatNtStatus(tok_res.status);
-      if (tok_res.ok()) {
-        EXPECT_EQ(tok_res.information, sizeof(EVENT_INFORMATION));
-        EXPECT_EQ(tok_out.StructSize, sizeof(EVENT_INFORMATION));
-        EXPECT_EQ(tok_out.SerialNumber, ev1.serial);
-        EXPECT_NE(tok_out.Operation.AccessToken.Handle, 0ULL);
-        for (size_t i = 0; i < sizeof(tok_out.Buffer); ++i) {
-          EXPECT_EQ(tok_out.Buffer[i], 0u) << "byte index=" << i;
-        }
-        if (tok_out.Operation.AccessToken.Handle != 0ULL) {
-          ::CloseHandle(reinterpret_cast<HANDLE>(
-              static_cast<ULONG_PTR>(tok_out.Operation.AccessToken.Handle)));
-        }
-      }
-    }
+    ExpectCapturedEventContextHeader(ev1);
+    ExpectAccessTokenOutputLengths(session.disk_handle(), ev1.serial,
+                                   timeout_ms);
+    ExpectControlFsctlHeaderRejections(session.disk_handle(), ev1.serial,
+                                       timeout_ms);
+    ExpectPullFrame0HeaderRejections(session.disk_handle(), ev1.serial,
+                                     timeout_ms);
     const EVENT_INFORMATION r1 =
         MakeSimpleReply(ev1.serial, STATUS_SUCCESS, 1, kFileOpened);
     ASSERT_EQ(
@@ -9968,7 +10284,7 @@ TEST(IoctlSecurityAndBoundsSuite, PackedReplyBatchFramingAndValidation) {
     ASSERT_TRUE(JoinWhilePumping(session.disk_handle(), &w1, timeout_ms));
     ASSERT_TRUE(h1.valid());
 
-    // Missing (already-completed) first entry with unaligned StructSize padded
+    // Missing (already-completed) first entry with unaligned Length padded
     // to 8 bytes must not stop the trailing live entry from completing.
     auto w2_done = std::make_shared<std::atomic<bool>>(false);
     auto w2_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
@@ -9995,12 +10311,13 @@ TEST(IoctlSecurityAndBoundsSuite, PackedReplyBatchFramingAndValidation) {
         << " w2_status="
         << fstest::core::FormatNtStatus(
                w2_status->load(std::memory_order_acquire));
+    ExpectCapturedEventContextHeader(ev2);
     ASSERT_GT(ev2.serial, ev1.serial);
     constexpr size_t kUnalignedSize = sizeof(EVENT_INFORMATION) + 3u;
     constexpr size_t kAlignedStride = (kUnalignedSize + 7u) & ~size_t{7u};
     std::vector<uint8_t> batch_a(kAlignedStride + sizeof(EVENT_INFORMATION), 0);
     auto *stale = reinterpret_cast<PEVENT_INFORMATION>(batch_a.data());
-    stale->StructSize = static_cast<ULONG>(kUnalignedSize);
+    stale->Length = static_cast<ULONG>(kUnalignedSize);
     stale->SerialNumber = ev1.serial;
     stale->Status = STATUS_SUCCESS;
     const EVENT_INFORMATION r2 =
@@ -10044,15 +10361,17 @@ TEST(IoctlSecurityAndBoundsSuite, PackedReplyBatchFramingAndValidation) {
                  CreateEventMatchesSuffix(ev, len, L"\\batch_3.txt");
         },
         &ev3));
+    ExpectCapturedEventContextHeader(ev_sec);
+    ExpectCapturedEventContextHeader(ev3);
     ASSERT_GT(ev3.serial, ev_sec.serial);
-    // Trailing non-matching serials (including duplicates) against a non-empty
-    // pending list must hit single-pass exhaustion without stalling or
-    // disturbing the two live pending IRPs.
+    // Strictly increasing trailing non-matching 64-bit serials crossing
+    // UINT32_MAX against a non-empty pending list must hit single-pass
+    // exhaustion without stalling or disturbing the two live pending IRPs.
     {
       std::vector<EVENT_INFORMATION> misses(64);
       for (size_t i = 0; i < misses.size(); ++i) {
-        misses[i] = MakeSimpleReply(0x7FFFFF00u + static_cast<ULONG>(i / 2u),
-                                    STATUS_SUCCESS);
+        misses[i] = MakeSimpleReply(0xFFFFFFE0ULL + static_cast<ULONG64>(i),
+                                    STATUS_SUCCESS, /*context=*/0u);
       }
       const FsctlOutcome miss_res = SendFsctlBounded(
           session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL, misses.data(),
@@ -10091,6 +10410,71 @@ TEST(IoctlSecurityAndBoundsSuite, PackedReplyBatchFramingAndValidation) {
   slot_guard.Disarm();
 
   ASSERT_NO_FATAL_FAILURE(RunNonBatchingRejectionCheck(timeout_ms));
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     ReplyBatchRejectsDuplicateSerialAndInvalidTrailingFrameBeforeApplying) {
+  static_assert(sizeof(EVENT_CONTEXT) == DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  static_assert(sizeof(EVENT_CONTEXT) == 128u);
+  static_assert(alignof(EVENT_CONTEXT) == 8u);
+  static_assert(sizeof(EVENT_INFORMATION) == 136u);
+  static_assert(alignof(EVENT_INFORMATION) == 8u);
+  static_assert(offsetof(EVENT_INFORMATION, Buffer) ==
+                DOKAN_EVENT_INFO_HEADER_SIZE);
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  ASSERT_NO_FATAL_FAILURE(RunRejectedReplyBatchLeavesFrame0Pending(
+      "duplicate_live_serial",
+      [](ULONG64 live_serial) {
+        return std::vector<EVENT_INFORMATION>{
+            MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED, /*context=*/0u),
+            MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED, /*context=*/0u),
+        };
+      },
+      timeout_ms));
+
+  ASSERT_NO_FATAL_FAILURE(RunRejectedReplyBatchLeavesFrame0Pending(
+      "duplicate_u64_trailing_serial",
+      [](ULONG64 live_serial) {
+        constexpr ULONG64 kHigh = 0x100000005ULL;
+        return std::vector<EVENT_INFORMATION>{
+            MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED, /*context=*/0u),
+            MakeSimpleReply(kHigh, STATUS_SUCCESS, /*context=*/0u),
+            MakeSimpleReply(kHigh, STATUS_SUCCESS, /*context=*/0u),
+        };
+      },
+      timeout_ms));
+
+  ASSERT_NO_FATAL_FAILURE(RunRejectedReplyBatchLeavesFrame0Pending(
+      "decreasing_u64_high_word_serial",
+      [](ULONG64 live_serial) {
+        return std::vector<EVENT_INFORMATION>{
+            MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED, /*context=*/0u),
+            MakeSimpleReply((2ULL << 32) + 1ULL, STATUS_SUCCESS,
+                            /*context=*/0u),
+            MakeSimpleReply((1ULL << 32) + 9ULL, STATUS_SUCCESS,
+                            /*context=*/0u),
+        };
+      },
+      timeout_ms));
+
+  const auto mutations =
+      BuildInvalidEventInfoMutations(/*include_frame0_only_fields=*/true);
+  for (const auto &m : mutations) {
+    ASSERT_NO_FATAL_FAILURE(RunRejectedReplyBatchLeavesFrame0Pending(
+        m.name,
+        [&m](ULONG64 live_serial) {
+          EVENT_INFORMATION frame1 = MakeSimpleReply(
+              live_serial + 1ULL, STATUS_SUCCESS, /*context=*/0u);
+          m.apply(&frame1);
+          return std::vector<EVENT_INFORMATION>{
+              MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED,
+                              /*context=*/0u),
+              frame1,
+          };
+        },
+        timeout_ms));
+  }
 }
 
 TEST(IoctlSecurityAndBoundsSuite,
@@ -10513,7 +10897,7 @@ bool ParkInfiniteOverlappedPull(HANDLE handle, DWORD out_size,
     return false;
   }
   EVENT_INFORMATION pull_in{};
-  pull_in.StructSize = sizeof(pull_in);
+  pull_in.Length = sizeof(pull_in);
   pull_in.PullEventTimeoutMs = 0;
   guard->req->Reset();
   if (::DeviceIoControl(handle, FSCTL_EVENT_PROCESS_N_PULL, &pull_in,
@@ -10602,7 +10986,7 @@ void ExpectUndersizedPullCallRejected(HANDLE disk, const void *in_buf,
 void ExpectUndersizedPurePullsRejected(HANDLE disk, DWORD timeout_ms) {
   const EVENT_INFORMATION nb = MakeNonBlockingProbe();
   EVENT_INFORMATION block_in{};
-  block_in.StructSize = sizeof(block_in);
+  block_in.Length = sizeof(block_in);
   block_in.PullEventTimeoutMs = 0u;  // Infinite; parking would time out.
   std::vector<uint8_t> small_out(EVENT_CONTEXT_MAX_SIZE - 1u,
                                  kRejectPoisonByte);
@@ -10646,11 +11030,11 @@ bool StartFileFsSizeQueryWorker(
 }
 
 std::vector<uint8_t> BuildFileFsSizeReply(
-    ULONG serial, const fstest::nt::FileFsSizeInfo &info, bool non_blocking) {
+    ULONG64 serial, const fstest::nt::FileFsSizeInfo &info, bool non_blocking) {
   constexpr size_t kHeaderBytes = offsetof(EVENT_INFORMATION, Buffer);
   std::vector<uint8_t> buf(kHeaderBytes + sizeof(info), 0u);
   EVENT_INFORMATION hdr{};
-  hdr.StructSize = static_cast<ULONG>(buf.size());
+  hdr.Length = static_cast<ULONG>(buf.size());
   hdr.SerialNumber = serial;
   hdr.Status = STATUS_SUCCESS;
   hdr.Flags = non_blocking ? DOKAN_EVENT_INFO_NONBLOCKING : 0u;
@@ -10882,7 +11266,7 @@ TEST(IoctlSecurityAndBoundsSuite,
 
 struct PulledCreateSummary {
   std::wstring name;
-  ULONG serial = 0;
+  ULONG64 serial = 0;
   ULONG frame_length = 0;
 };
 
@@ -13414,7 +13798,7 @@ bool BuildPendingReply(const std::shared_ptr<PendingReplyProbeState> &st,
                        const EVENT_CONTEXT *ev, ULONG ev_bytes,
                        EVENT_INFORMATION *reply) {
   *reply = EVENT_INFORMATION{};
-  reply->StructSize = sizeof(*reply);
+  reply->Length = sizeof(*reply);
   reply->SerialNumber = ev->SerialNumber;
   reply->Context =
       (ev->Context != 0) ? ev->Context : kPendingReplyIncidentalContext;
@@ -17317,6 +17701,14 @@ bool ForEachRawEventFrame(const uint8_t *raw, size_t total_bytes, Fn &&on_frame,
     const size_t frame_len = static_cast<size_t>(ev.Length);
     if (frame_len < sizeof(EVENT_CONTEXT) || frame_len > total_bytes - offset) {
       *error_out = "Invalid EVENT_CONTEXT.Length: " + std::to_string(ev.Length);
+      return false;
+    }
+    if (ev.HeaderSize != DOKAN_EVENT_CONTEXT_V3_0_SIZE || ev.Reserved0 != 0u ||
+        ev.EventFlags != 0u) {
+      *error_out = "Invalid EVENT_CONTEXT header fields: HeaderSize=" +
+                   std::to_string(ev.HeaderSize) +
+                   " Reserved0=" + std::to_string(ev.Reserved0) +
+                   " EventFlags=" + std::to_string(ev.EventFlags);
       return false;
     }
     on_frame(raw + offset, ev, frame_len);

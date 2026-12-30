@@ -559,23 +559,8 @@ static BOOL ValidateEventContextBatch(_In_ const DOKAN_IO_BATCH *IoBatch,
   size_t remaining = (size_t)IoBatch->NumberOfBytesTransferred;
   LONG count = 0;
   while (remaining > 0u) {
-    if (remaining < sizeof(EVENT_CONTEXT)) {
-      DokanDbgPrintW(
-          L"Dokan Error: Truncated EVENT_CONTEXT frame "
-          L"(remaining=%Iu).\n",
-          remaining);
-      return FALSE;
-    }
-    assert(((uintptr_t)context % 8u) == 0u);
-    ULONG contextLength = context->Length;
     size_t advance = 0u;
-    if (!DokanCoreStepEventContextBatch(remaining, contextLength,
-                                        (uint32_t)sizeof(EVENT_CONTEXT),
-                                        &advance)) {
-      DokanDbgPrintW(
-          L"Dokan Error: Invalid EVENT_CONTEXT length %lu "
-          L"(remaining=%Iu).\n",
-          contextLength, remaining);
+    if (!DokanValidateEventContextFrame(context, remaining, &advance)) {
       return FALSE;
     }
     ++count;
@@ -808,7 +793,7 @@ int DOKANAPI DokanMain(PDOKAN_OPTIONS DokanOptions,
 static BOOL ArmEventDispatch(_In_ PDOKAN_INSTANCE DokanInstance) {
   EVENT_INFORMATION probe;
   ZeroMemory(&probe, sizeof(probe));
-  probe.StructSize = sizeof(EVENT_INFORMATION);
+  probe.Length = sizeof(EVENT_INFORMATION);
   probe.SerialNumber = 0;
   probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
 
@@ -1247,8 +1232,8 @@ VOID ReleaseDokanOpenInfo(PDOKAN_IO_EVENT IoEvent) {
   PushFileOpenInfo(openInfo);
   IoEvent->DokanOpenInfo = NULL;
   if (IoEvent->EventResult) {
-    // Clear the closed OpenId from any late reply frame; the driver ignores
-    // Context on non-create replies.
+    // Keep Context zeroed on any late reply frame; Context is create-only and
+    // must be 0 on non-create replies.
     IoEvent->EventResult->Context = 0;
   }
   if (fileNameForClose) {

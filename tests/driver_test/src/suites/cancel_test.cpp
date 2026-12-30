@@ -3805,7 +3805,7 @@ TEST(CancelSuite, CancelIoExAndCancelSynchronousIoOnBlockingPull) {
   ASSERT_TRUE(overlapped_handle.valid())
       << fstest::core::FormatWin32Error(::GetLastError());
   EVENT_INFORMATION pull_in{};
-  pull_in.StructSize = sizeof(pull_in);
+  pull_in.Length = sizeof(pull_in);
   pull_in.PullEventTimeoutMs = 0;
 
   for (int mode = 0; mode < 2; ++mode) {
@@ -5142,7 +5142,7 @@ void HandleRawEventNoKeepalive(HANDLE disk, const EVENT_CONTEXT *ev,
     return;
   }
   EVENT_INFORMATION reply{};
-  reply.StructSize = sizeof(reply);
+  reply.Length = sizeof(reply);
   reply.SerialNumber = ev->SerialNumber;
   reply.Context = ev->Context;
   reply.Status = STATUS_NOT_IMPLEMENTED;
@@ -5175,7 +5175,7 @@ struct RawNoKeepaliveState {
 void RunRawNoKeepalivePullLoop(
     const std::shared_ptr<RawNoKeepaliveState> &state, DWORD timeout_ms) {
   EVENT_INFORMATION pull_in{};
-  pull_in.StructSize = sizeof(pull_in);
+  pull_in.Length = sizeof(pull_in);
   pull_in.PullEventTimeoutMs = 200;
   std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE * 4u, 0);
 
@@ -5223,7 +5223,7 @@ TEST(CancelSuite, CancelSynchronousCreateWithoutKeepaliveDoesNotUnmount) {
   // Arm Vcb->HasEventWait synchronously before opening any file so
   // DokanDispatchCreate never takes the pre-start dummy-handle path.
   EVENT_INFORMATION arm_probe{};
-  arm_probe.StructSize = sizeof(arm_probe);
+  arm_probe.Length = sizeof(arm_probe);
   arm_probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
   const FsctlOutcome armed =
       SendFsctlBounded(session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL,

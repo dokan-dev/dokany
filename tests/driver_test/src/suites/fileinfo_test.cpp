@@ -251,7 +251,7 @@ struct DeferredQueryState {
   ULONG info_class = 0;
   ULONG expected_request_len = 0;
   bool captured = false;
-  ULONG serial = 0;
+  ULONG64 serial = 0;
   ULONG64 context = 0;
   ULONG captured_info_class = 0;
 };
@@ -260,7 +260,7 @@ struct DeferredWriteState {
   bool armed = false;
   LONGLONG expected_end = 0;
   bool captured = false;
-  ULONG serial = 0;
+  ULONG64 serial = 0;
   ULONG64 context = 0;
   ULONG length = 0;
   LONGLONG end_offset = 0;
@@ -275,7 +275,7 @@ enum class DeferredOpKind {
 struct DeferredOpState {
   DeferredOpKind kind = DeferredOpKind::kNone;
   bool captured = false;
-  ULONG serial = 0;
+  ULONG64 serial = 0;
   ULONG64 context = 0;
   ULONG create_info = 0;
 };
@@ -314,7 +314,7 @@ struct RawReplyBuffer {
   std::vector<uint64_t> words;
   ULONG byte_size = 0;
 
-  EVENT_INFORMATION *Reset(ULONG serial_number, ULONG64 context,
+  EVENT_INFORMATION *Reset(ULONG64 serial_number, ULONG64 context,
                            ULONG payload_bytes = 0) {
     constexpr size_t kBufOffset = offsetof(EVENT_INFORMATION, Buffer);
     const size_t total =
@@ -325,7 +325,7 @@ struct RawReplyBuffer {
     words.assign(word_count, 0u);
     byte_size = static_cast<ULONG>(total);
     auto *reply = reinterpret_cast<EVENT_INFORMATION *>(words.data());
-    reply->StructSize = byte_size;
+    reply->Length = byte_size;
     reply->SerialNumber = serial_number;
     reply->Context = context;
     reply->BufferLength = payload_bytes;
@@ -401,7 +401,7 @@ bool TryCaptureDeferredQuery(RawQueryPumpState *st, const EVENT_CONTEXT *ev) {
   return true;
 }
 
-void BuildSizeQueryReply(ULONG serial, ULONG64 context, ULONG info_class,
+void BuildSizeQueryReply(ULONG64 serial, ULONG64 context, ULONG info_class,
                          LONGLONG alloc_size, LONGLONG end_of_file,
                          NTSTATUS status, RawReplyBuffer *reply_buf) {
   if (!fstest::nt::NtSuccess(status)) {
@@ -525,7 +525,7 @@ void ArmDeferredOp(RawQueryPumpState *st, DeferredOpKind kind) {
 }
 
 bool TryCaptureDeferredOp(RawQueryPumpState *st, DeferredOpKind kind,
-                          ULONG serial, ULONG64 context, ULONG create_info) {
+                          ULONG64 serial, ULONG64 context, ULONG create_info) {
   std::lock_guard<std::mutex> lock(st->mu);
   if (st->deferred_op.kind != kind || st->deferred_op.captured) {
     return false;
@@ -805,7 +805,7 @@ void HandleRawRead(const RawQueryPumpState *st, const EVENT_CONTEXT *ev,
 
 bool HandleRawWrite(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
                     RawReplyBuffer *reply_buf) {
-  // IRP_MJ_WRITE replies carry no inline payload: StructSize stays
+  // IRP_MJ_WRITE replies carry no inline payload: Length stays
   // sizeof(EVENT_INFORMATION) while BufferLength reports bytes written.
   const ULONG written = ev->Operation.Write.BufferLength;
   const LONGLONG offset = ev->Operation.Write.ByteOffset.QuadPart;
