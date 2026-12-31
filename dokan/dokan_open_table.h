@@ -38,16 +38,21 @@ extern "C" {
 /**
  * Intrusive handle-table entry embedded in each DOKAN_OPEN_INFO.
  *
- * ClosePending and CloseProcessId are written by DokanOpenTableTakeForClose
+ * CreateSerialNumber must be populated by the caller before
+ * DokanOpenTableInsert (and is preserved by Insert, cleared by
+ * DokanOpenEntryInit). ClosePending, OrphanCleanupPending, and CloseProcessId
+ * are written by DokanOpenTableTakeForClose or DokanOpenTableTakeForOrphan
  * before the table's reference is dropped; read them only after
  * DokanOpenEntryRelease returns TRUE.
  */
 typedef struct _DOKAN_OPEN_ENTRY {
   LIST_ENTRY BucketEntry;
   ULONG64 OpenId;
+  ULONG64 CreateSerialNumber;
   volatile LONG RefCount;
   ULONG CloseProcessId;
   BOOL ClosePending;
+  BOOL OrphanCleanupPending;
 } DOKAN_OPEN_ENTRY, *PDOKAN_OPEN_ENTRY;
 
 /** Single lock-striped shard of a DOKAN_OPEN_TABLE. */
@@ -97,7 +102,8 @@ ULONG64 DokanOpenTableInsert(PDOKAN_OPEN_TABLE Table, PDOKAN_OPEN_ENTRY Entry);
 /**
  * Looks up OpenId and acquires one caller-owned reference. Returns NULL if
  * Table is NULL or uninitialized, OpenId is invalid (including 0), or the
- * entry is absent or already removed by DokanOpenTableTakeForClose.
+ * entry is absent or already removed by DokanOpenTableTakeForClose or
+ * DokanOpenTableTakeForOrphan.
  */
 PDOKAN_OPEN_ENTRY DokanOpenTableAcquire(PDOKAN_OPEN_TABLE Table,
                                         ULONG64 OpenId);
@@ -105,19 +111,34 @@ PDOKAN_OPEN_ENTRY DokanOpenTableAcquire(PDOKAN_OPEN_TABLE Table,
 /**
  * Atomically removes OpenId from Table, records CloseProcessId and sets
  * ClosePending to TRUE, and transfers the table's reference to the caller.
- * Subsequent Acquire or TakeForClose calls for OpenId return NULL. Returns NULL
- * if Table is NULL or uninitialized, OpenId is invalid, or OpenId is absent.
+ * Subsequent Acquire, TakeForClose, or TakeForOrphan calls for OpenId return
+ * NULL. Returns NULL if Table is NULL or uninitialized, OpenId is invalid, or
+ * OpenId is absent.
  */
 PDOKAN_OPEN_ENTRY DokanOpenTableTakeForClose(PDOKAN_OPEN_TABLE Table,
                                              ULONG64 OpenId,
                                              ULONG CloseProcessId);
 
 /**
+ * Atomically removes OpenId from Table only when ExpectedCreateSerial is
+ * non-zero and matches Entry->CreateSerialNumber, leaving the entry intact on
+ * mismatch. On match, sets ClosePending and OrphanCleanupPending to TRUE and
+ * CloseProcessId to 0, and transfers the table's reference to the caller.
+ * Subsequent Acquire, TakeForClose, or TakeForOrphan calls for OpenId return
+ * NULL. Returns NULL if Table is NULL or uninitialized, OpenId is invalid,
+ * ExpectedCreateSerial is 0, OpenId is absent, or CreateSerialNumber differs.
+ */
+PDOKAN_OPEN_ENTRY DokanOpenTableTakeForOrphan(PDOKAN_OPEN_TABLE Table,
+                                              ULONG64 OpenId,
+                                              ULONG64 ExpectedCreateSerial);
+
+/**
  * Releases one reference acquired from DokanOpenTableAcquire,
- * DokanOpenTableTakeForClose, or DokanOpenTableDestroy. Returns TRUE when the
- * reference count drops to 0, granting the caller exclusive ownership to
- * destroy or recycle Entry (and synchronizing with all prior releases and
- * TakeForClose). Returns FALSE if Entry is NULL or references remain.
+ * DokanOpenTableTakeForClose, DokanOpenTableTakeForOrphan, or
+ * DokanOpenTableDestroy. Returns TRUE when the reference count drops to 0,
+ * granting the caller exclusive ownership to destroy or recycle Entry (and
+ * synchronizing with all prior releases, TakeForClose, and TakeForOrphan).
+ * Returns FALSE if Entry is NULL or references remain.
  */
 BOOL DokanOpenEntryRelease(PDOKAN_OPEN_ENTRY Entry);
 

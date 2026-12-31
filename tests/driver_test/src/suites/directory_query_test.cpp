@@ -379,6 +379,18 @@ void SendRawReply(HANDLE disk, const void *reply, ULONG reply_size,
                                      reply_size, nullptr, 0, timeout_ms));
 }
 
+void SendRawCreateReply(HANDLE disk, EVENT_INFORMATION *reply,
+                        DWORD timeout_ms) {
+  reply->Flags |= DOKAN_EVENT_INFO_CREATE_REPLY | DOKAN_EVENT_INFO_NO_PULL;
+  EVENT_CONTEXT orphan_out{};
+  void *out_ptr = (reply->Status >= 0) ? &orphan_out : nullptr;
+  const ULONG out_len =
+      (reply->Status >= 0) ? DOKAN_EVENT_CONTEXT_V3_0_SIZE : 0u;
+  static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, reply,
+                                     sizeof(*reply), out_ptr, out_len,
+                                     timeout_ms));
+}
+
 void ReplySimpleCreate(HANDLE disk, ULONG64 serial, ULONG64 context,
                        ULONG create_flags, DWORD timeout_ms) {
   EVENT_INFORMATION reply{};
@@ -388,21 +400,24 @@ void ReplySimpleCreate(HANDLE disk, ULONG64 serial, ULONG64 context,
   reply.Context = context;
   reply.Operation.Create.Flags = create_flags;
   reply.Operation.Create.Information = kFileOpened;
-  SendRawReply(disk, &reply, sizeof(reply), timeout_ms);
+  SendRawCreateReply(disk, &reply, timeout_ms);
 }
 
 void ReplyIncidental(HANDLE disk, const EVENT_CONTEXT *ev, DWORD timeout_ms) {
-  if (ev->MajorFunction == kIrpMjClose) {
+  if (ev->SerialNumber == 0u || ev->MajorFunction == kIrpMjClose ||
+      ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
     return;
   }
   EVENT_INFORMATION reply{};
   reply.Length = sizeof(reply);
   reply.SerialNumber = ev->SerialNumber;
-  reply.Context = ev->Context;
   if (ev->MajorFunction == kIrpMjCreate) {
     reply.Status = STATUS_SUCCESS;
     reply.Operation.Create.Information = kFileOpened;
-  } else if (ev->MajorFunction == kIrpMjCleanup) {
+    SendRawCreateReply(disk, &reply, timeout_ms);
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjCleanup) {
     reply.Status = STATUS_SUCCESS;
   } else {
     reply.Status = STATUS_NOT_IMPLEMENTED;
@@ -710,7 +725,7 @@ void PumpRawRegularFileEvents(const std::shared_ptr<RawDirPumpState> &st) {
             st->dir_control_events_seen.fetch_add(1, std::memory_order_relaxed);
             const auto reply =
                 BuildDirReply(ev->SerialNumber, STATUS_INVALID_PARAMETER,
-                              ev->Context, 0, nullptr, 0, 0);
+                              /*context=*/0u, 0, nullptr, 0, 0);
             SendRawReply(st->disk.get(), reply.data(),
                          static_cast<ULONG>(reply.size()), st->timeout_ms);
           } else {
@@ -835,7 +850,7 @@ std::vector<uint8_t> BuildCursorStepReply(int step, const EVENT_CONTEXT *ev) {
       // advances cursor to 19 before the oversized restart reply in step 7.
       const auto entry = BuildSingleBothDirEntry(L"one.txt", 1);
       const ULONG next_index = (step == 0) ? 7u : 19u;
-      return BuildDirReply(ev->SerialNumber, STATUS_SUCCESS, ev->Context,
+      return BuildDirReply(ev->SerialNumber, STATUS_SUCCESS, /*context=*/0u,
                            next_index, entry.data(),
                            static_cast<ULONG>(entry.size()),
                            static_cast<ULONG>(entry.size()));
@@ -845,8 +860,9 @@ std::vector<uint8_t> BuildCursorStepReply(int step, const EVENT_CONTEXT *ev) {
       // Step 1 (non-restart) must keep cursor 7; step 5 (SL_RESTART_SCAN) must
       // rewind cursor 11 -> 0. Both must ignore bogus Index=999, leave the
       // caller output buffer untouched, and report Information == 0.
-      return BuildDirReply(ev->SerialNumber, STATUS_ACCESS_DENIED, ev->Context,
-                           /*dir_index=*/999, kBogusPayload.data(),
+      return BuildDirReply(ev->SerialNumber, STATUS_ACCESS_DENIED,
+                           /*context=*/0u, /*dir_index=*/999,
+                           kBogusPayload.data(),
                            static_cast<ULONG>(kBogusPayload.size()),
                            static_cast<ULONG>(kBogusPayload.size()));
     case 2: {
@@ -854,7 +870,7 @@ std::vector<uint8_t> BuildCursorStepReply(int step, const EVENT_CONTEXT *ev) {
       // to 11.
       const auto entry = BuildSingleBothDirEntry(L"two.txt", 2);
       return BuildDirReply(ev->SerialNumber, STATUS_BUFFER_OVERFLOW,
-                           ev->Context, /*dir_index=*/11, entry.data(),
+                           /*context=*/0u, /*dir_index=*/11, entry.data(),
                            static_cast<ULONG>(entry.size()),
                            static_cast<ULONG>(entry.size()));
     }
@@ -866,19 +882,19 @@ std::vector<uint8_t> BuildCursorStepReply(int step, const EVENT_CONTEXT *ev) {
       // rewinds cursor 19 -> 0 (ignoring bogus Index=777).
       const ULONG oversized = ev->Operation.Directory.BufferLength + 16;
       std::vector<uint8_t> payload(oversized, 0x3Cu);
-      return BuildDirReply(ev->SerialNumber, STATUS_SUCCESS, ev->Context,
+      return BuildDirReply(ev->SerialNumber, STATUS_SUCCESS, /*context=*/0u,
                            /*dir_index=*/777, payload.data(), oversized,
                            oversized);
     }
     case 4:
       // Step 4: non-restart query verifies step 3 preserved cursor 11, then
       // returns STATUS_NO_MORE_FILES with bogus Index=888 (preserving 11).
-      return BuildDirReply(ev->SerialNumber, STATUS_NO_MORE_FILES, ev->Context,
-                           /*dir_index=*/888, nullptr, 0, 0);
+      return BuildDirReply(ev->SerialNumber, STATUS_NO_MORE_FILES,
+                           /*context=*/0u, /*dir_index=*/888, nullptr, 0, 0);
     default:
       // Step 8: observe cursor rewound to 0 by step 7 and finish cleanly.
-      return BuildDirReply(ev->SerialNumber, STATUS_NO_MORE_FILES, ev->Context,
-                           /*dir_index=*/0, nullptr, 0, 0);
+      return BuildDirReply(ev->SerialNumber, STATUS_NO_MORE_FILES,
+                           /*context=*/0u, /*dir_index=*/0, nullptr, 0, 0);
   }
 }
 
@@ -1204,8 +1220,10 @@ std::vector<DirChainStep> BuildDirChainSteps(bool include_extd_both) {
       nt::FileInfoClass::FileIdExtdBothDirectoryInformation;
   constexpr auto kNames = nt::FileInfoClass::FileNamesInformation;
   constexpr auto kReparse = nt::FileInfoClass::FileReparsePointInformation;
-  constexpr ULONG64 kCtx = kChainDirContext;
-  constexpr ULONG64 kBogusCtx = 9999u;
+  // Non-create replies must carry Context == 0; ccb->UserContext remains pinned
+  // to kChainDirContext from the create reply (non-zero non-create Context
+  // rejection is covered by IoctlSecurityAndBoundsSuite).
+  constexpr ULONG64 kCtx = 0u;
   const std::vector<uint8_t> empty;
 
   // "a.txt" is 10 bytes: header 94 + 10 = 104 (8-byte aligned).
@@ -1282,8 +1300,8 @@ std::vector<DirChainStep> BuildDirChainSteps(bool include_extd_both) {
   std::vector<DirChainStep> steps = {
       {"valid_two_both", kBoth, TRUE, STATUS_SUCCESS, kCtx, 5u, valid_two,
        STATUS_SUCCESS, true, 0u},
-      {"next_u32_max_and_bogus_ctx", kBoth, FALSE, STATUS_SUCCESS, kBogusCtx,
-       101u, next_max, STATUS_INVALID_PARAMETER, false, 5u},
+      {"next_u32_max", kBoth, FALSE, STATUS_SUCCESS, kCtx, 101u, next_max,
+       STATUS_INVALID_PARAMETER, false, 5u},
       {"next_unaligned_both", kBoth, FALSE, STATUS_SUCCESS, kCtx, 102u,
        next_unaligned, STATUS_INVALID_PARAMETER, false, 5u},
       {"next_past_end_short_tail", kBoth, FALSE, STATUS_SUCCESS, kCtx, 103u,
@@ -1407,7 +1425,7 @@ TEST(DirectoryQuerySuite,
           const size_t idx = static_cast<size_t>(step);
           if (idx >= steps->size()) {
             return BuildDirReply(ev->SerialNumber, STATUS_NO_MORE_FILES,
-                                 ev->Context, 0u, nullptr, 0u, 0u);
+                                 /*context=*/0u, 0u, nullptr, 0u, 0u);
           }
           const DirChainStep &tc = (*steps)[idx];
           const ULONG len = static_cast<ULONG>(tc.payload.size());
@@ -1613,8 +1631,8 @@ TEST(DirectoryQuerySuite, RestartScanCancelRewindsCursor) {
         [parked](int step, const EVENT_CONTEXT *ev) -> std::vector<uint8_t> {
           if (step == 0) {
             const auto entry = BuildSingleBothDirEntry(L"one.txt", 1);
-            return BuildDirReply(ev->SerialNumber, STATUS_SUCCESS, ev->Context,
-                                 /*dir_index=*/7u, entry.data(),
+            return BuildDirReply(ev->SerialNumber, STATUS_SUCCESS,
+                                 /*context=*/0u, /*dir_index=*/7u, entry.data(),
                                  static_cast<ULONG>(entry.size()),
                                  static_cast<ULONG>(entry.size()));
           }
@@ -1623,7 +1641,8 @@ TEST(DirectoryQuerySuite, RestartScanCancelRewindsCursor) {
             return {};
           }
           return BuildDirReply(ev->SerialNumber, STATUS_NO_MORE_FILES,
-                               ev->Context, /*dir_index=*/0u, nullptr, 0u, 0u);
+                               /*context=*/0u, /*dir_index=*/0u, nullptr, 0u,
+                               0u);
         });
   }));
 
@@ -1731,15 +1750,15 @@ void DispatchTimeoutDirEvent(RawTimeoutDirState *st, std::array<int, 2> *steps,
     if (step == 0) {
       const auto entry = BuildSingleBothDirEntry(L"one.txt", 1);
       const auto reply = BuildDirReply(
-          ev->SerialNumber, STATUS_SUCCESS, ev->Context, /*dir_index=*/7u,
+          ev->SerialNumber, STATUS_SUCCESS, /*context=*/0u, /*dir_index=*/7u,
           entry.data(), static_cast<ULONG>(entry.size()),
           static_cast<ULONG>(entry.size()));
       SendRawReply(st->disk.get(), reply.data(),
                    static_cast<ULONG>(reply.size()), st->timeout_ms);
     } else if (step >= 2) {
       const auto reply =
-          BuildDirReply(ev->SerialNumber, STATUS_NO_MORE_FILES, ev->Context,
-                        /*dir_index=*/0u, nullptr, 0u, 0u);
+          BuildDirReply(ev->SerialNumber, STATUS_NO_MORE_FILES,
+                        /*context=*/0u, /*dir_index=*/0u, nullptr, 0u, 0u);
       SendRawReply(st->disk.get(), reply.data(),
                    static_cast<ULONG>(reply.size()), st->timeout_ms);
     }

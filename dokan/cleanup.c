@@ -46,6 +46,9 @@ VOID DispatchCleanup(PDOKAN_IO_EVENT IoEvent) {
   }
 
   if (IoEvent->DokanInstance->DokanOperations->Cleanup) {
+    if (IoEvent->DokanOpenInfo != NULL) {
+      InterlockedExchange(&IoEvent->DokanOpenInfo->CleanedUp, 1);
+    }
     // ignore return value
     IoEvent->DokanInstance->DokanOperations->Cleanup(fileName->Buffer,
                                                      &IoEvent->DokanFileInfo);

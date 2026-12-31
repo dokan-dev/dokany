@@ -5,14 +5,6 @@
     "dokan_driver": {
       "description": "dokan_driver_test.exe against installed dokan3.sys under Driver Verifier",
       "xfails": {
-        "CancelSuite.CanceledCreateDeliversOrphanCleanupAndClose": {
-          "reason": "DokanCompleteIrp discards late IRP_MJ_CREATE user-mode replies after cancellation without delivering synthetic Cleanup/CloseFile, leaking DOKAN_OPEN_INFO and Context (#1461).",
-          "gap": "GAP-06"
-        },
-        "CancelSuite.TimedOutCreateDeliversOrphanCleanupAndClose": {
-          "reason": "DokanCompleteIrp discards late IRP_MJ_CREATE user-mode replies after timeout without delivering synthetic Cleanup/CloseFile, leaking DOKAN_OPEN_INFO and Context (#1461).",
-          "gap": "GAP-06"
-        },
         "IoctlSecurityAndBoundsSuite.DiskLengthInfoMatchesDefaultDiskSize": {
           "reason": "IOCTL_DISK_GET_LENGTH_INFO returns hardcoded 500 MiB instead of DOKAN_DEFAULT_DISK_SIZE (1 GiB).",
           "gap": "GAP-26"

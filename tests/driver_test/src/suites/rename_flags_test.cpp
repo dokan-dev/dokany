@@ -185,6 +185,10 @@ struct RawReplyBuffer {
            offsetof(EVENT_INFORMATION, Buffer);
   }
 
+  EVENT_INFORMATION *header() noexcept {
+    return reinterpret_cast<EVENT_INFORMATION *>(words.data());
+  }
+
   const void *data() const noexcept { return words.data(); }
 };
 
@@ -269,12 +273,12 @@ std::string FormatUnhandledTrace(RawRenamePumpState *st) {
 void FillFixedQueryReply(const EVENT_CONTEXT *ev, const void *payload,
                          ULONG payload_bytes, RawReplyBuffer *reply_buf) {
   if (ev->Operation.File.BufferLength < payload_bytes) {
-    EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, ev->Context);
+    EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u);
     reply->Status = STATUS_INFO_LENGTH_MISMATCH;
     return;
   }
   EVENT_INFORMATION *reply =
-      reply_buf->Reset(ev->SerialNumber, ev->Context, payload_bytes);
+      reply_buf->Reset(ev->SerialNumber, 0u, payload_bytes);
   std::memcpy(reply_buf->payload(), payload, payload_bytes);
   reply->Status = STATUS_SUCCESS;
 }
@@ -328,8 +332,7 @@ bool HandleRawQueryInformation(RawRenamePumpState *st, const EVENT_CONTEXT *ev,
     return true;
   }
   RecordUnhandledEvent(st, ev, info_class);
-  reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-      STATUS_NOT_IMPLEMENTED;
+  reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_NOT_IMPLEMENTED;
   return true;
 }
 
@@ -339,8 +342,7 @@ void HandleRawQueryVolumeInformation(RawRenamePumpState *st,
   const ULONG fs_class = ev->Operation.Volume.FsInformationClass;
   if (fs_class != kFileFsAttributeInfoClass) {
     RecordUnhandledEvent(st, ev, fs_class);
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_NOT_IMPLEMENTED;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_NOT_IMPLEMENTED;
     return;
   }
   constexpr wchar_t kFsName[] = L"NTFS";
@@ -350,12 +352,10 @@ void HandleRawQueryVolumeInformation(RawRenamePumpState *st,
       offsetof(fstest::nt::FileFsAttributeInfo, file_system_name);
   constexpr ULONG kRequired = static_cast<ULONG>(kNameOffset + kFsNameBytes);
   if (ev->Operation.Volume.BufferLength < kRequired) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_BUFFER_TOO_SMALL;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_BUFFER_TOO_SMALL;
     return;
   }
-  EVENT_INFORMATION *reply =
-      reply_buf->Reset(ev->SerialNumber, ev->Context, kRequired);
+  EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u, kRequired);
   fstest::nt::FileFsAttributeInfo header{};
   header.file_system_attributes =
       FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
@@ -425,8 +425,7 @@ bool HandleRawRename(RawRenamePumpState *st, const uint8_t *buf,
     return false;
   }
   if (name_bytes == 0u) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_INVALID_PARAMETER;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_INVALID_PARAMETER;
     return true;
   }
   const RawRenameReplyMode mode =
@@ -437,7 +436,7 @@ bool HandleRawRename(RawRenamePumpState *st, const uint8_t *buf,
     constexpr ULONG kSpoofedBytes =
         static_cast<ULONG>((std::size(kSpoofed) - 1u) * sizeof(wchar_t));
     EVENT_INFORMATION *reply =
-        reply_buf->Reset(ev->SerialNumber, ev->Context, kSpoofedBytes);
+        reply_buf->Reset(ev->SerialNumber, 0u, kSpoofedBytes);
     std::memcpy(reply_buf->payload(), kSpoofed, kSpoofedBytes);
     reply->Status = (mode == RawRenameReplyMode::kSpoofed)
                         ? STATUS_SUCCESS
@@ -446,8 +445,7 @@ bool HandleRawRename(RawRenamePumpState *st, const uint8_t *buf,
     return true;
   }
   // Default rename reply carries zero echoed payload (BufferLength == 0).
-  EVENT_INFORMATION *reply =
-      reply_buf->Reset(ev->SerialNumber, ev->Context, 0u);
+  EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u, 0u);
   reply->Status = (mode == RawRenameReplyMode::kNonZeroSuccess)
                       ? kStatusReparse
                       : STATUS_SUCCESS;
@@ -519,8 +517,9 @@ bool HandleRawRenameCreate(RawRenamePumpState *st, const uint8_t *buf,
         !st->tracked_dst_path.empty() &&
         fstest::core::EqualsIgnoreCase(name, st->tracked_dst_path);
     if ((is_src || is_dst) && !is_self) {
-      reply_buf->Reset(ev->SerialNumber, kDefaultContext)->Status =
-          STATUS_ACCESS_DENIED;
+      EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u);
+      reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+      reply->Status = STATUS_ACCESS_DENIED;
       return true;
     }
     if (is_src) {
@@ -533,6 +532,7 @@ bool HandleRawRenameCreate(RawRenamePumpState *st, const uint8_t *buf,
     }
   }
   EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, ctx);
+  reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
   reply->Status = STATUS_SUCCESS;
   if (is_dir) {
     reply->Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
@@ -549,7 +549,7 @@ bool HandleRawEvent(RawRenamePumpState *st, const uint8_t *buf,
     return HandleRawRenameCreate(st, buf, bytes_received, ev, reply_buf);
   }
   if (ev->MajorFunction == kIrpMjCleanup) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status = STATUS_SUCCESS;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_SUCCESS;
     return true;
   }
   if (ev->MajorFunction == kIrpMjQueryInformation) {
@@ -564,13 +564,12 @@ bool HandleRawEvent(RawRenamePumpState *st, const uint8_t *buf,
       return HandleRawRename(st, buf, bytes_received, ev, reply_buf);
     }
     st->unexpected_rename_events.fetch_add(1u, std::memory_order_acq_rel);
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_UNSUCCESSFUL;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_UNSUCCESSFUL;
     return true;
   }
   if (IsSelfDispositionEvent(ev, st->self_pid)) {
     st->disposition_events.fetch_add(1u, std::memory_order_acq_rel);
-    EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, ev->Context);
+    EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u);
     reply->Status = STATUS_SUCCESS;
     return true;
   }
@@ -580,7 +579,7 @@ bool HandleRawEvent(RawRenamePumpState *st, const uint8_t *buf,
       st->reply_basic_with_payload.load(std::memory_order_acquire)) {
     constexpr uint8_t kDummy[4] = {0xAAu, 0xBBu, 0xCCu, 0xDDu};
     EVENT_INFORMATION *reply = reply_buf->Reset(
-        ev->SerialNumber, ev->Context, static_cast<ULONG>(sizeof(kDummy)));
+        ev->SerialNumber, 0u, static_cast<ULONG>(sizeof(kDummy)));
     std::memcpy(reply_buf->payload(), kDummy, sizeof(kDummy));
     reply->Status = STATUS_SUCCESS;
     return true;
@@ -589,8 +588,7 @@ bool HandleRawEvent(RawRenamePumpState *st, const uint8_t *buf,
                                ? ev->Operation.SetFile.FileInformationClass
                                : 0UL;
   RecordUnhandledEvent(st, ev, info_class);
-  reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-      STATUS_NOT_IMPLEMENTED;
+  reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_NOT_IMPLEMENTED;
   return true;
 }
 
@@ -619,7 +617,8 @@ void RunRawRenamePump(const std::shared_ptr<RawRenamePumpState> &st) {
       continue;
     }
     const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data());
-    if (ev->MajorFunction == kIrpMjClose) {
+    if (ev->SerialNumber == 0u || ev->MajorFunction == kIrpMjClose ||
+        ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
       continue;
     }
     if (HandleRawEvent(st.get(), out_buf.data(), res.information, ev,
@@ -629,9 +628,16 @@ void RunRawRenamePump(const std::shared_ptr<RawRenamePumpState> &st) {
     }
   }
   if (in_ptr != nullptr) {
-    const FsctlOutcome trailing =
-        SendFsctlBounded(st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, in_ptr,
-                         in_size, nullptr, 0, st->timeout_ms);
+    EVENT_INFORMATION *hdr = reply_buf.header();
+    hdr->Flags |= DOKAN_EVENT_INFO_NO_PULL;
+    EVENT_CONTEXT orphan_out{};
+    const bool needs_orphan_buf =
+        (hdr->Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u &&
+        fstest::nt::NtSuccess(hdr->Status);
+    const FsctlOutcome trailing = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, in_ptr, in_size,
+        needs_orphan_buf ? &orphan_out : nullptr,
+        needs_orphan_buf ? DOKAN_EVENT_CONTEXT_V3_0_SIZE : 0u, st->timeout_ms);
     st->trailing_status.store(trailing.status, std::memory_order_release);
     st->trailing_timed_out.store(trailing.timed_out, std::memory_order_release);
   }

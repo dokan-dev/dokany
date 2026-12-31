@@ -448,6 +448,8 @@ bool ExtractRawCreateKey(const uint8_t *frame, size_t frame_bytes,
 void FillRawCreateReply(const uint8_t *frame, size_t frame_bytes,
                         const EVENT_CONTEXT *ev, DWORD self_pid,
                         EVENT_INFORMATION *reply) {
+  reply->Flags |= DOKAN_EVENT_INFO_CREATE_REPLY;
+  reply->Context = 0;
   reply->Status = STATUS_OBJECT_NAME_NOT_FOUND;
   std::wstring key;
   if (!ExtractRawCreateKey(frame, frame_bytes, ev, &key)) {
@@ -522,14 +524,15 @@ void RunRawCleanupNotifyPump(const std::shared_ptr<RawCleanupNotifyState> &st) {
     // event_flags == 0 disables DOKAN_EVENT_ALLOW_IPC_BATCHING, so each pull
     // yields a single EVENT_CONTEXT frame.
     const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(raw);
-    if (ev->MajorFunction == kRawIrpMjClose ||
-        ev->MajorFunction == DOKAN_IRP_LOG_MESSAGE) {
+    if (ev->SerialNumber == 0u || ev->MajorFunction == kRawIrpMjClose ||
+        ev->MajorFunction == DOKAN_IRP_LOG_MESSAGE ||
+        ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
       continue;
     }
     EVENT_INFORMATION reply{};
     reply.Length = static_cast<ULONG>(sizeof(reply));
+    reply.Flags = DOKAN_EVENT_INFO_NO_PULL;
     reply.SerialNumber = ev->SerialNumber;
-    reply.Context = ev->Context;
     reply.Status = STATUS_NOT_IMPLEMENTED;
     if (ev->MajorFunction == kRawIrpMjCreate) {
       FillRawCreateReply(raw, static_cast<size_t>(pull.information), ev,
@@ -537,9 +540,15 @@ void RunRawCleanupNotifyPump(const std::shared_ptr<RawCleanupNotifyState> &st) {
     } else if (ev->MajorFunction == kRawIrpMjCleanup) {
       reply.Status = SelectRawCleanupStatus(ev, st.get());
     }
+    EVENT_CONTEXT orphan_out{};
+    const bool needs_orphan_buf =
+        (reply.Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u &&
+        nt::NtSuccess(reply.Status);
     const FsctlOutcome ack = SendFsctlBounded(
         st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &reply,
-        static_cast<ULONG>(sizeof(reply)), nullptr, 0, st->timeout_ms);
+        static_cast<ULONG>(sizeof(reply)),
+        needs_orphan_buf ? &orphan_out : nullptr,
+        needs_orphan_buf ? DOKAN_EVENT_CONTEXT_V3_0_SIZE : 0u, st->timeout_ms);
     if (!ack.succeeded_strict() && !st->stop.load(std::memory_order_acquire)) {
       st->ack_failures.fetch_add(1, std::memory_order_acq_rel);
     }
@@ -2944,8 +2953,6 @@ constexpr ULONG64 kRawCtxFile = 0x1122334455667788ULL;
 constexpr ULONG64 kRawCtxDir = 0x2233445566778899ULL;
 constexpr ULONG64 kRawCtxRoot = 0x33445566778899AAULL;
 constexpr ULONG64 kRawBogusFileBase = 0xBAD1000000000000ULL;
-constexpr ULONG64 kRawBogusDirBase = 0xBAD2000000000000ULL;
-constexpr ULONG64 kRawBogusMask = 0xFFFF000000000000ULL;
 
 constexpr uint32_t RawMjBit(UCHAR major) noexcept { return 1u << major; }
 
@@ -2958,7 +2965,6 @@ struct RawWriteOnceCtxState {
   std::atomic<uint32_t> file_ops_mask{0};
   std::atomic<uint32_t> dir_ops_mask{0};
   std::atomic<int> ack_failures{0};
-  BoundedErrorLog mismatches{16u};
   DWORD self_pid = 0;
   DWORD timeout_ms = 0;
 };
@@ -3006,9 +3012,16 @@ ULONG BuildRawWriteOnceCreateReply(const uint8_t *frame, size_t frame_bytes,
                                    const EVENT_CONTEXT *ev, DWORD self_pid,
                                    std::vector<uint64_t> *out_words) {
   std::wstring key;
+  auto make_failed_create = [&] {
+    const ULONG total =
+        BuildAlignedRawReply(ev->SerialNumber, STATUS_OBJECT_NAME_NOT_FOUND, 0,
+                             nullptr, 0, out_words);
+    reinterpret_cast<PEVENT_INFORMATION>(out_words->data())->Flags =
+        DOKAN_EVENT_INFO_CREATE_REPLY;
+    return total;
+  };
   if (!ExtractRawCreateKey(frame, frame_bytes, ev, &key)) {
-    return BuildAlignedRawReply(ev->SerialNumber, STATUS_OBJECT_NAME_NOT_FOUND,
-                                0, nullptr, 0, out_words);
+    return make_failed_create();
   }
   ULONG64 ctx = 0;
   ULONG flags = 0;
@@ -3021,18 +3034,18 @@ ULONG BuildRawWriteOnceCreateReply(const uint8_t *frame, size_t frame_bytes,
     ctx = kRawCtxDir;
     flags = DOKAN_CREATE_REPLY_DIRECTORY;
   } else {
-    return BuildAlignedRawReply(ev->SerialNumber, STATUS_OBJECT_NAME_NOT_FOUND,
-                                0, nullptr, 0, out_words);
+    return make_failed_create();
   }
   const ULONG total = BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS,
                                            ctx, nullptr, 0, out_words);
   auto *reply = reinterpret_cast<PEVENT_INFORMATION>(out_words->data());
+  reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
   reply->Operation.Create.Flags = flags;
   reply->Operation.Create.Information = static_cast<ULONG>(nt::kFileOpened);
   return total;
 }
 
-ULONG BuildRawWriteOnceDirReply(const EVENT_CONTEXT *ev, ULONG64 bogus_ctx,
+ULONG BuildRawWriteOnceDirReply(const EVENT_CONTEXT *ev,
                                 std::vector<uint64_t> *out_words) {
   constexpr wchar_t kLeaf[] = L"a.txt";
   constexpr ULONG kNameBytes = 5u * sizeof(wchar_t);
@@ -3042,8 +3055,8 @@ ULONG BuildRawWriteOnceDirReply(const EVENT_CONTEXT *ev, ULONG64 bogus_ctx,
       ev->Operation.Directory.FileInformationClass !=
           static_cast<ULONG>(nt::FileInfoClass::FileNamesInformation) ||
       ev->Operation.Directory.BufferLength < kEntryBytes) {
-    return BuildAlignedRawReply(ev->SerialNumber, STATUS_NOT_IMPLEMENTED,
-                                bogus_ctx, nullptr, 0, out_words);
+    return BuildAlignedRawReply(ev->SerialNumber, STATUS_NOT_IMPLEMENTED, 0u,
+                                nullptr, 0, out_words);
   }
   uint8_t entry[kEntryBytes]{};
   std::memcpy(entry + offsetof(nt::FileNamesInfo, file_name_length),
@@ -3051,21 +3064,21 @@ ULONG BuildRawWriteOnceDirReply(const EVENT_CONTEXT *ev, ULONG64 bogus_ctx,
   std::memcpy(entry + offsetof(nt::FileNamesInfo, file_name), kLeaf,
               kNameBytes);
   const ULONG total =
-      BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, bogus_ctx, entry,
+      BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, 0u, entry,
                            static_cast<ULONG>(kEntryBytes), out_words);
   reinterpret_cast<PEVENT_INFORMATION>(out_words->data())
       ->Operation.Directory.Index = 1u;
   return total;
 }
 
-ULONG BuildRawWriteOnceOpReply(const EVENT_CONTEXT *ev, ULONG64 bogus_ctx,
+ULONG BuildRawWriteOnceOpReply(const EVENT_CONTEXT *ev,
                                const std::vector<uint8_t> &sample_sd,
                                std::vector<uint64_t> *out_words) {
   switch (ev->MajorFunction) {
     case kRawIrpMjWrite: {
       const ULONG len = ev->Operation.Write.BufferLength;
-      const ULONG total = BuildAlignedRawReply(
-          ev->SerialNumber, STATUS_SUCCESS, bogus_ctx, nullptr, 0, out_words);
+      const ULONG total = BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS,
+                                               0u, nullptr, 0, out_words);
       auto *reply = reinterpret_cast<PEVENT_INFORMATION>(out_words->data());
       reply->BufferLength = 0;
       reply->Operation.Write.BytesWritten = len;
@@ -3081,8 +3094,8 @@ ULONG BuildRawWriteOnceOpReply(const EVENT_CONTEXT *ev, ULONG64 bogus_ctx,
       const ULONG len = (std::min)(ev->Operation.Read.BufferLength, ULONG{64});
       uint8_t data[64];
       std::memset(data, 0x5A, sizeof(data));
-      return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, bogus_ctx,
-                                  data, len, out_words);
+      return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, 0u, data,
+                                  len, out_words);
     }
     case kRawIrpMjQueryInformation: {
       if (ev->Operation.File.FileInformationClass !=
@@ -3092,59 +3105,50 @@ ULONG BuildRawWriteOnceOpReply(const EVENT_CONTEXT *ev, ULONG64 bogus_ctx,
       }
       nt::FileBasicInfo basic{};
       basic.file_attributes = FILE_ATTRIBUTE_ARCHIVE;
-      return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, bogus_ctx,
-                                  &basic, static_cast<ULONG>(sizeof(basic)),
-                                  out_words);
+      return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, 0u, &basic,
+                                  static_cast<ULONG>(sizeof(basic)), out_words);
     }
     case kRawIrpMjSetInformation:
       if (ev->Operation.SetFile.FileInformationClass !=
           static_cast<ULONG>(nt::FileInfoClass::FileBasicInformation)) {
         break;
       }
-      return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, bogus_ctx,
-                                  nullptr, 0, out_words);
+      return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, 0u, nullptr,
+                                  0, out_words);
     case kRawIrpMjFlushBuffers:
     case kRawIrpMjSetSecurity:
     case kRawIrpMjCleanup:
-      return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, bogus_ctx,
-                                  nullptr, 0, out_words);
+      return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, 0u, nullptr,
+                                  0, out_words);
     case kRawIrpMjQuerySecurity: {
       const auto sd_len = static_cast<ULONG>(sample_sd.size());
       if (ev->Operation.Security.BufferLength < sd_len) {
         const ULONG total =
-            BuildAlignedRawReply(ev->SerialNumber, STATUS_BUFFER_OVERFLOW,
-                                 bogus_ctx, nullptr, 0, out_words);
+            BuildAlignedRawReply(ev->SerialNumber, STATUS_BUFFER_OVERFLOW, 0u,
+                                 nullptr, 0, out_words);
         auto *reply = reinterpret_cast<PEVENT_INFORMATION>(out_words->data());
         reply->BufferLength = 0;
         reply->Operation.Security.LengthNeeded = sd_len;
         return total;
       }
-      return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, bogus_ctx,
+      return BuildAlignedRawReply(ev->SerialNumber, STATUS_SUCCESS, 0u,
                                   sample_sd.data(), sd_len, out_words);
     }
     case kRawIrpMjDirectoryControl:
-      return BuildRawWriteOnceDirReply(ev, bogus_ctx, out_words);
+      return BuildRawWriteOnceDirReply(ev, out_words);
     default:
       break;
   }
-  return BuildAlignedRawReply(ev->SerialNumber, STATUS_NOT_IMPLEMENTED,
-                              bogus_ctx, nullptr, 0, out_words);
+  return BuildAlignedRawReply(ev->SerialNumber, STATUS_NOT_IMPLEMENTED, 0u,
+                              nullptr, 0, out_words);
 }
 
-ULONG64 RecordAndSelectBogusContext(const EVENT_CONTEXT *ev,
-                                    RawWriteOnceCtxState *st) {
-  const bool is_file = ev->Context == kRawCtxFile ||
-                       (ev->Context & kRawBogusMask) == kRawBogusFileBase;
-  const bool is_dir = ev->Context == kRawCtxDir ||
-                      (ev->Context & kRawBogusMask) == kRawBogusDirBase;
+void RecordRawWriteOnceContext(const EVENT_CONTEXT *ev,
+                               RawWriteOnceCtxState *st) {
+  const bool is_file = ev->Context == kRawCtxFile;
+  const bool is_dir = ev->Context == kRawCtxDir;
   if (!is_file && !is_dir) {
-    return ev->Context;
-  }
-  const ULONG64 expected = is_file ? kRawCtxFile : kRawCtxDir;
-  if (ev->Context != expected) {
-    st->mismatches.Add("mj=" + std::to_string(ev->MajorFunction) +
-                       " got=" + std::to_string(ev->Context) +
-                       " expected=" + std::to_string(expected));
+    return;
   }
   if (ev->MajorFunction < 32u) {
     std::atomic<uint32_t> &mask =
@@ -3155,8 +3159,21 @@ ULONG64 RecordAndSelectBogusContext(const EVENT_CONTEXT *ev,
     ::SetEvent(is_file ? st->file_closed_event.get()
                        : st->dir_closed_event.get());
   }
-  const ULONG64 base = is_file ? kRawBogusFileBase : kRawBogusDirBase;
-  return base | static_cast<ULONG64>(ev->MajorFunction);
+}
+
+FsctlOutcome SendRawWriteOnceReplyNoPull(HANDLE disk,
+                                         std::vector<uint64_t> *reply_words,
+                                         ULONG reply_len, DWORD timeout_ms) {
+  auto *reply = reinterpret_cast<PEVENT_INFORMATION>(reply_words->data());
+  reply->Flags |= DOKAN_EVENT_INFO_NO_PULL;
+  EVENT_CONTEXT orphan_out{};
+  const bool needs_orphan_buf =
+      (reply->Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u &&
+      nt::NtSuccess(reply->Status);
+  return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, reply_words->data(),
+                          reply_len, needs_orphan_buf ? &orphan_out : nullptr,
+                          needs_orphan_buf ? DOKAN_EVENT_CONTEXT_V3_0_SIZE : 0u,
+                          timeout_ms);
 }
 
 void RunRawWriteOnceCtxPump(const std::shared_ptr<RawWriteOnceCtxState> &st) {
@@ -3180,25 +3197,29 @@ void RunRawWriteOnceCtxPump(const std::shared_ptr<RawWriteOnceCtxState> &st) {
       continue;
     }
     const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(raw);
-    if (ev->MajorFunction == DOKAN_IRP_LOG_MESSAGE) {
+    if (ev->MajorFunction == DOKAN_IRP_LOG_MESSAGE ||
+        ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
       continue;
     }
     ULONG reply_len = 0;
     if (ev->MajorFunction == kRawIrpMjCreate) {
+      if (ev->SerialNumber == 0u) {
+        continue;
+      }
       reply_len = BuildRawWriteOnceCreateReply(
           raw, static_cast<size_t>(pull.information), ev, st->self_pid,
           &reply_words);
     } else {
-      const ULONG64 reply_ctx = RecordAndSelectBogusContext(ev, st.get());
-      if (ev->MajorFunction == kRawIrpMjClose) {
+      RecordRawWriteOnceContext(ev, st.get());
+      if (ev->MajorFunction == kRawIrpMjClose || ev->SerialNumber == 0u) {
         continue;
       }
-      reply_len =
-          BuildRawWriteOnceOpReply(ev, reply_ctx, st->sample_sd, &reply_words);
+      // Non-create replies must pass Context == 0; the kernel preserves the
+      // create-time CCB context rather than overwriting it with 0.
+      reply_len = BuildRawWriteOnceOpReply(ev, st->sample_sd, &reply_words);
     }
-    const FsctlOutcome ack = SendFsctlBounded(
-        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, reply_words.data(),
-        reply_len, nullptr, 0, st->timeout_ms);
+    const FsctlOutcome ack = SendRawWriteOnceReplyNoPull(
+        st->disk.get(), &reply_words, reply_len, st->timeout_ms);
     if (!ack.succeeded_strict() && !st->stop.load(std::memory_order_acquire)) {
       st->ack_failures.fetch_add(1, std::memory_order_acq_rel);
     }
@@ -3278,10 +3299,13 @@ void ExerciseRawWriteOnceFileAndDir(const std::wstring &nt_prefix,
 }
 
 // Verifies dokan3.sys stores EVENT_INFORMATION::Context once in
-// DokanCompleteCreate and ignores reply Context across the Write, Read,
-// QueryInformation, SetInformation, FlushBuffers, QuerySecurity, SetSecurity,
-// QueryDirectory, and Cleanup completion handlers through IRP_MJ_CLOSE (#1308).
-TEST(IssueTrackingSuite, KernelIgnoresNonCreateReplyContext) {
+// DokanCompleteCreate, preserves it across Context == 0 replies for Write,
+// Read, QueryInformation, SetInformation, FlushBuffers, QuerySecurity,
+// SetSecurity, QueryDirectory, and Cleanup through IRP_MJ_CLOSE (#1308), and
+// rejects a non-zero Context on a non-create reply with
+// STATUS_INVALID_PARAMETER (#1461).
+TEST(IssueTrackingSuite,
+     KernelPreservesCreateContextAndRejectsNonCreateContext) {
   ASSERT_NE(Ntdll().NtReadFile, nullptr);
   ASSERT_NE(Ntdll().NtWriteFile, nullptr);
   ASSERT_NE(Ntdll().NtFlushBuffersFile, nullptr);
@@ -3353,6 +3377,20 @@ TEST(IssueTrackingSuite, KernelIgnoresNonCreateReplyContext) {
               WAIT_OBJECT_0);
 
     st->stop.store(true, std::memory_order_release);
+    // Confirm a non-zero Context on a non-create reply is rejected outright
+    // (this also queues deferred unmount, so issue it right before teardown).
+    EVENT_INFORMATION bad_ctx_reply{};
+    bad_ctx_reply.Length = static_cast<ULONG>(sizeof(bad_ctx_reply));
+    bad_ctx_reply.Flags = DOKAN_EVENT_INFO_NO_PULL;
+    bad_ctx_reply.SerialNumber = 0x7FFFFF99ULL;
+    bad_ctx_reply.Status = STATUS_SUCCESS;
+    bad_ctx_reply.Context = kRawBogusFileBase | kRawIrpMjRead;
+    const FsctlOutcome bad_ctx_res = SendFsctlBounded(
+        session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL, &bad_ctx_reply,
+        static_cast<ULONG>(sizeof(bad_ctx_reply)), nullptr, 0, timeout_ms);
+    EXPECT_EQ(bad_ctx_res.status, STATUS_INVALID_PARAMETER)
+        << FormatNtStatus(bad_ctx_res.status);
+    EXPECT_EQ(bad_ctx_res.information, 0u);
     stop_guard.ReleaseNow();
     ASSERT_TRUE(pump.Join(timeout_ms));
   }
@@ -3373,10 +3411,6 @@ TEST(IssueTrackingSuite, KernelIgnoresNonCreateReplyContext) {
   EXPECT_EQ(got_file_mask & kExpectedFileMask, kExpectedFileMask);
   EXPECT_EQ(got_dir_mask & kExpectedDirMask, kExpectedDirMask);
   EXPECT_EQ(st->ack_failures.load(std::memory_order_acquire), 0);
-  const std::vector<std::string> mismatches = st->mismatches.Snapshot();
-  for (const std::string &msg : mismatches) {
-    ADD_FAILURE() << "Unexpected EVENT_CONTEXT.Context: " << msg;
-  }
 
   ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
   slot_guard.Disarm();

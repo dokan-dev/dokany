@@ -149,11 +149,26 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 // DeviceIoControl code sent on a direct disk control handle (or network
 // redirector volume control handle) to submit optional EVENT_INFORMATION reply
 // frame(s) and pull queued outbound EVENT_CONTEXT frame(s) in strict FIFO
-// order. OutputBufferLength must be 0 or at least EVENT_CONTEXT_MAX_SIZE (the
-// 3.0.0 maximum inline frame size, or a future negotiated maximum inline frame
-// size; #1403); any non-zero value below EVENT_CONTEXT_MAX_SIZE fails with
-// STATUS_BUFFER_TOO_SMALL (IoStatus.Information == 0) before applying any
-// reply or arming event dispatch in both blocking and non-blocking modes.
+// order. Unless DOKAN_EVENT_INFO_NO_PULL is set on frame 0, OutputBufferLength
+// must be 0 or at least EVENT_CONTEXT_MAX_SIZE (the 3.0.0 maximum inline frame
+// size, or a future negotiated maximum inline frame size; #1403). In addition,
+// every reply batch (with or without DOKAN_EVENT_INFO_NO_PULL) must satisfy
+// OutputBufferLength >= C * DOKAN_EVENT_CONTEXT_V3_0_SIZE, where C counts
+// frames with DOKAN_EVENT_INFO_CREATE_REPLY and NT_SUCCESS(Status) (evaluated
+// on raw Status, including Context == 0 and STATUS_PENDING). Either shortfall
+// fails with STATUS_BUFFER_TOO_SMALL (IoStatus.Information == 0, mount left
+// active) before applying any reply or arming event dispatch. When the reply
+// batch succeeds and K > 0 inline DOKAN_IRP_ORPHAN_CREATE (0x21) frames are
+// produced (each pinned to DOKAN_EVENT_CONTEXT_V3_0_SIZE == 128 bytes), the
+// call returns STATUS_SUCCESS with IoStatus.Information ==
+// K * DOKAN_EVENT_CONTEXT_V3_0_SIZE and skips pulling queued events, arming
+// event dispatch, and waiting (including when DOKAN_EVENT_INFO_NONBLOCKING is
+// set). If teardown causes the call to fail with STATUS_NO_SUCH_DEVICE before
+// or during batch processing, IoStatus.Information is 0 and no 0x21 frames are
+// returned (even if earlier frames in the batch already ran or were orphaned,
+// because METHOD_BUFFERED does not copy output back on NT_ERROR); callers must
+// not treat an IOCTL error as create rejection and must reconcile remaining
+// opens at unmount.
 #define FSCTL_EVENT_PROCESS_N_PULL                                                     \
   CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0x812, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
@@ -286,11 +301,16 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #endif
 
 // Flags for CLEANUP_CONTEXT.Flags.
-// Closing handle had FILE_DELETE_ON_CLOSE armed on a non-final cleanup (when
-// not suppressed as a cancelled open).
+// Closing handle had FILE_DELETE_ON_CLOSE armed on a non-final cleanup.
 #define DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE (1u << 0)
-// FO_FILE_OPEN_CANCELLED is set on the closing FILE_OBJECT (the open was
-// cancelled after IRP_MJ_CREATE succeeded).
+// FO_FILE_OPEN_CANCELLED was already set on the closing FILE_OBJECT when
+// IRP_MJ_CLEANUP was dispatched. Report-only: the driver does not suppress
+// FILE_DELETE_ON_CLOSE or close-time notifications, matching observed NTFS and
+// FastFAT behavior (verified on Windows 11 build 26300). Note that on tested
+// Windows builds, FltCancelFileOpen and IoCancelFileOpen set
+// FO_FILE_OPEN_CANCELLED after IRP_MJ_CLEANUP completes (prior to
+// IRP_MJ_CLOSE), so cancels issued through those routines do not set this bit
+// during IRP_MJ_CLEANUP; CLOSE_CONTEXT.Flags remains reserved (0) in 3.0.0.
 #define DOKAN_CLEANUP_FLAG_OPEN_CANCELLED (1u << 1)
 
 // Flags for CREATE_CONTEXT.CreateFlags.
@@ -440,6 +460,9 @@ typedef struct _CLOSE_CONTEXT {
   ULONG Reserved0;
 } CLOSE_CONTEXT, *PCLOSE_CONTEXT;
 
+// 3.0.0 caller contract for IRP_MJ_DIRECTORY_CONTROL replies: directory-entry
+// FileName and ShortName values must not contain U+0000, '\', '/', or ':'
+// ('.' and '..' remain valid whole FileName entries).
 typedef struct _DIRECTORY_CONTEXT {
   ULONG FileInformationClass;
   ULONG FileIndex;
@@ -539,6 +562,29 @@ typedef struct _LOG_CONTEXT {
   ULONG MessageLength;
 } LOG_CONTEXT, *PLOG_CONTEXT;
 
+// Payload descriptor for DOKAN_IRP_ORPHAN_CREATE (0x21, SerialNumber == 0).
+// Returned inline by FSCTL_EVENT_PROCESS_N_PULL when a
+// DOKAN_EVENT_INFO_CREATE_REPLY frame with NT_SUCCESS(Status) (including
+// Context == 0 and STATUS_PENDING) is unmatched, matched to a cancelled
+// IRP_MJ_CREATE, or rejected during completion (omitted if the call itself
+// fails, such as STATUS_NO_SUCH_DEVICE once teardown reaches delete-pending;
+// callers must reconcile remaining opens at unmount). The enclosing
+// EVENT_CONTEXT is pinned to DOKAN_EVENT_CONTEXT_V3_0_SIZE (128 bytes, not
+// sizeof(EVENT_CONTEXT)) with Length == HeaderSize ==
+// DOKAN_EVENT_CONTEXT_V3_0_SIZE so 3.0 clients passing C * 128 bytes with
+// DOKAN_EVENT_INFO_NO_PULL remain compatible if a later 3.x driver grows
+// EVENT_CONTEXT.
+typedef struct _ORPHAN_CREATE_CONTEXT {
+  // SerialNumber from the orphaned IRP_MJ_CREATE reply frame.
+  ULONG64 OriginalSerialNumber;
+  // Failing NTSTATUS explaining why the open was not accepted (STATUS_CANCELLED
+  // for unmatched or cancelled creates, STATUS_INVALID_PARAMETER for
+  // STATUS_PENDING, or the failing completion status).
+  NTSTATUS Reason;
+  // Reserved; 0 in 3.0.0.
+  ULONG Reserved0;
+} ORPHAN_CREATE_CONTEXT, *PORPHAN_CREATE_CONTEXT;
+
 // Reserved for 3.x STAGED_EVENTS (feature bit 5, FSCTL 0x817) with
 // EVENT_CONTEXT.EventFlags bit 0; unused in 3.0.0.
 typedef struct _STAGED_CONTEXT {
@@ -591,6 +637,7 @@ typedef struct _EVENT_CONTEXT {
     SECURITY_CONTEXT Security;
     SET_SECURITY_CONTEXT SetSecurity;
     LOG_CONTEXT Log;
+    ORPHAN_CREATE_CONTEXT OrphanCreate;
     STAGED_CONTEXT Staged;
     ULONG64 Reserved[11];
   } Operation;
@@ -624,25 +671,47 @@ typedef struct _VOLUME_METRICS {
 #define DOKAN_EVENT_INFO_MIN_BUFFER_SIZE 8
 #define DOKAN_EVENT_INFO_DEFAULT_BUFFER_SIZE (1024 * 4)
 
-// Flags for EVENT_INFORMATION.Flags (valid on FSCTL_EVENT_PROCESS_N_PULL frame
-// 0 only; must be 0 on trailing batch frames and on FSCTL_EVENT_WRITE,
+// Flags for EVENT_INFORMATION.Flags (must be 0 on FSCTL_EVENT_WRITE,
 // FSCTL_RESET_TIMEOUT, and FSCTL_GET_ACCESS_TOKEN).
-// Performs a non-blocking pull (or arm-only probe when OutputBufferLength == 0)
-// in FSCTL_EVENT_PROCESS_N_PULL without waiting on the kernel event queue.
-// In both blocking and non-blocking modes, OutputBufferLength must be 0 or at
-// least EVENT_CONTEXT_MAX_SIZE (or a future negotiated maximum inline frame
-// size; #1403). Any non-zero OutputBufferLength below EVENT_CONTEXT_MAX_SIZE
-// fails with STATUS_BUFFER_TOO_SMALL and IoStatus.Information == 0 before
-// applying any attached reply or arming event dispatch. When
-// OutputBufferLength == 0, after any attached reply succeeds, a non-blocking
-// call arms event dispatch and returns STATUS_SUCCESS with 0 bytes (or
+//
+// DOKAN_EVENT_INFO_NONBLOCKING (FSCTL_EVENT_PROCESS_N_PULL frame 0 only;
+// mutually exclusive with DOKAN_EVENT_INFO_NO_PULL): performs a non-blocking
+// pull (or arm-only probe when OutputBufferLength == 0) without waiting on the
+// kernel event queue. In both blocking and non-blocking pull modes (when
+// DOKAN_EVENT_INFO_NO_PULL is clear), OutputBufferLength must be 0 or at least
+// EVENT_CONTEXT_MAX_SIZE (or a future negotiated maximum inline frame size;
+// #1403), and must also satisfy OutputBufferLength >=
+// C * DOKAN_EVENT_CONTEXT_V3_0_SIZE. When OutputBufferLength == 0 (valid only
+// when C == 0), after any attached reply succeeds, a non-blocking call arms
+// event dispatch and returns STATUS_SUCCESS with 0 bytes (or
 // STATUS_NO_SUCH_DEVICE once teardown reaches delete-pending), while a
 // blocking call returns STATUS_SUCCESS with 0 bytes without arming or waiting.
 // Queued events are delivered in strict FIFO order: a batched pull stops at
 // the first queued frame that does not fit in the remaining output buffer and
 // leaves it at the head of the queue.
 #define DOKAN_EVENT_INFO_NONBLOCKING 1u
-#define DOKAN_EVENT_INFO_VALID_FLAGS DOKAN_EVENT_INFO_NONBLOCKING
+// DOKAN_EVENT_INFO_CREATE_REPLY (any FSCTL_EVENT_PROCESS_N_PULL reply frame
+// with SerialNumber != 0): MUST be set on every IRP_MJ_CREATE reply (including
+// error replies, where Context must be 0), and MUST NOT be set on non-create
+// replies or when SerialNumber == 0. Callers must never retransmit an
+// already-accepted CREATE_REPLY (retry only if FSCTL_EVENT_PROCESS_N_PULL
+// failed before applying the batch, such as STATUS_BUFFER_TOO_SMALL);
+// retransmitting an accepted successful CREATE_REPLY emits a spurious 0x21
+// frame.
+#define DOKAN_EVENT_INFO_CREATE_REPLY (1u << 1)
+// DOKAN_EVENT_INFO_NO_PULL (FSCTL_EVENT_PROCESS_N_PULL frame 0 only; mutually
+// exclusive with DOKAN_EVENT_INFO_NONBLOCKING; rejected on frames >= 1 and on
+// 0x806/0x80B/0x80C with STATUS_INVALID_PARAMETER): skips the
+// EVENT_CONTEXT_MAX_SIZE pull floor so send-only callers need only
+// C * DOKAN_EVENT_CONTEXT_V3_0_SIZE output bytes for inline
+// DOKAN_IRP_ORPHAN_CREATE (0x21) frames. Ignores PullEventTimeoutMs and never
+// pulls queued events, arms event dispatch, or parks in the pull queue; after
+// any attached reply succeeds, when K == 0 orphan frames are emitted, returns
+// STATUS_SUCCESS with IoStatus.Information == 0.
+#define DOKAN_EVENT_INFO_NO_PULL (1u << 2)
+#define DOKAN_EVENT_INFO_VALID_FLAGS                              \
+  (DOKAN_EVENT_INFO_NONBLOCKING | DOKAN_EVENT_INFO_CREATE_REPLY | \
+   DOKAN_EVENT_INFO_NO_PULL)
 
 // Reply frame sent to the driver (and returned by FSCTL_GET_ACCESS_TOKEN).
 // Length is the total frame size in bytes, covering the fixed header
@@ -659,29 +728,39 @@ typedef struct _VOLUME_METRICS {
 // On FSCTL_EVENT_WRITE (0x806), FSCTL_RESET_TIMEOUT (0x80B), and
 // FSCTL_GET_ACCESS_TOKEN (0x80C), Flags, PullEventTimeoutMs, and BufferLength
 // must all be 0. On FSCTL_EVENT_PROCESS_N_PULL (0x812),
-// DOKAN_EVENT_INFO_NONBLOCKING and non-zero PullEventTimeoutMs are allowed on
-// frame 0 only; trailing frames (index >= 1) must set Flags == 0 and
+// DOKAN_EVENT_INFO_NONBLOCKING, DOKAN_EVENT_INFO_NO_PULL (mutually exclusive),
+// and non-zero PullEventTimeoutMs are allowed on frame 0 only; trailing frames
+// (index >= 1) may set only DOKAN_EVENT_INFO_CREATE_REPLY in Flags and must set
 // PullEventTimeoutMs == 0; and standalone SerialNumber == 0 control frames must
-// set BufferLength == 0. Unknown Flags bits or non-zero reserved/disallowed
-// fields fail with STATUS_INVALID_PARAMETER (before applying any frame in a
-// batch). On 0x812, frame-0 Length, Flags, reserved-field, and
-// SerialNumber == 0 BufferLength rejections leave the mount active, whereas
-// reply-batch validation failures on a non-zero frame-0 SerialNumber (including
-// BufferLength > Length - DOKAN_EVENT_INFO_HEADER_SIZE on any frame, batching
-// disabled, truncated trailing entries, zero/duplicate/unsorted serials, and
-// invalid trailing Flags, PullEventTimeoutMs, or reserved fields) also log the
-// error and queue a deferred unmount to avoid hanging pending requests.
+// set BufferLength == 0 and Context == 0 and must not set
+// DOKAN_EVENT_INFO_CREATE_REPLY. Unknown Flags bits, disallowed flag
+// combinations, or non-zero reserved/disallowed fields fail with
+// STATUS_INVALID_PARAMETER (before applying any frame in a batch). On 0x812,
+// frame-0 Length, Flags, reserved-field, and SerialNumber == 0 control-frame
+// rejections (as well as STATUS_BUFFER_TOO_SMALL output-sizing rejections)
+// leave the mount active, whereas reply-batch validation failures on a non-zero
+// frame-0 SerialNumber (including BufferLength > Length -
+// DOKAN_EVENT_INFO_HEADER_SIZE on any frame, batching disabled, truncated
+// trailing entries, zero/duplicate/unsorted serials, invalid trailing Flags,
+// PullEventTimeoutMs, or reserved fields, non-zero Context on a non-create or
+// failed-create reply, and DOKAN_EVENT_INFO_CREATE_REPLY mismatches against
+// matched pending IRPs) fail the entire batch before detaching any IRP, log the
+// error, and queue a deferred unmount to avoid hanging pending requests.
 //
 // FSCTL_GET_ACCESS_TOKEN requires OutputBufferLength >=
 // DOKAN_EVENT_INFO_HEADER_SIZE (smaller fails with STATUS_BUFFER_TOO_SMALL);
 // on success the driver zeroes and returns the 128-byte header with
 // Length == IoStatus.Information == DOKAN_EVENT_INFO_HEADER_SIZE.
 //
-// Context is create-only: it is consumed only on IRP_MJ_CREATE replies, where
-// the driver stores it once on the open's CCB and echoes it in subsequent
-// EVENT_CONTEXT.Context frames until IRP_MJ_CLOSE. Callers must set Context to
-// 0 on all non-create replies (the driver does not store Context from
-// non-create replies).
+// Context is create-only: it is consumed only on successful IRP_MJ_CREATE
+// replies (DOKAN_EVENT_INFO_CREATE_REPLY with NT_SUCCESS(Status)), where the
+// driver stores it once on the open's CCB and echoes it in subsequent
+// EVENT_CONTEXT.Context frames until IRP_MJ_CLOSE (or echoes it in an inline
+// DOKAN_IRP_ORPHAN_CREATE frame if the create is orphaned, including when
+// Context == 0). On 0x812, callers must set Context to 0 on all non-create
+// replies, failed IRP_MJ_CREATE replies (!NT_SUCCESS(Status)), and
+// SerialNumber == 0 control frames; non-zero values are rejected with
+// STATUS_INVALID_PARAMETER.
 //
 // BufferLength unconditionally specifies the number of inline payload bytes in
 // Buffer[0..BufferLength) and must satisfy BufferLength <= Length -
@@ -800,7 +879,9 @@ typedef struct _EVENT_INFORMATION {
 #define DOKAN_EVENT_REMOVABLE (1ULL << 2)
 // Use Windows Mount Manager; rejected with DOKAN_START_FAILED and
 // DetailStatus == STATUS_INVALID_PARAMETER when combined with
-// DOKAN_NETWORK_FILE_SYSTEM or DOKAN_EVENT_CURRENT_SESSION.
+// DOKAN_NETWORK_FILE_SYSTEM or DOKAN_EVENT_CURRENT_SESSION. Remains allowed
+// for unsandboxed non-elevated callers and delegates global-namespace creation
+// (\GLOBAL?? symbolic links and MountedDevices entries) to Mount Manager.
 #define DOKAN_EVENT_MOUNT_MANAGER (1ULL << 3)
 #define DOKAN_EVENT_CURRENT_SESSION (1ULL << 4)
 #define DOKAN_EVENT_FILELOCK_USER_MODE (1ULL << 5)
@@ -1083,8 +1164,9 @@ typedef struct _EVENT_MOUNT_POINT_INFO {
 //   0x1C..0x1F: reserved (WDK headroom)
 //   0x20..0x7F: upstream custom DOKAN_IRP_* values (feature-gated in 3.x)
 //     0x20: DOKAN_IRP_LOG_MESSAGE (active; SerialNumber == 0, no reply)
-//     0x21: reserved for DOKAN_IRP_ORPHAN_CREATE (#1461; SerialNumber == 0,
-//           no reply)
+//     0x21: DOKAN_IRP_ORPHAN_CREATE (active; inline-only on 0x812, pinned to
+//           DOKAN_EVENT_CONTEXT_V3_0_SIZE == 128 bytes, SerialNumber == 0,
+//           no reply, #1461)
 //     0x22: reserved for DOKAN_IRP_CANCEL_REQUEST (#1386; SerialNumber == 0,
 //           no reply)
 //     0x23..0x7F: unassigned upstream 3.x pool (feature-gated)
@@ -1093,6 +1175,7 @@ typedef struct _EVENT_MOUNT_POINT_INFO {
 // Any outbound EVENT_CONTEXT with SerialNumber == 0 denotes a no-reply
 // notification; user mode must never send a reply frame for it.
 #define DOKAN_IRP_LOG_MESSAGE 0x20
+#define DOKAN_IRP_ORPHAN_CREATE 0x21
 
 #pragma pack(pop)
 

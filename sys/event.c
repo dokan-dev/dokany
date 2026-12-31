@@ -124,6 +124,12 @@ BOOLEAN DokanIsPagingIoIrp(__in const IRP_ENTRY *IrpEntry) {
 VOID DokanQueueAsyncCancelPendingIrp(__in PIRP_ENTRY IrpEntry,
                                      __in NTSTATUS Status) {
   ASSERT(IrpEntry != NULL);
+  if (IrpEntry == NULL) {
+    return;
+  }
+  // Never let an asynchronously canceled entry retain a pointer into the
+  // caller's METHOD_BUFFERED SystemBuffer.
+  IrpEntry->EventInfo = NULL;
   const PREQUEST_CONTEXT requestContext = &IrpEntry->RequestContext;
   const UCHAR major = requestContext->IrpSp->MajorFunction;
   if (IrpEntry->CancelWorkItem != NULL) {
@@ -1420,13 +1426,51 @@ static _IRQL_requires_max_(APC_LEVEL) _Check_return_ BOOLEAN
   return TRUE;
 }
 
+_Static_assert(DOKAN_EVENT_INFO_HEADER_SIZE >= DOKAN_EVENT_CONTEXT_V3_0_SIZE,
+               "In-place 0x21 rewrite requires reply header >= 128 bytes");
+_Static_assert(FIELD_OFFSET(EVENT_CONTEXT, Operation.OrphanCreate) +
+                       sizeof(ORPHAN_CREATE_CONTEXT) <=
+                   DOKAN_EVENT_CONTEXT_V3_0_SIZE,
+               "ORPHAN_CREATE_CONTEXT must fit in pinned v3.0 EVENT_CONTEXT");
+
+static NTSTATUS OrphanCancelReason(__in NTSTATUS OrigStatus) {
+  return (OrigStatus == STATUS_PENDING) ? STATUS_INVALID_PARAMETER
+                                        : STATUS_CANCELLED;
+}
+
+// Marks a validated kernel-private SystemBuffer CREATE_REPLY frame in place for
+// rewrite into a pinned 128-byte DOKAN_IRP_ORPHAN_CREATE (0x21) frame once all
+// batch completions finish reading input frames. ValidateReplyBatch proves
+// Reserved0 == 0 and Reserved[0..5] == 0 on entry, so callers cannot spoof this
+// marker.
+static VOID MaybeMarkOrphanCreateFrame(__inout PEVENT_INFORMATION EventInfo,
+                                       __in NTSTATUS OrigStatus,
+                                       __in NTSTATUS Reason,
+                                       __inout PULONG OrphanCreateCount) {
+  if ((EventInfo->Flags & DOKAN_EVENT_INFO_CREATE_REPLY) == 0u ||
+      !NT_SUCCESS(OrigStatus)) {
+    return;
+  }
+  ASSERT(EventInfo->Reserved0 == 0u);
+  if (EventInfo->Reserved0 != 0u) {
+    return;
+  }
+  EventInfo->Reserved0 = 1u;
+  EventInfo->Reserved[0] = (ULONG64)(ULONG)Reason;
+  ++(*OrphanCreateCount);
+}
+
 static BOOLEAN DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
                                        __in PIRP_ENTRY irpEntry,
-                                       __inout PEVENT_INFORMATION eventInfo) {
+                                       __inout PEVENT_INFORMATION eventInfo,
+                                       __inout PULONG OrphanCreateCount) {
   DOKAN_INIT_LOGGER(logger, DeviceObject->DriverObject, 0);
   DOKAN_LOG_BEGIN_MJ((&irpEntry->RequestContext));
 
   UCHAR majorFunction = irpEntry->RequestContext.IrpSp->MajorFunction;
+  // Save raw Status before the STATUS_PENDING rewrite because
+  // NT_SUCCESS(STATUS_PENDING) is TRUE and counts toward inline 0x21 emission.
+  const NTSTATUS origStatus = eventInfo->Status;
   // User mode must never reply STATUS_PENDING: DOKAN_LOG_END_MJ skips
   // IoCompleteRequest when finalStatus == STATUS_PENDING, which would orphan
   // the detached IRP. Rewrite to STATUS_INVALID_PARAMETER for every IRP
@@ -1509,9 +1553,12 @@ static BOOLEAN DokanDispatchCompletion(__in PDEVICE_OBJECT DeviceObject,
 
   DOKAN_LOG_END_MJ((&irpEntry->RequestContext), finalStatus);
 
-  if (majorFunction == IRP_MJ_CREATE && vcb != NULL &&
-      !NT_SUCCESS(finalStatus)) {
-    DokanReleaseVcbOpenRef(vcb);
+  if (majorFunction == IRP_MJ_CREATE && !NT_SUCCESS(finalStatus)) {
+    MaybeMarkOrphanCreateFrame(eventInfo, origStatus, finalStatus,
+                               OrphanCreateCount);
+    if (vcb != NULL) {
+      DokanReleaseVcbOpenRef(vcb);
+    }
   }
   return TRUE;
 }
@@ -1553,6 +1600,7 @@ typedef struct _DOKAN_REPLY_BATCH_LISTS {
   LIST_ENTRY OrphanCommitList;
   LIST_ENTRY OrphanDiscardList;
   BOOLEAN HasSizePublishingQuery;
+  ULONG OrphanCreateCount;
   ULONG64 LastSizeQuerySerial;
 } DOKAN_REPLY_BATCH_LISTS, *PDOKAN_REPLY_BATCH_LISTS;
 
@@ -1675,17 +1723,27 @@ static VOID RecordSizePublishingQueryLocked(
 }
 
 static VOID DetachMatchedIrpLocked(__in PIRP_ENTRY IrpEntry,
-                                   __in PEVENT_INFORMATION EventInfo,
+                                   __inout PEVENT_INFORMATION EventInfo,
                                    __inout PDOKAN_REPLY_BATCH_LISTS Lists) {
+  const BOOLEAN hasCreateReply =
+      (BOOLEAN)((EventInfo->Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u);
   RemoveEntryList(&IrpEntry->ListEntry);
   if (IrpEntry->RequestContext.Irp == NULL) {
     // This IRP is already canceled; just discard it.
     ASSERT(IrpEntry->CancelRoutineFreeMemory == FALSE);
+    MaybeMarkOrphanCreateFrame(EventInfo, EventInfo->Status,
+                               OrphanCancelReason(EventInfo->Status),
+                               &Lists->OrphanCreateCount);
     DokanFreeIrpEntry(IrpEntry);
   } else if (IrpEntry->RequestContext.ForcedCanceled) {
     // DokanCreateIrpCancelRoutine already ran and set ForcedCanceled, expecting
     // the timeout thread to call DokanCancelCreateIrp. After unlinking from
-    // PendingIrp.ListHead, defer cancellation off the pull thread here.
+    // PendingIrp.ListHead, defer cancellation off the pull thread here. Mark
+    // EventInfo directly because ForceCancelList leaves IrpEntry->EventInfo
+    // unset.
+    MaybeMarkOrphanCreateFrame(EventInfo, EventInfo->Status,
+                               OrphanCancelReason(EventInfo->Status),
+                               &Lists->OrphanCreateCount);
     IrpEntry->RequestContext.Irp->Tail.Overlay
         .DriverContext[DRIVER_CONTEXT_IRP_ENTRY] = NULL;
     InsertTailList(&Lists->ForceCancelList, &IrpEntry->ListEntry);
@@ -1693,7 +1751,13 @@ static VOID DetachMatchedIrpLocked(__in PIRP_ENTRY IrpEntry,
     // Cancellation is already in progress and will acquire ListLock next. For a
     // POSIX node-replacing rename, reconcile the real reply now because this
     // SerialNumber will not arrive again after the cancel routine runs.
-    DokanReconcileCancelingPosixRenameLocked(IrpEntry, EventInfo, Lists);
+    if (hasCreateReply) {
+      MaybeMarkOrphanCreateFrame(EventInfo, EventInfo->Status,
+                                 OrphanCancelReason(EventInfo->Status),
+                                 &Lists->OrphanCreateCount);
+    } else {
+      DokanReconcileCancelingPosixRenameLocked(IrpEntry, EventInfo, Lists);
+    }
     InitializeListHead(&IrpEntry->ListEntry);
     IrpEntry->CancelRoutineFreeMemory = TRUE;
   } else {
@@ -1724,6 +1788,8 @@ typedef enum _DOKAN_REPLY_BATCH_ERROR {
   DokanReplyBatchErrorInvalidHeader,
   DokanReplyBatchErrorInvalidEntry,
   DokanReplyBatchErrorPayloadTooLarge,
+  DokanReplyBatchErrorInvalidContext,
+  DokanReplyBatchErrorCreateReplyMismatch,
 } DOKAN_REPLY_BATCH_ERROR,
     *PDOKAN_REPLY_BATCH_ERROR;
 
@@ -1778,6 +1844,16 @@ static VOID LogReplyBatchError(__in PDOKAN_LOGGER Logger,
           Logger, STATUS_INVALID_PARAMETER,
           L"Full EVENT_INFORMATION size too large for passed-in buffer.");
       return;
+    case DokanReplyBatchErrorInvalidContext:
+      DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                    L"Non-zero EVENT_INFORMATION.Context on non-create or "
+                    L"failed create reply.");
+      return;
+    case DokanReplyBatchErrorCreateReplyMismatch:
+      DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                    L"DOKAN_EVENT_INFO_CREATE_REPLY does not match pending IRP "
+                    L"major function.");
+      return;
     default:
       ASSERT(FALSE);
       return;
@@ -1796,16 +1872,25 @@ static VOID DokanQueueBadUsageRelease(__in PDOKAN_LOGGER Logger,
 
 // Validates framing, strictly increasing non-zero SerialNumber order, allowed
 // Flags, trailing-frame PullEventTimeoutMs == 0, must-be-zero
-// reserved/metadata fields, and unconditional inline BufferLength bounds for
-// every frame in the kernel-private METHOD_BUFFERED SystemBuffer at
-// PASSIVE_LEVEL before acquiring PendingIrp.ListLock or detaching any IRP.
+// reserved/metadata fields, create-only Context, and unconditional inline
+// BufferLength bounds for every frame in the kernel-private METHOD_BUFFERED
+// SystemBuffer at PASSIVE_LEVEL before acquiring PendingIrp.ListLock or
+// detaching any IRP. Writes the total frame count to *FrameCount and the count
+// of CREATE_REPLY frames with NT_SUCCESS(raw Status) (including Context == 0
+// and STATUS_PENDING) to *CreateSuccessCount.
 static NTSTATUS ValidateReplyBatch(__in const DokanDCB *Dcb,
                                    __in const CHAR *Buffer,
                                    __in ULONG BufferLength,
                                    __in ULONG MinHeaderSize,
+                                   __out PULONG FrameCount,
+                                   __out PULONG CreateSuccessCount,
                                    __out PDOKAN_REPLY_BATCH_ERROR BatchError) {
   ULONG offset = 0;
   ULONG64 lastSerialNumber = 0;
+  ULONG frameCount = 0;
+  ULONG createSuccessCount = 0;
+  *FrameCount = 0;
+  *CreateSuccessCount = 0;
   *BatchError = DokanReplyBatchErrorNone;
 
   while (offset < BufferLength) {
@@ -1826,7 +1911,8 @@ static NTSTATUS ValidateReplyBatch(__in const DokanDCB *Dcb,
       return STATUS_INVALID_PARAMETER;
     }
     const BOOLEAN isFirstFrame = (BOOLEAN)(offset == 0);
-    const ULONG validFlags = isFirstFrame ? DOKAN_EVENT_INFO_VALID_FLAGS : 0u;
+    const ULONG validFlags = isFirstFrame ? DOKAN_EVENT_INFO_VALID_FLAGS
+                                          : DOKAN_EVENT_INFO_CREATE_REPLY;
     if ((!isFirstFrame && eventInfo->PullEventTimeoutMs != 0) ||
         !DokanValidateEventInfoReserved(eventInfo, validFlags)) {
       *BatchError = DokanReplyBatchErrorInvalidHeader;
@@ -1837,14 +1923,90 @@ static NTSTATUS ValidateReplyBatch(__in const DokanDCB *Dcb,
       *BatchError = DokanReplyBatchErrorPayloadTooLarge;
       return STATUS_INVALID_PARAMETER;
     }
+    const BOOLEAN hasCreateReply =
+        (BOOLEAN)((eventInfo->Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u);
+    const BOOLEAN isSuccessCreateReply =
+        (BOOLEAN)(hasCreateReply && NT_SUCCESS(eventInfo->Status));
+    if (eventInfo->Context != 0 && !isSuccessCreateReply) {
+      *BatchError = DokanReplyBatchErrorInvalidContext;
+      return STATUS_INVALID_PARAMETER;
+    }
+    if (isSuccessCreateReply) {
+      ++createSuccessCount;
+    }
+    ++frameCount;
     lastSerialNumber = eventInfo->SerialNumber;
     offset = nextOffset;
+  }
+  *FrameCount = frameCount;
+  *CreateSuccessCount = createSuccessCount;
+  return STATUS_SUCCESS;
+}
+
+// Returns TRUE when a matched pending IRP has a live Irp/IrpSp whose
+// IRP_MJ_CREATE major function disagrees with DOKAN_EVENT_INFO_CREATE_REPLY.
+// Caller must hold Dcb->PendingIrp.ListLock; both cancel routines acquire it
+// before completing an IRP, so reading IrpSp->MajorFunction is safe at
+// DISPATCH_LEVEL.
+static BOOLEAN HasCreateReplyParityMismatch(
+    __in const IRP_ENTRY *IrpEntry, __in const EVENT_INFORMATION *EventInfo) {
+  const IO_STACK_LOCATION *irpSp = IrpEntry->RequestContext.IrpSp;
+  if (IrpEntry->RequestContext.Irp == NULL || irpSp == NULL) {
+    return FALSE;
+  }
+  const BOOLEAN isCreate = (BOOLEAN)(irpSp->MajorFunction == IRP_MJ_CREATE);
+  const BOOLEAN hasCreateReply =
+      (BOOLEAN)((EventInfo->Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u);
+  return (BOOLEAN)(isCreate != hasCreateReply);
+}
+
+// Read-only CREATE_REPLY parity check under Dcb->PendingIrp.ListLock for
+// multi-frame batches before CollectReplyBatchLocked detaches any IRP or marks
+// any orphan frame.
+static NTSTATUS ValidateReplyBatchParityLocked(
+    __in PDokanDCB Dcb, __in const CHAR *Buffer, __in ULONG BufferLength,
+    __in ULONG MinHeaderSize, __out PDOKAN_REPLY_BATCH_ERROR BatchError) {
+  PLIST_ENTRY listHead = &Dcb->PendingIrp.ListHead;
+  PENDING_IRP_SCAN scan;
+  InitPendingIrpScanLocked(listHead, &scan);
+  ULONG offset = 0;
+  *BatchError = DokanReplyBatchErrorNone;
+
+  while (offset < BufferLength) {
+    const ULONG remaining = BufferLength - offset;
+    if (remaining < MinHeaderSize) {
+      ASSERT(FALSE);
+      *BatchError = DokanReplyBatchErrorTruncated;
+      return STATUS_INVALID_PARAMETER;
+    }
+    const EVENT_INFORMATION *eventInfo =
+        (const EVENT_INFORMATION *)(Buffer + offset);
+    uint32_t advance = 0u;
+    if (!DokanCoreValidateReplyFrame(eventInfo->Length, MinHeaderSize,
+                                     remaining, &advance)) {
+      ASSERT(FALSE);
+      *BatchError = DokanReplyBatchErrorInvalidSize;
+      return STATUS_INVALID_PARAMETER;
+    }
+    const IRP_ENTRY *irpEntry =
+        FindPendingIrpBySerialLocked(listHead, &scan, eventInfo->SerialNumber);
+    if (irpEntry != NULL) {
+      scan.Cursor = irpEntry->ListEntry.Flink;
+      if (HasCreateReplyParityMismatch(irpEntry, eventInfo)) {
+        *BatchError = DokanReplyBatchErrorCreateReplyMismatch;
+        return STATUS_INVALID_PARAMETER;
+      }
+    }
+    offset += (ULONG)advance;
   }
   return STATUS_SUCCESS;
 }
 
 // Caller must have validated the kernel-private METHOD_BUFFERED reply batch via
-// ValidateReplyBatch before acquiring Dcb->PendingIrp.ListLock.
+// ValidateReplyBatch before acquiring Dcb->PendingIrp.ListLock, and must run
+// ValidateReplyBatchParityLocked first for multi-frame batches. Single-frame
+// batches check CREATE_REPLY parity inline before detaching so
+// PendingIrp.ListHead is scanned only once.
 static NTSTATUS CollectReplyBatchLocked(
     __in PDokanDCB Dcb, __in PCHAR Buffer, __in ULONG BufferLength,
     __in ULONG MinHeaderSize, __inout PDOKAN_REPLY_BATCH_LISTS Lists,
@@ -1878,8 +2040,20 @@ static NTSTATUS CollectReplyBatchLocked(
     PIRP_ENTRY irpEntry =
         FindPendingIrpBySerialLocked(listHead, &scan, eventInfo->SerialNumber);
     if (irpEntry != NULL) {
+      if (HasCreateReplyParityMismatch(irpEntry, eventInfo)) {
+        // Multi-frame batches already passed ValidateReplyBatchParityLocked, so
+        // this fires only on the single-frame fast path before any detach/mark.
+        ASSERT(offset == 0u);
+        *BadUsageByCaller = TRUE;
+        *BatchError = DokanReplyBatchErrorCreateReplyMismatch;
+        return STATUS_INVALID_PARAMETER;
+      }
       scan.Cursor = irpEntry->ListEntry.Flink;
       DetachMatchedIrpLocked(irpEntry, eventInfo, Lists);
+    } else if ((eventInfo->Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u) {
+      MaybeMarkOrphanCreateFrame(eventInfo, eventInfo->Status,
+                                 OrphanCancelReason(eventInfo->Status),
+                                 &Lists->OrphanCreateCount);
     } else if (!IsListEmpty(&Dcb->OrphanedPosixRenames)) {
       DokanMatchOrphanPosixRenameLocked(Dcb, eventInfo, Lists);
     }
@@ -1890,6 +2064,7 @@ static NTSTATUS CollectReplyBatchLocked(
 
 static VOID DrainLockFreeReplyList(__in PREQUEST_CONTEXT RequestContext,
                                    __inout PLIST_ENTRY ListHead,
+                                   __inout PULONG OrphanCreateCount,
                                    __inout PNTSTATUS Result) {
   while (!IsListEmpty(ListHead)) {
     PLIST_ENTRY entry = RemoveHeadList(ListHead);
@@ -1900,10 +2075,94 @@ static VOID DrainLockFreeReplyList(__in PREQUEST_CONTEXT RequestContext,
       DokanFreeIrpEntry(irpEntry);
       *Result = STATUS_NO_SUCH_DEVICE;
     } else if (DokanDispatchCompletion(RequestContext->DeviceObject, irpEntry,
-                                       irpEntry->EventInfo)) {
+                                       irpEntry->EventInfo,
+                                       OrphanCreateCount)) {
       DokanFreeIrpEntry(irpEntry);
     }
   }
+}
+
+static VOID DrainCompleteReplyList(__in PREQUEST_CONTEXT RequestContext,
+                                   __inout PLIST_ENTRY ListHead,
+                                   __inout PULONG OrphanCreateCount,
+                                   __inout PNTSTATUS Result) {
+  while (!IsListEmpty(ListHead)) {
+    PLIST_ENTRY entry = RemoveHeadList(ListHead);
+    PIRP_ENTRY irpEntry = CONTAINING_RECORD(entry, IRP_ENTRY, ListEntry);
+    if (ReadAcquire(&RequestContext->Dcb->Condition) >= DcbDeletePending) {
+      DOKAN_LOG_FINE_IRP(RequestContext, "Volume is not mounted second check");
+      // These IRPs were already removed from PendingIrp with their cancel
+      // routines cleared; ReleasePendingIrp cannot see them, so unwind and
+      // cancel every entry (deferring CREATE/CLEANUP/POSIX-rename off-thread)
+      // before returning.
+      DokanQueueAsyncCancelPendingIrp(irpEntry, STATUS_NO_SUCH_DEVICE);
+      *Result = STATUS_NO_SUCH_DEVICE;
+    } else if (DokanDispatchCompletion(RequestContext->DeviceObject, irpEntry,
+                                       irpEntry->EventInfo,
+                                       OrphanCreateCount)) {
+      DokanFreeIrpEntry(irpEntry);
+    }
+  }
+}
+
+// Rewrites marked orphan CREATE_REPLY frames in place into contiguous pinned
+// 128-byte DOKAN_IRP_ORPHAN_CREATE (0x21) EVENT_CONTEXT frames at the start of
+// the METHOD_BUFFERED SystemBuffer with zero pool allocations. Every input
+// frame advances by >= 128 bytes (via 8-byte-aligned
+// DokanCoreValidateReplyFrame), so for frame i and written count k <= i,
+// (k + 1) * 128 <= offset_i + 128 <= nextOffset.
+static ULONG RewriteOrphanCreateFramesInPlace(
+    __in ULONG MountId, _Inout_updates_bytes_(BufferLength) PCHAR Buffer,
+    __in ULONG BufferLength, __in ULONG OutputBufferLength,
+    __in ULONG MinHeaderSize, __in ULONG ExpectedCount) {
+  const ULONG frameSize = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+  const ULONG maxByInput = BufferLength / frameSize;
+  const ULONG maxByOutput = OutputBufferLength / frameSize;
+  const ULONG maxFrames = (maxByInput < maxByOutput) ? maxByInput : maxByOutput;
+  ULONG offset = 0;
+  ULONG written = 0;
+
+  while (offset < BufferLength && written < ExpectedCount) {
+    const ULONG remaining = BufferLength - offset;
+    if (remaining < MinHeaderSize) {
+      ASSERT(FALSE);
+      break;
+    }
+    const EVENT_INFORMATION *src = (const EVENT_INFORMATION *)(Buffer + offset);
+    uint32_t advance = 0u;
+    if (!DokanCoreValidateReplyFrame(src->Length, MinHeaderSize, remaining,
+                                     &advance)) {
+      ASSERT(FALSE);
+      break;
+    }
+    const ULONG nextOffset = offset + (ULONG)advance;
+    const BOOLEAN isOrphan = (BOOLEAN)(src->Reserved0 != 0u);
+    const ULONG64 origSerial = src->SerialNumber;
+    const ULONG64 origContext = src->Context;
+    const NTSTATUS reason = (NTSTATUS)(ULONG)src->Reserved[0];
+    offset = nextOffset;
+    if (!isOrphan) {
+      continue;
+    }
+    if (written >= maxFrames || (written + 1u) * frameSize > nextOffset) {
+      ASSERT(FALSE);
+      break;
+    }
+    PEVENT_CONTEXT dst = (PEVENT_CONTEXT)(Buffer + written * frameSize);
+    RtlZeroMemory(dst, frameSize);
+    dst->Length = frameSize;
+    dst->MountId = MountId;
+    dst->SerialNumber = 0;
+    dst->MajorFunction = DOKAN_IRP_ORPHAN_CREATE;
+    dst->HeaderSize = (USHORT)frameSize;
+    dst->Context = origContext;
+    dst->Operation.OrphanCreate.OriginalSerialNumber = origSerial;
+    dst->Operation.OrphanCreate.Reason = reason;
+    dst->Operation.OrphanCreate.Reserved0 = 0;
+    ++written;
+  }
+  ASSERT(written == ExpectedCount);
+  return written * frameSize;
 }
 
 #define DOKAN_SIZE_BARRIER_STACK_SLOTS 32u
@@ -2452,7 +2711,11 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   DOKAN_REPLY_BATCH_ERROR batchError = DokanReplyBatchErrorNone;
   BOOLEAN badUsageByCaller = FALSE;
   ULONG bufferLength = 0;
+  ULONG frameCount = 0;
+  ULONG createSuccessCount = 0;
   PCHAR buffer = NULL;
+
+  RequestContext->Irp->IoStatus.Information = 0;
 
   // Keep user-mode replies flowing until DokanDrainPullIrpQueue publishes
   // DcbDeletePending after DokanDeleteMountPoint completes so pull loops do
@@ -2474,11 +2737,22 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
 
   ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
   result = ValidateReplyBatch(RequestContext->Dcb, buffer, bufferLength,
-                              minHeaderSize, &batchError);
+                              minHeaderSize, &frameCount, &createSuccessCount,
+                              &batchError);
   if (!NT_SUCCESS(result)) {
     LogReplyBatchError(&logger, batchError);
     DokanQueueBadUsageRelease(&logger, RequestContext->Dcb);
     return result;
+  }
+
+  const ULONG outputBufferLength =
+      RequestContext->IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
+  if (createSuccessCount > outputBufferLength / DOKAN_EVENT_CONTEXT_V3_0_SIZE) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Output buffer (%lu) too small for %lu successful create replies",
+        outputBufferLength, createSuccessCount);
+    return STATUS_BUFFER_TOO_SMALL;
   }
 
   InitializeListHead(&lists.PagingList);
@@ -2488,12 +2762,22 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   InitializeListHead(&lists.OrphanCommitList);
   InitializeListHead(&lists.OrphanDiscardList);
   lists.HasSizePublishingQuery = FALSE;
+  lists.OrphanCreateCount = 0;
   lists.LastSizeQuerySerial = 0;
 
   KeAcquireSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, &oldIrql);
-  result = CollectReplyBatchLocked(RequestContext->Dcb, buffer, bufferLength,
-                                   minHeaderSize, &lists, &badUsageByCaller,
-                                   &batchError);
+  // Single-frame batches check CREATE_REPLY parity inline inside
+  // CollectReplyBatchLocked before detaching so PendingIrp.ListHead is walked
+  // once under ListLock; multi-frame batches run the read-only pre-pass first.
+  if (frameCount > 1u) {
+    result = ValidateReplyBatchParityLocked(
+        RequestContext->Dcb, buffer, bufferLength, minHeaderSize, &batchError);
+  }
+  if (NT_SUCCESS(result)) {
+    result = CollectReplyBatchLocked(RequestContext->Dcb, buffer, bufferLength,
+                                     minHeaderSize, &lists, &badUsageByCaller,
+                                     &batchError);
+  }
   KeReleaseSpinLock(&RequestContext->Dcb->PendingIrp.ListLock, oldIrql);
   // Emit any batch-validation error after releasing ListLock so
   // DokanPrintToSysLog runs at PASSIVE_LEVEL instead of dropping it at
@@ -2506,10 +2790,15 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
                              !IsListEmpty(&lists.ForceCancelList) ||
                              !IsListEmpty(&lists.OrphanCommitList) ||
                              !IsListEmpty(&lists.OrphanDiscardList);
+  if (!NT_SUCCESS(result) && !hadMatched) {
+    DokanQueueBadUsageRelease(&logger, RequestContext->Dcb);
+    return result;
+  }
   // Drain paging I/O strictly first so neither a MainResource-acquiring reply
   // nor a synchronous upper-filter post-op on a non-paging query can trap a
   // batched paging write (e.g., during CcFlushCache).
-  DrainLockFreeReplyList(RequestContext, &lists.PagingList, &result);
+  DrainLockFreeReplyList(RequestContext, &lists.PagingList,
+                         &lists.OrphanCreateCount, &result);
 
   // Suppress cache publication only for promoted size-publishing queries that
   // overtake an earlier SizeEpoch-bumping entry on the same FCB in
@@ -2523,7 +2812,8 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
                                        &lists.LockFreeQueryList,
                                        lists.LastSizeQuerySerial);
   }
-  DrainLockFreeReplyList(RequestContext, &lists.LockFreeQueryList, &result);
+  DrainLockFreeReplyList(RequestContext, &lists.LockFreeQueryList,
+                         &lists.OrphanCreateCount, &result);
 
   // Complete any Create IRPs that were ForcedCanceled before user-mode replied.
   // The cancel routine set ForcedCanceled and expected the timeout thread to
@@ -2549,25 +2839,22 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   }
   DokanDiscardOrphanPosixRenameList(&lists.OrphanDiscardList);
 
-  if (!hadMatched) {
+  // Skip the Event Log warning when an unmatched late create reply is being
+  // retired inline as 0x21; DokanLogInfo allocates nonpaged pool and an error
+  // log packet, which would violate the zero-allocation orphan path.
+  if (!hadMatched && lists.OrphanCreateCount == 0u) {
     DokanLogInfo(&logger, L"Warning: no matching IRPs found for reply.");
   }
-  while (!IsListEmpty(&lists.CompleteList)) {
-    listHead = RemoveHeadList(&lists.CompleteList);
-    irpEntry = CONTAINING_RECORD(listHead, IRP_ENTRY, ListEntry);
-    if (ReadAcquire(&RequestContext->Dcb->Condition) >= DcbDeletePending) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "Volume is not mounted second check");
-      // These IRPs were already removed from PendingIrp with their cancel
-      // routines cleared; ReleasePendingIrp cannot see them, so unwind and
-      // cancel every entry (deferring CREATE/CLEANUP/POSIX-rename off-thread)
-      // before returning.
-      DokanQueueAsyncCancelPendingIrp(irpEntry, STATUS_NO_SUCH_DEVICE);
-      result = STATUS_NO_SUCH_DEVICE;
-    } else if (DokanDispatchCompletion(RequestContext->DeviceObject, irpEntry,
-                                       irpEntry->EventInfo)) {
-      DokanFreeIrpEntry(irpEntry);
-    }
-    irpEntry = NULL;
+  DrainCompleteReplyList(RequestContext, &lists.CompleteList,
+                         &lists.OrphanCreateCount, &result);
+  // Skip the in-place rewrite on mid-batch failure (such as
+  // STATUS_NO_SUCH_DEVICE after DcbDeletePending): METHOD_BUFFERED does not
+  // copy SystemBuffer back on NT_ERROR, so keep IoStatus.Information == 0.
+  if (NT_SUCCESS(result) && lists.OrphanCreateCount > 0u) {
+    RequestContext->Irp->IoStatus.Information =
+        RewriteOrphanCreateFramesInPlace(
+            RequestContext->Dcb->MountId, buffer, bufferLength,
+            outputBufferLength, minHeaderSize, lists.OrphanCreateCount);
   }
   if (badUsageByCaller && result != STATUS_NO_SUCH_DEVICE) {
     DokanQueueBadUsageRelease(&logger, RequestContext->Dcb);

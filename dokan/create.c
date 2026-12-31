@@ -182,9 +182,10 @@ static VOID DokanRetireUnpublishedCreate(PDOKAN_IO_EVENT IoEvent,
 }
 
 // Interim 3.0 bridge (#316): when kernel SeAssignSecurity failed on a
-// conditional create, avoid creating an orphan object (and leaking an OpenTable
-// entry when DokanCompleteCreate rejects FILE_CREATED) until ZwCreateFile
-// exposes DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED directly to filesystems.
+// conditional create, avoid creating an orphan object (and an unnecessary
+// inline 0x21 rollback when DokanCompleteCreate rejects FILE_CREATED) until
+// ZwCreateFile exposes DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED directly to
+// filesystems.
 // Returns STATUS_SUCCESS when dispatch should proceed with *CallDisposition, or
 // a failing NTSTATUS to abort before calling ZwCreateFile.
 static NTSTATUS DokanPrepareSdAssignFailedCreate(
@@ -539,6 +540,10 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
   // Publish only after all immutable per-open fields are initialized; failed
   // creates never enter OpenTable, and insertion cannot fail on an initialized
   // mount instance.
+  IoEvent->DokanOpenInfo->TableEntry.CreateSerialNumber =
+      IoEvent->EventContext->SerialNumber;
+  IoEvent->DokanOpenInfo->CreateProcessId = IoEvent->EventContext->ProcessId;
+  IoEvent->DokanOpenInfo->CleanedUp = 0;
   IoEvent->EventResult->Context = DokanOpenTableInsert(
       &IoEvent->DokanInstance->OpenTable, &IoEvent->DokanOpenInfo->TableEntry);
   assert(IoEvent->EventResult->Context != 0);
@@ -575,6 +580,7 @@ cleanup:
     free(origFileName);
   }
 
+  IoEvent->EventResult->Flags |= DOKAN_EVENT_INFO_CREATE_REPLY;
   if (!NT_SUCCESS(IoEvent->EventResult->Status)) {
     IoEvent->EventResult->Context = 0;
   }

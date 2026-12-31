@@ -1495,5 +1495,251 @@ TEST(DokanOpenTableSuite, UnmountDuringBatchedReadFanOutCompletesCleanly) {
   EXPECT_EQ(state->unknown_contexts, 0u);
 }
 
+TEST(DokanOpenTableSuite,
+     TakeForOrphanValidatesSerialLeavesMismatchIntactAndDefersRelease) {
+  DOKAN_OPEN_TABLE uninit{};
+  const ULONG64 sample_id = (1ULL << DOKAN_OPEN_TABLE_SHARD_BITS) | 3ULL;
+  EXPECT_EQ(DokanOpenTableTakeForOrphan(nullptr, sample_id, 42u), nullptr);
+  EXPECT_EQ(DokanOpenTableTakeForOrphan(&uninit, sample_id, 42u), nullptr);
+
+  // DokanOpenEntryInit clears CreateSerialNumber and OrphanCleanupPending.
+  DOKAN_OPEN_ENTRY entry{};
+  entry.CreateSerialNumber = 999u;
+  entry.OrphanCleanupPending = TRUE;
+  DokanOpenEntryInit(&entry);
+  EXPECT_EQ(entry.CreateSerialNumber, 0u);
+  EXPECT_EQ(entry.OrphanCleanupPending, FALSE);
+
+  ScopedOpenTable table;
+  ASSERT_TRUE(table.initialized());
+
+  // ExpectedCreateSerial == 0 is always rejected, even when the entry itself
+  // has CreateSerialNumber == 0.
+  DOKAN_OPEN_ENTRY zero_serial_entry{};
+  DokanOpenEntryInit(&zero_serial_entry);
+  const ULONG64 zero_serial_id =
+      DokanOpenTableInsert(table.get(), &zero_serial_entry);
+  ASSERT_NE(zero_serial_id, 0u);
+  EXPECT_EQ(DokanOpenTableTakeForOrphan(table.get(), zero_serial_id, 0u),
+            nullptr);
+  EXPECT_EQ(DokanOpenTableTakeForOrphan(table.get(), 0u, 1u), nullptr);
+  EXPECT_EQ(DokanOpenTableTakeForOrphan(table.get(), 3u, 1u), nullptr);
+  EXPECT_EQ(DokanOpenTableTakeForOrphan(table.get(), sample_id + 64u, 1u),
+            nullptr);
+  PDOKAN_OPEN_ENTRY closed_zero =
+      DokanOpenTableTakeForClose(table.get(), zero_serial_id, 321u);
+  ASSERT_EQ(closed_zero, &zero_serial_entry);
+  EXPECT_EQ(zero_serial_entry.OrphanCleanupPending, FALSE);
+  EXPECT_EQ(zero_serial_entry.CloseProcessId, 321u);
+  // TakeForOrphan after TakeForClose returns NULL without clobbering fields.
+  EXPECT_EQ(DokanOpenTableTakeForOrphan(table.get(), zero_serial_id, 1u),
+            nullptr);
+  EXPECT_EQ(zero_serial_entry.OrphanCleanupPending, FALSE);
+  EXPECT_EQ(zero_serial_entry.CloseProcessId, 321u);
+  EXPECT_EQ(DokanOpenEntryRelease(closed_zero), TRUE);
+
+  // Insert preserves CreateSerialNumber while clearing stale close/orphan
+  // flags.
+  constexpr ULONG64 kSerial = 0x100000000000002AULL;
+  entry.CreateSerialNumber = kSerial;
+  entry.OrphanCleanupPending = TRUE;
+  entry.ClosePending = TRUE;
+  entry.CloseProcessId = 888u;
+  const ULONG64 open_id = DokanOpenTableInsert(table.get(), &entry);
+  ASSERT_NE(open_id, 0u);
+  EXPECT_EQ(entry.CreateSerialNumber, kSerial);
+  EXPECT_EQ(entry.OrphanCleanupPending, FALSE);
+  EXPECT_EQ(entry.ClosePending, FALSE);
+  EXPECT_EQ(entry.CloseProcessId, 0u);
+
+  // Zero or mismatched serial leaves the live entry linked and unmodified.
+  for (const ULONG64 wrong : {0ULL, kSerial - 1u, kSerial + 1u, UINT64_MAX}) {
+    EXPECT_EQ(DokanOpenTableTakeForOrphan(table.get(), open_id, wrong),
+              nullptr);
+  }
+  EXPECT_EQ(entry.RefCount, 1);
+  EXPECT_EQ(entry.ClosePending, FALSE);
+  EXPECT_EQ(entry.OrphanCleanupPending, FALSE);
+
+  // An already-admitted Acquire defers final release past TakeForOrphan.
+  PDOKAN_OPEN_ENTRY in_flight = DokanOpenTableAcquire(table.get(), open_id);
+  ASSERT_EQ(in_flight, &entry);
+  EXPECT_EQ(entry.RefCount, 2);
+
+  PDOKAN_OPEN_ENTRY taken =
+      DokanOpenTableTakeForOrphan(table.get(), open_id, kSerial);
+  ASSERT_EQ(taken, &entry);
+  EXPECT_NE(IsListEmpty(&entry.BucketEntry), FALSE);
+  EXPECT_EQ(entry.ClosePending, TRUE);
+  EXPECT_EQ(entry.OrphanCleanupPending, TRUE);
+  EXPECT_EQ(entry.CloseProcessId, 0u);
+
+  EXPECT_EQ(DokanOpenTableTakeForOrphan(table.get(), open_id, kSerial),
+            nullptr);
+  EXPECT_EQ(DokanOpenTableTakeForClose(table.get(), open_id, 555u), nullptr);
+  EXPECT_EQ(DokanOpenTableAcquire(table.get(), open_id), nullptr);
+
+  EXPECT_EQ(DokanOpenEntryRelease(taken), FALSE);
+  EXPECT_EQ(DokanOpenEntryRelease(in_flight), TRUE);
+
+  // Also verify TakeForOrphan after TakeForClose when CreateSerialNumber
+  // matches.
+  DOKAN_OPEN_ENTRY close_first{};
+  DokanOpenEntryInit(&close_first);
+  close_first.CreateSerialNumber = kSerial;
+  const ULONG64 close_first_id =
+      DokanOpenTableInsert(table.get(), &close_first);
+  ASSERT_NE(close_first_id, 0u);
+  ASSERT_EQ(DokanOpenTableTakeForClose(table.get(), close_first_id, 654u),
+            &close_first);
+  EXPECT_EQ(DokanOpenTableTakeForOrphan(table.get(), close_first_id, kSerial),
+            nullptr);
+  EXPECT_EQ(close_first.OrphanCleanupPending, FALSE);
+  EXPECT_EQ(close_first.CloseProcessId, 654u);
+  EXPECT_EQ(DokanOpenEntryRelease(&close_first), TRUE);
+}
+
+constexpr int kOrphanRaceWorkers = 6;
+constexpr ULONG kOrphanRaceClosePid = 777u;
+
+struct OrphanRaceRoundState {
+  std::mutex mu;
+  std::condition_variable cv;
+  int round = 0;
+  int done = 0;
+  bool stop = false;
+  ULONG64 open_id = 0;
+  ULONG64 serial = 0;
+  std::atomic<int> orphan_wins{0};
+  std::atomic<int> close_wins{0};
+  std::atomic<int> wrong_wins{0};
+  std::atomic<int> final_releases{0};
+  std::atomic<int> ready{0};
+};
+
+struct OrphanRaceJoinGuard {
+  OrphanRaceRoundState *state;
+  std::vector<std::thread> *workers;
+  ~OrphanRaceJoinGuard() {
+    {
+      std::lock_guard<std::mutex> lock(state->mu);
+      state->stop = true;
+    }
+    state->cv.notify_all();
+    for (auto &t : *workers) {
+      if (t.joinable()) {
+        t.join();
+      }
+    }
+  }
+};
+
+void RunOrphanRaceRole(PDOKAN_OPEN_TABLE table, OrphanRaceRoundState *rs,
+                       int role, ULONG64 id, ULONG64 serial) {
+  PDOKAN_OPEN_ENTRY got = nullptr;
+  std::atomic<int> *win_counter = nullptr;
+  if (role == 0 || role == 1) {
+    got = DokanOpenTableTakeForOrphan(table, id, serial);
+    win_counter = &rs->orphan_wins;
+  } else if (role == 2) {
+    got = DokanOpenTableTakeForClose(table, id, kOrphanRaceClosePid);
+    win_counter = &rs->close_wins;
+  } else if (role == 3) {
+    got = DokanOpenTableTakeForOrphan(table, id, serial + 1u);
+    win_counter = &rs->wrong_wins;
+  } else {
+    got = DokanOpenTableAcquire(table, id);
+  }
+  if (got == nullptr) {
+    return;
+  }
+  if (win_counter != nullptr) {
+    win_counter->fetch_add(1, std::memory_order_relaxed);
+  }
+  if (DokanOpenEntryRelease(got) != FALSE) {
+    rs->final_releases.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void RunOrphanRaceWorker(PDOKAN_OPEN_TABLE table, OrphanRaceRoundState *rs,
+                         int role) {
+  int seen = 0;
+  while (true) {
+    ULONG64 id = 0;
+    ULONG64 serial = 0;
+    {
+      std::unique_lock<std::mutex> lock(rs->mu);
+      rs->cv.wait(lock, [rs, seen]() { return rs->stop || rs->round > seen; });
+      if (rs->stop) {
+        return;
+      }
+      seen = rs->round;
+      id = rs->open_id;
+      serial = rs->serial;
+    }
+    rs->ready.fetch_add(1, std::memory_order_acq_rel);
+    while (rs->ready.load(std::memory_order_acquire) < kOrphanRaceWorkers) {
+      std::this_thread::yield();
+    }
+    RunOrphanRaceRole(table, rs, role, id, serial);
+    std::lock_guard<std::mutex> lock(rs->mu);
+    if (++rs->done == kOrphanRaceWorkers) {
+      rs->cv.notify_all();
+    }
+  }
+}
+
+TEST(DokanOpenTableSuite,
+     TakeForOrphanConcurrentWithTakeForCloseAndAcquireHasSingleWinner) {
+  constexpr int kRounds = 128;
+
+  ScopedOpenTable table;
+  ASSERT_TRUE(table.initialized());
+
+  OrphanRaceRoundState rs;
+  std::vector<std::thread> threads;
+  threads.reserve(kOrphanRaceWorkers);
+  OrphanRaceJoinGuard join_guard{&rs, &threads};
+  for (int role = 0; role < kOrphanRaceWorkers; ++role) {
+    threads.emplace_back(RunOrphanRaceWorker, table.get(), &rs, role);
+  }
+
+  DOKAN_OPEN_ENTRY entry{};
+  for (int r = 1; r <= kRounds; ++r) {
+    DokanOpenEntryInit(&entry);
+    const ULONG64 serial = 1000ULL + static_cast<ULONG64>(r);
+    entry.CreateSerialNumber = serial;
+    const ULONG64 id = DokanOpenTableInsert(table.get(), &entry);
+    ASSERT_NE(id, 0u);
+    rs.orphan_wins.store(0, std::memory_order_relaxed);
+    rs.close_wins.store(0, std::memory_order_relaxed);
+    rs.wrong_wins.store(0, std::memory_order_relaxed);
+    rs.final_releases.store(0, std::memory_order_relaxed);
+    rs.ready.store(0, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(rs.mu);
+      rs.open_id = id;
+      rs.serial = serial;
+      rs.done = 0;
+      rs.round = r;
+    }
+    rs.cv.notify_all();
+    {
+      std::unique_lock<std::mutex> lock(rs.mu);
+      rs.cv.wait(lock, [&rs]() { return rs.done == kOrphanRaceWorkers; });
+    }
+    const int o = rs.orphan_wins.load(std::memory_order_relaxed);
+    const int c = rs.close_wins.load(std::memory_order_relaxed);
+    EXPECT_EQ(o + c, 1) << "round=" << r;
+    EXPECT_EQ(rs.wrong_wins.load(std::memory_order_relaxed), 0)
+        << "round=" << r;
+    EXPECT_EQ(rs.final_releases.load(std::memory_order_relaxed), 1)
+        << "round=" << r;
+    EXPECT_EQ(entry.ClosePending, TRUE);
+    EXPECT_EQ(entry.OrphanCleanupPending != FALSE, o == 1);
+    EXPECT_EQ(entry.CloseProcessId, c == 1 ? kOrphanRaceClosePid : 0u);
+  }
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

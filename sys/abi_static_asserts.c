@@ -22,6 +22,11 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 // Compiled in both kernel-mode (sys/sys.vcxproj: x64, ARM64) and user-mode
 // (dokan/dokan.vcxproj: Win32, x64, ARM64) targets under C11 (stdc11).
 
+// WDK/SDK headers assert natural alignment (e.g. LARGE_INTEGER, KSYSTEM_TIME)
+// and do not guard themselves against /Zp1, so isolate them at 8-byte packing
+// while still compiling sys/public.h under 1-byte packing (and /Zp1 for UM in
+// CI; KM stays at default packing because ntifs.h emits a bare #pragma pack()).
+#pragma pack(push, 8)
 #ifdef _KERNEL_MODE
 #include <ntifs.h>
 #else
@@ -33,11 +38,26 @@ typedef LONG NTSTATUS;
 #endif
 
 #include <stddef.h>
+#pragma pack(pop)
+
+#ifdef DOKAN_REQUIRE_ZP1
+typedef struct _DOKAN_AMBIENT_ZP1_SENTINEL {
+  UCHAR Byte;
+  ULONG64 Qword;
+} DOKAN_AMBIENT_ZP1_SENTINEL;
+_Static_assert(sizeof(DOKAN_AMBIENT_ZP1_SENTINEL) == 9,
+               "DOKAN_REQUIRE_ZP1 must be compiled with /Zp1");
+#endif
 
 // Include under 1-byte ambient packing to verify sys/public.h enforces its own
-// explicit #pragma pack(push, 8) / #pragma pack(pop) on every wire struct.
+// explicit #pragma pack(push, 8) / #pragma pack(pop) on every wire struct and
+// restores the caller's ambient packing afterward.
 #pragma pack(push, 1)
 #include "public.h"
+typedef struct _DOKAN_PACK_RESTORE_SENTINEL {
+  UCHAR Byte;
+  ULONG64 Qword;
+} DOKAN_PACK_RESTORE_SENTINEL;
 #pragma pack(pop)
 #include "core/create_rules.h"
 #include "core/fileinfo_rules.h"
@@ -47,8 +67,14 @@ typedef LONG NTSTATUS;
 #define DOKAN_STATIC_ASSERT(expr, msg) _Static_assert((expr), msg)
 #define DOKAN_CTL_FUNCTION(code) (((ULONG)(code) >> 2) & 0xFFFu)
 
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_PACK_RESTORE_SENTINEL) == 9,
+                    "sys/public.h must restore ambient #pragma pack");
+
 // Wire struct sizes, alignments, and field offsets across Win32, x64, and
-// ARM64 (zero implicit padding on frozen v3 wire structures).
+// ARM64. All fixed-size v3.0 wire structs and headers use explicit reserved
+// fields with zero implicit padding; DOKAN_RENAME_INFORMATION has 2 bytes of
+// trailing alignment padding after its WCHAR FileName[1] variable-length tail
+// (sizeof == 12, _Alignof == 4, offsetof(FileName) == 8).
 DOKAN_STATIC_ASSERT(DOKAN_EVENT_INFO_HEADER_SIZE == 128u,
                     "DOKAN_EVENT_INFO_HEADER_SIZE changed");
 DOKAN_STATIC_ASSERT((DOKAN_EVENT_INFO_HEADER_SIZE % 64u) == 0u,
@@ -222,11 +248,41 @@ DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Buffer) == 128,
 DOKAN_STATIC_ASSERT(offsetof(EVENT_INFORMATION, Buffer) ==
                         DOKAN_EVENT_INFO_HEADER_SIZE,
                     "EVENT_INFORMATION.Buffer must match header size");
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_INFO_MIN_BUFFER_SIZE == 8,
+                    "DOKAN_EVENT_INFO_MIN_BUFFER_SIZE value drift");
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_INFORMATION *)0)->Buffer) ==
+                        DOKAN_EVENT_INFO_MIN_BUFFER_SIZE,
+                    "EVENT_INFORMATION.Buffer size changed");
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_INFO_DEFAULT_BUFFER_SIZE == 4096,
+                    "DOKAN_EVENT_INFO_DEFAULT_BUFFER_SIZE value drift");
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_INFO_DEFAULT_SIZE == 4224u,
+                    "DOKAN_EVENT_INFO_DEFAULT_SIZE value drift");
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_INFO_HEADER_SIZE >=
+                        DOKAN_EVENT_CONTEXT_V3_0_SIZE,
+                    "DOKAN_EVENT_INFO_HEADER_SIZE must fit v3.0 EVENT_CONTEXT");
 DOKAN_STATIC_ASSERT(DOKAN_EVENT_INFO_NONBLOCKING == 1u,
                     "DOKAN_EVENT_INFO_NONBLOCKING value drift");
-DOKAN_STATIC_ASSERT(DOKAN_EVENT_INFO_VALID_FLAGS ==
-                        DOKAN_EVENT_INFO_NONBLOCKING,
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_INFO_CREATE_REPLY == 2u,
+                    "DOKAN_EVENT_INFO_CREATE_REPLY value drift");
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_INFO_NO_PULL == 4u,
+                    "DOKAN_EVENT_INFO_NO_PULL value drift");
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_INFO_VALID_FLAGS == 7u,
                     "DOKAN_EVENT_INFO_VALID_FLAGS value drift");
+DOKAN_STATIC_ASSERT((DOKAN_EVENT_INFO_NONBLOCKING +
+                     DOKAN_EVENT_INFO_CREATE_REPLY +
+                     DOKAN_EVENT_INFO_NO_PULL) == DOKAN_EVENT_INFO_VALID_FLAGS,
+                    "DOKAN_EVENT_INFO_* flag bits overlap");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_EVENT_INFO_NONBLOCKING ==
+                        DOKAN_EVENT_INFO_NONBLOCKING,
+                    "DOKAN_CORE_EVENT_INFO_NONBLOCKING drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_EVENT_INFO_CREATE_REPLY ==
+                        DOKAN_EVENT_INFO_CREATE_REPLY,
+                    "DOKAN_CORE_EVENT_INFO_CREATE_REPLY drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_EVENT_INFO_NO_PULL == DOKAN_EVENT_INFO_NO_PULL,
+                    "DOKAN_CORE_EVENT_INFO_NO_PULL drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_EVENT_INFO_VALID_FLAGS ==
+                        DOKAN_EVENT_INFO_VALID_FLAGS,
+                    "DOKAN_CORE_EVENT_INFO_VALID_FLAGS drift");
 
 DOKAN_STATIC_ASSERT(DOKAN_EVENT_CONTEXT_V3_0_SIZE == 128u,
                     "DOKAN_EVENT_CONTEXT_V3_0_SIZE changed");
@@ -236,6 +292,8 @@ DOKAN_STATIC_ASSERT(_Alignof(EVENT_CONTEXT) == 8,
                     "EVENT_CONTEXT alignment changed");
 DOKAN_STATIC_ASSERT((sizeof(EVENT_CONTEXT) % 64u) == 0u,
                     "EVENT_CONTEXT size must be 64-byte aligned");
+DOKAN_STATIC_ASSERT(EVENT_CONTEXT_MAX_SIZE == 32768,
+                    "EVENT_CONTEXT_MAX_SIZE value drift");
 DOKAN_STATIC_ASSERT((EVENT_CONTEXT_MAX_SIZE % 8u) == 0u,
                     "EVENT_CONTEXT_MAX_SIZE must be 8-byte aligned");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Length) == 0,
@@ -294,10 +352,44 @@ DOKAN_STATIC_ASSERT((offsetof(EVENT_CONTEXT, Operation.Create.FcbId) % 8u) ==
 DOKAN_STATIC_ASSERT(
     (offsetof(EVENT_CONTEXT, Operation.Create.AllocationSize) % 8u) == 0u,
     "EVENT_CONTEXT.Operation.Create.AllocationSize must be 8-byte aligned");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Directory) == 40,
+                    "EVENT_CONTEXT.Operation.Directory offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Read) == 40,
+                    "EVENT_CONTEXT.Operation.Read offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Write) == 40,
+                    "EVENT_CONTEXT.Operation.Write offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.File) == 40,
+                    "EVENT_CONTEXT.Operation.File offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Close) == 40,
+                    "EVENT_CONTEXT.Operation.Close offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.SetFile) == 40,
+                    "EVENT_CONTEXT.Operation.SetFile offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Cleanup) == 40,
+                    "EVENT_CONTEXT.Operation.Cleanup offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Lock) == 40,
+                    "EVENT_CONTEXT.Operation.Lock offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Volume) == 40,
+                    "EVENT_CONTEXT.Operation.Volume offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Flush) == 40,
+                    "EVENT_CONTEXT.Operation.Flush offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Security) == 40,
+                    "EVENT_CONTEXT.Operation.Security offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.SetSecurity) == 40,
+                    "EVENT_CONTEXT.Operation.SetSecurity offset changed");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Log) == 40,
                     "EVENT_CONTEXT.Operation.Log offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.OrphanCreate) == 40,
+                    "EVENT_CONTEXT.Operation.OrphanCreate offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.OrphanCreate) +
+                            sizeof(ORPHAN_CREATE_CONTEXT) <=
+                        DOKAN_EVENT_CONTEXT_V3_0_SIZE,
+                    "ORPHAN_CREATE_CONTEXT must fit in v3.0 EVENT_CONTEXT");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Staged) == 40,
                     "EVENT_CONTEXT.Operation.Staged offset changed");
+DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Reserved) == 40,
+                    "EVENT_CONTEXT.Operation.Reserved offset changed");
+DOKAN_STATIC_ASSERT(sizeof(((EVENT_CONTEXT *)0)->Operation.Reserved) == 88,
+                    "EVENT_CONTEXT.Operation.Reserved size changed");
 
 // Closed 5-bit EVENT_CONTEXT.FileFlags wire mask and create flag constants.
 DOKAN_STATIC_ASSERT(DOKAN_DELETE_ON_CLOSE == 16u,
@@ -397,6 +489,11 @@ DOKAN_STATIC_ASSERT(sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE) == 6,
                     "DOKAN_UNICODE_STRING_INTERMEDIATE size changed");
 DOKAN_STATIC_ASSERT(_Alignof(DOKAN_UNICODE_STRING_INTERMEDIATE) == 2,
                     "DOKAN_UNICODE_STRING_INTERMEDIATE alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, Length) == 0,
+                    "DOKAN_UNICODE_STRING_INTERMEDIATE.Length offset changed");
+DOKAN_STATIC_ASSERT(
+    offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, MaximumLength) == 2,
+    "DOKAN_UNICODE_STRING_INTERMEDIATE.MaximumLength offset changed");
 DOKAN_STATIC_ASSERT(offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer) == 4,
                     "DOKAN_UNICODE_STRING_INTERMEDIATE.Buffer offset changed");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_CONTEXT, Operation.Create) == 40,
@@ -409,10 +506,42 @@ DOKAN_STATIC_ASSERT(sizeof(DOKAN_NOTIFY_PATH_INTERMEDIATE) == 12,
                     "DOKAN_NOTIFY_PATH_INTERMEDIATE size changed");
 DOKAN_STATIC_ASSERT(_Alignof(DOKAN_NOTIFY_PATH_INTERMEDIATE) == 4,
                     "DOKAN_NOTIFY_PATH_INTERMEDIATE alignment changed");
+DOKAN_STATIC_ASSERT(
+    offsetof(DOKAN_NOTIFY_PATH_INTERMEDIATE, CompletionFilter) == 0,
+    "DOKAN_NOTIFY_PATH_INTERMEDIATE.CompletionFilter offset changed");
+DOKAN_STATIC_ASSERT(offsetof(DOKAN_NOTIFY_PATH_INTERMEDIATE, Action) == 4,
+                    "DOKAN_NOTIFY_PATH_INTERMEDIATE.Action offset changed");
+DOKAN_STATIC_ASSERT(offsetof(DOKAN_NOTIFY_PATH_INTERMEDIATE, Length) == 8,
+                    "DOKAN_NOTIFY_PATH_INTERMEDIATE.Length offset changed");
+DOKAN_STATIC_ASSERT(offsetof(DOKAN_NOTIFY_PATH_INTERMEDIATE, Buffer) == 10,
+                    "DOKAN_NOTIFY_PATH_INTERMEDIATE.Buffer offset changed");
 DOKAN_STATIC_ASSERT(sizeof(DOKAN_ACCESS_STATE_INTERMEDIATE) == 32,
                     "DOKAN_ACCESS_STATE_INTERMEDIATE size changed");
 DOKAN_STATIC_ASSERT(_Alignof(DOKAN_ACCESS_STATE_INTERMEDIATE) == 4,
                     "DOKAN_ACCESS_STATE_INTERMEDIATE alignment changed");
+DOKAN_STATIC_ASSERT(
+    offsetof(DOKAN_ACCESS_STATE_INTERMEDIATE, SecurityEvaluated) == 0,
+    "DOKAN_ACCESS_STATE_INTERMEDIATE.SecurityEvaluated offset changed");
+DOKAN_STATIC_ASSERT(
+    offsetof(DOKAN_ACCESS_STATE_INTERMEDIATE, GenerateAudit) == 1,
+    "DOKAN_ACCESS_STATE_INTERMEDIATE.GenerateAudit offset changed");
+DOKAN_STATIC_ASSERT(
+    offsetof(DOKAN_ACCESS_STATE_INTERMEDIATE, GenerateOnClose) == 2,
+    "DOKAN_ACCESS_STATE_INTERMEDIATE.GenerateOnClose offset changed");
+DOKAN_STATIC_ASSERT(
+    offsetof(DOKAN_ACCESS_STATE_INTERMEDIATE, AuditPrivileges) == 3,
+    "DOKAN_ACCESS_STATE_INTERMEDIATE.AuditPrivileges offset changed");
+DOKAN_STATIC_ASSERT(offsetof(DOKAN_ACCESS_STATE_INTERMEDIATE, Flags) == 4,
+                    "DOKAN_ACCESS_STATE_INTERMEDIATE.Flags offset changed");
+DOKAN_STATIC_ASSERT(
+    offsetof(DOKAN_ACCESS_STATE_INTERMEDIATE, RemainingDesiredAccess) == 8,
+    "DOKAN_ACCESS_STATE_INTERMEDIATE.RemainingDesiredAccess offset changed");
+DOKAN_STATIC_ASSERT(
+    offsetof(DOKAN_ACCESS_STATE_INTERMEDIATE, PreviouslyGrantedAccess) == 12,
+    "DOKAN_ACCESS_STATE_INTERMEDIATE.PreviouslyGrantedAccess offset changed");
+DOKAN_STATIC_ASSERT(
+    offsetof(DOKAN_ACCESS_STATE_INTERMEDIATE, OriginalDesiredAccess) == 16,
+    "DOKAN_ACCESS_STATE_INTERMEDIATE.OriginalDesiredAccess offset changed");
 DOKAN_STATIC_ASSERT(
     offsetof(DOKAN_ACCESS_STATE_INTERMEDIATE, SecurityDescriptorOffset) == 20,
     "DOKAN_ACCESS_STATE_INTERMEDIATE.SecurityDescriptorOffset offset changed");
@@ -428,6 +557,12 @@ DOKAN_STATIC_ASSERT(sizeof(DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE) == 36,
                     "DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE size changed");
 DOKAN_STATIC_ASSERT(_Alignof(DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE) == 4,
                     "DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE alignment changed");
+DOKAN_STATIC_ASSERT(
+    offsetof(DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE, AccessState) == 0,
+    "DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE.AccessState offset changed");
+DOKAN_STATIC_ASSERT(
+    offsetof(DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE, DesiredAccess) == 32,
+    "DOKAN_IO_SECURITY_CONTEXT_INTERMEDIATE.DesiredAccess offset changed");
 
 DOKAN_STATIC_ASSERT(sizeof(CREATE_CONTEXT) == 88,
                     "CREATE_CONTEXT size changed");
@@ -520,6 +655,10 @@ DOKAN_STATIC_ASSERT(sizeof(FILEINFO_CONTEXT) == 8,
                     "FILEINFO_CONTEXT size changed");
 DOKAN_STATIC_ASSERT(_Alignof(FILEINFO_CONTEXT) == 4,
                     "FILEINFO_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(FILEINFO_CONTEXT, FileInformationClass) == 0,
+                    "FILEINFO_CONTEXT.FileInformationClass offset changed");
+DOKAN_STATIC_ASSERT(offsetof(FILEINFO_CONTEXT, BufferLength) == 4,
+                    "FILEINFO_CONTEXT.BufferLength offset changed");
 
 DOKAN_STATIC_ASSERT(sizeof(SETFILE_CONTEXT) == 16,
                     "SETFILE_CONTEXT size changed");
@@ -537,6 +676,10 @@ DOKAN_STATIC_ASSERT(offsetof(SETFILE_CONTEXT, Flags) == 12,
 DOKAN_STATIC_ASSERT(sizeof(VOLUME_CONTEXT) == 8, "VOLUME_CONTEXT size changed");
 DOKAN_STATIC_ASSERT(_Alignof(VOLUME_CONTEXT) == 4,
                     "VOLUME_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(VOLUME_CONTEXT, FsInformationClass) == 0,
+                    "VOLUME_CONTEXT.FsInformationClass offset changed");
+DOKAN_STATIC_ASSERT(offsetof(VOLUME_CONTEXT, BufferLength) == 4,
+                    "VOLUME_CONTEXT.BufferLength offset changed");
 
 DOKAN_STATIC_ASSERT(sizeof(LOCK_CONTEXT) == 24, "LOCK_CONTEXT size changed");
 DOKAN_STATIC_ASSERT(_Alignof(LOCK_CONTEXT) == 8,
@@ -568,6 +711,10 @@ DOKAN_STATIC_ASSERT(sizeof(SECURITY_CONTEXT) == 8,
                     "SECURITY_CONTEXT size changed");
 DOKAN_STATIC_ASSERT(_Alignof(SECURITY_CONTEXT) == 4,
                     "SECURITY_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(SECURITY_CONTEXT, SecurityInformation) == 0,
+                    "SECURITY_CONTEXT.SecurityInformation offset changed");
+DOKAN_STATIC_ASSERT(offsetof(SECURITY_CONTEXT, BufferLength) == 4,
+                    "SECURITY_CONTEXT.BufferLength offset changed");
 
 DOKAN_STATIC_ASSERT(sizeof(SET_SECURITY_CONTEXT) == 16,
                     "SET_SECURITY_CONTEXT size changed");
@@ -589,6 +736,18 @@ DOKAN_STATIC_ASSERT(offsetof(LOG_CONTEXT, MessageOffset) == 0,
                     "LOG_CONTEXT.MessageOffset offset changed");
 DOKAN_STATIC_ASSERT(offsetof(LOG_CONTEXT, MessageLength) == 4,
                     "LOG_CONTEXT.MessageLength offset changed");
+
+DOKAN_STATIC_ASSERT(sizeof(ORPHAN_CREATE_CONTEXT) == 16,
+                    "ORPHAN_CREATE_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(_Alignof(ORPHAN_CREATE_CONTEXT) == 8,
+                    "ORPHAN_CREATE_CONTEXT alignment changed");
+DOKAN_STATIC_ASSERT(offsetof(ORPHAN_CREATE_CONTEXT, OriginalSerialNumber) == 0,
+                    "ORPHAN_CREATE_CONTEXT.OriginalSerialNumber offset "
+                    "changed");
+DOKAN_STATIC_ASSERT(offsetof(ORPHAN_CREATE_CONTEXT, Reason) == 8,
+                    "ORPHAN_CREATE_CONTEXT.Reason offset changed");
+DOKAN_STATIC_ASSERT(offsetof(ORPHAN_CREATE_CONTEXT, Reserved0) == 12,
+                    "ORPHAN_CREATE_CONTEXT.Reserved0 offset changed");
 
 DOKAN_STATIC_ASSERT(sizeof(STAGED_CONTEXT) == 8, "STAGED_CONTEXT size changed");
 DOKAN_STATIC_ASSERT(_Alignof(STAGED_CONTEXT) == 4,
@@ -684,6 +843,18 @@ DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, DetailStatus) == 176,
                     "EVENT_DRIVER_INFO.DetailStatus offset changed");
 DOKAN_STATIC_ASSERT(offsetof(EVENT_DRIVER_INFO, Reserved1) == 180,
                     "EVENT_DRIVER_INFO.Reserved1 offset changed");
+DOKAN_STATIC_ASSERT(DOKAN_DRIVER_INFO_MOUNT_FORCED == 1,
+                    "DOKAN_DRIVER_INFO_MOUNT_FORCED value drift");
+DOKAN_STATIC_ASSERT(DOKAN_DRIVER_INFO_AUTO_ASSIGN_REQUESTED == 2,
+                    "DOKAN_DRIVER_INFO_AUTO_ASSIGN_REQUESTED value drift");
+DOKAN_STATIC_ASSERT(DOKAN_DRIVER_INFO_OLD_DRIVE_UNMOUNTED == 4,
+                    "DOKAN_DRIVER_INFO_OLD_DRIVE_UNMOUNTED value drift");
+DOKAN_STATIC_ASSERT(DOKAN_DRIVER_INFO_OLD_DRIVE_LEFT_MOUNTED == 8,
+                    "DOKAN_DRIVER_INFO_OLD_DRIVE_LEFT_MOUNTED value drift");
+DOKAN_STATIC_ASSERT(DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED == 16,
+                    "DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED value drift");
+DOKAN_STATIC_ASSERT(DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED == 32,
+                    "DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED value drift");
 DOKAN_STATIC_ASSERT(DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED == 64u,
                     "DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED value drift");
 DOKAN_STATIC_ASSERT((DOKAN_DRIVER_INFO_MOUNT_FORCED +
@@ -715,6 +886,19 @@ DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS, Reserved) == 4,
 DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS,
                              NormalFcbGarbageCollectionCycles) == 8,
                     "VOLUME_METRICS.NormalFcbGarbageCollectionCycles drift");
+DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS,
+                             NormalFcbGarbageCollectionPasses) == 16,
+                    "VOLUME_METRICS.NormalFcbGarbageCollectionPasses drift");
+DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS,
+                             ForcedFcbGarbageCollectionPasses) == 24,
+                    "VOLUME_METRICS.ForcedFcbGarbageCollectionPasses drift");
+DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS, FcbAllocations) == 32,
+                    "VOLUME_METRICS.FcbAllocations offset drift");
+DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS, FcbDeletions) == 40,
+                    "VOLUME_METRICS.FcbDeletions offset drift");
+DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS,
+                             FcbGarbageCollectionCancellations) == 48,
+                    "VOLUME_METRICS.FcbGarbageCollectionCancellations drift");
 DOKAN_STATIC_ASSERT(offsetof(VOLUME_METRICS, LargeIRPRegistrationCanceled) ==
                         56,
                     "VOLUME_METRICS.LargeIRPRegistrationCanceled offset drift");
@@ -751,6 +935,12 @@ DOKAN_STATIC_ASSERT(offsetof(EVENT_MOUNT_POINT_INFO, DeviceNameOffset) == 40,
 DOKAN_STATIC_ASSERT(offsetof(EVENT_MOUNT_POINT_INFO, DeviceNameLength) == 44,
                     "EVENT_MOUNT_POINT_INFO.DeviceNameLength offset changed");
 
+// Variable-length tail: 2 bytes of trailing alignment padding follow
+// WCHAR FileName[1] (offset 8..10) to reach 4-byte struct alignment (12).
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_RENAME_INFORMATION) == 12,
+                    "DOKAN_RENAME_INFORMATION size changed");
+DOKAN_STATIC_ASSERT(_Alignof(DOKAN_RENAME_INFORMATION) == 4,
+                    "DOKAN_RENAME_INFORMATION alignment changed");
 DOKAN_STATIC_ASSERT(offsetof(DOKAN_RENAME_INFORMATION, ReplaceIfExists) == 0,
                     "DOKAN_RENAME_INFORMATION.ReplaceIfExists offset changed");
 DOKAN_STATIC_ASSERT(offsetof(DOKAN_RENAME_INFORMATION, Flags) == 0,
@@ -760,35 +950,64 @@ DOKAN_STATIC_ASSERT(offsetof(DOKAN_RENAME_INFORMATION, FileNameLength) == 4,
 DOKAN_STATIC_ASSERT(offsetof(DOKAN_RENAME_INFORMATION, FileName) == 8,
                     "DOKAN_RENAME_INFORMATION.FileName offset changed");
 
-// FSCTL function-code pinning.
+// FSCTL function-code and full 32-bit CTL_CODE pinning (all 15 active FSCTLs).
+DOKAN_STATIC_ASSERT(DOKAN_FSCTL_UPSTREAM_MIN == 0x800u &&
+                        DOKAN_FSCTL_UPSTREAM_MAX == 0x8FFu &&
+                        DOKAN_FSCTL_PRIVATE_MIN == 0x900u &&
+                        DOKAN_FSCTL_PRIVATE_MAX == 0x9FFu,
+                    "Dokan FSCTL range macro value drift");
 DOKAN_STATIC_ASSERT(DOKAN_CTL_FUNCTION(FSCTL_GET_VERSION) == 0x800u,
                     "FSCTL_GET_VERSION code drift");
+DOKAN_STATIC_ASSERT(FSCTL_GET_VERSION == 0x00092000u,
+                    "FSCTL_GET_VERSION wire value drift");
 DOKAN_STATIC_ASSERT(DOKAN_CTL_FUNCTION(FSCTL_SET_DEBUG_MODE) == 0x801u,
                     "FSCTL_SET_DEBUG_MODE code drift");
+DOKAN_STATIC_ASSERT(FSCTL_SET_DEBUG_MODE == 0x00092004u,
+                    "FSCTL_SET_DEBUG_MODE wire value drift");
 DOKAN_STATIC_ASSERT(DOKAN_CTL_FUNCTION(FSCTL_EVENT_RELEASE) == 0x804u,
                     "FSCTL_EVENT_RELEASE code drift");
+DOKAN_STATIC_ASSERT(FSCTL_EVENT_RELEASE == 0x00092010u,
+                    "FSCTL_EVENT_RELEASE wire value drift");
 DOKAN_STATIC_ASSERT(DOKAN_CTL_FUNCTION(FSCTL_EVENT_START) == 0x805u,
                     "FSCTL_EVENT_START code drift");
+DOKAN_STATIC_ASSERT(FSCTL_EVENT_START == 0x00092014u,
+                    "FSCTL_EVENT_START wire value drift");
 DOKAN_STATIC_ASSERT(DOKAN_CTL_FUNCTION(FSCTL_EVENT_WRITE) == 0x806u,
                     "FSCTL_EVENT_WRITE code drift");
+DOKAN_STATIC_ASSERT(FSCTL_EVENT_WRITE == 0x0009201Au,
+                    "FSCTL_EVENT_WRITE wire value drift");
 DOKAN_STATIC_ASSERT(DOKAN_CTL_FUNCTION(FSCTL_RESET_TIMEOUT) == 0x80Bu,
                     "FSCTL_RESET_TIMEOUT code drift");
+DOKAN_STATIC_ASSERT(FSCTL_RESET_TIMEOUT == 0x0009202Cu,
+                    "FSCTL_RESET_TIMEOUT wire value drift");
 DOKAN_STATIC_ASSERT(DOKAN_CTL_FUNCTION(FSCTL_GET_ACCESS_TOKEN) == 0x80Cu,
                     "FSCTL_GET_ACCESS_TOKEN code drift");
+DOKAN_STATIC_ASSERT(FSCTL_GET_ACCESS_TOKEN == 0x00092030u,
+                    "FSCTL_GET_ACCESS_TOKEN wire value drift");
 DOKAN_STATIC_ASSERT(DOKAN_CTL_FUNCTION(FSCTL_EVENT_MOUNTPOINT_LIST) == 0x80Du,
                     "FSCTL_EVENT_MOUNTPOINT_LIST code drift");
+DOKAN_STATIC_ASSERT(FSCTL_EVENT_MOUNTPOINT_LIST == 0x00092034u,
+                    "FSCTL_EVENT_MOUNTPOINT_LIST wire value drift");
 DOKAN_STATIC_ASSERT(DOKAN_CTL_FUNCTION(FSCTL_MOUNTPOINT_CLEANUP) == 0x80Eu,
                     "FSCTL_MOUNTPOINT_CLEANUP code drift");
+DOKAN_STATIC_ASSERT(FSCTL_MOUNTPOINT_CLEANUP == 0x00092038u,
+                    "FSCTL_MOUNTPOINT_CLEANUP wire value drift");
 DOKAN_STATIC_ASSERT(DOKAN_CTL_FUNCTION(FSCTL_ACTIVATE_KEEPALIVE) == 0x80Fu,
                     "FSCTL_ACTIVATE_KEEPALIVE code drift");
+DOKAN_STATIC_ASSERT(FSCTL_ACTIVATE_KEEPALIVE == 0x0009203Cu,
+                    "FSCTL_ACTIVATE_KEEPALIVE wire value drift");
 DOKAN_STATIC_ASSERT(DOKAN_CTL_FUNCTION(FSCTL_VOLUME_LABEL) == 0x810u,
                     "FSCTL_VOLUME_LABEL code drift");
 DOKAN_STATIC_ASSERT(FSCTL_VOLUME_LABEL == 0x00092040u,
                     "FSCTL_VOLUME_LABEL wire value drift");
 DOKAN_STATIC_ASSERT(DOKAN_CTL_FUNCTION(FSCTL_GET_VOLUME_METRICS) == 0x811u,
                     "FSCTL_GET_VOLUME_METRICS code drift");
+DOKAN_STATIC_ASSERT(FSCTL_GET_VOLUME_METRICS == 0x00092044u,
+                    "FSCTL_GET_VOLUME_METRICS wire value drift");
 DOKAN_STATIC_ASSERT(DOKAN_CTL_FUNCTION(FSCTL_EVENT_PROCESS_N_PULL) == 0x812u,
                     "FSCTL_EVENT_PROCESS_N_PULL code drift");
+DOKAN_STATIC_ASSERT(FSCTL_EVENT_PROCESS_N_PULL == 0x00092048u,
+                    "FSCTL_EVENT_PROCESS_N_PULL wire value drift");
 DOKAN_STATIC_ASSERT(DOKAN_CTL_FUNCTION(FSCTL_NOTIFY_PATH) == 0x813u,
                     "FSCTL_NOTIFY_PATH code drift");
 DOKAN_STATIC_ASSERT(FSCTL_NOTIFY_PATH == 0x0009204Cu,
@@ -870,17 +1089,36 @@ DOKAN_STATIC_ASSERT(
     "DOKAN_EVENT_VALID_STANDARD_MASK overlaps DOKAN_EVENT_PRIVATE_MASK");
 DOKAN_STATIC_ASSERT(sizeof(DOKAN_EVENT_VALID_STANDARD_MASK) == sizeof(ULONG64),
                     "DOKAN_EVENT_VALID_STANDARD_MASK must be 64-bit unsigned");
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_VALID_STANDARD_MASK == 0x3FFFULL,
+                    "DOKAN_EVENT_VALID_STANDARD_MASK value drift");
+DOKAN_STATIC_ASSERT(DOKAN_EVENT_PRIVATE_MASK == 0xFF00000000000000ULL &&
+                        DOKAN_FEATURE_PRIVATE_MASK == 0xFF00000000000000ULL,
+                    "DOKAN_*_PRIVATE_MASK value drift");
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_EVENT_PRIVATE_MASK) == sizeof(ULONG64) &&
+                        sizeof(DOKAN_FEATURE_PRIVATE_MASK) == sizeof(ULONG64),
+                    "DOKAN_*_PRIVATE_MASK must be 64-bit unsigned");
 DOKAN_STATIC_ASSERT(DOKAN_CORE_PRIVATE_MASK == DOKAN_EVENT_PRIVATE_MASK &&
                         DOKAN_CORE_PRIVATE_MASK == DOKAN_FEATURE_PRIVATE_MASK,
                     "DOKAN_CORE_PRIVATE_MASK drift");
-DOKAN_STATIC_ASSERT(DOKAN_EVENT_POSIX_UNLINK_RENAME == (1ULL << 13),
-                    "DOKAN_EVENT_POSIX_UNLINK_RENAME value drift");
-DOKAN_STATIC_ASSERT(sizeof(DOKAN_EVENT_ALTERNATIVE_STREAM_ON) ==
-                            sizeof(ULONG64) &&
-                        sizeof(DOKAN_EVENT_DEBUG_OPLOCKS) == sizeof(ULONG64) &&
-                        sizeof(DOKAN_EVENT_POSIX_UNLINK_RENAME) ==
-                            sizeof(ULONG64),
-                    "DOKAN_EVENT_* constants must be 64-bit unsigned");
+#define DOKAN_ASSERT_EVENT_FLAG(flag, bit)                              \
+  DOKAN_STATIC_ASSERT((flag) == (1ULL << (bit)), #flag " value drift"); \
+  DOKAN_STATIC_ASSERT(sizeof(flag) == sizeof(ULONG64),                  \
+                      #flag " must be 64-bit unsigned")
+DOKAN_ASSERT_EVENT_FLAG(DOKAN_EVENT_ALTERNATIVE_STREAM_ON, 0);
+DOKAN_ASSERT_EVENT_FLAG(DOKAN_EVENT_WRITE_PROTECT, 1);
+DOKAN_ASSERT_EVENT_FLAG(DOKAN_EVENT_REMOVABLE, 2);
+DOKAN_ASSERT_EVENT_FLAG(DOKAN_EVENT_MOUNT_MANAGER, 3);
+DOKAN_ASSERT_EVENT_FLAG(DOKAN_EVENT_CURRENT_SESSION, 4);
+DOKAN_ASSERT_EVENT_FLAG(DOKAN_EVENT_FILELOCK_USER_MODE, 5);
+DOKAN_ASSERT_EVENT_FLAG(DOKAN_EVENT_CASE_SENSITIVE, 6);
+DOKAN_ASSERT_EVENT_FLAG(DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT, 7);
+DOKAN_ASSERT_EVENT_FLAG(DOKAN_EVENT_DISPATCH_DRIVER_LOGS, 8);
+DOKAN_ASSERT_EVENT_FLAG(DOKAN_EVENT_ALLOW_IPC_BATCHING, 9);
+DOKAN_ASSERT_EVENT_FLAG(DOKAN_EVENT_DRIVE_LETTER_IN_USE, 10);
+DOKAN_ASSERT_EVENT_FLAG(DOKAN_EVENT_DEBUG_LOCK, 11);
+DOKAN_ASSERT_EVENT_FLAG(DOKAN_EVENT_DEBUG_OPLOCKS, 12);
+DOKAN_ASSERT_EVENT_FLAG(DOKAN_EVENT_POSIX_UNLINK_RENAME, 13);
+#undef DOKAN_ASSERT_EVENT_FLAG
 DOKAN_STATIC_ASSERT(DOKAN_FEATURE_NETWORK_FS == (1ULL << 0),
                     "DOKAN_FEATURE_NETWORK_FS value drift");
 DOKAN_STATIC_ASSERT(DOKAN_FEATURE_OPTIONAL_FSCTLS == (1ULL << 1),
@@ -898,7 +1136,23 @@ DOKAN_STATIC_ASSERT(
         (DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS),
     "DOKAN_FEATURE_* bits overlap");
 
-// Normalized wire filesystem types, debug-mode mask, and default disk size.
+// Wire version, mount status, custom MajorFunction, GC floor, filesystem types,
+// debug-mode mask, and default disk size. (DOKAN_DRIVER_VERSION stays
+// #ifndef-overridable for custom builds; pin its width only.)
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_DRIVER_VERSION) == sizeof(ULONG),
+                    "DOKAN_DRIVER_VERSION must be 32-bit");
+DOKAN_STATIC_ASSERT(DOKAN_DRIVER_MINOR_VERSION == 0u,
+                    "DOKAN_DRIVER_MINOR_VERSION value drift");
+DOKAN_STATIC_ASSERT(DOKAN_MOUNTED == 1, "DOKAN_MOUNTED value drift");
+DOKAN_STATIC_ASSERT(DOKAN_START_FAILED == 3, "DOKAN_START_FAILED value drift");
+DOKAN_STATIC_ASSERT(MIN_FCB_GARBAGE_COLLECTION_INTERVAL == 500,
+                    "MIN_FCB_GARBAGE_COLLECTION_INTERVAL value drift");
+DOKAN_STATIC_ASSERT(VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE == (1024 * 16),
+                    "VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE value drift");
+DOKAN_STATIC_ASSERT(DOKAN_IRP_LOG_MESSAGE == 0x20,
+                    "DOKAN_IRP_LOG_MESSAGE value drift");
+DOKAN_STATIC_ASSERT(DOKAN_IRP_ORPHAN_CREATE == 0x21,
+                    "DOKAN_IRP_ORPHAN_CREATE value drift");
 DOKAN_STATIC_ASSERT(DOKAN_DISK_FILE_SYSTEM == 0u,
                     "DOKAN_DISK_FILE_SYSTEM value drift");
 DOKAN_STATIC_ASSERT(DOKAN_NETWORK_FILE_SYSTEM == 1u,
@@ -953,6 +1207,13 @@ DOKAN_STATIC_ASSERT((DOKAN_CORE_FILE_READ_ATTRIBUTES +
                     "DOKAN_CORE_ATTRIBUTE_ONLY_ACCESS_MASK bits overlap");
 DOKAN_STATIC_ASSERT(DOKAN_CORE_ATTRIBUTE_ONLY_ACCESS_MASK == 0x00100180u,
                     "DOKAN_CORE_ATTRIBUTE_ONLY_ACCESS_MASK drift");
+#if defined(DOKAN_REQUIRE_MODERN_NTDDI_ASSERTS) &&         \
+    (!defined(_KERNEL_MODE) || !defined(NTDDI_WIN10_FE) || \
+     NTDDI_VERSION < NTDDI_WIN10_FE)
+#error \
+    "DOKAN_REQUIRE_MODERN_NTDDI_ASSERTS requires _KERNEL_MODE and NTDDI_VERSION >= NTDDI_WIN10_FE"
+#endif
+
 #ifdef _KERNEL_MODE
 DOKAN_STATIC_ASSERT(sizeof(((EVENT_CONTEXT *)0)->Flags) ==
                         sizeof(((IO_STACK_LOCATION *)0)->Flags),
@@ -992,10 +1253,10 @@ DOKAN_STATIC_ASSERT(DOKAN_CORE_STATUS_MEDIA_WRITE_PROTECTED ==
 DOKAN_STATIC_ASSERT(DOKAN_CORE_STATUS_NOT_A_DIRECTORY ==
                         (uint32_t)STATUS_NOT_A_DIRECTORY,
                     "DOKAN_CORE_STATUS_NOT_A_DIRECTORY drift");
-// Inactive while sys/sys.vcxproj pins NTDDI_VERSION=0x0A000000; activates if
-// raised to NTDDI_WIN10_FE (build 20348) or later to check the sys/create.c
-// fallback value.
-#ifdef OPLOCK_FLAG_BREAKING_FOR_SHARING_VIOLATION
+// Gated on NTDDI_WIN10_FE (build 20348) rather than #ifdef so a missing or
+// renamed WDK macro fails loudly; exercised in CI with
+// DOKAN_REQUIRE_MODERN_NTDDI_ASSERTS while sys/sys.vcxproj targets 0x0A000000.
+#if NTDDI_VERSION >= NTDDI_WIN10_FE
 DOKAN_STATIC_ASSERT(OPLOCK_FLAG_BREAKING_FOR_SHARING_VIOLATION == 0x00000080u,
                     "OPLOCK_FLAG_BREAKING_FOR_SHARING_VIOLATION drift");
 #endif
@@ -1006,6 +1267,17 @@ DOKAN_STATIC_ASSERT(OPLOCK_FLAG_BREAKING_FOR_SHARING_VIOLATION == 0x00000080u,
 // compiles with NTDDI_VERSION=0x0A000000 (below RS1/RS3/RS5/19H1), while the
 // header-symbol assertions below cross-check every macro exposed by the active
 // WDK (<ntddk.h>/<ntifs.h>) and SDK (<winbase.h>) headers.
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_DISPOSITION_DO_NOT_DELETE == 0x00000000u,
+                    "DOKAN_CORE_FILE_DISPOSITION_DO_NOT_DELETE value drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_DISPOSITION_DELETE == 0x00000001u,
+                    "DOKAN_CORE_FILE_DISPOSITION_DELETE value drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_DISPOSITION_POSIX_SEMANTICS == 0x00000002u,
+                    "DOKAN_CORE_FILE_DISPOSITION_POSIX_SEMANTICS value drift");
+DOKAN_STATIC_ASSERT(
+    DOKAN_CORE_FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK == 0x00000004u,
+    "DOKAN_CORE_FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK value drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_DISPOSITION_ON_CLOSE == 0x00000008u,
+                    "DOKAN_CORE_FILE_DISPOSITION_ON_CLOSE value drift");
 DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE ==
                         0x00000010u,
                     "DOKAN_CORE_FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE "
@@ -1086,80 +1358,84 @@ DOKAN_STATIC_ASSERT(
 DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_DISPOSITION_ON_CLOSE ==
                         FILE_DISPOSITION_ON_CLOSE,
                     "DOKAN_CORE_FILE_DISPOSITION_ON_CLOSE drift");
-#ifdef FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE
-DOKAN_STATIC_ASSERT(
-    DOKAN_CORE_FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE ==
-        FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
-    "DOKAN_CORE_FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE drift");
-#endif
-#ifdef FILE_RENAME_REPLACE_IF_EXISTS
+// Version-gated unconditionally (no #ifdef silent skips) to match the WDK
+// <ntddk.h>/<ntifs.h> NTDDI_VERSION thresholds; exercised in CI by the
+// DOKAN_REQUIRE_MODERN_NTDDI_ASSERTS compile check.
+#if NTDDI_VERSION >= NTDDI_WIN10_RS1
 DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_RENAME_REPLACE_IF_EXISTS ==
                         FILE_RENAME_REPLACE_IF_EXISTS,
                     "DOKAN_CORE_FILE_RENAME_REPLACE_IF_EXISTS drift");
-#endif
-#ifdef FILE_RENAME_POSIX_SEMANTICS
 DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_RENAME_POSIX_SEMANTICS ==
                         FILE_RENAME_POSIX_SEMANTICS,
                     "DOKAN_CORE_FILE_RENAME_POSIX_SEMANTICS drift");
 #endif
-#ifdef FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE
+#if NTDDI_VERSION >= NTDDI_WIN10_RS3
 DOKAN_STATIC_ASSERT(
     DOKAN_CORE_FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE ==
         FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE,
     "DOKAN_CORE_FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE drift");
 #endif
-#ifdef FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE
+#if NTDDI_VERSION >= NTDDI_WIN10_RS5
+DOKAN_STATIC_ASSERT(
+    DOKAN_CORE_FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE ==
+        FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
+    "DOKAN_CORE_FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE drift");
 DOKAN_STATIC_ASSERT(
     DOKAN_CORE_FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE ==
         FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE,
     "DOKAN_CORE_FILE_RENAME_SUPPRESS_STORAGE_RESERVE_INHERITANCE drift");
-#endif
-#ifdef FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE
 DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE ==
                         FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE,
                     "DOKAN_CORE_FILE_RENAME_NO_INCREASE_AVAILABLE_SPACE drift");
-#endif
-#ifdef FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE
 DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE ==
                         FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE,
                     "DOKAN_CORE_FILE_RENAME_NO_DECREASE_AVAILABLE_SPACE drift");
-#endif
-#ifdef FILE_RENAME_IGNORE_READONLY_ATTRIBUTE
 DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_RENAME_IGNORE_READONLY_ATTRIBUTE ==
                         FILE_RENAME_IGNORE_READONLY_ATTRIBUTE,
                     "DOKAN_CORE_FILE_RENAME_IGNORE_READONLY_ATTRIBUTE drift");
 #endif
-#ifdef FILE_RENAME_FORCE_RESIZE_TARGET_SR
+#if NTDDI_VERSION >= NTDDI_WIN10_19H1
 DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_RENAME_FORCE_RESIZE_TARGET_SR ==
                         FILE_RENAME_FORCE_RESIZE_TARGET_SR,
                     "DOKAN_CORE_FILE_RENAME_FORCE_RESIZE_TARGET_SR drift");
-#endif
-#ifdef FILE_RENAME_FORCE_RESIZE_SOURCE_SR
 DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_RENAME_FORCE_RESIZE_SOURCE_SR ==
                         FILE_RENAME_FORCE_RESIZE_SOURCE_SR,
                     "DOKAN_CORE_FILE_RENAME_FORCE_RESIZE_SOURCE_SR drift");
 #endif
 #else
-#ifdef FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+// Windows SDK <winbase.h> (10.0.28000) defines all 6 FILE_DISPOSITION_FLAG_*
+// macros and only the 3 FILE_RENAME_FLAG_* macros below; it defines no
+// FILE_RENAME_FLAG_* equivalents for the 6 RS5/19H1 FILE_RENAME_* flags, which
+// are pinned by the unconditional literal checks above and cross-checked
+// against <ntifs.h> under DOKAN_REQUIRE_MODERN_NTDDI_ASSERTS.
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_DISPOSITION_DO_NOT_DELETE ==
+                        FILE_DISPOSITION_FLAG_DO_NOT_DELETE,
+                    "DOKAN_CORE_FILE_DISPOSITION_DO_NOT_DELETE SDK drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_DISPOSITION_DELETE ==
+                        FILE_DISPOSITION_FLAG_DELETE,
+                    "DOKAN_CORE_FILE_DISPOSITION_DELETE SDK drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_DISPOSITION_POSIX_SEMANTICS ==
+                        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+                    "DOKAN_CORE_FILE_DISPOSITION_POSIX_SEMANTICS SDK drift");
+DOKAN_STATIC_ASSERT(
+    DOKAN_CORE_FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK ==
+        FILE_DISPOSITION_FLAG_FORCE_IMAGE_SECTION_CHECK,
+    "DOKAN_CORE_FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK SDK drift");
+DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_DISPOSITION_ON_CLOSE ==
+                        FILE_DISPOSITION_FLAG_ON_CLOSE,
+                    "DOKAN_CORE_FILE_DISPOSITION_ON_CLOSE SDK drift");
 DOKAN_STATIC_ASSERT(
     DOKAN_CORE_FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE ==
         FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     "DOKAN_CORE_FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE SDK drift");
-#endif
-#ifdef FILE_RENAME_FLAG_REPLACE_IF_EXISTS
 DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_RENAME_REPLACE_IF_EXISTS ==
                         FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
                     "DOKAN_CORE_FILE_RENAME_REPLACE_IF_EXISTS SDK drift");
-#endif
-#ifdef FILE_RENAME_FLAG_POSIX_SEMANTICS
 DOKAN_STATIC_ASSERT(DOKAN_CORE_FILE_RENAME_POSIX_SEMANTICS ==
                         FILE_RENAME_FLAG_POSIX_SEMANTICS,
                     "DOKAN_CORE_FILE_RENAME_POSIX_SEMANTICS SDK drift");
-#endif
-#ifdef FILE_RENAME_FLAG_SUPPRESS_PIN_STATE_INHERITANCE
 DOKAN_STATIC_ASSERT(
     DOKAN_CORE_FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE ==
         FILE_RENAME_FLAG_SUPPRESS_PIN_STATE_INHERITANCE,
     "DOKAN_CORE_FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE SDK drift");
-#endif
 #endif

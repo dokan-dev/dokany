@@ -2930,8 +2930,6 @@ TEST(CancelSuite, ResetTimeoutExtendsPendingIrpDeadline) {
   ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
 }
 
-constexpr DWORD kXfailOrphanWaitMs = 5000u;
-
 struct CreateOrphanSpec {
   const char *label = "";
   ULONG64 tracked_ctx = 0;
@@ -2955,6 +2953,10 @@ struct OrphanHookState {
   std::atomic<bool> cleanup_delete_pending{false};
   std::atomic<bool> cleanup_is_dir{true};
   std::atomic<bool> close_is_dir{true};
+  std::atomic<ULONG64> cleanup_dokan_ctx{UINT64_MAX};
+  std::atomic<ULONG64> close_dokan_ctx{UINT64_MAX};
+  std::atomic<ULONG> cleanup_pid{0};
+  std::atomic<ULONG> close_pid{0};
   std::atomic<int> close_count{0};
   std::mutex meta_mu;
   std::wstring cleanup_path;
@@ -3003,7 +3005,8 @@ void InstallCreateOrphanHooks(const CreateOrphanSpec &spec,
   });
   fs->SetHook(FsOp::kCleanup, [tracked_ctx, hs](const OpContext &ctx,
                                                 NTSTATUS *) {
-    if (ctx.file_info != nullptr && ctx.file_info->Context == tracked_ctx) {
+    if (ctx.file_info != nullptr && ctx.file_info->Context == tracked_ctx &&
+        ctx.normalized_path == L"\\ORPHAN_CREATE.BIN") {
       hs->cleanup_seq.store(hs->seq.fetch_add(1, std::memory_order_acq_rel) + 1,
                             std::memory_order_release);
       if (ctx.file_info->DeletePending != FALSE) {
@@ -3011,6 +3014,10 @@ void InstallCreateOrphanHooks(const CreateOrphanSpec &spec,
       }
       hs->cleanup_is_dir.store(ctx.file_info->IsDirectory != FALSE,
                                std::memory_order_release);
+      hs->cleanup_dokan_ctx.store(ctx.file_info->DokanContext,
+                                  std::memory_order_release);
+      hs->cleanup_pid.store(ctx.file_info->ProcessId,
+                            std::memory_order_release);
       {
         std::lock_guard<std::mutex> lock(hs->meta_mu);
         hs->cleanup_path = ctx.normalized_path;
@@ -3022,11 +3029,15 @@ void InstallCreateOrphanHooks(const CreateOrphanSpec &spec,
   });
   fs->SetHook(FsOp::kClose, [tracked_ctx, hs](const OpContext &ctx,
                                               NTSTATUS *) {
-    if (ctx.file_info != nullptr && ctx.file_info->Context == tracked_ctx) {
+    if (ctx.file_info != nullptr && ctx.file_info->Context == tracked_ctx &&
+        ctx.normalized_path == L"\\ORPHAN_CREATE.BIN") {
       hs->close_seq.store(hs->seq.fetch_add(1, std::memory_order_acq_rel) + 1,
                           std::memory_order_release);
       hs->close_is_dir.store(ctx.file_info->IsDirectory != FALSE,
                              std::memory_order_release);
+      hs->close_dokan_ctx.store(ctx.file_info->DokanContext,
+                                std::memory_order_release);
+      hs->close_pid.store(ctx.file_info->ProcessId, std::memory_order_release);
       {
         std::lock_guard<std::mutex> lock(hs->meta_mu);
         hs->close_path = ctx.normalized_path;
@@ -3060,6 +3071,11 @@ void AssertOrphanCleanupAndClose(const std::shared_ptr<ControllableFs> &fs,
   EXPECT_LT(c_seq, x_seq);
   EXPECT_FALSE(hs->cleanup_is_dir.load(std::memory_order_acquire));
   EXPECT_FALSE(hs->close_is_dir.load(std::memory_order_acquire));
+  EXPECT_EQ(hs->cleanup_dokan_ctx.load(std::memory_order_acquire), 0u);
+  EXPECT_EQ(hs->close_dokan_ctx.load(std::memory_order_acquire), 0u);
+  const ULONG self_pid = ::GetCurrentProcessId();
+  EXPECT_EQ(hs->cleanup_pid.load(std::memory_order_acquire), self_pid);
+  EXPECT_EQ(hs->close_pid.load(std::memory_order_acquire), self_pid);
   std::lock_guard<std::mutex> lock(hs->meta_mu);
   EXPECT_EQ(hs->cleanup_path, L"\\ORPHAN_CREATE.BIN");
   EXPECT_EQ(hs->close_path, L"\\ORPHAN_CREATE.BIN");
@@ -3252,10 +3268,10 @@ TEST(CancelSuite, TimedOutCreateUnwindsShareAccessAndDeletePending) {
   ASSERT_TRUE(mount.Unmount(sweep_wait_ms, &error)) << error;
 }
 
-// Known dokan3.sys context leak tracked as GAP-06 (#1461) in
-// baselines/dokan_driver.json: when a pending IRP_MJ_CREATE times out before
-// user mode returns STATUS_SUCCESS + non-zero Context, DokanCompleteIrp
-// discards the late reply without delivering synthetic Cleanup/CloseFile.
+// Regression test for #1461 (formerly GAP-06): when a pending IRP_MJ_CREATE
+// times out before user mode returns STATUS_SUCCESS, DokanCompleteIrp emits an
+// inline DOKAN_IRP_ORPHAN_CREATE (0x21) frame and dokan3.dll delivers exactly
+// one Cleanup(DeletePending=FALSE) followed by CloseFile.
 TEST(CancelSuite, TimedOutCreateDeliversOrphanCleanupAndClose) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   const DWORD sweep_wait_ms = std::max(timeout_ms, DWORD{20000});
@@ -3269,7 +3285,7 @@ TEST(CancelSuite, TimedOutCreateDeliversOrphanCleanupAndClose) {
       << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
-  const DWORD orphan_wait_ms = std::min<DWORD>(timeout_ms, kXfailOrphanWaitMs);
+  const DWORD orphan_wait_ms = timeout_ms;
   CreateOrphanSpec normal;
   normal.label = "normal_open";
   normal.tracked_ctx = 0x0000D0CA14610001ULL;
@@ -3293,14 +3309,14 @@ TEST(CancelSuite, TimedOutCreateDeliversOrphanCleanupAndClose) {
   ASSERT_TRUE(mount.Unmount(sweep_wait_ms, &error)) << error;
 }
 
-// Companion to TimedOutCreateDeliversOrphanCleanupAndClose (GAP-06, #1461):
-// canceling a gated IRP_MJ_CREATE via CancelSynchronousIo before user mode
-// replies STATUS_SUCCESS + non-zero Context must also emit Cleanup then
-// CloseFile.
+// Companion to TimedOutCreateDeliversOrphanCleanupAndClose (#1461): canceling a
+// gated IRP_MJ_CREATE via CancelSynchronousIo before user mode replies
+// STATUS_SUCCESS must emit Cleanup then CloseFile for both non-zero and zero
+// user Context (the latter routed via a non-zero OpenTable OpenId).
 TEST(CancelSuite, CanceledCreateDeliversOrphanCleanupAndClose) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   const DWORD sweep_wait_ms = std::max(timeout_ms, DWORD{20000});
-  const DWORD orphan_wait_ms = std::min<DWORD>(timeout_ms, kXfailOrphanWaitMs);
+  const DWORD orphan_wait_ms = timeout_ms;
   auto fs = ControllableFs::Create();
   fs->SeedFile(L"\\orphan_create.bin", std::vector<uint8_t>(kBlockSize, 0x4Du));
 
@@ -3318,7 +3334,335 @@ TEST(CancelSuite, CanceledCreateDeliversOrphanCleanupAndClose) {
   canceled.use_cancel = true;
   ASSERT_NO_FATAL_FAILURE(RunCreateOrphanSubcase(
       canceled, fs, mount, orphan_wait_ms, sweep_wait_ms));
+
+  CreateOrphanSpec zero_ctx;
+  zero_ctx.label = "canceled_zero_user_context";
+  zero_ctx.tracked_ctx = 0u;
+  zero_ctx.desired_access = GENERIC_READ | FILE_WRITE_ATTRIBUTES;
+  zero_ctx.flags_and_attrs = FILE_ATTRIBUTE_NORMAL;
+  zero_ctx.required_access_mask = FILE_READ_DATA | FILE_WRITE_ATTRIBUTES;
+  zero_ctx.use_cancel = true;
+  ASSERT_NO_FATAL_FAILURE(RunCreateOrphanSubcase(
+      zero_ctx, fs, mount, orphan_wait_ms, sweep_wait_ms));
+
   ASSERT_TRUE(mount.Unmount(sweep_wait_ms, &error)) << error;
+}
+
+struct DirOrphanRaceState {
+  DWORD self_pid = 0;
+  DWORD gate_wait_ms = 0;
+  std::mutex mu;
+  std::wstring active_key;
+  ULONG64 active_ctx = 0;
+  bool parked_once = false;
+
+  fstest::core::UniqueHandle entered_ev;
+  fstest::core::UniqueHandle release_ev;
+  fstest::core::UniqueHandle cleanup_ev;
+  fstest::core::UniqueHandle close_ev;
+  fstest::core::UniqueHandle start_ev;
+  fstest::core::UniqueHandle done_ev;
+
+  std::atomic<bool> stop{false};
+  std::wstring opener_path;
+  fstest::core::UniqueHandle opened_handle;
+  std::atomic<DWORD> opener_err{ERROR_SUCCESS};
+
+  std::atomic<int> seq{0};
+  std::atomic<int> cleanup_seq{0};
+  std::atomic<int> close_seq{0};
+  std::atomic<int> cleanup_count{0};
+  std::atomic<int> close_count{0};
+  std::atomic<bool> cleanup_delete_pending{false};
+  std::atomic<bool> cleanup_is_dir{false};
+  std::atomic<bool> close_is_dir{false};
+  std::atomic<ULONG64> cleanup_dokan_ctx{UINT64_MAX};
+  std::atomic<ULONG64> close_dokan_ctx{UINT64_MAX};
+  std::atomic<ULONG> cleanup_pid{0};
+  std::atomic<ULONG> close_pid{0};
+
+  bool Init(DWORD wait_ms) {
+    self_pid = ::GetCurrentProcessId();
+    gate_wait_ms = ClampGateSafetyTimeoutMs(wait_ms);
+    entered_ev.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    release_ev.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    cleanup_ev.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    close_ev.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    start_ev.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    done_ev.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    return entered_ev.valid() && release_ev.valid() && cleanup_ev.valid() &&
+           close_ev.valid() && start_ev.valid() && done_ev.valid();
+  }
+
+  void PrepareIteration(std::wstring key, ULONG64 ctx, std::wstring path) {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      active_key = std::move(key);
+      active_ctx = ctx;
+      parked_once = false;
+    }
+    opener_path = std::move(path);
+    opened_handle.reset();
+    opener_err.store(ERROR_SUCCESS, std::memory_order_release);
+    seq.store(0, std::memory_order_release);
+    cleanup_seq.store(0, std::memory_order_release);
+    close_seq.store(0, std::memory_order_release);
+    cleanup_count.store(0, std::memory_order_release);
+    close_count.store(0, std::memory_order_release);
+    cleanup_delete_pending.store(false, std::memory_order_release);
+    cleanup_is_dir.store(false, std::memory_order_release);
+    close_is_dir.store(false, std::memory_order_release);
+    cleanup_dokan_ctx.store(UINT64_MAX, std::memory_order_release);
+    close_dokan_ctx.store(UINT64_MAX, std::memory_order_release);
+    cleanup_pid.store(0, std::memory_order_release);
+    close_pid.store(0, std::memory_order_release);
+    ::ResetEvent(entered_ev.get());
+    ::ResetEvent(release_ev.get());
+    ::ResetEvent(cleanup_ev.get());
+    ::ResetEvent(close_ev.get());
+    ::ResetEvent(done_ev.get());
+  }
+};
+
+struct DirOrphanRaceStopGuard {
+  std::shared_ptr<DirOrphanRaceState> st;
+  ~DirOrphanRaceStopGuard() {
+    if (st != nullptr) {
+      st->stop.store(true, std::memory_order_release);
+      ::SetEvent(st->release_ev.get());
+      ::SetEvent(st->start_ev.get());
+    }
+  }
+};
+
+void InstallDirOrphanRaceHooks(const std::shared_ptr<ControllableFs> &fs,
+                               const std::shared_ptr<DirOrphanRaceState> &st) {
+  fs->SetHook(FsOp::kCreate, [st](const OpContext &ctx, NTSTATUS *status_out) {
+    if (ctx.file_info == nullptr || ctx.file_info->ProcessId != st->self_pid ||
+        (ctx.desired_access & DELETE) == 0u ||
+        (ctx.create_options & FILE_DELETE_ON_CLOSE) == 0u) {
+      return false;
+    }
+    ULONG64 tracked_ctx = 0;
+    bool is_first = false;
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      if (ctx.normalized_path != st->active_key) {
+        return false;
+      }
+      tracked_ctx = st->active_ctx;
+      is_first = !st->parked_once;
+      st->parked_once = true;
+    }
+    if (!is_first) {
+      // Reject minifilter reissues of a canceled FILE_DELETE_ON_CLOSE open.
+      *status_out = STATUS_CANCELLED;
+      return true;
+    }
+    ctx.mutable_file_info->Context = tracked_ctx;
+    ctx.mutable_file_info->IsDirectory = TRUE;
+    ::SetEvent(st->entered_ev.get());
+    static_cast<void>(
+        ::WaitForSingleObject(st->release_ev.get(), st->gate_wait_ms));
+    *status_out = STATUS_SUCCESS;
+    return true;
+  });
+  fs->SetHook(FsOp::kCleanup, [st](const OpContext &ctx, NTSTATUS *) {
+    ULONG64 want_ctx = 0;
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      want_ctx = st->active_ctx;
+    }
+    if (ctx.file_info == nullptr || ctx.file_info->Context != want_ctx) {
+      return false;
+    }
+    st->cleanup_seq.store(st->seq.fetch_add(1, std::memory_order_acq_rel) + 1,
+                          std::memory_order_release);
+    if (ctx.file_info->DeletePending != FALSE) {
+      st->cleanup_delete_pending.store(true, std::memory_order_release);
+    }
+    st->cleanup_is_dir.store(ctx.file_info->IsDirectory != FALSE,
+                             std::memory_order_release);
+    st->cleanup_dokan_ctx.store(ctx.file_info->DokanContext,
+                                std::memory_order_release);
+    st->cleanup_pid.store(ctx.file_info->ProcessId, std::memory_order_release);
+    st->cleanup_count.fetch_add(1, std::memory_order_acq_rel);
+    ::SetEvent(st->cleanup_ev.get());
+    return false;
+  });
+  fs->SetHook(FsOp::kClose, [st](const OpContext &ctx, NTSTATUS *) {
+    ULONG64 want_ctx = 0;
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      want_ctx = st->active_ctx;
+    }
+    if (ctx.file_info == nullptr || ctx.file_info->Context != want_ctx) {
+      return false;
+    }
+    st->close_seq.store(st->seq.fetch_add(1, std::memory_order_acq_rel) + 1,
+                        std::memory_order_release);
+    st->close_is_dir.store(ctx.file_info->IsDirectory != FALSE,
+                           std::memory_order_release);
+    st->close_dokan_ctx.store(ctx.file_info->DokanContext,
+                              std::memory_order_release);
+    st->close_pid.store(ctx.file_info->ProcessId, std::memory_order_release);
+    st->close_count.fetch_add(1, std::memory_order_acq_rel);
+    ::SetEvent(st->close_ev.get());
+    return false;
+  });
+}
+
+void RunDirOrphanRaceIteration(int iter, const ScopedMount &mount,
+                               const std::shared_ptr<DirOrphanRaceState> &st,
+                               HANDLE opener_thread, DWORD wait_ms,
+                               int *canceled_count) {
+  SCOPED_TRACE(iter);
+  const std::wstring rel = L"orphan_race_dir_" + std::to_wstring(iter);
+  const std::wstring dir_path = mount.Path(rel);
+  fstest::core::UniqueHandle pin_h(::CreateFileW(
+      dir_path.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  ASSERT_TRUE(pin_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  st->PrepareIteration(ControllableFs::NormalizeKey(L"\\" + rel),
+                       0x0000D0CA16390000ULL + static_cast<ULONG64>(iter),
+                       dir_path);
+  ::SetEvent(st->start_ev.get());
+
+  const HANDLE enter_waits[2] = {st->entered_ev.get(), st->done_ev.get()};
+  const DWORD enter_res =
+      ::WaitForMultipleObjects(2, enter_waits, FALSE, wait_ms);
+  ASSERT_EQ(enter_res, WAIT_OBJECT_0)
+      << "Directory ZwCreateFile did not enter gate";
+
+  const int mode = iter % 3;
+  if (mode == 0) {
+    ::SetEvent(st->release_ev.get());
+    const int spins = ((iter / 3) % 4) * 64;
+    for (int s = 0; s < spins; ++s) {
+      YieldProcessor();
+    }
+    static_cast<void>(::CancelSynchronousIo(opener_thread));
+    ASSERT_EQ(::WaitForSingleObject(st->done_ev.get(), wait_ms), WAIT_OBJECT_0);
+  } else if (mode == 1) {
+    // Cancel immediately before releasing the reply to race DokanCompleteIrp
+    // against DokanTimeoutThread while ForcedCanceled == TRUE (#1639).
+    static_cast<void>(::CancelSynchronousIo(opener_thread));
+    ::SetEvent(st->release_ev.get());
+    ASSERT_EQ(::WaitForSingleObject(st->done_ev.get(), wait_ms), WAIT_OBJECT_0);
+  } else {
+    const auto cancel_res =
+        CancelSyncUntilDone(opener_thread, st->done_ev.get(), wait_ms);
+    ::SetEvent(st->release_ev.get());
+    ASSERT_TRUE(cancel_res);
+  }
+
+  const bool opened = st->opened_handle.valid();
+  const DWORD err = st->opener_err.load(std::memory_order_acquire);
+  if (opened) {
+    // Close on the main thread after CancelSynchronousIo has returned so the
+    // cancel cannot target CloseHandle.
+    st->opened_handle.reset();
+  }
+
+  const HANDLE retire_waits[2] = {st->cleanup_ev.get(), st->close_ev.get()};
+  ASSERT_EQ(::WaitForMultipleObjects(2, retire_waits, TRUE, wait_ms),
+            WAIT_OBJECT_0)
+      << "opened=" << opened << " err=" << err
+      << " cleanup=" << st->cleanup_count.load(std::memory_order_acquire)
+      << " close=" << st->close_count.load(std::memory_order_acquire);
+  EXPECT_EQ(st->cleanup_count.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(st->close_count.load(std::memory_order_acquire), 1);
+  EXPECT_LT(st->cleanup_seq.load(std::memory_order_acquire),
+            st->close_seq.load(std::memory_order_acquire));
+  EXPECT_TRUE(st->cleanup_is_dir.load(std::memory_order_acquire));
+  EXPECT_TRUE(st->close_is_dir.load(std::memory_order_acquire));
+
+  if (!opened) {
+    ++(*canceled_count);
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_OPERATION_ABORTED))
+        << fstest::core::FormatWin32Error(err);
+    EXPECT_FALSE(st->cleanup_delete_pending.load(std::memory_order_acquire));
+    EXPECT_EQ(st->cleanup_dokan_ctx.load(std::memory_order_acquire), 0u);
+    EXPECT_EQ(st->close_dokan_ctx.load(std::memory_order_acquire), 0u);
+    EXPECT_EQ(st->cleanup_pid.load(std::memory_order_acquire), st->self_pid);
+    EXPECT_EQ(st->close_pid.load(std::memory_order_acquire), st->self_pid);
+
+    const auto std_info = fstest::core::QueryStandardInfo(pin_h.get());
+    ASSERT_EQ(std_info.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(std_info.status);
+    EXPECT_EQ(std_info.value->delete_pending, FALSE);
+
+    fstest::core::UniqueHandle reopen_h(::CreateFileW(
+        dir_path.c_str(), FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    EXPECT_TRUE(reopen_h.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+  }
+  pin_h.reset();
+}
+
+// Tight cancel-vs-reply race on FILE_FLAG_DELETE_ON_CLOSE directory opens
+// (related to #1639): exercises ForcedCanceled / ForceCancelList and unmatched
+// late STATUS_SUCCESS replies without a test-only kernel hook, verifying every
+// canceled open receives Cleanup(DeletePending=FALSE) + CloseFile and leaves no
+// STATUS_DELETE_PENDING directory state.
+TEST(CancelSuite, CanceledDirectoryCreateRaceRetiresAllOrphans) {
+  constexpr int kIterations = 36;
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = std::max(timeout_ms, DWORD{15000});
+
+  auto fs = ControllableFs::Create();
+  for (int i = 0; i < kIterations; ++i) {
+    fs->SeedDirectory(L"\\orphan_race_dir_" + std::to_wstring(i));
+  }
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  auto st = std::make_shared<DirOrphanRaceState>();
+  ASSERT_TRUE(st->Init(wait_ms));
+
+  int canceled_count = 0;
+  {
+    ScopedClearHooks clear_hooks{fs};
+    InstallDirOrphanRaceHooks(fs, st);
+    ScopedWorker opener(wait_ms);
+    DirOrphanRaceStopGuard stop_guard{st};
+    ASSERT_TRUE(opener.Start([st] {
+      while (true) {
+        if (::WaitForSingleObject(st->start_ev.get(), INFINITE) !=
+                WAIT_OBJECT_0 ||
+            st->stop.load(std::memory_order_acquire)) {
+          return;
+        }
+        ::SetLastError(ERROR_SUCCESS);
+        fstest::core::UniqueHandle h(::CreateFileW(
+            st->opener_path.c_str(), DELETE | FILE_READ_ATTRIBUTES, kShareAll,
+            nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_DELETE_ON_CLOSE, nullptr));
+        const DWORD err = h.valid() ? ERROR_SUCCESS : ::GetLastError();
+        st->opened_handle = std::move(h);
+        st->opener_err.store(err, std::memory_order_release);
+        ::SetEvent(st->done_ev.get());
+      }
+    }));
+
+    for (int i = 0; i < kIterations; ++i) {
+      ASSERT_NO_FATAL_FAILURE(RunDirOrphanRaceIteration(
+          i, mount, st, opener.native_handle(), wait_ms, &canceled_count));
+    }
+    st->stop.store(true, std::memory_order_release);
+    ::SetEvent(st->release_ev.get());
+    ::SetEvent(st->start_ev.get());
+    ASSERT_TRUE(opener.Join(wait_ms));
+  }
+
+  EXPECT_GE(canceled_count, kIterations / 3);
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
 }
 
 void FillLargePattern(void *buf, DWORD bytes, uint8_t seed) noexcept {
@@ -5145,15 +5489,18 @@ bool EqualsIgnoreCaseWide(std::wstring_view actual,
 
 void HandleRawEventNoKeepalive(HANDLE disk, const EVENT_CONTEXT *ev,
                                HANDLE create_entered, DWORD timeout_ms) {
-  if (ev->MajorFunction == kRawIrpMjClose) {
+  if (ev->SerialNumber == 0u || ev->MajorFunction == kRawIrpMjClose ||
+      ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
     return;
   }
   EVENT_INFORMATION reply{};
   reply.Length = sizeof(reply);
   reply.SerialNumber = ev->SerialNumber;
-  reply.Context = ev->Context;
   reply.Status = STATUS_NOT_IMPLEMENTED;
 
+  EVENT_CONTEXT orphan_out{};
+  void *out_ptr = nullptr;
+  ULONG out_len = 0u;
   if (ev->MajorFunction == kRawIrpMjCreate) {
     std::wstring name;
     if (ExtractCreateEventFileName(ev, &name) &&
@@ -5161,14 +5508,18 @@ void HandleRawEventNoKeepalive(HANDLE disk, const EVENT_CONTEXT *ev,
       ::SetEvent(create_entered);
       return;
     }
+    reply.Flags = DOKAN_EVENT_INFO_CREATE_REPLY | DOKAN_EVENT_INFO_NO_PULL;
     reply.Status = STATUS_SUCCESS;
     reply.Context = 1;
     reply.Operation.Create.Information = kRawFileOpened;
+    out_ptr = &orphan_out;
+    out_len = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
   } else if (ev->MajorFunction == kRawIrpMjCleanup) {
     reply.Status = STATUS_SUCCESS;
   }
   static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &reply,
-                                     sizeof(reply), nullptr, 0, timeout_ms));
+                                     sizeof(reply), out_ptr, out_len,
+                                     timeout_ms));
 }
 
 struct RawNoKeepaliveState {

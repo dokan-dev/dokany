@@ -69,10 +69,20 @@ DOKAN_CORE_REPLY_STEP_STATUS DokanCoreStepReplyBatch(
 // sys/abi_static_asserts.c.
 #define DOKAN_CORE_EVENT_INFO_RESERVED_COUNT 6u
 
+// EVENT_INFORMATION.Flags bits; pinned in sys/abi_static_asserts.c.
+#define DOKAN_CORE_EVENT_INFO_NONBLOCKING 1u
+#define DOKAN_CORE_EVENT_INFO_CREATE_REPLY (1u << 1)
+#define DOKAN_CORE_EVENT_INFO_NO_PULL (1u << 2)
+#define DOKAN_CORE_EVENT_INFO_VALID_FLAGS                                   \
+  (DOKAN_CORE_EVENT_INFO_NONBLOCKING | DOKAN_CORE_EVENT_INFO_CREATE_REPLY | \
+   DOKAN_CORE_EVENT_INFO_NO_PULL)
+
 // Validates EVENT_INFORMATION flags and must-be-zero reserved/metadata fields.
 // Returns false if `reserved6 == NULL`, any bit in `flags` lies outside
-// `valid_flags`, or any of `reserved0`, `meta_off`, `meta_bytes`, or
-// `reserved6[0..DOKAN_CORE_EVENT_INFO_RESERVED_COUNT - 1]` is non-zero.
+// `valid_flags`, both `DOKAN_CORE_EVENT_INFO_NONBLOCKING` and
+// `DOKAN_CORE_EVENT_INFO_NO_PULL` are set, or any of `reserved0`, `meta_off`,
+// `meta_bytes`, or `reserved6[0..DOKAN_CORE_EVENT_INFO_RESERVED_COUNT - 1]` is
+// non-zero.
 bool DokanCoreValidateEventInfoReserved(
     uint32_t flags, uint32_t valid_flags, uint32_t reserved0, uint32_t meta_off,
     uint32_t meta_bytes,
