@@ -20,6 +20,12 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "create_rules.h"
 
+_Static_assert(
+    ((DOKAN_CORE_FILE_ALL_ACCESS | DOKAN_CORE_ACCESS_SYSTEM_SECURITY) &
+     (DOKAN_CORE_MAXIMUM_ALLOWED | DOKAN_CORE_GENERIC_ACCESS_MASK)) == 0u,
+    "allowed granted-access mask must exclude MAXIMUM_ALLOWED and "
+    "GENERIC_* bits");
+
 static bool IsNtSuccess(uint32_t status) {
   return (status & 0x80000000u) == 0u;
 }
@@ -109,6 +115,49 @@ bool DokanCoreNormalizeCreateReply(uint32_t reply_status, uint64_t reply_info,
   *out_status = status;
   *out_info = info;
   return true;
+}
+
+bool DokanCoreValidateCreateReplyFlags(uint32_t flags, uint32_t reserved0,
+                                       bool is_success, int64_t end_of_file,
+                                       int64_t allocation_size) {
+  if ((flags & ~DOKAN_CORE_CREATE_REPLY_VALID_FLAGS) != 0u || reserved0 != 0u) {
+    return false;
+  }
+  if (!is_success) {
+    return true;
+  }
+  if ((flags & DOKAN_CORE_CREATE_REPLY_HAS_SIZES) != 0u) {
+    return end_of_file >= 0 && allocation_size >= 0;
+  }
+  return end_of_file == 0 && allocation_size == 0;
+}
+
+uint32_t DokanCoreValidateCreateGrantedAccess(bool has_granted_access,
+                                              uint32_t granted,
+                                              uint32_t remaining, uint32_t prev,
+                                              bool require_on_max_allowed) {
+  const bool has_max_allowed = (remaining & DOKAN_CORE_MAXIMUM_ALLOWED) != 0u;
+  if (!has_granted_access) {
+    if (granted != 0u || (require_on_max_allowed && has_max_allowed)) {
+      return DOKAN_CORE_STATUS_INVALID_PARAMETER;
+    }
+    return DOKAN_CORE_STATUS_SUCCESS;
+  }
+  if (!has_max_allowed) {
+    return DOKAN_CORE_STATUS_INVALID_PARAMETER;
+  }
+  const uint32_t allowed =
+      DOKAN_CORE_FILE_ALL_ACCESS |
+      ((remaining | prev) & DOKAN_CORE_ACCESS_SYSTEM_SECURITY);
+  if ((granted & ~allowed) != 0u) {
+    return DOKAN_CORE_STATUS_INVALID_PARAMETER;
+  }
+  const uint32_t required = remaining & ~DOKAN_CORE_MAXIMUM_ALLOWED;
+  const uint32_t combined = granted | prev;
+  if ((required & ~combined) != 0u || combined == 0u) {
+    return DOKAN_CORE_STATUS_ACCESS_DENIED;
+  }
+  return DOKAN_CORE_STATUS_SUCCESS;
 }
 
 bool DokanCoreIsAttributeOnlyAccess(uint32_t access_mask,

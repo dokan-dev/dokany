@@ -265,14 +265,17 @@ must strip `FILE_WRITE_DATA` and `FILE_APPEND_DATA` when
 
 **Observed Dokan Behavior:**
 `EVENT_INFORMATION.Operation.Create` (`sys/public.h`) defines `GrantedAccess`
-and `DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS`, but `dokan3.dll` does not yet
-populate them and `DokanCompleteCreate` (`sys/create.c`) does not yet consume
-them or update `AccessState->PreviouslyGrantedAccess`, so neither `memfs` nor
-`mirror` can narrow `MAXIMUM_ALLOWED` granted access to DACL-permitted rights
-or strip write/append bits on read-only files. (All other `FILE_SUPERSEDE`,
-`FILE_DELETE_ON_CLOSE`, read-only `FILE_APPEND_DATA`, and delete-pending parent
-rules previously tracked here are now enforced in user mode by both `memfs` and
-`mirror`.)
+and `DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS`, and `DokanCompleteCreate`
+(`sys/create.c`) validates and consumes them (updating
+`AccessState->PreviouslyGrantedAccess`, clearing `RemainingDesiredAccess`, and
+reconciling `Fcb->ShareAccess`), but `dokan3.dll` (`dokan/create.c`) and
+`DOKAN_OPERATIONS::ZwCreateFile` do not yet populate them (and
+`require_on_max_allowed` remains `false` in `sys/create.c`), so neither `memfs`
+nor `mirror` can yet narrow `MAXIMUM_ALLOWED` granted access to DACL-permitted
+rights or strip write/append bits on read-only files. (All other
+`FILE_SUPERSEDE`, `FILE_DELETE_ON_CLOSE`, read-only `FILE_APPEND_DATA`, and
+delete-pending parent rules previously tracked here are now enforced in user
+mode by both `memfs` and `mirror`.)
 
 **Covered Tests:**
 
@@ -433,9 +436,12 @@ the reply sets `DOKAN_WRITE_REPLY_HAS_SIZES` (not yet supplied by
 at offset `>= 4096` on a larger file skips the Read oplock break even while the
 FCB stays live (without requiring FCB GC) unless a host minifilter first
 updates `AllocationSize` via `FileStandardInformation` /
-`FileNetworkOpenInformation` / `FileAllInformation` or a
-`FileAllocationInformation` completion (`sys/fileinfo.c`;
-`FileEndOfFileInformation` also leaves `AllocationSize` unchanged) --
+`FileNetworkOpenInformation` / `FileAllInformation`, a
+`FileAllocationInformation` completion (`sys/fileinfo.c`), a
+`FileEndOfFileInformation` completion carrying `DOKAN_SETFILE_REPLY_HAS_SIZES`
+(`sys/fileinfo.c`, otherwise leaving `AllocationSize` unchanged), or a
+successful file create carrying `DOKAN_CREATE_REPLY_HAS_SIZES` (`sys/create.c`;
+neither `HAS_SIZES` flag is yet supplied by `dokan3.dll`) --
 deferred to the kernel metadata cache (#1390, #1411).
 
 Three additional paths share these defects: `DokanDispatchCreate` /
@@ -450,8 +456,10 @@ invoking `FsRtlOplockBreakH` likewise fails to break legacy Filter oplocks; and
 `FsRtlCheckLockForOplockRequest` with the same stale
 `AdvancedFCBHeader.AllocationSize` initialized to `4096` (`sys/util/fcb.c`),
 not updated by `DokanAdvanceFcbSizesMax` (`sys/write.c`) unless
-`DOKAN_WRITE_REPLY_HAS_SIZES` is set (not yet supplied by `dokan/write.c`) or by
-`FileEndOfFileInformation`, and refreshed only by
+`DOKAN_WRITE_REPLY_HAS_SIZES` is set (not yet supplied by `dokan/write.c`), by
+`DokanCompleteCreate` (`sys/create.c`) unless `DOKAN_CREATE_REPLY_HAS_SIZES` is
+set, or by `FileEndOfFileInformation` unless `DOKAN_SETFILE_REPLY_HAS_SIZES` is
+set (neither yet supplied by `dokan3.dll`), and otherwise refreshed only by
 `DokanCompleteQueryInformation` or `FileAllocationInformation` completion in
 `DokanCompleteSetInformation` (`sys/fileinfo.c`), allowing shared oplock
 requests to succeed over locks at offset `>= 4096` unless a host minifilter
@@ -1262,10 +1270,12 @@ In `memfs`, `acquire_open_handle_locked`
 `granted_access` into `share_access_table::check_and_acquire`
 (`samples/dokan_memfs/filenode.cpp:39-42, 164-199`). Because `MAXIMUM_ALLOWED`
 is absent from the read, write, and delete share masks, `memfs` bypasses both
-conflict checks and reservations. `dokan3.sys` also forwards unexpanded
-`DesiredAccess` to `DokanCheckShareAccess` (`sys/create.c:273, 1026`) and
-`IoSetShareAccess` / `IoUpdateShareAccess` (`sys/create.c:1152-1154`); `mirror`
-passes today by delegating share checks on backing NTFS handles.
+conflict checks and reservations. At dispatch, `dokan3.sys` forwards unexpanded
+`DesiredAccess` to `DokanCheckShareAccess` and `IoSetShareAccess` /
+`IoUpdateShareAccess` (`sys/create.c`), and `DokanCompleteCreate` reconciles
+`Fcb->ShareAccess` only when `DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS` is set
+(which `dokan3.dll` does not yet populate); `mirror` passes today by delegating
+share checks on backing NTFS handles.
 
 **Covered Tests:**
 
@@ -1286,14 +1296,18 @@ new opens of the directory, and leaves the directory intact even if its child
 is later removed before the sibling handle closes.
 
 **Observed Dokan Behavior:**
-`DokanDispatchCleanup` (`sys/cleanup.c:127-137`) unconditionally sets
-`DOKAN_FCB_STATE_DELETE_PENDING` on the FCB when any `DOKAN_DELETE_ON_CLOSE`
-handle closes without checking whether the directory is empty. While a sibling
-handle holds the FCB open, `DokanCompleteQueryInformation`
-(`sys/fileinfo.c`) reports `DeletePending == TRUE`, new opens
-fail with `STATUS_DELETE_PENDING`, and on final cleanup
-(`sys/cleanup.c:146-147`) `memfs` removes the directory if it was emptied in
-the meantime (`samples/dokan_memfs/filenodes.cpp`).
+`DokanDispatchCleanup` (`sys/cleanup.c`) transfers `DOKAN_DELETE_ON_CLOSE` to
+`DOKAN_FCB_STATE_DELETE_PENDING` at dispatch and sets
+`DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE` on non-final cleanups, and
+`DokanCompleteCleanup` rolls back that promotion when user mode replies
+`DOKAN_CLEANUP_OUTCOME_DECLINED` in `EVENT_INFORMATION.Operation.Cleanup.Outcome`
+(#1642). However, `dokan3.dll` (`dokan/cleanup.c`) and
+`DOKAN_OPERATIONS::Cleanup` do not yet surface that flag or populate `Outcome`
+(leaving it `DOKAN_CLEANUP_OUTCOME_UNKNOWN`), so while a sibling handle holds
+the FCB open, `DokanCompleteQueryInformation` (`sys/fileinfo.c`) still reports
+`DeletePending == TRUE`, new opens fail with `STATUS_DELETE_PENDING`, and on
+final cleanup `memfs` removes the directory if it was emptied in the meantime
+(`samples/dokan_memfs/filenodes.cpp`).
 
 **Covered Tests:**
 

@@ -407,4 +407,213 @@ TEST(CreateRulesTest, ExclusiveOplockOpenCountTruthTable) {
   EXPECT_EQ(DokanCoreExclusiveOplockOpenCount(0u, 1u, false, true), 0u);
 }
 
+TEST(CreateRulesTest, ValidateCreateReplyFlagsAndSizes) {
+  // All valid flag combinations succeed when reserved0 == 0 and sizes match
+  // HAS_SIZES semantics.
+  for (uint32_t flags = 0u; flags <= DOKAN_CORE_CREATE_REPLY_VALID_FLAGS;
+       ++flags) {
+    SCOPED_TRACE(::testing::Message() << "flags=0x" << std::hex << flags);
+    const bool has_sizes = (flags & DOKAN_CORE_CREATE_REPLY_HAS_SIZES) != 0u;
+    EXPECT_TRUE(DokanCoreValidateCreateReplyFlags(flags, 0u, true, 0, 0));
+    EXPECT_EQ(DokanCoreValidateCreateReplyFlags(flags, 0u, true, 128, 512),
+              has_sizes);
+    EXPECT_EQ(DokanCoreValidateCreateReplyFlags(flags, 0u, true, INT64_MAX,
+                                                INT64_MAX),
+              has_sizes);
+    // Sparse / un-clamped alloc < eof is accepted at validation (clamped in
+    // the FCB header only).
+    EXPECT_EQ(DokanCoreValidateCreateReplyFlags(flags, 0u, true, 10000, 4096),
+              has_sizes);
+    EXPECT_EQ(DokanCoreValidateCreateReplyFlags(flags, 0u, true, 1, 0),
+              has_sizes);
+    EXPECT_EQ(DokanCoreValidateCreateReplyFlags(flags, 0u, true, 0, 1),
+              has_sizes);
+    EXPECT_FALSE(DokanCoreValidateCreateReplyFlags(flags, 0u, true, -1, 0));
+    EXPECT_FALSE(DokanCoreValidateCreateReplyFlags(flags, 0u, true, 0, -1));
+    EXPECT_FALSE(
+        DokanCoreValidateCreateReplyFlags(flags, 0u, true, INT64_MIN, 0));
+    EXPECT_FALSE(
+        DokanCoreValidateCreateReplyFlags(flags, 0u, true, 0, INT64_MIN));
+
+    // Failure replies ignore EndOfFile/AllocationSize when flags and reserved0
+    // are valid, matching Write and SetFile reply validators.
+    EXPECT_TRUE(DokanCoreValidateCreateReplyFlags(flags, 0u, false, -1, -1));
+    EXPECT_TRUE(DokanCoreValidateCreateReplyFlags(flags, 0u, false, 42, 99));
+
+    // Non-zero Reserved0 is rejected on both success and failure replies.
+    EXPECT_FALSE(DokanCoreValidateCreateReplyFlags(flags, 1u, true, 0, 0));
+    EXPECT_FALSE(DokanCoreValidateCreateReplyFlags(flags, 1u, false, 0, 0));
+    EXPECT_FALSE(
+        DokanCoreValidateCreateReplyFlags(flags, 0x80000000u, true, 0, 0));
+    EXPECT_FALSE(
+        DokanCoreValidateCreateReplyFlags(flags, 0x80000000u, false, 0, 0));
+  }
+
+  // Every unknown flag bit is rejected on both success and failure replies.
+  for (uint32_t bit = 0u; bit < 32u; ++bit) {
+    const uint32_t mask = 1u << bit;
+    if ((mask & DOKAN_CORE_CREATE_REPLY_VALID_FLAGS) != 0u) {
+      continue;
+    }
+    SCOPED_TRACE(::testing::Message() << "unknown_bit=" << bit);
+    EXPECT_FALSE(DokanCoreValidateCreateReplyFlags(mask, 0u, true, 0, 0));
+    EXPECT_FALSE(DokanCoreValidateCreateReplyFlags(mask, 0u, false, 0, 0));
+    EXPECT_FALSE(DokanCoreValidateCreateReplyFlags(
+        mask | DOKAN_CORE_CREATE_REPLY_HAS_SIZES, 0u, true, 0, 0));
+  }
+}
+
+TEST(CreateRulesTest, ValidateCreateGrantedAccessFlagClearAndRequireToggle) {
+  constexpr uint32_t kFileReadData = 0x00000001u;
+  constexpr uint32_t kFileGenericRead = 0x00120089u;
+  constexpr uint32_t kMax = DOKAN_CORE_MAXIMUM_ALLOWED;
+
+  // Flag clear with granted == 0 on explicit open always passes.
+  EXPECT_EQ(
+      DokanCoreValidateCreateGrantedAccess(false, 0u, kFileReadData, 0u, false),
+      DOKAN_CORE_STATUS_SUCCESS);
+  EXPECT_EQ(
+      DokanCoreValidateCreateGrantedAccess(false, 0u, kFileReadData, 0u, true),
+      DOKAN_CORE_STATUS_SUCCESS);
+
+  // Flag clear with granted == 0 on MAXIMUM_ALLOWED depends on
+  // require_on_max_allowed.
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(false, 0u, kMax, 0u, false),
+            DOKAN_CORE_STATUS_SUCCESS);
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(false, 0u, kMax, 0u, true),
+            DOKAN_CORE_STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(
+                false, 0u, kMax | kFileReadData, kFileReadData, true),
+            DOKAN_CORE_STATUS_INVALID_PARAMETER);
+
+  // Non-zero granted with flag clear is always rejected.
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(false, kFileReadData,
+                                                 kFileReadData, 0u, false),
+            DOKAN_CORE_STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(false, kFileGenericRead, kMax,
+                                                 0u, false),
+            DOKAN_CORE_STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(false, kFileGenericRead, kMax,
+                                                 0u, true),
+            DOKAN_CORE_STATUS_INVALID_PARAMETER);
+}
+
+TEST(CreateRulesTest, ValidateCreateGrantedAccessRejectsNonMaximumAllowed) {
+  constexpr uint32_t kFileReadData = 0x00000001u;
+  for (bool require : {false, true}) {
+    EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(
+                  true, DOKAN_CORE_FILE_ALL_ACCESS, kFileReadData, 0u, require),
+              DOKAN_CORE_STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(true, kFileReadData,
+                                                   kFileReadData, 0u, require),
+              DOKAN_CORE_STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(true, 0u, 0u, kFileReadData,
+                                                   require),
+              DOKAN_CORE_STATUS_INVALID_PARAMETER);
+    // MAXIMUM_ALLOWED in prev (not remaining) does not enable
+    // HAS_GRANTED_ACCESS.
+    EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(
+                  true, kFileReadData, kFileReadData,
+                  DOKAN_CORE_MAXIMUM_ALLOWED, require),
+              DOKAN_CORE_STATUS_INVALID_PARAMETER);
+  }
+}
+
+TEST(CreateRulesTest, ValidateCreateGrantedAccessAll32BitsAndSacl) {
+  constexpr uint32_t kMax = DOKAN_CORE_MAXIMUM_ALLOWED;
+  constexpr uint32_t kSacl = DOKAN_CORE_ACCESS_SYSTEM_SECURITY;
+  constexpr uint32_t kFileReadData = 0x00000001u;
+
+  for (uint32_t bit = 0u; bit < 32u; ++bit) {
+    const uint32_t mask = 1u << bit;
+    const bool in_file_all = (mask & DOKAN_CORE_FILE_ALL_ACCESS) != 0u;
+    SCOPED_TRACE(::testing::Message()
+                 << "bit=" << bit << " mask=0x" << std::hex << mask);
+    const uint32_t expected = in_file_all ? DOKAN_CORE_STATUS_SUCCESS
+                                          : DOKAN_CORE_STATUS_INVALID_PARAMETER;
+    EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(true, mask, kMax, 0u, false),
+              expected);
+    EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(true, mask | kFileReadData,
+                                                   kMax, 0u, true),
+              expected);
+  }
+
+  // Explicit checks for MAXIMUM_ALLOWED and all GENERIC_* bits.
+  for (uint32_t bad :
+       {DOKAN_CORE_MAXIMUM_ALLOWED, DOKAN_CORE_GENERIC_ALL,
+        DOKAN_CORE_GENERIC_EXECUTE, DOKAN_CORE_GENERIC_WRITE,
+        DOKAN_CORE_GENERIC_READ, DOKAN_CORE_GENERIC_ACCESS_MASK}) {
+    EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(true, bad, kMax, 0u, false),
+              DOKAN_CORE_STATUS_INVALID_PARAMETER);
+  }
+
+  // Full FILE_ALL_ACCESS is permitted on MAXIMUM_ALLOWED.
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(
+                true, DOKAN_CORE_FILE_ALL_ACCESS, kMax, 0u, true),
+            DOKAN_CORE_STATUS_SUCCESS);
+
+  // ACCESS_SYSTEM_SECURITY is rejected when unrequested, and allowed when
+  // present in remaining or prev.
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(true, kSacl, kMax, 0u, false),
+            DOKAN_CORE_STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(true, kFileReadData | kSacl,
+                                                 kMax | kSacl, 0u, false),
+            DOKAN_CORE_STATUS_SUCCESS);
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(true, kFileReadData | kSacl,
+                                                 kMax, kSacl, false),
+            DOKAN_CORE_STATUS_SUCCESS);
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(true, kFileReadData, kMax,
+                                                 kSacl, false),
+            DOKAN_CORE_STATUS_SUCCESS);
+  // Missing ACCESS_SYSTEM_SECURITY when explicitly in remaining (not prev).
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(true, kFileReadData,
+                                                 kMax | kSacl, 0u, false),
+            DOKAN_CORE_STATUS_ACCESS_DENIED);
+  // Out-of-mask bits fail STATUS_INVALID_PARAMETER even when required bits are
+  // also missing.
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(true, DOKAN_CORE_GENERIC_READ,
+                                                 kMax | kSacl, 0u, false),
+            DOKAN_CORE_STATUS_INVALID_PARAMETER);
+}
+
+TEST(CreateRulesTest, ValidateCreateGrantedAccessMixedAndZeroMasks) {
+  constexpr uint32_t kMax = DOKAN_CORE_MAXIMUM_ALLOWED;
+  constexpr uint32_t kFileReadData = 0x00000001u;
+  constexpr uint32_t kFileWriteData = 0x00000002u;
+  constexpr uint32_t kFileGenericRead = 0x00120089u;
+
+  // Mixed MAXIMUM_ALLOWED | FILE_WRITE_DATA requires FILE_WRITE_DATA in
+  // granted | prev.
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(
+                true, kFileGenericRead, kMax | kFileWriteData, 0u, false),
+            DOKAN_CORE_STATUS_ACCESS_DENIED);
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(
+                true, kFileGenericRead | kFileWriteData, kMax | kFileWriteData,
+                0u, false),
+            DOKAN_CORE_STATUS_SUCCESS);
+  EXPECT_EQ(
+      DokanCoreValidateCreateGrantedAccess(
+          true, kFileGenericRead, kMax | kFileWriteData, kFileWriteData, false),
+      DOKAN_CORE_STATUS_SUCCESS);
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(
+                true, 0u, kMax | kFileWriteData, kFileWriteData, false),
+            DOKAN_CORE_STATUS_SUCCESS);
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(
+                true, kFileGenericRead, kMax | kFileReadData, 0u, true),
+            DOKAN_CORE_STATUS_SUCCESS);
+
+  // Zero granted fails STATUS_ACCESS_DENIED when prev == 0, and passes when
+  // prev != 0 and all required bits are satisfied.
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(true, 0u, kMax, 0u, false),
+            DOKAN_CORE_STATUS_ACCESS_DENIED);
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(true, 0u, kMax, 0u, true),
+            DOKAN_CORE_STATUS_ACCESS_DENIED);
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(true, 0u, kMax, kFileReadData,
+                                                 false),
+            DOKAN_CORE_STATUS_SUCCESS);
+  EXPECT_EQ(DokanCoreValidateCreateGrantedAccess(
+                true, 0u, kMax | kFileWriteData, kFileReadData, false),
+            DOKAN_CORE_STATUS_ACCESS_DENIED);
+}
+
 }  // namespace
