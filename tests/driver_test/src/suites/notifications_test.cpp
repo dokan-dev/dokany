@@ -1230,7 +1230,7 @@ TEST(NotificationSuite, NotifyUpdateDeliversAttributeChange) {
 }
 
 // Verifies DokanNotifyXAttrUpdate succeeds on valid file and directory paths,
-// independently of the FILE_NOTIFY_CHANGE_EA delivery check tracked as GAP-13.
+// independently of the FILE_NOTIFY_CHANGE_EA delivery check below.
 TEST(NotificationSuite, NotifyXAttrUpdateReturnsTrueOnValidPath) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create(L"NotifyEaOkVol");
@@ -1286,9 +1286,8 @@ TEST(NotificationSuite, NotifyXAttrUpdateDeliversEaChange) {
       GetDokanApi().NotifyXAttrUpdate(mount.dokan_handle(), file_p.c_str()),
       FALSE);
 
-  const DWORD xfail_wait_ms = std::min<DWORD>(timeout_ms, kXfailNotifyWaitMs);
   const DWORD ea_rc =
-      ::WaitForSingleObject(ea_guard.req->event.get(), xfail_wait_ms);
+      ::WaitForSingleObject(ea_guard.req->event.get(), timeout_ms);
   const DWORD attr_wait_ms = (ea_rc == WAIT_OBJECT_0)
                                  ? GetTestConfig().negative_wait_ms
                                  : std::min<DWORD>(timeout_ms, 500);

@@ -1,0 +1,185 @@
+/*
+  Dokan : user-mode file system library for Windows
+
+  Copyright (C) 2026 Dokan Project Contributors
+
+  http://dokan-dev.github.io
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 3 of the License, or (at your option) any
+later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License for more
+details.
+
+You should have received a copy of the GNU Lesser General Public License along
+with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Compile-only C++20 hygiene check for standalone dokan/dokan.h inclusion.
+
+// Variadic form with leading "" avoids MSVC C4003/C2059 on empty macro
+// expansions (such as `#define WIN32_NO_STATUS`) under the traditional C++
+// preprocessor (default for /std:c++20 without /Zc:preprocessor).
+#define DOKAN_HC_STR_IMPL(...) "" #__VA_ARGS__
+#define DOKAN_HC_STR(...) DOKAN_HC_STR_IMPL(__VA_ARGS__)
+
+#if defined(DOKAN_HEADER_CHECK_PACK1)
+// Windows SDK headers assert natural alignment (e.g. LARGE_INTEGER), so
+// include them at 8-byte packing before testing dokan/dokan.h under pack(1).
+#define WIN32_NO_STATUS
+#pragma pack(push, 8)
+#include <windows.h>
+#include <winternl.h>
+#pragma pack(pop)
+#pragma pack(push, 1)
+#include "dokan/dokan.h"
+struct DokanHeaderCheckPackSentinel {
+  UCHAR Byte;
+  ULONG64 Qword;
+};
+#pragma pack(pop)
+#ifndef WIN32_NO_STATUS
+#error "dokan/dokan.h must preserve caller-defined empty WIN32_NO_STATUS"
+#endif
+static_assert(sizeof(DOKAN_HC_STR(WIN32_NO_STATUS)) == 1,
+              "dokan/dokan.h must preserve empty WIN32_NO_STATUS expansion");
+#ifndef STATUS_SUCCESS
+#error "dokan/dokan.h must still expose STATUS_SUCCESS under WIN32_NO_STATUS"
+#endif
+static_assert(sizeof(DokanHeaderCheckPackSentinel) == 9,
+              "dokan/dokan.h must restore ambient #pragma pack(1)");
+
+#elif defined(DOKAN_HEADER_CHECK_POST_WINDOWS)
+#include <windows.h>
+#include "dokan/dokan.h"
+#ifdef WIN32_NO_STATUS
+#error "dokan/dokan.h must not leak WIN32_NO_STATUS after <windows.h>"
+#endif
+#ifndef STATUS_SUCCESS
+#error "dokan/dokan.h must expose STATUS_SUCCESS after <windows.h>"
+#endif
+
+#elif defined(DOKAN_HEADER_CHECK_POST_WINDOWS_NO_STATUS)
+#include <windows.h>
+#define WIN32_NO_STATUS
+#include "dokan/dokan.h"
+#ifndef WIN32_NO_STATUS
+#error "dokan/dokan.h must preserve WIN32_NO_STATUS after <windows.h>"
+#endif
+static_assert(sizeof(DOKAN_HC_STR(WIN32_NO_STATUS)) == 1,
+              "dokan/dokan.h must preserve empty WIN32_NO_STATUS expansion");
+#ifndef STATUS_SUCCESS
+#error "dokan/dokan.h must expose STATUS_SUCCESS after <windows.h>"
+#endif
+
+#elif defined(DOKAN_HEADER_CHECK_PREDEF)
+#include "dokan/dokan.h"
+#ifndef WIN32_NO_STATUS
+#error "dokan/dokan.h must preserve caller-defined WIN32_NO_STATUS"
+#endif
+#if WIN32_NO_STATUS != 1
+#error "dokan/dokan.h must preserve caller-defined WIN32_NO_STATUS value"
+#endif
+#ifndef STATUS_SUCCESS
+#error "dokan/dokan.h must still expose STATUS_SUCCESS under WIN32_NO_STATUS"
+#endif
+#undef WIN32_NO_STATUS
+#include <ntstatus.h>
+#ifndef STATUS_UNSUCCESSFUL
+#error "Subsequent <ntstatus.h> include must keep STATUS_* defined"
+#endif
+
+#else
+#include "dokan/dokan.h"
+#ifdef WIN32_NO_STATUS
+#error "dokan/dokan.h must not leak WIN32_NO_STATUS"
+#endif
+#ifndef STATUS_SUCCESS
+#error "dokan/dokan.h must expose STATUS_SUCCESS"
+#endif
+// Ensure <winternl.h> after dokan/dokan.h emits no macro redefinition warnings.
+#include <winternl.h>
+#endif
+
+#ifdef DOKAN_RESTORE_WIN32_NO_STATUS_
+#error "dokan/dokan.h must not leak DOKAN_RESTORE_WIN32_NO_STATUS_"
+#endif
+
+#include <string_view>
+#include <type_traits>
+
+static_assert(WAIT_OBJECT_0 == 0);
+
+// _EXPORTING must not strip __declspec(dllimport); only DOKAN_EXPORTING does.
+static_assert(std::string_view(DOKAN_HC_STR(DOKANAPI)) ==
+              "__declspec(dllimport) __stdcall");
+
+// Opaque DOKAN_HANDLE must be distinct from HANDLE, PVOID, and HMODULE, and
+// reject implicit conversion from HANDLE/PVOID/HMODULE while staying
+// pointer-sized.
+static_assert(!std::is_same_v<DOKAN_HANDLE, HANDLE>);
+static_assert(!std::is_same_v<DOKAN_HANDLE, PVOID>);
+static_assert(!std::is_same_v<DOKAN_HANDLE, HMODULE>);
+static_assert(!std::is_convertible_v<HANDLE, DOKAN_HANDLE>);
+static_assert(!std::is_convertible_v<PVOID, DOKAN_HANDLE>);
+static_assert(!std::is_convertible_v<HMODULE, DOKAN_HANDLE>);
+static_assert(!std::is_convertible_v<DOKAN_HANDLE, HMODULE>);
+static_assert(std::is_same_v<PDOKAN_HANDLE, DOKAN_HANDLE *>);
+static_assert(sizeof(DOKAN_HANDLE) == sizeof(void *));
+static_assert(alignof(DOKAN_HANDLE) == alignof(void *));
+
+// Negative error macros must be parenthesized (DOKAN_HC_STR checks exact
+// spelling; `-DOKAN_*` checks values only since `- -1` stays two tokens).
+static_assert(DOKAN_SUCCESS == 0);
+static_assert(-DOKAN_ERROR == 1);
+static_assert(-DOKAN_DRIVE_LETTER_ERROR == 2);
+static_assert(-DOKAN_DRIVER_INSTALL_ERROR == 3);
+static_assert(-DOKAN_START_ERROR == 4);
+static_assert(-DOKAN_MOUNT_ERROR == 5);
+static_assert(-DOKAN_MOUNT_POINT_ERROR == 6);
+static_assert(-DOKAN_VERSION_ERROR == 7);
+static_assert(std::string_view(DOKAN_HC_STR(DOKAN_ERROR)) == "(-1)");
+static_assert(std::string_view(DOKAN_HC_STR(DOKAN_DRIVE_LETTER_ERROR)) ==
+              "(-2)");
+static_assert(std::string_view(DOKAN_HC_STR(DOKAN_DRIVER_INSTALL_ERROR)) ==
+              "(-3)");
+static_assert(std::string_view(DOKAN_HC_STR(DOKAN_START_ERROR)) == "(-4)");
+static_assert(std::string_view(DOKAN_HC_STR(DOKAN_MOUNT_ERROR)) == "(-5)");
+static_assert(std::string_view(DOKAN_HC_STR(DOKAN_MOUNT_POINT_ERROR)) ==
+              "(-6)");
+static_assert(std::string_view(DOKAN_HC_STR(DOKAN_VERSION_ERROR)) == "(-7)");
+
+// Published IRP timeout constants (exercised against the driver in
+// cancel_test.cpp).
+static_assert(DOKAN_IRP_TIMEOUT_DEFAULT_MS == 15000u);
+static_assert(DOKAN_IRP_TIMEOUT_MIN_MS == 15000u);
+static_assert(DOKAN_IRP_TIMEOUT_MAX_MS == 300000u);
+
+// Additive NT create-option constants match WDK values.
+static_assert(FILE_COMPLETE_IF_OPLOCKED == 0x00000100);
+static_assert(FILE_OPEN_FOR_BACKUP_INTENT == 0x00004000);
+static_assert(FILE_NO_COMPRESSION == 0x00008000);
+static_assert(FILE_OPEN_REQUIRING_OPLOCK == 0x00010000);
+static_assert(FILE_DISALLOW_EXCLUSIVE == 0x00020000);
+static_assert(FILE_SESSION_AWARE == 0x00040000);
+static_assert(FILE_RESERVE_OPFILTER == 0x00100000);
+static_assert(FILE_OPEN_REPARSE_POINT == 0x00200000);
+static_assert(FILE_OPEN_NO_RECALL == 0x00400000);
+static_assert(FILE_OPEN_FOR_FREE_SPACE_QUERY == 0x00800000);
+
+// All public structs keep natural /Zp8 alignment even under ambient pack(1).
+static_assert(alignof(DOKAN_UNICODE_STRING) == sizeof(void *));
+static_assert(alignof(DOKAN_ACCESS_STATE) == sizeof(void *));
+static_assert(alignof(DOKAN_IO_SECURITY_CONTEXT) == sizeof(void *));
+static_assert(alignof(DOKAN_MOUNT_POINT_INFO) == 8);
+static_assert(alignof(DOKAN_BASIC_INFORMATION) == 8);
+static_assert(alignof(DOKAN_OPTIONS) == 8);
+static_assert(alignof(DOKAN_FILE_INFO) == 8);
+static_assert(alignof(DOKAN_FILE_INFORMATION) == 8);
+static_assert(alignof(DOKAN_FIND_DATA) == 8);
+static_assert(alignof(DOKAN_STREAM_DATA) == 8);
+static_assert(alignof(DOKAN_OPERATIONS) == sizeof(void *));

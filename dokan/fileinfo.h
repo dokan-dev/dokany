@@ -1451,14 +1451,8 @@ typedef struct _FILE_NETWORK_PHYSICAL_NAME_INFORMATION {
 
 #define IsPtrQuadAligned(Ptr) (QuadAlignPtr(Ptr) == (PVOID)(Ptr))
 
-// Internal-only NT constants from wdm.h (public callback constants live in
-// dokan/dokan.h).
-#if (_WIN32_WINNT >= _WIN32_WINNT_WIN8)
-#ifndef FILE_SESSION_AWARE
-#define FILE_SESSION_AWARE 0x00040000
-#endif
-#endif /* _WIN32_WINNT >= _WIN32_WINNT_WIN8 */
-
+// Internal-only NT constants from wdm.h / ntifs.h (public callback constants
+// live in dokan/dokan.h).
 #ifndef FILE_VALID_OPTION_FLAGS
 #define FILE_VALID_OPTION_FLAGS 0x00ffffff
 #endif
@@ -1487,6 +1481,10 @@ typedef struct _FILE_NETWORK_PHYSICAL_NAME_INFORMATION {
 #endif
 #ifndef FILE_USE_FILE_POINTER_POSITION
 #define FILE_USE_FILE_POINTER_POSITION 0xfffffffe
+#endif
+
+#ifndef FILE_NOTIFY_CHANGE_EA
+#define FILE_NOTIFY_CHANGE_EA 0x00000080
 #endif
 
 /**

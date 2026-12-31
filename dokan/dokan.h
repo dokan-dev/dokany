@@ -23,11 +23,49 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #ifndef DOKAN_H_
 #define DOKAN_H_
 
-/** Do not include NTSTATUS. Fix  duplicate preprocessor definitions */
+/** \cond */
+/*
+ * Suppress winnt.h's subset of STATUS_* macros to avoid duplicate definitions
+ * with <ntstatus.h>, while preserving any caller-defined WIN32_NO_STATUS.
+ * <ntstatus.h> wraps its body in #ifndef WIN32_NO_STATUS inside its
+ * #ifndef _NTSTATUS_ / #pragma once guard, so always include <ntstatus.h> with
+ * WIN32_NO_STATUS temporarily undefined to avoid poisoning the include guard
+ * with an empty read. If a prior <windows.h> already defined winnt.h's
+ * STATUS_* subset (without STATUS_SUCCESS), suppress the resulting macro
+ * redefinition diagnostic strictly around <ntstatus.h>.
+ */
+#ifdef WIN32_NO_STATUS
+#include <windows.h>
+#pragma push_macro("WIN32_NO_STATUS")
+#undef WIN32_NO_STATUS
+#define DOKAN_RESTORE_WIN32_NO_STATUS_
+#else
 #define WIN32_NO_STATUS
 #include <windows.h>
 #undef WIN32_NO_STATUS
+#endif
+#if defined(STATUS_WAIT_0) && !defined(_NTSTATUS_)
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmacro-redefined"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4005)
+#endif
 #include <ntstatus.h>
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+#else
+#include <ntstatus.h>
+#endif
+#ifdef DOKAN_RESTORE_WIN32_NO_STATUS_
+#pragma pop_macro("WIN32_NO_STATUS")
+#undef DOKAN_RESTORE_WIN32_NO_STATUS_
+#endif
+/** \endcond */
 
 /** \cond */
 #ifndef _In_
@@ -50,7 +88,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #endif
 /** \endcond */
 
-#ifdef _EXPORTING
+#ifdef DOKAN_EXPORTING
 /** Export dokan API see also dokan.def for export */
 #define DOKANAPI __stdcall
 #else
@@ -89,6 +127,21 @@ extern "C" {
 /** Maximum size in bytes of \ref DOKAN_OPTIONS.VolumeSecurityDescriptor. */
 #define VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE (1024 * 16)
 #endif
+/**
+ * Default per-request IRP timeout, in milliseconds, selected when
+ * \ref DOKAN_OPTIONS.Timeout is \c 0.
+ */
+#define DOKAN_IRP_TIMEOUT_DEFAULT_MS 15000u
+/**
+ * Minimum effective per-request IRP timeout, in milliseconds, for non-zero
+ * \ref DOKAN_OPTIONS.Timeout values.
+ */
+#define DOKAN_IRP_TIMEOUT_MIN_MS 15000u
+/**
+ * Maximum effective per-request IRP timeout, in milliseconds, for
+ * \ref DOKAN_OPTIONS.Timeout and each \ref DokanResetTimeout call.
+ */
+#define DOKAN_IRP_TIMEOUT_MAX_MS 300000u
 
 /** @} */
 
@@ -160,6 +213,13 @@ extern "C" {
 /** Create option: target must not be a directory. */
 #define FILE_NON_DIRECTORY_FILE 0x00000040
 #endif
+#ifndef FILE_COMPLETE_IF_OPLOCKED
+/**
+ * Create option: complete the open immediately if it would block on an oplock
+ * break.
+ */
+#define FILE_COMPLETE_IF_OPLOCKED 0x00000100
+#endif
 #ifndef FILE_NO_EA_KNOWLEDGE
 /** Create option: caller does not understand extended attributes. */
 #define FILE_NO_EA_KNOWLEDGE 0x00000200
@@ -180,9 +240,55 @@ extern "C" {
 /** Create option: open for backup or restore semantics. */
 #define FILE_OPEN_FOR_BACKUP_INTENT 0x00004000
 #endif
+#ifndef FILE_NO_COMPRESSION
+/**
+ * Create option: do not compress the file, even when created in a compressed
+ * directory.
+ */
+#define FILE_NO_COMPRESSION 0x00008000
+#endif
+#ifndef FILE_OPEN_REQUIRING_OPLOCK
+/**
+ * Create option: open the file and require an oplock to be requested on the
+ * returned handle before other operations proceed.
+ */
+#define FILE_OPEN_REQUIRING_OPLOCK 0x00010000
+#endif
+#ifndef FILE_DISALLOW_EXCLUSIVE
+/**
+ * Create option: NT flag requesting that the file system fail opening an
+ * existing file with \c STATUS_ACCESS_DENIED when \c FILE_SHARE_READ is omitted
+ * and the caller lacks write access.
+ */
+#define FILE_DISALLOW_EXCLUSIVE 0x00020000
+#endif
+#ifndef FILE_SESSION_AWARE
+/**
+ * Create option: mark the open as session-aware for per-session device and
+ * file access checks.
+ */
+#define FILE_SESSION_AWARE 0x00040000
+#endif
+#ifndef FILE_RESERVE_OPFILTER
+/** Create option: reserve a filter oplock when opening the file. */
+#define FILE_RESERVE_OPFILTER 0x00100000
+#endif
 #ifndef FILE_OPEN_REPARSE_POINT
-/** Create option: open a reparse point directly without normal reparse processing. */
+/** Create option: open a reparse point directly without normal reparse
+ * processing. */
 #define FILE_OPEN_REPARSE_POINT 0x00200000
+#endif
+#ifndef FILE_OPEN_NO_RECALL
+/** Create option: do not recall file data from remote storage on open. */
+#define FILE_OPEN_NO_RECALL 0x00400000
+#endif
+#ifndef FILE_OPEN_FOR_FREE_SPACE_QUERY
+/**
+ * Create option: NT flag indicating an open to query volume free space,
+ * requesting that the file system capture the calling user context for
+ * subsequent volume-information queries on the handle.
+ */
+#define FILE_OPEN_FOR_FREE_SPACE_QUERY 0x00800000
 #endif
 
 #ifndef FILE_DISPOSITION_DO_NOT_DELETE
@@ -206,7 +312,8 @@ extern "C" {
 #define FILE_DISPOSITION_ON_CLOSE 0x00000008
 #endif
 #ifndef FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE
-/** Disposition flag: allow deletion even when FILE_ATTRIBUTE_READONLY is set. */
+/** Disposition flag: allow deletion even when FILE_ATTRIBUTE_READONLY is set.
+ */
 #define FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE 0x00000010
 #endif
 
@@ -404,7 +511,33 @@ extern "C" {
  */
 #define DOKAN_OPTION_ALLOW_IPC_BATCHING (1ULL << 12)
 
+/*
+ * Option bit-numbering contract (matching wire DOKAN_EVENT_* in sys/public.h):
+ * - Bits 0..12 are translated explicitly between SDK DOKAN_OPTION_* and wire
+ *   DOKAN_EVENT_* (never cast directly).
+ * - Bits 13..55 use 1:1 bit numbering between DOKAN_OPTION_* and wire
+ *   DOKAN_EVENT_*, except bit 18, which is reserved for SDK-only use
+ *   (DOKAN_OPTION_ASYNC, #1386) and remains reserved-zero on the wire.
+ *   Multi-value policies belong in extensible struct tails rather than option
+ *   bits.
+ * - Bits 56..63 (0xFF00000000000000ULL) are permanently reserved for
+ *   implementation-private flags and are never assigned by standard upstream
+ *   code.
+ */
+
 /** @} */
+
+/*
+ * Pin all public structs and unions to 8-byte packing (/Zp8) so their layouts
+ * do not depend on a caller's ambient /Zp or #pragma pack setting.
+ *
+ * StructSize growth rule (single-owner upstream 3.x only;
+ * implementation-private extensions must not append to shared structs): every
+ * 3.x growth step of an 8-byte-aligned extensible struct must append a multiple
+ * of 8 bytes with zero implicit padding on Win32, x64, and ARM64, and assert
+ * sizeof(V3_k) > sizeof(V3_{k-1}).
+ */
+#pragma pack(push, 8)
 
 /**
  * \struct DOKAN_UNICODE_STRING
@@ -504,9 +637,9 @@ typedef struct _DOKAN_BASIC_INFORMATION {
 } DOKAN_BASIC_INFORMATION, *PDOKAN_BASIC_INFORMATION;
 
 /** Opaque handle to a running Dokan file system instance. */
-typedef VOID* DOKAN_HANDLE;
+typedef struct DOKAN_HANDLE__ *DOKAN_HANDLE;
 /** Pointer to a \ref DOKAN_HANDLE. */
-typedef DOKAN_HANDLE* PDOKAN_HANDLE;
+typedef DOKAN_HANDLE *PDOKAN_HANDLE;
 
 /**
  * \struct DOKAN_OPTIONS
@@ -541,10 +674,28 @@ typedef struct _DOKAN_OPTIONS {
    */
   LPCWSTR UNCName;
   /**
-   * Max timeout in milliseconds of each request before Dokan gives up to wait events to complete.
-   * A timeout request is a sign that the userland implementation is no longer able to properly manage requests in time.
-   * The driver will therefore unmount the device when a timeout trigger in order to keep the system stable.
-   * The default timeout value is 15 seconds.
+   * Maximum time, in milliseconds, that the driver waits for each pending
+   * request to complete before timing it out.
+   *
+   * Setting \c 0 selects \ref DOKAN_IRP_TIMEOUT_DEFAULT_MS (15000 ms). Non-zero
+   * values are clamped by the driver to
+   * [\ref DOKAN_IRP_TIMEOUT_MIN_MS, \ref DOKAN_IRP_TIMEOUT_MAX_MS] (15000 to
+   * 300000 ms). For an individual in-flight request, \ref DokanResetTimeout
+   * replaces the pending deadline with a new interval measured from the time of
+   * the call, capped at \ref DOKAN_IRP_TIMEOUT_MAX_MS with no
+   * \ref DOKAN_IRP_TIMEOUT_MIN_MS floor (so a smaller value can shorten the
+   * remaining timeout); it requires a driver built with
+   * \c DOKAN_ENABLE_OPTIONAL_FSCTLS enabled (the default).
+   *
+   * When a request times out, the driver cancels that pending request
+   * (completing it with \c STATUS_INSUFFICIENT_RESOURCES, except
+   * \c IRP_MJ_CLEANUP, which still completes with \c STATUS_SUCCESS after
+   * tearing down local handle state). Once the mount's keepalive handle is
+   * active (activated automatically by \ref DokanCreateFileSystem and
+   * \ref DokanMain), a timed-out request does not unmount the volume; automatic
+   * unmount occurs when the keepalive handle closes (for example, on process
+   * exit) or if a request times out before the keepalive handle is activated
+   * (including when keepalive activation failed).
    */
   ULONG Timeout;
   /** Allocation Unit Size of the volume. This will affect the file size. */
@@ -1530,6 +1681,8 @@ typedef struct _DOKAN_OPERATIONS {
 
 // clang-format on
 
+#pragma pack(pop)
+
 /**
  * \defgroup DokanMainResult DokanMainResult
  * \brief \ref DokanMain \ref DokanCreateFileSystem returns error codes
@@ -1539,29 +1692,32 @@ typedef struct _DOKAN_OPERATIONS {
 /** Dokan mount succeed. */
 #define DOKAN_SUCCESS 0
 /** Dokan mount error. */
-#define DOKAN_ERROR -1
-/** Dokan mount failed - Bad drive letter. */
-#define DOKAN_DRIVE_LETTER_ERROR -2
-/** Dokan mount failed - Can't install driver.  */
-#define DOKAN_DRIVER_INSTALL_ERROR -3
+#define DOKAN_ERROR (-1)
+/**
+ * Reserved error code (unused in 3.0.0; historically bad drive letter).
+ * Invalid mount points return \ref DOKAN_MOUNT_POINT_ERROR.
+ */
+#define DOKAN_DRIVE_LETTER_ERROR (-2)
+/** Dokan mount failed - Can't install driver. */
+#define DOKAN_DRIVER_INSTALL_ERROR (-3)
 /** Dokan mount failed - Driver answer that something is wrong. */
-#define DOKAN_START_ERROR -4
+#define DOKAN_START_ERROR (-4)
 /**
  * Dokan mount failed.
  * Can't assign a drive letter or mount point.
  * Probably already used by another volume.
  */
-#define DOKAN_MOUNT_ERROR -5
+#define DOKAN_MOUNT_ERROR (-5)
 /**
  * Dokan mount failed.
  * Mount point is invalid.
  */
-#define DOKAN_MOUNT_POINT_ERROR -6
+#define DOKAN_MOUNT_POINT_ERROR (-6)
 /**
  * Dokan mount failed.
  * Requested an incompatible version.
  */
-#define DOKAN_VERSION_ERROR -7
+#define DOKAN_VERSION_ERROR (-7)
 
 /** @} */
 
@@ -1631,26 +1787,45 @@ BOOL DOKANAPI DokanIsFileSystemRunning(_In_ DOKAN_HANDLE DokanInstance);
 /**
  * \brief Wait until the FileSystem is unmount.
  *
- * \param DokanInstance The dokan mount context created by \ref DokanCreateFileSystem .
- * \param dwMilliseconds The time-out interval, in milliseconds. See <a href="https://docs.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject">WaitForSingleObject</a>.
- * \return See <a href="https://docs.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject">WaitForSingleObject</a> for a description of return values.
+ * \param DokanInstance The dokan mount context created by \ref
+ * DokanCreateFileSystem .
+ * \param dwMilliseconds The time-out interval, in milliseconds. See <a
+ * href="https://docs.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject">WaitForSingleObject</a>.
+ * \return See <a
+ * href="https://docs.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject">WaitForSingleObject</a>
+ * for a description of return values. Passing \c NULL for \a DokanInstance is
+ * invalid and returns \c WAIT_FAILED with \c GetLastError() set to
+ * \c ERROR_INVALID_HANDLE.
  */
 DWORD DOKANAPI DokanWaitForFileSystemClosed(_In_ DOKAN_HANDLE DokanInstance,
                                             _In_ DWORD dwMilliseconds);
 
 /**
- * \brief Register callback for FileSystem unmount.
+ * \brief Register a one-shot callback for FileSystem unmount or wait timeout.
  *
- * \param DokanInstance The dokan mount context created by \ref DokanCreateFileSystem .
- * \param WaitHandle Handle to wait handle registration. This handle needs to be closed by calling <a href="https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-unregisterwait">UnregisterWait</a>, <a href="https://learn.microsoft.com/en-us/windows/win32/sync/unregisterwait">UnregisterWaitEx</a> or \ref DokanUnregisterWaitForFileSystemClosed to unregister the callback .
- * \param Callback Callback function to be called from a worker thread when file system is unmounted .
- * \param Context A context parameter to send to callback function .
- * \param dwMilliseconds The time-out interval, in milliseconds. See <a href="https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-registerwaitforsingleobject">RegisterWaitForSingleObject</a>.
+ * \param DokanInstance The dokan mount context created by \ref
+ * DokanCreateFileSystem .
+ * \param WaitHandle Receives the wait registration handle. Even after
+ *        \a Callback has fired, this handle must be closed exclusively by
+ *        calling \ref DokanUnregisterWaitForFileSystemClosed to unregister the
+ *        wait; do not pass it directly to \c UnregisterWait or
+ *        \c UnregisterWaitEx.
+ * \param Callback Callback function invoked at most once
+ *        (\c WT_EXECUTEONLYONCE) from a worker thread when the file system is
+ *        unmounted (second \c BOOLEAN parameter \c FALSE) or when
+ *        \a dwMilliseconds elapses first (second \c BOOLEAN parameter
+ *        \c TRUE). A finite timeout consumes the registration, so \a Callback
+ *        will not fire again on a later unmount.
+ * \param Context Optional context parameter to send to the callback function
+ *        (may be \c NULL).
+ * \param dwMilliseconds The time-out interval, in milliseconds. Pass
+ *        \c INFINITE for unmount-only notification. See <a
+ * href="https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-registerwaitforsingleobject">RegisterWaitForSingleObject</a>.
  * \return TRUE if successful, FALSE otherwise.
  */
 BOOL DOKANAPI DokanRegisterWaitForFileSystemClosed(
     _In_ DOKAN_HANDLE DokanInstance, _Out_ PHANDLE WaitHandle,
-    _In_ WAITORTIMERCALLBACKFUNC Callback, _In_ PVOID Context,
+    _In_ WAITORTIMERCALLBACKFUNC Callback, _In_opt_ PVOID Context,
     ULONG dwMilliseconds);
 
 /**
@@ -1724,18 +1899,34 @@ BOOL DOKANAPI DokanIsNameInExpression(_In_opt_ LPCWSTR Expression,
 ULONG DOKANAPI DokanVersion(void);
 
 /**
- * \brief Get the version of the Dokan driver.
- * The returned ULONG is the version number without the dots.
- * \return The version of Dokan driver or 0 on failure.
+ * \brief Get the wire-ABI epoch of the loaded Dokan driver.
+ *
+ * Returns an opaque unsigned \c ULONG wire-ABI epoch (for example,
+ * \c 0x00000300 for the \c 3.x series), not a decimal version number without
+ * dots. Compare it strictly for unsigned equality (\c == or \c !=), never as a
+ * signed value or with ordering comparisons (\c < or \c >).
+ *
+ * \return The Dokan driver wire-ABI epoch, or \c 0 on failure.
  */
 ULONG DOKANAPI DokanDriverVersion(void);
 
 /**
- * \brief Extends the timeout of the current IO operation in driver.
+ * \brief Reset the timeout of the current pending I/O operation in the driver.
  *
- * \param Timeout Extended time in milliseconds requested.
- * \param DokanFileInfo \ref DOKAN_FILE_INFO of the operation to extend.
- * \return If the operation was successful.
+ * Replaces the pending request's deadline with a new interval of \a Timeout
+ * milliseconds measured from the time of the call (rather than adding to the
+ * remaining time). \a Timeout is capped at \ref DOKAN_IRP_TIMEOUT_MAX_MS with
+ * no \ref DOKAN_IRP_TIMEOUT_MIN_MS floor, so passing a value smaller than the
+ * remaining time can shorten the deadline.
+ *
+ * Requires a driver built with \c DOKAN_ENABLE_OPTIONAL_FSCTLS enabled (the
+ * default); custom driver builds with \c DOKAN_ENABLE_OPTIONAL_FSCTLS=0 reject
+ * the request and this function returns \c FALSE.
+ *
+ * \param Timeout New timeout interval, in milliseconds, measured from the time
+ *        of the call (capped at \ref DOKAN_IRP_TIMEOUT_MAX_MS).
+ * \param DokanFileInfo \ref DOKAN_FILE_INFO of the pending operation to reset.
+ * \return \c TRUE if the operation succeeded, \c FALSE otherwise.
  */
 BOOL DOKANAPI DokanResetTimeout(ULONG Timeout,
                                 const DOKAN_FILE_INFO *DokanFileInfo);
@@ -1864,20 +2055,46 @@ PDOKAN_MOUNT_POINT_INFO DOKANAPI DokanGetMountPointList(BOOL uncOnly, PULONG nbR
 VOID DOKANAPI DokanReleaseMountPointList(PDOKAN_MOUNT_POINT_INFO list);
 
 /**
- * \brief Convert \ref DOKAN_OPERATIONS.ZwCreateFile parameters to <a href="https://msdn.microsoft.com/en-us/library/windows/desktop/aa363858(v=vs.85).aspx">CreateFile</a> parameters.
+ * \brief Convert \ref DOKAN_OPERATIONS.ZwCreateFile parameters to <a
+ * href="https://msdn.microsoft.com/en-us/library/windows/desktop/aa363858(v=vs.85).aspx">CreateFile</a>
+ * parameters.
  *
  * Dokan Kernel forward the DesiredAccess directly from the IRP_MJ_CREATE.
- * This DesiredAccess has been converted from generic rights (user CreateFile request) to standard rights and will be converted back here.
+ * This DesiredAccess has been converted from generic rights (user CreateFile
+ * request) to standard rights and will be converted back here.
  * https://msdn.microsoft.com/windows/hardware/drivers/ifs/access-mask
+ *
+ * \c FILE_OPEN_NO_RECALL in \a CreateOptions maps to
+ * \c FILE_FLAG_OPEN_NO_RECALL in \a outFileAttributesAndFlags (note that
+ * \c FILE_FLAG_OPEN_NO_RECALL shares bit \c 0x00100000 with
+ * \c SECURITY_SQOS_PRESENT and \c FILE_ATTRIBUTE_UNPINNED in \c CreateFileW).
+ *
+ * \note Mapping \c FILE_SUPERSEDE is lossy: because Win32 \c CreateFile has no
+ * supersede disposition, both \c FILE_SUPERSEDE and \c FILE_OVERWRITE_IF map to
+ * \c CREATE_ALWAYS. Unlike \c FILE_OVERWRITE_IF, NT \c FILE_SUPERSEDE requires
+ * \c DELETE access (rather than \c FILE_WRITE_DATA) to replace an existing
+ * file, replaces rather than merges existing file attributes, and reports
+ * \c FILE_SUPERSEDED (rather than \c FILE_OVERWRITTEN). Callers that need exact
+ * \c FILE_SUPERSEDE semantics must inspect \a CreateDisposition directly (for
+ * example, forwarding to \c NtCreateFile).
  *
  * \param DesiredAccess DesiredAccess from \ref DOKAN_OPERATIONS.ZwCreateFile.
  * \param FileAttributes FileAttributes from \ref DOKAN_OPERATIONS.ZwCreateFile.
  * \param CreateOptions CreateOptions from \ref DOKAN_OPERATIONS.ZwCreateFile.
- * \param CreateDisposition CreateDisposition from \ref DOKAN_OPERATIONS.ZwCreateFile.
- * \param outDesiredAccess New <a href="https://msdn.microsoft.com/en-us/library/windows/desktop/aa363858(v=vs.85).aspx">CreateFile</a> dwDesiredAccess.
- * \param outFileAttributesAndFlags New <a href="https://msdn.microsoft.com/en-us/library/windows/desktop/aa363858(v=vs.85).aspx">CreateFile</a> dwFlagsAndAttributes.
- * \param outCreationDisposition New <a href="https://msdn.microsoft.com/en-us/library/windows/desktop/aa363858(v=vs.85).aspx">CreateFile</a> dwCreationDisposition.
- * \see <a href="https://msdn.microsoft.com/en-us/library/windows/desktop/aa363858(v=vs.85).aspx">CreateFile function (MSDN)</a>
+ * \param CreateDisposition CreateDisposition from \ref
+ * DOKAN_OPERATIONS.ZwCreateFile.
+ * \param outDesiredAccess New <a
+ * href="https://msdn.microsoft.com/en-us/library/windows/desktop/aa363858(v=vs.85).aspx">CreateFile</a>
+ * dwDesiredAccess.
+ * \param outFileAttributesAndFlags New <a
+ * href="https://msdn.microsoft.com/en-us/library/windows/desktop/aa363858(v=vs.85).aspx">CreateFile</a>
+ * dwFlagsAndAttributes.
+ * \param outCreationDisposition New <a
+ * href="https://msdn.microsoft.com/en-us/library/windows/desktop/aa363858(v=vs.85).aspx">CreateFile</a>
+ * dwCreationDisposition.
+ * \see <a
+ * href="https://msdn.microsoft.com/en-us/library/windows/desktop/aa363858(v=vs.85).aspx">CreateFile
+ * function (MSDN)</a>
  */
 VOID DOKANAPI DokanMapKernelToUserCreateFileFlags(
     ACCESS_MASK DesiredAccess, ULONG FileAttributes, ULONG CreateOptions,
@@ -1944,8 +2161,13 @@ BOOL DOKANAPI DokanNotifyUpdate(_In_ DOKAN_HANDLE DokanInstance,
 /**
  * \brief Notify dokan that file or directory extended attributes have changed.
  *
- * \param DokanInstance The dokan mount context created by \ref DokanCreateFileSystem .
- * \param FilePath Absolute path to the file or directory, including the mount-point of the file system.
+ * Emits \c FILE_ACTION_MODIFIED with completion filter
+ * \c FILE_NOTIFY_CHANGE_EA (\c 0x00000080).
+ *
+ * \param DokanInstance The dokan mount context created by \ref
+ * DokanCreateFileSystem .
+ * \param FilePath Absolute path to the file or directory, including the
+ * mount-point of the file system.
  * \return \c TRUE if notification succeeded.
  */
 BOOL DOKANAPI DokanNotifyXAttrUpdate(_In_ DOKAN_HANDLE DokanInstance,
@@ -1970,12 +2192,18 @@ BOOL DOKANAPI DokanNotifyRename(_In_ DOKAN_HANDLE DokanInstance,
 /**@}*/
 
 /**
- * \brief Convert WIN32 error to NTSTATUS
+ * \brief Convert a Win32 error code to an \c NTSTATUS value.
  *
- * https://support.microsoft.com/en-us/kb/113996
+ * Known error codes (including \c ERROR_SUCCESS / \c NO_ERROR, mapped to
+ * \c STATUS_SUCCESS) use a fixed lookup table (see
+ * https://support.microsoft.com/en-us/kb/113996). Unmapped values in
+ * \c 1..0xFFFF are encoded with \c NTSTATUS_FROM_WIN32 (facility
+ * \c FACILITY_NTWIN32, error severity, so \c RtlNtStatusToDosError recovers the
+ * original code); unmapped values greater than \c 0xFFFF return
+ * \c STATUS_UNSUCCESSFUL.
  *
- * \param Error Win32 Error to convert
- * \return NTSTATUS associate to the ERROR.
+ * \param Error Win32 error code to convert.
+ * \return \c NTSTATUS associated with \a Error.
  */
 NTSTATUS DOKANAPI DokanNtStatusFromWin32(DWORD Error);
 

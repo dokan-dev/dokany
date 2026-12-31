@@ -31,24 +31,9 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 // Suppress __declspec(dllimport) because dokan_driver_test loads dokan3.dll
 // dynamically at runtime via LoadLibraryExW.
-#ifndef _EXPORTING
-#define _EXPORTING
+#ifndef DOKAN_EXPORTING
+#define DOKAN_EXPORTING
 #endif
 
 #include "fstest/core/win_headers.h"
-
-// dokan/dokan.h unconditionally includes <ntstatus.h> without guarding against
-// a prior inclusion from win_headers.h, which emits C4005 macro redefinitions.
-#if defined(__clang__)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wmacro-redefined"
-#elif defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4005)
-#endif
 #include "dokan/dokan.h"
-#if defined(__clang__)
-#pragma clang diagnostic pop
-#elif defined(_MSC_VER)
-#pragma warning(pop)
-#endif
