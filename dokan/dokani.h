@@ -76,14 +76,20 @@ typedef struct _DOKAN_INSTANCE {
   /** to ensure that unmount dispatch is called at once */
   CRITICAL_SECTION CriticalSection;
   /**
-   * Current DeviceName.
-   * When there are many mounts, each mount uses different DeviceName.
+   * Owned, NUL-terminated current DeviceName (allocated in DokanStart, or NULL
+   * before mount completes). When there are many mounts, each mount uses a
+   * different DeviceName.
    */
-  WCHAR DeviceName[64];
-  /** Mount point. Can be "M:\" (drive letter) or "C:\mount\dokan" (path in NTFS) */
-  WCHAR MountPoint[MAX_PATH];
-  /** UNC name used for network volume */
-  WCHAR UNCName[64];
+  PWSTR DeviceName;
+  /**
+   * Owned, NUL-terminated mount point (for example "M:\" or
+   * "C:\mount\dokan"), or NULL before InitInstanceMountStrings. Kept distinct
+   * from OwnedMountPoint because Mount Manager may reassign MountPoint[0] and
+   * trailing backslashes are stripped from directory mount points.
+   */
+  PWSTR MountPoint;
+  /** Owned, NUL-terminated UNC name used for a network volume, or NULL. */
+  PWSTR UNCName;
   /** Device number */
   ULONG DeviceNumber;
   /** Mount ID */
@@ -322,6 +328,27 @@ ULONG64 DokanBuildEventStartFlags(_In_ ULONG64 Options,
                                   _In_ BOOL AllowIpcBatching,
                                   _In_ BOOL DriveLetterInUse);
 
+// Translates wire EVENT_MOUNT_POINT_INFO.MountOptions (DOKAN_EVENT_*) and Type
+// into SDK DOKAN_OPTION_* bits: maps wire bits 0..9 explicitly, drops wire-only
+// bits 10..12, maps bits 13..55 1:1 (masking out SDK-only bit 18, which is
+// reserved-zero on the wire), preserves DOKAN_OPTION_PRIVATE_MASK (bits 56..63)
+// unchanged, and sets DOKAN_OPTION_NETWORK when Type is
+// DOKAN_NETWORK_FILE_SYSTEM.
+ULONG64 DokanTranslateMountOptions(_In_ ULONG64 WireFlags, _In_ ULONG Type);
+
+// Validates and decodes a raw FSCTL_EVENT_MOUNTPOINT_LIST buffer of packed
+// EVENT_MOUNT_POINT_INFO entries into a single calloc-allocated arena of
+// 8-byte-aligned DOKAN_MOUNT_POINT_INFO entries and their NUL-terminated
+// strings (released via DokanReleaseMountPointList / free). Strips any leading
+// "\DosDevices\" prefix (ASCII case-insensitive, turning "\DosDevices\X:" into
+// "X:\"). Returns a non-NULL zeroed sentinel with *OutCount == 0 when no
+// entries match. On error, sets *OutCount = 0 (when non-NULL), calls
+// SetLastError (ERROR_INVALID_PARAMETER, ERROR_INVALID_DATA, or
+// ERROR_OUTOFMEMORY), and returns NULL.
+PCDOKAN_MOUNT_POINT_INFO DokanDecodeMountPointList(
+    _In_reads_bytes_opt_(ReturnedLength) const UCHAR *Raw,
+    _In_ ULONG ReturnedLength, _In_ BOOL UncOnly, _Out_ PULONG OutCount);
+
 BOOL SendToDevice(LPCWSTR DeviceName, DWORD IoControlCode, PVOID InputBuffer,
                   ULONG InputLength, PVOID OutputBuffer, ULONG OutputLength,
                   PULONG ReturnedLength);
@@ -375,9 +402,11 @@ NTSTATUS DokanCopyDirectorySearchPattern(
     _Outptr_result_maybenull_ LPCWSTR *OutPattern,
     _Outptr_result_maybenull_ PWCHAR *OutHeapPattern);
 
-VOID
-GetRawDeviceName(LPCWSTR DeviceName, LPWSTR DestinationBuffer,
-                 rsize_t DestinationBufferSizeInElements);
+_Success_(return != FALSE) BOOL
+    GetRawDeviceName(_In_opt_z_ LPCWSTR DeviceName,
+                     _Out_writes_z_(DestinationBufferSizeInElements)
+                         LPWSTR DestinationBuffer,
+                     _In_ rsize_t DestinationBufferSizeInElements);
 
 LARGE_INTEGER DokanResolveChangeTime(LARGE_INTEGER ChangeTime,
                                      LARGE_INTEGER LastWriteTime);

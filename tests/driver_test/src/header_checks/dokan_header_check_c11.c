@@ -377,6 +377,85 @@ _Static_assert(_Generic(&DokanGetActiveFeatures,
                        default: 0) == 1,
                "DokanGetActiveFeatures signature");
 
+// File system type constants and DOKAN_MOUNT_POINT_INFO arena layout (40 B on
+// Win32, 56 B on x64/ARM64, 0 implicit padding even under ambient pack(1)).
+_Static_assert(DOKAN_DISK_FILE_SYSTEM == 0u, "DOKAN_DISK_FILE_SYSTEM");
+_Static_assert(DOKAN_NETWORK_FILE_SYSTEM == 1u, "DOKAN_NETWORK_FILE_SYSTEM");
+#if DOKAN_DISK_FILE_SYSTEM != 0u || DOKAN_NETWORK_FILE_SYSTEM != 1u
+#error "DOKAN_*_FILE_SYSTEM macros must evaluate cleanly in #if expressions"
+#endif
+_Static_assert(sizeof(DOKAN_MOUNT_POINT_INFO) ==
+                   (sizeof(void *) == 8 ? 56u : 40u),
+               "DOKAN_MOUNT_POINT_INFO size");
+_Static_assert(DOKAN_MOUNT_POINT_INFO_V3_0_SIZE ==
+                   sizeof(DOKAN_MOUNT_POINT_INFO),
+               "DOKAN_MOUNT_POINT_INFO_V3_0_SIZE");
+_Static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, StructSize) == 0u,
+               "DOKAN_MOUNT_POINT_INFO.StructSize offset");
+_Static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, NextEntryOffset) == 4u,
+               "DOKAN_MOUNT_POINT_INFO.NextEntryOffset offset");
+_Static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, Type) == 8u,
+               "DOKAN_MOUNT_POINT_INFO.Type offset");
+_Static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, SessionId) == 12u,
+               "DOKAN_MOUNT_POINT_INFO.SessionId offset");
+_Static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, MountOptions) == 16u,
+               "DOKAN_MOUNT_POINT_INFO.MountOptions offset");
+_Static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, MountPoint) == 24u,
+               "DOKAN_MOUNT_POINT_INFO.MountPoint offset");
+_Static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, UNCName) ==
+                   24u + sizeof(void *),
+               "DOKAN_MOUNT_POINT_INFO.UNCName offset");
+_Static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, DeviceName) ==
+                   24u + 2u * sizeof(void *),
+               "DOKAN_MOUNT_POINT_INFO.DeviceName offset");
+_Static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, ReservedPtr) ==
+                   24u + 3u * sizeof(void *),
+               "DOKAN_MOUNT_POINT_INFO.ReservedPtr offset");
+_Static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, ReservedPtr) + sizeof(PVOID) ==
+                   sizeof(DOKAN_MOUNT_POINT_INFO),
+               "DOKAN_MOUNT_POINT_INFO zero tail padding");
+_Static_assert(_Generic(((DOKAN_MOUNT_POINT_INFO *)0)->MountPoint,
+                       LPCWSTR: 1,
+                       default: 0) == 1,
+               "DOKAN_MOUNT_POINT_INFO.MountPoint must be LPCWSTR");
+_Static_assert(_Generic(((DOKAN_MOUNT_POINT_INFO *)0)->UNCName,
+                       LPCWSTR: 1,
+                       default: 0) == 1,
+               "DOKAN_MOUNT_POINT_INFO.UNCName must be LPCWSTR");
+_Static_assert(_Generic(((DOKAN_MOUNT_POINT_INFO *)0)->DeviceName,
+                       LPCWSTR: 1,
+                       default: 0) == 1,
+               "DOKAN_MOUNT_POINT_INFO.DeviceName must be LPCWSTR");
+_Static_assert(_Generic(((DOKAN_MOUNT_POINT_INFO *)0)->ReservedPtr,
+                       PVOID: 1,
+                       default: 0) == 1,
+               "DOKAN_MOUNT_POINT_INFO.ReservedPtr must be PVOID");
+_Static_assert(_Generic((PDOKAN_MOUNT_POINT_INFO)0,
+                       DOKAN_MOUNT_POINT_INFO *: 1,
+                       default: 0) == 1,
+               "PDOKAN_MOUNT_POINT_INFO must be DOKAN_MOUNT_POINT_INFO *");
+_Static_assert(
+    _Generic((PCDOKAN_MOUNT_POINT_INFO)0,
+            const DOKAN_MOUNT_POINT_INFO *: 1,
+            default: 0) == 1,
+    "PCDOKAN_MOUNT_POINT_INFO must be const DOKAN_MOUNT_POINT_INFO *");
+// Unevaluated declaration; DOKAN_NEXT_MOUNT_POINT_INFO requires non-NULL.
+extern const DOKAN_MOUNT_POINT_INFO *dokan_header_check_mp_entry;
+_Static_assert(
+    _Generic(DOKAN_NEXT_MOUNT_POINT_INFO(dokan_header_check_mp_entry),
+            const DOKAN_MOUNT_POINT_INFO *: 1,
+            default: 0) == 1,
+    "DOKAN_NEXT_MOUNT_POINT_INFO must yield const DOKAN_MOUNT_POINT_INFO *");
+_Static_assert(_Generic(&DokanGetMountPointList,
+                       const DOKAN_MOUNT_POINT_INFO *(__stdcall *)(BOOL,
+                                                                   PULONG): 1,
+                       default: 0) == 1,
+               "DokanGetMountPointList signature");
+_Static_assert(_Generic(&DokanReleaseMountPointList,
+                       VOID(__stdcall *)(const DOKAN_MOUNT_POINT_INFO *): 1,
+                       default: 0) == 1,
+               "DokanReleaseMountPointList signature");
+
 // Published IRP timeout constants (exercised against the driver in
 // cancel_test.cpp).
 _Static_assert(DOKAN_IRP_TIMEOUT_DEFAULT_MS == 15000u,

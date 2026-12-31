@@ -2508,8 +2508,10 @@ bool WaitForNtObjectAbsent(const std::wstring &nt_path, DWORD timeout_ms,
 
 bool MountListContainsDevice(const DOKAN_MOUNT_POINT_INFO *list, ULONG count,
                              const std::wstring &device_nt) {
-  for (ULONG i = 0; i < count; ++i) {
-    if (fstest::core::EqualsIgnoreCase(KernelDeviceToNtPath(list[i].DeviceName),
+  const DOKAN_MOUNT_POINT_INFO *entry = list;
+  for (ULONG i = 0; i < count && entry != nullptr;
+       ++i, entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry)) {
+    if (fstest::core::EqualsIgnoreCase(KernelDeviceToNtPath(entry->DeviceName),
                                        device_nt)) {
       return true;
     }
@@ -2530,7 +2532,7 @@ bool WaitUntilDeviceAbsentFromMountList(const std::wstring &device_nt,
   for (;;) {
     ULONG count = 0;
     ::SetLastError(ERROR_SUCCESS);
-    PDOKAN_MOUNT_POINT_INFO list =
+    const DOKAN_MOUNT_POINT_INFO *list =
         api.GetMountPointList(/*uncOnly=*/FALSE, &count);
     if (list != nullptr) {
       const bool found = MountListContainsDevice(list, count, device_nt);
@@ -2561,7 +2563,7 @@ bool QueryActiveMountCountWithOomRetry(DWORD timeout_ms, ULONG *count_out,
   for (;;) {
     ULONG count = 0;
     ::SetLastError(ERROR_SUCCESS);
-    PDOKAN_MOUNT_POINT_INFO list =
+    const DOKAN_MOUNT_POINT_INFO *list =
         api.GetMountPointList(/*uncOnly=*/FALSE, &count);
     if (list != nullptr) {
       api.ReleaseMountPointList(list);

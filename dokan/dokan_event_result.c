@@ -21,9 +21,11 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "dokani.h"
 #include "dokan_pool.h"
+#include "core/path_rules.h"
 #include "core/wire_validate.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -37,28 +39,51 @@ typedef struct _DOKAN_OPTION_FLAG_MAP {
   ULONG64 EventBit;
 } DOKAN_OPTION_FLAG_MAP;
 
+// Shared table for SDK DOKAN_OPTION_* <-> wire DOKAN_EVENT_* bits 0..8 and 13.
+// Bit 9 (DOKAN_EVENT_ALLOW_IPC_BATCHING) is handled separately because
+// DokanBuildEventStartFlags accepts the resolved AllowIpcBatching argument.
+static const DOKAN_OPTION_FLAG_MAP kOptionEventFlagMap[] = {
+    {DOKAN_OPTION_ALT_STREAM, DOKAN_EVENT_ALTERNATIVE_STREAM_ON},
+    {DOKAN_OPTION_REMOVABLE, DOKAN_EVENT_REMOVABLE},
+    {DOKAN_OPTION_WRITE_PROTECT, DOKAN_EVENT_WRITE_PROTECT},
+    {DOKAN_OPTION_MOUNT_MANAGER, DOKAN_EVENT_MOUNT_MANAGER},
+    {DOKAN_OPTION_CURRENT_SESSION, DOKAN_EVENT_CURRENT_SESSION},
+    {DOKAN_OPTION_FILELOCK_USER_MODE, DOKAN_EVENT_FILELOCK_USER_MODE},
+    {DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE,
+     DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT},
+    {DOKAN_OPTION_CASE_SENSITIVE, DOKAN_EVENT_CASE_SENSITIVE},
+    {DOKAN_OPTION_DISPATCH_DRIVER_LOGS, DOKAN_EVENT_DISPATCH_DRIVER_LOGS},
+    {DOKAN_OPTION_POSIX_UNLINK_RENAME, DOKAN_EVENT_POSIX_UNLINK_RENAME},
+};
+
+// Bits 13..55 use 1:1 numbering between wire DOKAN_EVENT_* and SDK
+// DOKAN_OPTION_*, except bit 18 (reserved for SDK-only DOKAN_OPTION_ASYNC,
+// reserved-zero on the wire).
+#define DOKAN_OPTION_WIRE_1TO1_MASK \
+  ((((1ULL << 56u) - 1ULL) & ~((1ULL << 13u) - 1ULL)) & ~(1ULL << 18u))
+
+C_ASSERT((DOKAN_OPTION_WIRE_1TO1_MASK & 0x1FFFULL) == 0ULL);
+C_ASSERT((DOKAN_OPTION_WIRE_1TO1_MASK & DOKAN_OPTION_PRIVATE_MASK) == 0ULL);
+C_ASSERT((DOKAN_OPTION_WIRE_1TO1_MASK & DOKAN_OPTION_POSIX_UNLINK_RENAME) !=
+         0ULL);
+C_ASSERT((DOKAN_OPTION_WIRE_1TO1_MASK & (1ULL << 18u)) == 0ULL);
+C_ASSERT((DOKAN_OPTION_WIRE_1TO1_MASK & (1ULL << 55u)) != 0ULL);
+C_ASSERT(DOKAN_OPTION_PRIVATE_MASK == DOKAN_EVENT_PRIVATE_MASK);
+C_ASSERT(DOKAN_CORE_DOS_DEVICES_PREFIX_CHARS == 12u);
+C_ASSERT(MEMORY_ALLOCATION_ALIGNMENT >= 8u);
+C_ASSERT((sizeof(DOKAN_MOUNT_POINT_INFO) & 7u) == 0u);
+C_ASSERT(sizeof(EVENT_MOUNT_POINT_INFO) ==
+         DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE);
+
 ULONG64 DokanBuildEventStartFlags(_In_ ULONG64 Options,
                                   _In_ BOOL AllowIpcBatching,
                                   _In_ BOOL DriveLetterInUse) {
-  static const DOKAN_OPTION_FLAG_MAP kFlagMap[] = {
-      {DOKAN_OPTION_ALT_STREAM, DOKAN_EVENT_ALTERNATIVE_STREAM_ON},
-      {DOKAN_OPTION_REMOVABLE, DOKAN_EVENT_REMOVABLE},
-      {DOKAN_OPTION_WRITE_PROTECT, DOKAN_EVENT_WRITE_PROTECT},
-      {DOKAN_OPTION_MOUNT_MANAGER, DOKAN_EVENT_MOUNT_MANAGER},
-      {DOKAN_OPTION_CURRENT_SESSION, DOKAN_EVENT_CURRENT_SESSION},
-      {DOKAN_OPTION_FILELOCK_USER_MODE, DOKAN_EVENT_FILELOCK_USER_MODE},
-      {DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE,
-       DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT},
-      {DOKAN_OPTION_CASE_SENSITIVE, DOKAN_EVENT_CASE_SENSITIVE},
-      {DOKAN_OPTION_DISPATCH_DRIVER_LOGS, DOKAN_EVENT_DISPATCH_DRIVER_LOGS},
-      {DOKAN_OPTION_POSIX_UNLINK_RENAME, DOKAN_EVENT_POSIX_UNLINK_RENAME},
-  };
   // Forward implementation-private bits 56..63 unchanged; standard upstream
   // dokan3.sys masks them off before applying mount flags.
   ULONG64 flags = Options & DOKAN_OPTION_PRIVATE_MASK;
-  for (size_t i = 0; i < ARRAYSIZE(kFlagMap); ++i) {
-    if ((Options & kFlagMap[i].OptionBit) != 0ULL) {
-      flags |= kFlagMap[i].EventBit;
+  for (size_t i = 0; i < ARRAYSIZE(kOptionEventFlagMap); ++i) {
+    if ((Options & kOptionEventFlagMap[i].OptionBit) != 0ULL) {
+      flags |= kOptionEventFlagMap[i].EventBit;
     }
   }
   if (AllowIpcBatching) {
@@ -68,6 +93,388 @@ ULONG64 DokanBuildEventStartFlags(_In_ ULONG64 Options,
     flags |= DOKAN_EVENT_DRIVE_LETTER_IN_USE;
   }
   return flags;
+}
+
+ULONG64 DokanTranslateMountOptions(_In_ ULONG64 WireFlags, _In_ ULONG Type) {
+  ULONG64 options =
+      WireFlags & (DOKAN_OPTION_WIRE_1TO1_MASK | DOKAN_OPTION_PRIVATE_MASK);
+  for (size_t i = 0u; i < ARRAYSIZE(kOptionEventFlagMap); ++i) {
+    if ((WireFlags & kOptionEventFlagMap[i].EventBit) != 0ULL) {
+      options |= kOptionEventFlagMap[i].OptionBit;
+    }
+  }
+  if ((WireFlags & DOKAN_EVENT_ALLOW_IPC_BATCHING) != 0ULL) {
+    options |= DOKAN_OPTION_ALLOW_IPC_BATCHING;
+  }
+  if (Type == DOKAN_NETWORK_FILE_SYSTEM) {
+    options |= DOKAN_OPTION_NETWORK;
+  }
+  return options;
+}
+
+typedef struct _DOKAN_PARSED_MOUNT_POINT {
+  EVENT_MOUNT_POINT_INFO Header;
+  const UCHAR *MountPointSrc;
+  size_t MountPointCopyBytes;
+  BOOL MountPointAppendSlash;
+  const UCHAR *UncNameSrc;
+  size_t UncNameBytes;
+  const UCHAR *DeviceNameSrc;
+  size_t DeviceNameBytes;
+  BOOL Kept;
+  size_t EntryStride;
+} DOKAN_PARSED_MOUNT_POINT;
+
+static BOOL TryAddSize(_In_ size_t A, _In_ size_t B, _Out_ size_t *Out) {
+  if (A > SIZE_MAX - B) {
+    *Out = 0u;
+    return FALSE;
+  }
+  *Out = A + B;
+  return TRUE;
+}
+
+static WCHAR ReadUtf16LeUnit(_In_reads_bytes_(2) const UCHAR *Bytes) {
+  return (WCHAR)((uint16_t)Bytes[0] | ((uint16_t)Bytes[1] << 8u));
+}
+
+static BOOL HasDosDevicesPrefix(_In_reads_bytes_(ByteLength) const UCHAR *Bytes,
+                                _In_ size_t ByteLength) {
+  static const WCHAR kPrefix[] = L"\\dosdevices\\";
+  const size_t prefixChars = ARRAYSIZE(kPrefix) - 1u;
+  if (ByteLength < prefixChars * sizeof(WCHAR)) {
+    return FALSE;
+  }
+  for (size_t i = 0u; i < prefixChars; ++i) {
+    WCHAR ch = ReadUtf16LeUnit(Bytes + i * sizeof(WCHAR));
+    if (ch >= L'A' && ch <= L'Z') {
+      ch = (WCHAR)(ch - L'A' + L'a');
+    }
+    if (ch != kPrefix[i]) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+static VOID PlanStrippedMountPoint(
+    _In_reads_bytes_opt_(ByteLength) const UCHAR *Bytes, _In_ size_t ByteLength,
+    _Outptr_result_maybenull_ const UCHAR **OutSrc, _Out_ size_t *OutCopyBytes,
+    _Out_ PBOOL OutAppendSlash) {
+  *OutSrc = Bytes;
+  *OutCopyBytes = ByteLength;
+  *OutAppendSlash = FALSE;
+  if (Bytes == NULL || !HasDosDevicesPrefix(Bytes, ByteLength)) {
+    return;
+  }
+  const size_t prefixBytes =
+      (size_t)DOKAN_CORE_DOS_DEVICES_PREFIX_CHARS * sizeof(WCHAR);
+  const UCHAR *rem = Bytes + prefixBytes;
+  const size_t remBytes = ByteLength - prefixBytes;
+  *OutSrc = (remBytes > 0u) ? rem : NULL;
+  *OutCopyBytes = remBytes;
+  if (remBytes == 2u * sizeof(WCHAR)) {
+    const WCHAR first = ReadUtf16LeUnit(rem);
+    const WCHAR second = ReadUtf16LeUnit(rem + sizeof(WCHAR));
+    const BOOL isAsciiLetter =
+        (first >= L'A' && first <= L'Z') || (first >= L'a' && first <= L'z');
+    if (isAsciiLetter && second == L':') {
+      *OutAppendSlash = TRUE;
+    }
+  }
+}
+
+static BOOL ValidateMountPointWireSlice(
+    _In_reads_bytes_(EntryLimit) const UCHAR *EntryBytes, _In_ ULONG HeaderSize,
+    _In_ ULONG EntryLimit, _In_ ULONG Offset, _In_ ULONG Length,
+    _Outptr_result_maybenull_ const UCHAR **OutPtr) {
+  *OutPtr = NULL;
+  if (!DokanCoreValidateTrailingSlice(HeaderSize, EntryLimit, Offset, Length,
+                                      EntryLimit)) {
+    return FALSE;
+  }
+  const UCHAR *slice = (Length > 0u) ? (EntryBytes + Offset) : NULL;
+  if (!DokanCoreValidateCountedUtf16LE(slice, Length, /*allow_empty=*/true)) {
+    return FALSE;
+  }
+  *OutPtr = slice;
+  return TRUE;
+}
+
+static BOOL ComputeMountPointArenaStride(
+    _In_ const DOKAN_PARSED_MOUNT_POINT *Parsed, _Out_ size_t *OutStride) {
+  *OutStride = 0u;
+  size_t total = sizeof(DOKAN_MOUNT_POINT_INFO);
+  const size_t mpExtra =
+      (Parsed->MountPointAppendSlash ? sizeof(WCHAR) : 0u) + sizeof(WCHAR);
+  if (!TryAddSize(total, Parsed->MountPointCopyBytes, &total) ||
+      !TryAddSize(total, mpExtra, &total) ||
+      !TryAddSize(total, Parsed->UncNameBytes, &total) ||
+      !TryAddSize(total, sizeof(WCHAR), &total) ||
+      !TryAddSize(total, Parsed->DeviceNameBytes, &total) ||
+      !TryAddSize(total, sizeof(WCHAR), &total) || total > SIZE_MAX - 7u) {
+    return FALSE;
+  }
+  const size_t aligned = (total + 7u) & ~(size_t)7u;
+#if SIZE_MAX > ULONG_MAX
+  if (aligned > (size_t)ULONG_MAX) {
+    return FALSE;
+  }
+#endif
+  *OutStride = aligned;
+  return TRUE;
+}
+
+static DWORD ParseMountPointWireEntry(_In_reads_bytes_(Remaining)
+                                          const UCHAR *EntryBytes,
+                                      _In_ ULONG Remaining, _In_ BOOL UncOnly,
+                                      _Out_ DOKAN_PARSED_MOUNT_POINT *Out) {
+  ZeroMemory(Out, sizeof(*Out));
+  if (Remaining < DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE) {
+    return ERROR_INVALID_DATA;
+  }
+  // Copy the 3.0 fixed prefix once so StructSize and NextEntryOffset are never
+  // re-read from EntryBytes after validation and alignment is not assumed.
+  memcpy(&Out->Header, EntryBytes, DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE);
+  const ULONG wireStructSize = Out->Header.StructSize;
+  const ULONG wireNextOffset = Out->Header.NextEntryOffset;
+  ULONG entryLimit = Remaining;
+  if (wireNextOffset != 0u) {
+    if ((wireNextOffset & 7u) != 0u ||
+        wireNextOffset < DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE ||
+        wireNextOffset > Remaining - DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE) {
+      return ERROR_INVALID_DATA;
+    }
+    entryLimit = wireNextOffset;
+  }
+  // EVENT_MOUNT_POINT_INFO is 8-byte aligned and every 3.x growth step appends
+  // a multiple of 8 bytes (sys/public.h).
+  if (wireStructSize < DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE ||
+      (wireStructSize & 7u) != 0u || wireStructSize > entryLimit) {
+    return ERROR_INVALID_DATA;
+  }
+
+  const UCHAR *rawMountPoint = NULL;
+  if (!ValidateMountPointWireSlice(EntryBytes, Out->Header.StructSize,
+                                   entryLimit, Out->Header.MountPointOffset,
+                                   Out->Header.MountPointLength,
+                                   &rawMountPoint) ||
+      !ValidateMountPointWireSlice(EntryBytes, Out->Header.StructSize,
+                                   entryLimit, Out->Header.UNCNameOffset,
+                                   Out->Header.UNCNameLength,
+                                   &Out->UncNameSrc) ||
+      !ValidateMountPointWireSlice(EntryBytes, Out->Header.StructSize,
+                                   entryLimit, Out->Header.DeviceNameOffset,
+                                   Out->Header.DeviceNameLength,
+                                   &Out->DeviceNameSrc)) {
+    return ERROR_INVALID_DATA;
+  }
+
+  Out->UncNameBytes = (size_t)Out->Header.UNCNameLength;
+  Out->DeviceNameBytes = (size_t)Out->Header.DeviceNameLength;
+  Out->Kept = !UncOnly || Out->Header.UNCNameLength > 0u;
+  if (!Out->Kept) {
+    return ERROR_SUCCESS;
+  }
+
+  PlanStrippedMountPoint(rawMountPoint, (size_t)Out->Header.MountPointLength,
+                         &Out->MountPointSrc, &Out->MountPointCopyBytes,
+                         &Out->MountPointAppendSlash);
+  if (!ComputeMountPointArenaStride(Out, &Out->EntryStride)) {
+    return ERROR_OUTOFMEMORY;
+  }
+  return ERROR_SUCCESS;
+}
+
+static _Success_(return != FALSE) BOOL
+    WriteArenaWideString(_Inout_updates_bytes_(ArenaBytes) PUCHAR Arena,
+                         _In_ size_t ArenaBytes, _Inout_ size_t *CursorOffset,
+                         _In_reads_bytes_opt_(CopyBytes) const UCHAR *Src,
+                         _In_ size_t CopyBytes, _In_ BOOL AppendSlash,
+                         _Outptr_ LPCWSTR *OutStr) {
+  *OutStr = NULL;
+  const size_t off = *CursorOffset;
+  const size_t suffixBytes = (AppendSlash ? sizeof(WCHAR) : 0u) + sizeof(WCHAR);
+  if (off > ArenaBytes || (off & (sizeof(WCHAR) - 1u)) != 0u ||
+      (CopyBytes & (sizeof(WCHAR) - 1u)) != 0u ||
+      (CopyBytes > 0u && Src == NULL) || CopyBytes > ArenaBytes - off ||
+      suffixBytes > ArenaBytes - off - CopyBytes) {
+    return FALSE;
+  }
+  PUCHAR start = Arena + off;
+  if (CopyBytes > 0u) {
+    memcpy(start, Src, CopyBytes);
+  }
+  size_t nextOff = off + CopyBytes;
+  if (AppendSlash) {
+    *(PWCHAR)(Arena + nextOff) = L'\\';
+    nextOff += sizeof(WCHAR);
+  }
+  *(PWCHAR)(Arena + nextOff) = L'\0';
+  nextOff += sizeof(WCHAR);
+  *CursorOffset = nextOff;
+  *OutStr = (LPCWSTR)start;
+  return TRUE;
+}
+
+static _Success_(return != FALSE) BOOL
+    WriteMountPointArenaEntry(_In_ const DOKAN_PARSED_MOUNT_POINT *Parsed,
+                              _Inout_updates_bytes_(ArenaBytes) PUCHAR Arena,
+                              _In_ size_t ArenaBytes, _In_ size_t WriteOffset,
+                              _Outptr_ PDOKAN_MOUNT_POINT_INFO *OutEntry) {
+  *OutEntry = NULL;
+  if (WriteOffset > ArenaBytes ||
+      ArenaBytes - WriteOffset < sizeof(DOKAN_MOUNT_POINT_INFO) ||
+      Parsed->EntryStride < sizeof(DOKAN_MOUNT_POINT_INFO) ||
+      Parsed->EntryStride > ArenaBytes - WriteOffset) {
+    return FALSE;
+  }
+  const size_t entryEnd = WriteOffset + Parsed->EntryStride;
+  PDOKAN_MOUNT_POINT_INFO dst = (PDOKAN_MOUNT_POINT_INFO)(Arena + WriteOffset);
+  dst->StructSize = (ULONG)sizeof(DOKAN_MOUNT_POINT_INFO);
+  dst->NextEntryOffset = 0u;
+  dst->Type = Parsed->Header.Type;
+  dst->SessionId = Parsed->Header.SessionId;
+  dst->MountOptions = DokanTranslateMountOptions(Parsed->Header.MountOptions,
+                                                 Parsed->Header.Type);
+  dst->ReservedPtr = NULL;
+
+  size_t cursorOffset = WriteOffset + sizeof(DOKAN_MOUNT_POINT_INFO);
+  if (!WriteArenaWideString(Arena, ArenaBytes, &cursorOffset,
+                            Parsed->MountPointSrc, Parsed->MountPointCopyBytes,
+                            Parsed->MountPointAppendSlash, &dst->MountPoint) ||
+      !WriteArenaWideString(Arena, ArenaBytes, &cursorOffset,
+                            Parsed->UncNameSrc, Parsed->UncNameBytes, FALSE,
+                            &dst->UNCName) ||
+      !WriteArenaWideString(Arena, ArenaBytes, &cursorOffset,
+                            Parsed->DeviceNameSrc, Parsed->DeviceNameBytes,
+                            FALSE, &dst->DeviceName) ||
+      cursorOffset > entryEnd) {
+    return FALSE;
+  }
+  *OutEntry = dst;
+  return TRUE;
+}
+
+static DWORD MeasureMountPointArena(_In_reads_bytes_(ReturnedLength)
+                                        const UCHAR *Raw,
+                                    _In_ ULONG ReturnedLength,
+                                    _In_ BOOL UncOnly, _Out_ PULONG OutCount,
+                                    _Out_ size_t *OutTotalBytes) {
+  *OutCount = 0u;
+  *OutTotalBytes = 0u;
+  ULONG pos = 0u;
+  for (;;) {
+    DOKAN_PARSED_MOUNT_POINT parsed;
+    const DWORD err = ParseMountPointWireEntry(Raw + pos, ReturnedLength - pos,
+                                               UncOnly, &parsed);
+    if (err != ERROR_SUCCESS) {
+      return err;
+    }
+    if (parsed.Kept) {
+      if (!TryAddSize(*OutTotalBytes, parsed.EntryStride, OutTotalBytes)) {
+        return ERROR_OUTOFMEMORY;
+      }
+      ++(*OutCount);
+    }
+    if (parsed.Header.NextEntryOffset == 0u) {
+      return ERROR_SUCCESS;
+    }
+    pos += parsed.Header.NextEntryOffset;
+  }
+}
+
+// Arena must be pre-zeroed by the caller (calloc) so trailing 8-byte alignment
+// padding bytes stay zero on success.
+static _Success_(return == ERROR_SUCCESS) DWORD
+    PopulateMountPointArena(_In_reads_bytes_(ReturnedLength) const UCHAR *Raw,
+                            _In_ ULONG ReturnedLength, _In_ BOOL UncOnly,
+                            _Inout_updates_bytes_(ArenaBytes) PUCHAR Arena,
+                            _In_ size_t ArenaBytes, _In_ ULONG ExpectedCount) {
+  ULONG pos = 0u;
+  ULONG writtenCount = 0u;
+  size_t writeOffset = 0u;
+  PDOKAN_MOUNT_POINT_INFO prevEntry = NULL;
+  size_t prevStride = 0u;
+
+  for (;;) {
+    DOKAN_PARSED_MOUNT_POINT parsed;
+    const DWORD err = ParseMountPointWireEntry(Raw + pos, ReturnedLength - pos,
+                                               UncOnly, &parsed);
+    if (err != ERROR_SUCCESS) {
+      return err;
+    }
+    if (parsed.Kept) {
+      PDOKAN_MOUNT_POINT_INFO dst = NULL;
+      if (writtenCount >= ExpectedCount ||
+          !WriteMountPointArenaEntry(&parsed, Arena, ArenaBytes, writeOffset,
+                                     &dst)) {
+        return ERROR_INVALID_DATA;
+      }
+      if (prevEntry != NULL) {
+        prevEntry->NextEntryOffset = (ULONG)prevStride;
+      }
+      prevEntry = dst;
+      prevStride = parsed.EntryStride;
+      writeOffset += parsed.EntryStride;
+      ++writtenCount;
+    }
+    if (parsed.Header.NextEntryOffset == 0u) {
+      break;
+    }
+    pos += parsed.Header.NextEntryOffset;
+  }
+
+  if (writtenCount != ExpectedCount || writeOffset != ArenaBytes) {
+    return ERROR_INVALID_DATA;
+  }
+  return ERROR_SUCCESS;
+}
+
+PCDOKAN_MOUNT_POINT_INFO DokanDecodeMountPointList(
+    _In_reads_bytes_opt_(ReturnedLength) const UCHAR *Raw,
+    _In_ ULONG ReturnedLength, _In_ BOOL UncOnly, _Out_ PULONG OutCount) {
+  if (OutCount == NULL) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return NULL;
+  }
+  *OutCount = 0u;
+  if (ReturnedLength > 0u && Raw == NULL) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return NULL;
+  }
+
+  ULONG matchCount = 0u;
+  size_t arenaBytes = 0u;
+  if (ReturnedLength > 0u) {
+    const DWORD err = MeasureMountPointArena(Raw, ReturnedLength, UncOnly,
+                                             &matchCount, &arenaBytes);
+    if (err != ERROR_SUCCESS) {
+      SetLastError(err);
+      return NULL;
+    }
+  }
+
+  const size_t allocBytes =
+      (matchCount > 0u) ? arenaBytes : sizeof(DOKAN_MOUNT_POINT_INFO);
+  PUCHAR arena = (PUCHAR)calloc(1u, allocBytes);
+  if (arena == NULL) {
+    SetLastError(ERROR_OUTOFMEMORY);
+    return NULL;
+  }
+
+  if (matchCount > 0u) {
+    const DWORD err = PopulateMountPointArena(Raw, ReturnedLength, UncOnly,
+                                              arena, allocBytes, matchCount);
+    if (err != ERROR_SUCCESS) {
+      free(arena);
+      SetLastError(err);
+      return NULL;
+    }
+  }
+
+  *OutCount = matchCount;
+  return (PCDOKAN_MOUNT_POINT_INFO)arena;
 }
 
 BOOL DokanValidateEventContextFrame(_In_reads_bytes_opt_(RemainingBytes)

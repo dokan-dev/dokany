@@ -288,6 +288,55 @@ static_assert(
 static_assert(std::is_same_v<decltype(&DokanGetActiveFeatures),
                              BOOL(__stdcall *)(DOKAN_HANDLE, PULONG64)>);
 
+// File system type constants and DOKAN_MOUNT_POINT_INFO arena layout (40 B on
+// Win32, 56 B on x64/ARM64, 0 implicit padding even under ambient pack(1)).
+static_assert(DOKAN_DISK_FILE_SYSTEM == 0u);
+static_assert(DOKAN_NETWORK_FILE_SYSTEM == 1u);
+#if DOKAN_DISK_FILE_SYSTEM != 0u || DOKAN_NETWORK_FILE_SYSTEM != 1u
+#error "DOKAN_*_FILE_SYSTEM macros must evaluate cleanly in #if expressions"
+#endif
+static_assert(sizeof(DOKAN_MOUNT_POINT_INFO) ==
+              (sizeof(void *) == 8 ? 56u : 40u));
+static_assert(DOKAN_MOUNT_POINT_INFO_V3_0_SIZE ==
+              sizeof(DOKAN_MOUNT_POINT_INFO));
+static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, StructSize) == 0u);
+static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, NextEntryOffset) == 4u);
+static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, Type) == 8u);
+static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, SessionId) == 12u);
+static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, MountOptions) == 16u);
+static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, MountPoint) == 24u);
+static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, UNCName) ==
+              24u + sizeof(void *));
+static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, DeviceName) ==
+              24u + 2u * sizeof(void *));
+static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, ReservedPtr) ==
+              24u + 3u * sizeof(void *));
+static_assert(offsetof(DOKAN_MOUNT_POINT_INFO, ReservedPtr) + sizeof(PVOID) ==
+              sizeof(DOKAN_MOUNT_POINT_INFO));
+static_assert(
+    std::is_same_v<decltype(DOKAN_MOUNT_POINT_INFO::MountPoint), LPCWSTR>);
+static_assert(
+    std::is_same_v<decltype(DOKAN_MOUNT_POINT_INFO::UNCName), LPCWSTR>);
+static_assert(
+    std::is_same_v<decltype(DOKAN_MOUNT_POINT_INFO::DeviceName), LPCWSTR>);
+static_assert(
+    std::is_same_v<decltype(DOKAN_MOUNT_POINT_INFO::ReservedPtr), PVOID>);
+static_assert(
+    std::is_same_v<PDOKAN_MOUNT_POINT_INFO, DOKAN_MOUNT_POINT_INFO *>);
+static_assert(
+    std::is_same_v<PCDOKAN_MOUNT_POINT_INFO, const DOKAN_MOUNT_POINT_INFO *>);
+// Unevaluated declaration; DOKAN_NEXT_MOUNT_POINT_INFO requires non-NULL.
+extern const DOKAN_MOUNT_POINT_INFO *dokan_header_check_mp_entry;
+static_assert(std::is_same_v<decltype(DOKAN_NEXT_MOUNT_POINT_INFO(
+                                 dokan_header_check_mp_entry)),
+                             const DOKAN_MOUNT_POINT_INFO *>);
+static_assert(
+    std::is_same_v<decltype(&DokanGetMountPointList),
+                   const DOKAN_MOUNT_POINT_INFO *(__stdcall *)(BOOL, PULONG)>);
+static_assert(
+    std::is_same_v<decltype(&DokanReleaseMountPointList),
+                   VOID(__stdcall *)(const DOKAN_MOUNT_POINT_INFO *)>);
+
 // Published IRP timeout constants (exercised against the driver in
 // cancel_test.cpp).
 static_assert(DOKAN_IRP_TIMEOUT_DEFAULT_MS == 15000u);

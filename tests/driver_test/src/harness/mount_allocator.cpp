@@ -70,7 +70,7 @@ DWORD ActiveDokanDriveMask() {
     return 0;
   }
   ULONG count = 0;
-  PDOKAN_MOUNT_POINT_INFO list =
+  const DOKAN_MOUNT_POINT_INFO *list =
       api.GetMountPointList(/*uncOnly=*/FALSE, &count);
   if (list == nullptr) {
     std::fprintf(stderr,
@@ -80,9 +80,10 @@ DWORD ActiveDokanDriveMask() {
     return 0;
   }
   DWORD mask = 0;
-  for (ULONG i = 0; i < count; ++i) {
-    const std::wstring normalized =
-        NormalizeMountForCompare(list[i].MountPoint);
+  const DOKAN_MOUNT_POINT_INFO *entry = list;
+  for (ULONG i = 0; i < count && entry != nullptr;
+       ++i, entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry)) {
+    const std::wstring normalized = NormalizeMountForCompare(entry->MountPoint);
     if (normalized.size() == 3 && normalized[0] >= L'A' &&
         normalized[0] <= L'Z' && normalized[1] == L':' &&
         normalized[2] == L'\\') {
@@ -251,7 +252,7 @@ bool FindActiveMountPoint(const std::wstring &mount_point,
     return false;
   }
   ULONG count = 0;
-  PDOKAN_MOUNT_POINT_INFO list =
+  const DOKAN_MOUNT_POINT_INFO *list =
       api.GetMountPointList(/*uncOnly=*/FALSE, &count);
   if (list == nullptr) {
     if (error_out != nullptr) {
@@ -262,11 +263,13 @@ bool FindActiveMountPoint(const std::wstring &mount_point,
   }
   const std::wstring target = NormalizeMountForCompare(mount_point);
   bool found = false;
-  for (ULONG i = 0; i < count; ++i) {
-    if (NormalizeMountForCompare(list[i].MountPoint) == target) {
+  const DOKAN_MOUNT_POINT_INFO *entry = list;
+  for (ULONG i = 0; i < count && entry != nullptr;
+       ++i, entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry)) {
+    if (NormalizeMountForCompare(entry->MountPoint) == target) {
       found = true;
       if (device_name_out != nullptr) {
-        *device_name_out = list[i].DeviceName;
+        *device_name_out = entry->DeviceName;
       }
       break;
     }

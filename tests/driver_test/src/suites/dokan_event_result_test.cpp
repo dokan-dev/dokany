@@ -2584,8 +2584,7 @@ TEST(DokanEventResultSuite, RetireRemainingBatchBalancesReferences) {
 }
 
 TEST(DokanEventResultSuite, HandleMissingIoEventRetiresBatchBeforeRelease) {
-  constexpr wchar_t kDeviceName[] = L"\\Volume{00000000-0000-0000-0000-0001}";
-  static_assert(sizeof(kDeviceName) <= sizeof(DOKAN_INSTANCE::DeviceName));
+  wchar_t device_name[] = L"\\Volume{00000000-0000-0000-0000-0001}";
   struct Case {
     const char *name;
     LONG live_refs;
@@ -2610,7 +2609,7 @@ TEST(DokanEventResultSuite, HandleMissingIoEventRetiresBatchBeforeRelease) {
     g_stub.send_release_return = tc.send_release_return;
 
     DOKAN_INSTANCE instance{};
-    std::memcpy(instance.DeviceName, kDeviceName, sizeof(kDeviceName));
+    instance.DeviceName = device_name;
     DOKAN_IO_BATCH batch{};
     batch.DokanInstance = &instance;
     batch.EventContextBatchCount = tc.live_refs;
@@ -2625,7 +2624,7 @@ TEST(DokanEventResultSuite, HandleMissingIoEventRetiresBatchBeforeRelease) {
     EXPECT_EQ(g_stub.steps, expected_steps);
     EXPECT_TRUE(g_stub.pushed_events.empty());
     ASSERT_EQ(g_stub.released_devices.size(), 1u);
-    EXPECT_EQ(g_stub.released_devices[0], kDeviceName);
+    EXPECT_EQ(g_stub.released_devices[0], device_name);
     ASSERT_EQ(g_stub.failed_instances.size(), 1u);
     EXPECT_EQ(g_stub.failed_instances[0].first, &instance);
     EXPECT_EQ(g_stub.failed_instances[0].second,
@@ -2653,8 +2652,7 @@ TEST(DokanEventResultSuite, HandleMissingIoEventRetiresBatchBeforeRelease) {
 }
 
 TEST(DokanEventResultSuite, HandleMissingIoBatchOrdersReplyReleaseAndFailure) {
-  constexpr wchar_t kDeviceName[] = L"\\Volume{00000000-0000-0000-0000-0002}";
-  static_assert(sizeof(kDeviceName) <= sizeof(DOKAN_INSTANCE::DeviceName));
+  wchar_t device_name[] = L"\\Volume{00000000-0000-0000-0000-0002}";
   const HANDLE kFakeDevice =
       reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0xFACEu));
 
@@ -2665,7 +2663,7 @@ TEST(DokanEventResultSuite, HandleMissingIoBatchOrdersReplyReleaseAndFailure) {
     g_stub.send_release_return = release_ok;
     DOKAN_INSTANCE instance{};
     instance.Device = kFakeDevice;
-    std::memcpy(instance.DeviceName, kDeviceName, sizeof(kDeviceName));
+    instance.DeviceName = device_name;
 
     DokanHandleMissingIoBatch(&instance, nullptr);
 
@@ -2673,7 +2671,7 @@ TEST(DokanEventResultSuite, HandleMissingIoBatchOrdersReplyReleaseAndFailure) {
                                                   StubStep::kIoCtlFailed};
     EXPECT_EQ(g_stub.steps, kExpectedSteps);
     ASSERT_EQ(g_stub.released_devices.size(), 1u);
-    EXPECT_EQ(g_stub.released_devices[0], kDeviceName);
+    EXPECT_EQ(g_stub.released_devices[0], device_name);
     ASSERT_EQ(g_stub.failed_instances.size(), 1u);
     EXPECT_EQ(g_stub.failed_instances[0].first, &instance);
     EXPECT_EQ(g_stub.failed_instances[0].second,
@@ -2687,7 +2685,7 @@ TEST(DokanEventResultSuite, HandleMissingIoBatchOrdersReplyReleaseAndFailure) {
     g_stub.poison_released_buffers = true;
     DOKAN_INSTANCE instance{};
     instance.Device = kFakeDevice;
-    std::memcpy(instance.DeviceName, kDeviceName, sizeof(kDeviceName));
+    instance.DeviceName = device_name;
     DOKAN_IO_EVENT startup_event{};
     startup_event.DokanInstance = &instance;
 
@@ -2701,7 +2699,7 @@ TEST(DokanEventResultSuite, HandleMissingIoBatchOrdersReplyReleaseAndFailure) {
     EXPECT_TRUE(g_stub.pushed_batches.empty());
     EXPECT_EQ(g_stub.ioctl_calls, 0);
     ASSERT_EQ(g_stub.released_devices.size(), 1u);
-    EXPECT_EQ(g_stub.released_devices[0], kDeviceName);
+    EXPECT_EQ(g_stub.released_devices[0], device_name);
     ASSERT_EQ(g_stub.failed_instances.size(), 1u);
     EXPECT_EQ(g_stub.failed_instances[0].first, &instance);
     EXPECT_EQ(g_stub.failed_instances[0].second,
@@ -2720,7 +2718,7 @@ TEST(DokanEventResultSuite, HandleMissingIoBatchOrdersReplyReleaseAndFailure) {
     DOKAN_INSTANCE instance{};
     instance.Device = kFakeDevice;
     instance.FileSystemStopped = TRUE;
-    std::memcpy(instance.DeviceName, kDeviceName, sizeof(kDeviceName));
+    instance.DeviceName = device_name;
     DOKAN_IO_BATCH prev_batch{};
     prev_batch.EventContext[0].MajorFunction = IRP_MJ_READ;
     prev_batch.EventContext[0].SerialNumber = 88u;
@@ -2749,7 +2747,7 @@ TEST(DokanEventResultSuite, HandleMissingIoBatchOrdersReplyReleaseAndFailure) {
     EXPECT_EQ(g_stub.captured_reply.Flags, DOKAN_EVENT_INFO_NO_PULL);
     EXPECT_EQ(g_stub.captured_reply.PullEventTimeoutMs, 0u);
     ASSERT_EQ(g_stub.released_devices.size(), 1u);
-    EXPECT_EQ(g_stub.released_devices[0], kDeviceName);
+    EXPECT_EQ(g_stub.released_devices[0], device_name);
     ASSERT_EQ(g_stub.failed_instances.size(), 1u);
     EXPECT_EQ(g_stub.failed_instances[0].first, &instance);
     EXPECT_EQ(g_stub.failed_instances[0].second,
@@ -2764,7 +2762,7 @@ TEST(DokanEventResultSuite, HandleMissingIoBatchOrdersReplyReleaseAndFailure) {
     g_stub.poison_released_buffers = true;
     DOKAN_INSTANCE instance{};
     instance.Device = kFakeDevice;
-    std::memcpy(instance.DeviceName, kDeviceName, sizeof(kDeviceName));
+    instance.DeviceName = device_name;
     DOKAN_IO_BATCH prev_batch{};
     prev_batch.EventContext[0].MajorFunction = IRP_MJ_READ;
     prev_batch.EventContext[0].SerialNumber = 89u;
@@ -2789,7 +2787,7 @@ TEST(DokanEventResultSuite, HandleMissingIoBatchOrdersReplyReleaseAndFailure) {
     EXPECT_EQ(g_stub.captured_reply.PullEventTimeoutMs, 0u);
     EXPECT_EQ(g_stub.captured_reply.Status, STATUS_INSUFFICIENT_RESOURCES);
     ASSERT_EQ(g_stub.released_devices.size(), 1u);
-    EXPECT_EQ(g_stub.released_devices[0], kDeviceName);
+    EXPECT_EQ(g_stub.released_devices[0], device_name);
     ASSERT_EQ(g_stub.failed_instances.size(), 1u);
     EXPECT_EQ(g_stub.failed_instances[0].first, &instance);
     EXPECT_EQ(g_stub.failed_instances[0].second,
@@ -3081,7 +3079,7 @@ TEST(DokanEventResultSuite,
      SendAndPullNoPullAndMissingIoBatchDispatchInlineOrphanCreate) {
   constexpr ULONG64 kSerial = 303u;
   constexpr ULONG kCreatePid = 4242u;
-  constexpr wchar_t kDeviceName[] = L"\\Device\\Volume{orphan-test}";
+  wchar_t device_name[] = L"\\Device\\Volume{orphan-test}";
 
   // 1. Buffer-sizing matrix for IoBatch == nullptr: 128 B stack buffer is
   // supplied iff CREATE_REPLY && NT_SUCCESS(Status) (including STATUS_PENDING).
@@ -3138,7 +3136,7 @@ TEST(DokanEventResultSuite,
     ScopedOrphanReleaseHarness h(L"\\oom_orphan.bin", 0xABCDu, kSerial,
                                  kCreatePid, /*is_dir=*/FALSE);
     ASSERT_TRUE(h.valid());
-    std::memcpy(h.instance().DeviceName, kDeviceName, sizeof(kDeviceName));
+    h.instance().DeviceName = device_name;
     g_stub.poison_released_buffers = true;
     g_stub.record_release_step = true;
     g_stub.forward_release_open_info = true;
@@ -3249,8 +3247,7 @@ TEST(DokanEventResultSuite,
      HandleMissingIoEventDispatchesOrphanCreateBeforeRetire) {
   constexpr ULONG64 kSerial = 404u;
   constexpr ULONG kCreatePid = 5150u;
-  constexpr wchar_t kDeviceName[] = L"\\Device\\Volume{missing-event-orphan}";
-  static_assert(sizeof(kDeviceName) <= sizeof(DOKAN_INSTANCE::DeviceName));
+  wchar_t device_name[] = L"\\Device\\Volume{missing-event-orphan}";
 
   // 1. Sole validated 0x21 frame when PopIoEventBuffer() returns NULL:
   // dispatches one Cleanup/CloseFile pair on a stack DOKAN_IO_EVENT before
@@ -3260,7 +3257,7 @@ TEST(DokanEventResultSuite,
     ScopedOrphanReleaseHarness h(L"\\missing_ev_orphan.bin", 0xBEEFu, kSerial,
                                  kCreatePid, /*is_dir=*/FALSE);
     ASSERT_TRUE(h.valid());
-    std::memcpy(h.instance().DeviceName, kDeviceName, sizeof(kDeviceName));
+    h.instance().DeviceName = device_name;
     g_stub.track_batch_refcount = true;
     g_stub.poison_released_buffers = true;
     g_stub.record_release_step = true;
@@ -3284,7 +3281,7 @@ TEST(DokanEventResultSuite,
     EXPECT_EQ(g_stub.batch_refcount_underflows, 0);
     EXPECT_EQ(g_stub.batch_use_after_recycle, 0);
     ASSERT_EQ(g_stub.released_devices.size(), 1u);
-    EXPECT_EQ(g_stub.released_devices[0], kDeviceName);
+    EXPECT_EQ(g_stub.released_devices[0], device_name);
     ASSERT_EQ(g_stub.failed_instances.size(), 1u);
     EXPECT_EQ(g_stub.failed_instances[0].second,
               static_cast<DWORD>(ERROR_OUTOFMEMORY));
@@ -3308,7 +3305,7 @@ TEST(DokanEventResultSuite,
     ScopedOrphanReleaseHarness h(L"\\missing_ev_tail.bin", 0xCAFEu, kSerial,
                                  kCreatePid, /*is_dir=*/FALSE);
     ASSERT_TRUE(h.valid());
-    std::memcpy(h.instance().DeviceName, kDeviceName, sizeof(kDeviceName));
+    h.instance().DeviceName = device_name;
     g_stub.track_batch_refcount = true;
     g_stub.poison_released_buffers = true;
     g_stub.record_release_step = true;
@@ -3356,7 +3353,7 @@ TEST(DokanEventResultSuite,
     ScopedOrphanReleaseHarness h(L"\\missing_ev_live.bin", 0x77u, kSerial,
                                  kCreatePid, /*is_dir=*/FALSE);
     ASSERT_TRUE(h.valid());
-    std::memcpy(h.instance().DeviceName, kDeviceName, sizeof(kDeviceName));
+    h.instance().DeviceName = device_name;
     g_stub.track_batch_refcount = true;
     g_stub.poison_released_buffers = true;
     g_stub.record_release_step = true;
@@ -7987,6 +7984,476 @@ TEST(DokanEventResultSuite, BuildEventStartFlagsMapsStandardAndPrivateBits) {
                                       TRUE, TRUE),
             all_events | DOKAN_EVENT_ALLOW_IPC_BATCHING |
                 DOKAN_EVENT_DRIVE_LETTER_IN_USE | kPriv56 | kPriv63);
+}
+
+struct MountPointArenaDeleter {
+  void operator()(const DOKAN_MOUNT_POINT_INFO *ptr) const noexcept {
+    // DokanDecodeMountPointList is linked statically from
+    // dokan_event_result_obj and allocates via this module's CRT calloc.
+    std::free(const_cast<DOKAN_MOUNT_POINT_INFO *>(ptr));
+  }
+};
+
+using UniqueMountPointArena =
+    std::unique_ptr<const DOKAN_MOUNT_POINT_INFO, MountPointArenaDeleter>;
+
+struct SyntheticWireMountEntry {
+  ULONG struct_size = DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE;
+  ULONG type = DOKAN_DISK_FILE_SYSTEM;
+  ULONG session_id = 0u;
+  ULONG64 mount_options = 0ULL;
+  std::wstring mount_point;
+  std::wstring unc_name;
+  std::wstring device_name;
+  bool include_trailing_nul = true;
+};
+
+std::vector<uint8_t> PackSyntheticMountPointList(
+    const std::vector<SyntheticWireMountEntry> &entries) {
+  std::vector<uint8_t> out;
+  size_t prev_offset = 0u;
+  ULONG prev_stride = 0u;
+  bool has_prev = false;
+  for (const auto &spec : entries) {
+    const ULONG nul_bytes =
+        spec.include_trailing_nul ? static_cast<ULONG>(sizeof(WCHAR)) : 0u;
+    ULONG cursor = spec.struct_size;
+    auto alloc_slice = [&](const std::wstring &s, ULONG *off, ULONG *len) {
+      if (s.empty()) {
+        *off = 0u;
+        *len = 0u;
+        return;
+      }
+      *off = cursor;
+      *len = static_cast<ULONG>(s.size() * sizeof(WCHAR));
+      cursor += *len + nul_bytes;
+    };
+    EVENT_MOUNT_POINT_INFO hdr{};
+    hdr.StructSize = spec.struct_size;
+    hdr.NextEntryOffset = 0u;
+    hdr.Type = spec.type;
+    hdr.SessionId = spec.session_id;
+    hdr.MountOptions = spec.mount_options;
+    alloc_slice(spec.mount_point, &hdr.MountPointOffset, &hdr.MountPointLength);
+    alloc_slice(spec.unc_name, &hdr.UNCNameOffset, &hdr.UNCNameLength);
+    alloc_slice(spec.device_name, &hdr.DeviceNameOffset, &hdr.DeviceNameLength);
+    const ULONG stride = (cursor + 7u) & ~7u;
+
+    const size_t base = out.size();
+    out.resize(base + stride, 0u);
+    if (has_prev) {
+      std::memcpy(out.data() + prev_offset +
+                      offsetof(EVENT_MOUNT_POINT_INFO, NextEntryOffset),
+                  &prev_stride, sizeof(prev_stride));
+    }
+    std::memcpy(out.data() + base, &hdr, sizeof(hdr));
+    if (spec.struct_size > sizeof(hdr)) {
+      // Fill unknown 3.x header tail bytes with non-zero data to ensure a 3.0
+      // decoder ignores them.
+      std::memset(out.data() + base + sizeof(hdr), 0xA5,
+                  spec.struct_size - sizeof(hdr));
+    }
+    auto copy_slice = [&](const std::wstring &s, ULONG off, ULONG len) {
+      if (len > 0u) {
+        std::memcpy(out.data() + base + off, s.data(), len);
+      }
+    };
+    copy_slice(spec.mount_point, hdr.MountPointOffset, hdr.MountPointLength);
+    copy_slice(spec.unc_name, hdr.UNCNameOffset, hdr.UNCNameLength);
+    copy_slice(spec.device_name, hdr.DeviceNameOffset, hdr.DeviceNameLength);
+    prev_offset = base;
+    prev_stride = stride;
+    has_prev = true;
+  }
+  return out;
+}
+
+void ExpectArenaStringInBlock(LPCWSTR str, const DOKAN_MOUNT_POINT_INFO *entry,
+                              size_t expected_stride,
+                              std::wstring_view expected) {
+  ASSERT_NE(str, nullptr);
+  const auto str_addr = reinterpret_cast<uintptr_t>(str);
+  const auto block_start =
+      reinterpret_cast<uintptr_t>(entry) + sizeof(DOKAN_MOUNT_POINT_INFO);
+  const auto block_end = reinterpret_cast<uintptr_t>(entry) + expected_stride;
+  EXPECT_EQ(str_addr % sizeof(WCHAR), 0u);
+  EXPECT_GE(str_addr, block_start);
+  const size_t bytes_with_nul = (expected.size() + 1u) * sizeof(WCHAR);
+  EXPECT_LE(str_addr + bytes_with_nul, block_end);
+  EXPECT_EQ(std::wstring_view(str), expected);
+}
+
+TEST(DokanEventResultSuite,
+     TranslateMountOptionsMapsWireBitsAndPreservesPrivateMask) {
+  EXPECT_EQ(DokanTranslateMountOptions(0ULL, DOKAN_DISK_FILE_SYSTEM), 0ULL);
+  EXPECT_EQ(DokanTranslateMountOptions(0ULL, DOKAN_NETWORK_FILE_SYSTEM),
+            DOKAN_OPTION_NETWORK);
+  EXPECT_EQ(DokanTranslateMountOptions(0ULL, 2u), 0ULL);
+
+  struct FlagCase {
+    ULONG64 event_bit;
+    ULONG64 option_bit;
+  };
+  constexpr FlagCase kCases[] = {
+      {DOKAN_EVENT_ALTERNATIVE_STREAM_ON, DOKAN_OPTION_ALT_STREAM},
+      {DOKAN_EVENT_WRITE_PROTECT, DOKAN_OPTION_WRITE_PROTECT},
+      {DOKAN_EVENT_REMOVABLE, DOKAN_OPTION_REMOVABLE},
+      {DOKAN_EVENT_MOUNT_MANAGER, DOKAN_OPTION_MOUNT_MANAGER},
+      {DOKAN_EVENT_CURRENT_SESSION, DOKAN_OPTION_CURRENT_SESSION},
+      {DOKAN_EVENT_FILELOCK_USER_MODE, DOKAN_OPTION_FILELOCK_USER_MODE},
+      {DOKAN_EVENT_CASE_SENSITIVE, DOKAN_OPTION_CASE_SENSITIVE},
+      {DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT,
+       DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE},
+      {DOKAN_EVENT_DISPATCH_DRIVER_LOGS, DOKAN_OPTION_DISPATCH_DRIVER_LOGS},
+      {DOKAN_EVENT_ALLOW_IPC_BATCHING, DOKAN_OPTION_ALLOW_IPC_BATCHING},
+      {DOKAN_EVENT_POSIX_UNLINK_RENAME, DOKAN_OPTION_POSIX_UNLINK_RENAME},
+  };
+  ULONG64 expected_low = 0ULL;
+  for (const FlagCase &tc : kCases) {
+    SCOPED_TRACE(tc.event_bit);
+    EXPECT_EQ(DokanTranslateMountOptions(tc.event_bit, DOKAN_DISK_FILE_SYSTEM),
+              tc.option_bit);
+    expected_low |= tc.option_bit;
+  }
+  // Explicitly verify DOKAN_EVENT_WRITE_PROTECT does not leak into STDERR and
+  // DOKAN_EVENT_ALTERNATIVE_STREAM_ON does not leak into DEBUG.
+  EXPECT_EQ(DokanTranslateMountOptions(DOKAN_EVENT_WRITE_PROTECT,
+                                       DOKAN_DISK_FILE_SYSTEM) &
+                DOKAN_OPTION_STDERR,
+            0ULL);
+  EXPECT_EQ(DokanTranslateMountOptions(DOKAN_EVENT_ALTERNATIVE_STREAM_ON,
+                                       DOKAN_DISK_FILE_SYSTEM) &
+                DOKAN_OPTION_DEBUG,
+            0ULL);
+
+  // Wire-only bits 10..12 are dropped.
+  constexpr ULONG64 kWireOnly = DOKAN_EVENT_DRIVE_LETTER_IN_USE |
+                                DOKAN_EVENT_DEBUG_LOCK |
+                                DOKAN_EVENT_DEBUG_OPLOCKS;
+  EXPECT_EQ(DokanTranslateMountOptions(kWireOnly, DOKAN_DISK_FILE_SYSTEM),
+            0ULL);
+
+  // Bits 13..55 map 1:1 except SDK-only bit 18 (reserved-zero on the wire).
+  ULONG64 expected_1to1 = 0ULL;
+  for (unsigned int bit = 13u; bit <= 55u; ++bit) {
+    const ULONG64 mask = 1ULL << bit;
+    const ULONG64 expected = (bit == 18u) ? 0ULL : mask;
+    EXPECT_EQ(DokanTranslateMountOptions(mask, DOKAN_DISK_FILE_SYSTEM),
+              expected)
+        << "bit=" << bit;
+    expected_1to1 |= expected;
+  }
+
+  // Private bits 56..63 are preserved unchanged.
+  constexpr ULONG64 kPriv56 = 1ULL << 56u;
+  constexpr ULONG64 kPriv63 = 1ULL << 63u;
+  EXPECT_EQ(
+      DokanTranslateMountOptions(kPriv56 | kPriv63, DOKAN_DISK_FILE_SYSTEM),
+      kPriv56 | kPriv63);
+  EXPECT_EQ(DokanTranslateMountOptions(DOKAN_EVENT_PRIVATE_MASK,
+                                       DOKAN_DISK_FILE_SYSTEM),
+            DOKAN_OPTION_PRIVATE_MASK);
+
+  EXPECT_EQ(DokanTranslateMountOptions(~0ULL, DOKAN_NETWORK_FILE_SYSTEM),
+            expected_low | expected_1to1 | DOKAN_OPTION_PRIVATE_MASK |
+                DOKAN_OPTION_NETWORK);
+}
+
+TEST(DokanEventResultSuite,
+     DecodeMountPointListBuildsArenaStripsPrefixAndHandlesLongEntries) {
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_EQ(DokanDecodeMountPointList(nullptr, 0u, FALSE, nullptr), nullptr);
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+
+  ULONG count = 99u;
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_EQ(DokanDecodeMountPointList(nullptr, 48u, FALSE, &count), nullptr);
+  EXPECT_EQ(count, 0u);
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+
+  // Empty buffer returns a non-NULL sentinel with count == 0.
+  count = 99u;
+  UniqueMountPointArena empty_arena(
+      DokanDecodeMountPointList(nullptr, 0u, FALSE, &count));
+  ASSERT_NE(empty_arena, nullptr);
+  EXPECT_EQ(count, 0u);
+
+  const uint8_t dummy = 0u;
+  count = 99u;
+  UniqueMountPointArena empty_nonnull(
+      DokanDecodeMountPointList(&dummy, 0u, TRUE, &count));
+  ASSERT_NE(empty_nonnull, nullptr);
+  EXPECT_EQ(count, 0u);
+
+  const std::wstring long_unc =
+      L"\\srv" + std::wstring(190u, L'u') + L"\\share";
+  const std::wstring long_dev =
+      L"\\Device\\DokanRedirector3" + std::wstring(80u, L'd');
+  const std::wstring long_dir = L"C:\\" + std::wstring(500u, L'p') + L"\\mnt";
+  const std::wstring max_dir = L"C:\\" + std::wstring(32751u, L'm');
+  ASSERT_GT(long_unc.size(), 64u);
+  ASSERT_GT(long_dev.size(), 64u);
+  ASSERT_GT(long_dir.size(), size_t{MAX_PATH});
+  ASSERT_EQ(max_dir.size(), 32754u);
+
+  constexpr ULONG64 kPriv = (1ULL << 56u) | (1ULL << 63u);
+  const std::vector<SyntheticWireMountEntry> specs = {
+      {DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE, DOKAN_DISK_FILE_SYSTEM,
+       static_cast<ULONG>(-1),
+       DOKAN_EVENT_WRITE_PROTECT | DOKAN_EVENT_DRIVE_LETTER_IN_USE |
+           DOKAN_EVENT_DEBUG_LOCK | DOKAN_EVENT_DEBUG_OPLOCKS |
+           DOKAN_EVENT_POSIX_UNLINK_RENAME | kPriv,
+       L"\\DosDevices\\M:", L"", L"\\Device\\Volume{1}", true},
+      {DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE, DOKAN_NETWORK_FILE_SYSTEM, 7u,
+       DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT | DOKAN_EVENT_CURRENT_SESSION |
+           (1ULL << 14u) | (1ULL << 18u) | (1ULL << 55u) | (1ULL << 56u),
+       L"\\dOsDeViCeS\\n:", long_unc, long_dev, true},
+      {64u, DOKAN_DISK_FILE_SYSTEM, 3u, DOKAN_EVENT_ALLOW_IPC_BATCHING,
+       L"\\DOSDEVICES\\" + long_dir, L"", L"\\Device\\Volume{3}", false},
+      {DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE, DOKAN_DISK_FILE_SYSTEM, 4u, 0ULL,
+       L"\\DosDevices\\" + max_dir, L"", L"", false},
+  };
+  const std::vector<uint8_t> packed = PackSyntheticMountPointList(specs);
+  // Copy to an odd byte offset to prove decoding does not assume alignment.
+  std::vector<uint8_t> unaligned(packed.size() + 1u, 0xCCu);
+  std::memcpy(unaligned.data() + 1u, packed.data(), packed.size());
+
+  const std::vector<std::wstring> expected_mps = {L"M:\\", L"n:\\", long_dir,
+                                                  max_dir};
+  const std::vector<ULONG64> expected_opts = {
+      DOKAN_OPTION_WRITE_PROTECT | DOKAN_OPTION_POSIX_UNLINK_RENAME | kPriv,
+      DOKAN_OPTION_NETWORK | DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE |
+          DOKAN_OPTION_CURRENT_SESSION | (1ULL << 14u) | (1ULL << 55u) |
+          (1ULL << 56u),
+      DOKAN_OPTION_ALLOW_IPC_BATCHING,
+      0ULL,
+  };
+
+  UniqueMountPointArena arena(DokanDecodeMountPointList(
+      unaligned.data() + 1u, static_cast<ULONG>(packed.size()), FALSE, &count));
+  ASSERT_NE(arena, nullptr) << ::GetLastError();
+  ASSERT_EQ(count, static_cast<ULONG>(specs.size()));
+
+  const DOKAN_MOUNT_POINT_INFO *entry = arena.get();
+  for (size_t i = 0u; i < specs.size(); ++i) {
+    SCOPED_TRACE(i);
+    ASSERT_NE(entry, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(entry) % 8u, 0u);
+    EXPECT_EQ(entry->StructSize,
+              static_cast<ULONG>(sizeof(DOKAN_MOUNT_POINT_INFO)));
+    EXPECT_EQ(entry->Type, specs[i].type);
+    EXPECT_EQ(entry->SessionId, specs[i].session_id);
+    EXPECT_EQ(entry->MountOptions, expected_opts[i]);
+    EXPECT_EQ(entry->ReservedPtr, nullptr);
+    const size_t raw_bytes =
+        sizeof(DOKAN_MOUNT_POINT_INFO) +
+        (expected_mps[i].size() + 1u + specs[i].unc_name.size() + 1u +
+         specs[i].device_name.size() + 1u) *
+            sizeof(WCHAR);
+    const size_t expected_stride = (raw_bytes + 7u) & ~size_t{7u};
+    if (i + 1u < specs.size()) {
+      EXPECT_EQ(entry->NextEntryOffset, static_cast<ULONG>(expected_stride));
+      EXPECT_GT(entry->NextEntryOffset,
+                static_cast<ULONG>(sizeof(DOKAN_MOUNT_POINT_INFO)));
+    } else {
+      EXPECT_EQ(entry->NextEntryOffset, 0u);
+    }
+    ExpectArenaStringInBlock(entry->MountPoint, entry, expected_stride,
+                             expected_mps[i]);
+    ExpectArenaStringInBlock(entry->UNCName, entry, expected_stride,
+                             specs[i].unc_name);
+    ExpectArenaStringInBlock(entry->DeviceName, entry, expected_stride,
+                             specs[i].device_name);
+    entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry);
+  }
+  EXPECT_EQ(entry, nullptr);
+
+  // uncOnly=TRUE keeps only entry 1.
+  UniqueMountPointArena unc_arena(DokanDecodeMountPointList(
+      unaligned.data() + 1u, static_cast<ULONG>(packed.size()), TRUE, &count));
+  ASSERT_NE(unc_arena, nullptr);
+  ASSERT_EQ(count, 1u);
+  EXPECT_EQ(unc_arena->NextEntryOffset, 0u);
+  EXPECT_EQ(DOKAN_NEXT_MOUNT_POINT_INFO(unc_arena.get()), nullptr);
+  EXPECT_EQ(std::wstring_view(unc_arena->MountPoint), L"n:\\");
+  EXPECT_EQ(std::wstring_view(unc_arena->UNCName), long_unc);
+  EXPECT_EQ(std::wstring_view(unc_arena->DeviceName), long_dev);
+
+  // Prefix-stripping edge cases (and uncOnly=TRUE returning empty sentinel).
+  struct PrefixCase {
+    const wchar_t *wire;
+    const wchar_t *expected;
+  };
+  constexpr PrefixCase kPrefixCases[] = {
+      {L"\\DosDevices\\P:\\", L"P:\\"},
+      {L"\\DosDevices\\C:\\dir\\", L"C:\\dir\\"},
+      {L"\\DosDevices\\", L""},
+      {L"\\DosDevices\\1:", L"1:"},
+      {L"Q:\\", L"Q:\\"},
+      {L"Q:", L"Q:"},
+      {L"C:\\plain", L"C:\\plain"},
+      {L"\\DosDevicesX\\R:", L"\\DosDevicesX\\R:"},
+      {L"\\??\\Volume{123}", L"\\??\\Volume{123}"},
+      {L"", L""},
+  };
+  std::vector<SyntheticWireMountEntry> prefix_specs;
+  for (const auto &tc : kPrefixCases) {
+    SyntheticWireMountEntry s;
+    s.mount_point = tc.wire;
+    prefix_specs.push_back(std::move(s));
+  }
+  const std::vector<uint8_t> prefix_raw =
+      PackSyntheticMountPointList(prefix_specs);
+  UniqueMountPointArena prefix_arena(DokanDecodeMountPointList(
+      prefix_raw.data(), static_cast<ULONG>(prefix_raw.size()), FALSE, &count));
+  ASSERT_NE(prefix_arena, nullptr);
+  ASSERT_EQ(count, static_cast<ULONG>(std::size(kPrefixCases)));
+  entry = prefix_arena.get();
+  for (const auto &tc : kPrefixCases) {
+    ASSERT_NE(entry, nullptr);
+    EXPECT_STREQ(entry->MountPoint, tc.expected) << tc.wire;
+    entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry);
+  }
+  EXPECT_EQ(entry, nullptr);
+
+  UniqueMountPointArena no_unc_arena(DokanDecodeMountPointList(
+      prefix_raw.data(), static_cast<ULONG>(prefix_raw.size()), TRUE, &count));
+  ASSERT_NE(no_unc_arena, nullptr);
+  EXPECT_EQ(count, 0u);
+}
+
+TEST(DokanEventResultSuite, DecodeMountPointListRejectsMalformedWireBuffers) {
+  auto expect_invalid = [](const char *label, const std::vector<uint8_t> &buf,
+                           BOOL unc_only = FALSE) {
+    SCOPED_TRACE(label);
+    ULONG count = 77u;
+    ::SetLastError(ERROR_SUCCESS);
+    UniqueMountPointArena res(DokanDecodeMountPointList(
+        buf.data(), static_cast<ULONG>(buf.size()), unc_only, &count));
+    EXPECT_EQ(res, nullptr);
+    EXPECT_EQ(count, 0u);
+    EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_INVALID_DATA));
+  };
+  auto make_valid = []() {
+    SyntheticWireMountEntry s;
+    s.mount_point = L"\\DosDevices\\M:";
+    s.device_name = L"\\Device\\Volume{1}";
+    return PackSyntheticMountPointList({s});
+  };
+  auto patch_u32 = [](std::vector<uint8_t> buf, size_t off, ULONG val) {
+    std::memcpy(buf.data() + off, &val, sizeof(val));
+    return buf;
+  };
+
+  expect_invalid(
+      "truncated_header",
+      std::vector<uint8_t>(DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE - 1u, 0u));
+
+  const std::vector<uint8_t> valid = make_valid();
+  const ULONG valid_len = static_cast<ULONG>(valid.size());
+  expect_invalid(
+      "struct_size_small",
+      patch_u32(valid, offsetof(EVENT_MOUNT_POINT_INFO, StructSize), 40u));
+  {
+    // Empty-slice entry so StructSize misalignment is the sole failing rule
+    // (not MountPointOffset < StructSize).
+    std::vector<uint8_t> empty_56(56u, 0u);
+    EVENT_MOUNT_POINT_INFO hdr{};
+    hdr.StructSize = 52u;
+    std::memcpy(empty_56.data(), &hdr, sizeof(hdr));
+    expect_invalid("struct_size_misaligned", empty_56);
+
+    // Empty-slice 48-byte buffer so StructSize > entryLimit is isolated.
+    std::vector<uint8_t> empty_48(48u, 0u);
+    hdr.StructSize = 56u;
+    std::memcpy(empty_48.data(), &hdr, sizeof(hdr));
+    expect_invalid("struct_size_oob", empty_48);
+  }
+  expect_invalid(
+      "next_offset_small",
+      patch_u32(valid, offsetof(EVENT_MOUNT_POINT_INFO, NextEntryOffset), 40u));
+  {
+    // Two valid empty-slice 48-byte headers at offsets 0 and 52 so
+    // NextEntryOffset 8-byte alignment is the sole failing rule.
+    std::vector<uint8_t> misaligned(100u, 0u);
+    EVENT_MOUNT_POINT_INFO first{};
+    first.StructSize = 48u;
+    first.NextEntryOffset = 52u;
+    EVENT_MOUNT_POINT_INFO second{};
+    second.StructSize = 48u;
+    std::memcpy(misaligned.data(), &first, sizeof(first));
+    std::memcpy(misaligned.data() + 52u, &second, sizeof(second));
+    expect_invalid("next_offset_misaligned", misaligned);
+  }
+  expect_invalid(
+      "next_offset_eof",
+      patch_u32(valid, offsetof(EVENT_MOUNT_POINT_INFO, NextEntryOffset),
+                valid_len));
+  expect_invalid(
+      "next_offset_oob",
+      patch_u32(valid, offsetof(EVENT_MOUNT_POINT_INFO, NextEntryOffset),
+                valid_len + 8u));
+
+  // Two-entry buffers where NextEntryOffset is smaller than StructSize (with a
+  // valid successor at offset 56 to isolate the check) or leaves fewer than 48
+  // bytes for the successor.
+  {
+    std::vector<uint8_t> below_struct(128u, 0u);
+    EVENT_MOUNT_POINT_INFO first{};
+    first.StructSize = 64u;
+    first.NextEntryOffset = 56u;
+    EVENT_MOUNT_POINT_INFO second{};
+    second.StructSize = 48u;
+    std::memcpy(below_struct.data(), &first, sizeof(first));
+    std::memcpy(below_struct.data() + 56u, &second, sizeof(second));
+    expect_invalid("next_offset_below_struct_size", below_struct);
+
+    std::vector<uint8_t> truncated_next(128u, 0u);
+    first.StructSize = 48u;
+    first.NextEntryOffset = 88u;  // 128 - 88 = 40 < 48
+    std::memcpy(truncated_next.data(), &first, sizeof(first));
+    expect_invalid("next_offset_truncated_successor", truncated_next);
+  }
+
+  expect_invalid(
+      "empty_slice_nonzero_offset",
+      patch_u32(valid, offsetof(EVENT_MOUNT_POINT_INFO, UNCNameOffset), 48u));
+  expect_invalid(
+      "odd_slice_length",
+      patch_u32(valid, offsetof(EVENT_MOUNT_POINT_INFO, MountPointLength), 3u));
+  expect_invalid(
+      "slice_offset_inside_header",
+      patch_u32(valid, offsetof(EVENT_MOUNT_POINT_INFO, MountPointOffset),
+                40u));
+  expect_invalid(
+      "slice_offset_oob",
+      patch_u32(valid, offsetof(EVENT_MOUNT_POINT_INFO, MountPointOffset),
+                valid_len + 2u));
+  expect_invalid(
+      "slice_length_oob",
+      patch_u32(valid, offsetof(EVENT_MOUNT_POINT_INFO, MountPointLength),
+                valid_len));
+  {
+    auto wrap = patch_u32(
+        valid, offsetof(EVENT_MOUNT_POINT_INFO, MountPointOffset), 0xFFFFFFF0u);
+    wrap = patch_u32(wrap, offsetof(EVENT_MOUNT_POINT_INFO, MountPointLength),
+                     0x20u);
+    expect_invalid("slice_offset_plus_length_overflow", wrap);
+  }
+  {
+    SyntheticWireMountEntry nul_entry;
+    nul_entry.mount_point = std::wstring(L"C:\\a\0b", 6u);
+    const auto nul_buf = PackSyntheticMountPointList({nul_entry});
+    expect_invalid("embedded_nul_mount_point", nul_buf, FALSE);
+    // Skipped empty-UNC entries are still validated when uncOnly=TRUE.
+    expect_invalid("embedded_nul_skipped_unc_only", nul_buf, TRUE);
+  }
+  {
+    SyntheticWireMountEntry nul_unc;
+    nul_unc.unc_name = std::wstring(L"\\s\0h", 4u);
+    expect_invalid("embedded_nul_unc_name",
+                   PackSyntheticMountPointList({nul_unc}), TRUE);
+  }
 }
 
 }  // namespace

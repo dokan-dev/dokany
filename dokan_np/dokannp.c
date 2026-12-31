@@ -27,7 +27,6 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "../dokan/dokan.h"
-#include "public.h"
 #include <limits.h>
 #include <malloc.h>
 #include <npapi.h>
@@ -235,6 +234,41 @@ static WCHAR ToUpperAsciiDriveLetter(WCHAR c) {
   return (c >= L'a' && c <= L'z') ? (WCHAR)(c - L'a' + L'A') : c;
 }
 
+static BOOL IsDriveLetterMountPoint(LPCWSTR mountPoint) {
+  return mountPoint != NULL && IsAsciiDriveLetter(mountPoint[0]) &&
+         mountPoint[1] == L':' && mountPoint[2] == L'\\' &&
+         mountPoint[3] == L'\0';
+}
+
+static const DOKAN_MOUNT_POINT_INFO *FindMountPointAtIndex(
+    const DOKAN_MOUNT_POINT_INFO *list, ULONG count, ULONG index) {
+  if (index >= count) {
+    return NULL;
+  }
+  const DOKAN_MOUNT_POINT_INFO *entry = list;
+  for (ULONG i = 0; i < index && entry != NULL; ++i) {
+    entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry);
+  }
+  return entry;
+}
+
+static BOOL MatchesCancelTarget(const DOKAN_MOUNT_POINT_INFO *entry,
+                                BOOL isDriveLetter, LPCWSTR driveMountPoint,
+                                LPCWSTR uncCandidate, size_t uncCandidateLen) {
+  if (isDriveLetter) {
+    return CompareStringOrdinal(entry->MountPoint, -1, driveMountPoint, -1,
+                                /*bIgnoreCase=*/TRUE) == CSTR_EQUAL;
+  }
+  size_t entryUncLen = wcslen(entry->UNCName);
+  while (entryUncLen > 0 && entry->UNCName[entryUncLen - 1] == L'\\') {
+    --entryUncLen;
+  }
+  return entryUncLen > 1 && entryUncLen <= (size_t)INT_MAX &&
+         CompareStringOrdinal(uncCandidate, (int)uncCandidateLen,
+                              entry->UNCName, (int)entryUncLen,
+                              /*bIgnoreCase=*/TRUE) == CSTR_EQUAL;
+}
+
 DWORD APIENTRY NPCancelConnection(__in LPWSTR Name, __in BOOL Force) {
   DbgPrintW(L"NpCancelConnection %s %d\n", Name ? Name : L"(null)", Force);
 
@@ -250,12 +284,12 @@ DWORD APIENTRY NPCancelConnection(__in LPWSTR Name, __in BOOL Force) {
   BOOL isUncName = (!isDriveLetter && nameLen > 2 && Name[0] == L'\\' &&
                     Name[1] == L'\\' && Name[2] != L'\\');
 
-  WCHAR dosDevice[] = L"\\DosDevices\\C:";
+  WCHAR driveMountPoint[] = L"C:\\";
   LPCWSTR uncCandidate = NULL;
   size_t uncCandidateLen = 0;
 
   if (isDriveLetter) {
-    dosDevice[12] = ToUpperAsciiDriveLetter(Name[0]);
+    driveMountPoint[0] = ToUpperAsciiDriveLetter(Name[0]);
   } else if (isUncName) {
     uncCandidate = &Name[1];
     uncCandidateLen = nameLen - 1;
@@ -270,7 +304,7 @@ DWORD APIENTRY NPCancelConnection(__in LPWSTR Name, __in BOOL Force) {
   }
 
   ULONG nbRead = 0;
-  PDOKAN_MOUNT_POINT_INFO dokanMountPointInfo =
+  const DOKAN_MOUNT_POINT_INFO *dokanMountPointInfo =
       DokanGetMountPointList(FALSE, &nbRead);
   if (dokanMountPointInfo == NULL) {
     DbgPrintW(L"NPCancelConnection DokanGetMountPointList failed\n");
@@ -282,68 +316,30 @@ DWORD APIENTRY NPCancelConnection(__in LPWSTR Name, __in BOOL Force) {
     currentSessionId = 0;
   }
 
-  const WCHAR dosPrefix[] = L"\\DosDevices\\";
-  const size_t dosPrefixLen = ARRAYSIZE(dosPrefix) - 1;
-  WCHAR removeTarget[MAX_PATH];
-  removeTarget[0] = L'\0';
-  BOOL shouldRemove = FALSE;
-
-  for (ULONG i = 0; i < nbRead; ++i) {
-    if (dokanMountPointInfo[i].SessionId != (ULONG)-1 &&
-        dokanMountPointInfo[i].SessionId != currentSessionId) {
+  LPCWSTR matchedMountPoint = NULL;
+  const DOKAN_MOUNT_POINT_INFO *entry = dokanMountPointInfo;
+  for (ULONG i = 0; i < nbRead && entry != NULL;
+       ++i, entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry)) {
+    if (entry->SessionId != (ULONG)-1 && entry->SessionId != currentSessionId) {
       continue;
     }
-
-    BOOL matched = FALSE;
-    if (isDriveLetter) {
-      size_t mountPointLen =
-          wcsnlen(dokanMountPointInfo[i].MountPoint,
-                  ARRAYSIZE(dokanMountPointInfo[i].MountPoint));
-      matched = (mountPointLen <= (size_t)INT_MAX &&
-                 CompareStringOrdinal(dokanMountPointInfo[i].MountPoint,
-                                      (int)mountPointLen, dosDevice, -1,
-                                      /*bIgnoreCase=*/TRUE) == CSTR_EQUAL);
-    } else {
-      size_t entryUncLen = wcsnlen(dokanMountPointInfo[i].UNCName,
-                                   ARRAYSIZE(dokanMountPointInfo[i].UNCName));
-      while (entryUncLen > 0 &&
-             dokanMountPointInfo[i].UNCName[entryUncLen - 1] == L'\\') {
-        --entryUncLen;
-      }
-      matched = (entryUncLen > 1 && entryUncLen <= (size_t)INT_MAX &&
-                 CompareStringOrdinal(uncCandidate, (int)uncCandidateLen,
-                                      dokanMountPointInfo[i].UNCName,
-                                      (int)entryUncLen,
-                                      /*bIgnoreCase=*/TRUE) == CSTR_EQUAL);
-    }
-
-    if (matched && (dokanMountPointInfo[i].MountOptions &
-                    DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT)) {
-      LPCWSTR mountPoint = dokanMountPointInfo[i].MountPoint;
-      size_t mountPointLen =
-          wcsnlen(mountPoint, ARRAYSIZE(dokanMountPointInfo[i].MountPoint));
-      LPCWSTR targetSrc = mountPoint;
-      size_t targetLen = mountPointLen;
-      if (mountPointLen >= dosPrefixLen &&
-          CompareStringOrdinal(mountPoint, (int)dosPrefixLen, dosPrefix,
-                               (int)dosPrefixLen,
-                               /*bIgnoreCase=*/TRUE) == CSTR_EQUAL) {
-        targetSrc = mountPoint + dosPrefixLen;
-        targetLen = mountPointLen - dosPrefixLen;
-      }
-      if (targetLen > 0 &&
-          SUCCEEDED(StringCchCopyNW(removeTarget, ARRAYSIZE(removeTarget),
-                                    targetSrc, targetLen))) {
-        shouldRemove = TRUE;
-        break;
-      }
+    if ((entry->MountOptions & DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE) !=
+            0ULL &&
+        entry->MountPoint[0] != L'\0' &&
+        MatchesCancelTarget(entry, isDriveLetter, driveMountPoint, uncCandidate,
+                            uncCandidateLen)) {
+      matchedMountPoint = entry->MountPoint;
+      break;
     }
   }
 
+  const BOOL shouldRemove = (matchedMountPoint != NULL);
+  const BOOL removed =
+      shouldRemove ? DokanRemoveMountPoint(matchedMountPoint) : FALSE;
   DokanReleaseMountPointList(dokanMountPointInfo);
 
   if (shouldRemove) {
-    if (DokanRemoveMountPoint(removeTarget)) {
+    if (removed) {
       DbgPrintW(L"NpCancelConnection: DokanRemoveMountPoint succeeded\n");
       return WN_SUCCESS;
     }
@@ -360,9 +356,13 @@ DWORD APIENTRY NPGetConnection(__in LPWSTR LocalName, __out LPWSTR RemoteName,
                                __inout LPDWORD BufferSize) {
   DbgPrintW(L"NpGetConnection %s, %d\n", LocalName, *BufferSize);
 
+  if (!IsAsciiDriveLetter(LocalName[0])) {
+    return WN_NOT_CONNECTED;
+  }
+
   ULONG nbRead = 0;
-  WCHAR dosDevice[] = L"\\DosDevices\\C:";
-  PDOKAN_MOUNT_POINT_INFO dokanMountPointInfo =
+  WCHAR driveMountPoint[] = L"C:\\";
+  const DOKAN_MOUNT_POINT_INFO *dokanMountPointInfo =
       DokanGetMountPointList(FALSE, &nbRead);
   if (dokanMountPointInfo == NULL) {
     DbgPrintW(L"NpGetConnection DokanGetMountPointList failed\n");
@@ -374,36 +374,53 @@ DWORD APIENTRY NPGetConnection(__in LPWSTR LocalName, __out LPWSTR RemoteName,
     currentSessionId = 0;
   }
 
-  dosDevice[12] = LocalName[0];
+  driveMountPoint[0] = ToUpperAsciiDriveLetter(LocalName[0]);
 
-  for (unsigned int i = 0; i < nbRead; ++i) {
-    if ((dokanMountPointInfo[i].SessionId == -1 ||
-        dokanMountPointInfo[i].SessionId == currentSessionId) &&
-        wcscmp(dokanMountPointInfo[i].MountPoint, dosDevice) == 0) {
-      if (wcscmp(dokanMountPointInfo[i].UNCName, L"") == 0) {
-        DokanReleaseMountPointList(dokanMountPointInfo);
-        // No UNC, always return success
-        if (*BufferSize == 0)
-          return WN_MORE_DATA;
-        RemoteName[0] = L'\0';
-        *BufferSize = sizeof(WCHAR);
-        return WN_SUCCESS;
-      }
-
-      /* Include trailing 0 and leading '\' */
-      DWORD len =
-          (lstrlenW(dokanMountPointInfo[i].UNCName) + 2) * sizeof(WCHAR);
-      if (len > *BufferSize) {
-        *BufferSize = len;
-        DokanReleaseMountPointList(dokanMountPointInfo);
+  const DOKAN_MOUNT_POINT_INFO *entry = dokanMountPointInfo;
+  for (ULONG i = 0; i < nbRead && entry != NULL;
+       ++i, entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry)) {
+    if ((entry->SessionId != (ULONG)-1 &&
+         entry->SessionId != currentSessionId) ||
+        CompareStringOrdinal(entry->MountPoint, -1, driveMountPoint, -1,
+                             /*bIgnoreCase=*/TRUE) != CSTR_EQUAL) {
+      continue;
+    }
+    if (entry->UNCName[0] == L'\0') {
+      DokanReleaseMountPointList(dokanMountPointInfo);
+      // No UNC, always return success
+      if (*BufferSize == 0) {
         return WN_MORE_DATA;
       }
-      RemoteName[0] = L'\\';
-      CopyMemory(&RemoteName[1], dokanMountPointInfo[i].UNCName, len);
-      *BufferSize = len;
-      DokanReleaseMountPointList(dokanMountPointInfo);
+      if (RemoteName == NULL) {
+        return WN_BAD_VALUE;
+      }
+      RemoteName[0] = L'\0';
+      *BufferSize = sizeof(WCHAR);
       return WN_SUCCESS;
     }
+
+    /* Include trailing 0 and leading '\' */
+    const size_t uncChars = wcslen(entry->UNCName);
+    if (uncChars > (size_t)(MAXDWORD / sizeof(WCHAR)) - 2u) {
+      DokanReleaseMountPointList(dokanMountPointInfo);
+      return WN_BAD_NETNAME;
+    }
+    const DWORD uncBytes = (DWORD)((uncChars + 1u) * sizeof(WCHAR));
+    const DWORD len = uncBytes + (DWORD)sizeof(WCHAR);
+    if (len > *BufferSize) {
+      *BufferSize = len;
+      DokanReleaseMountPointList(dokanMountPointInfo);
+      return WN_MORE_DATA;
+    }
+    if (RemoteName == NULL) {
+      DokanReleaseMountPointList(dokanMountPointInfo);
+      return WN_BAD_VALUE;
+    }
+    RemoteName[0] = L'\\';
+    CopyMemory(&RemoteName[1], entry->UNCName, uncBytes);
+    *BufferSize = len;
+    DokanReleaseMountPointList(dokanMountPointInfo);
+    return WN_SUCCESS;
   }
   DokanReleaseMountPointList(dokanMountPointInfo);
   return WN_NOT_CONNECTED;
@@ -696,7 +713,7 @@ DWORD APIENTRY NPEnumResource(__in HANDLE Enum, __in LPDWORD Count,
   PWCHAR pStrings = (PWCHAR)((PBYTE)Buffer + *BufferSize);
   PWCHAR pDst;
   ULONG nbRead = 0;
-  PDOKAN_MOUNT_POINT_INFO dokanMountPointInfo =
+  const DOKAN_MOUNT_POINT_INFO *dokanMountPointInfo =
       DokanGetMountPointList(TRUE, &nbRead);
   if (dokanMountPointInfo == NULL) {
     DbgPrintW(L"NPEnumResource DokanGetMountPointList failed\n");
@@ -709,15 +726,16 @@ DWORD APIENTRY NPEnumResource(__in HANDLE Enum, __in LPDWORD Count,
   DbgPrintW(L"NPEnumResource CurrentSesstionID: %d\n", sessionId);
   DbgPrintW(L"NPEnumResource nbRead: %d\n", nbRead);
 
-  while (cEntriesCopied < *Count && pCtx->index < nbRead) {
-    DbgPrintW(L"NPEnumResource SesstionID: %lu\n",
-              dokanMountPointInfo[pCtx->index].SessionId);
-    if (-1 != dokanMountPointInfo[pCtx->index].SessionId &&
-        sessionId != dokanMountPointInfo[pCtx->index].SessionId) {
+  const DOKAN_MOUNT_POINT_INFO *entry =
+      FindMountPointAtIndex(dokanMountPointInfo, nbRead, pCtx->index);
+  while (cEntriesCopied < *Count && pCtx->index < nbRead && entry != NULL) {
+    DbgPrintW(L"NPEnumResource SesstionID: %lu\n", entry->SessionId);
+    if (entry->SessionId != (ULONG)-1 && sessionId != entry->SessionId) {
       pCtx->index++;
+      entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry);
       continue;
     }
-    if (wcscmp(dokanMountPointInfo[pCtx->index].UNCName, L"") == 0) {
+    if (entry->UNCName[0] == L'\0') {
       DbgPrintW(L"NPEnumResource: end reached at index %lu\n", pCtx->index);
       break;
     }
@@ -725,11 +743,10 @@ DWORD APIENTRY NPEnumResource(__in HANDLE Enum, __in LPDWORD Count,
     if (pCtx->dwScope == RESOURCE_CONNECTED) {
       DbgPrintW(L"NPEnumResource: RESOURCE_CONNECTED\n");
 
-      if (lstrlenW(dokanMountPointInfo[pCtx->index].MountPoint) >
-        12 /* \DosDevices\C: */) {
+      if (IsDriveLetterMountPoint(entry->MountPoint)) {
         /* How many bytes is needed for the current NETRESOURCE data. */
         ULONG cbRemoteName =
-          (lstrlenW(dokanMountPointInfo[pCtx->index].UNCName) + 1) * sizeof(WCHAR);
+            (ULONG)((wcslen(entry->UNCName) + 1u) * sizeof(WCHAR));
         cbEntry = sizeof(NETRESOURCE);
         cbEntry += 3 * sizeof(WCHAR);            /* C:\0*/
         cbEntry += sizeof(WCHAR) + cbRemoteName; /* Leading \. */
@@ -753,13 +770,13 @@ DWORD APIENTRY NPEnumResource(__in HANDLE Enum, __in LPDWORD Count,
         pDst = pStrings;
 
         pNetResource->lpLocalName = pDst;
-        *pDst++ = dokanMountPointInfo[pCtx->index].MountPoint[12];
+        *pDst++ = entry->MountPoint[0];
         *pDst++ = L':';
         *pDst++ = L'\0';
 
         pNetResource->lpRemoteName = pDst;
         *pDst++ = L'\\';
-        CopyMemory(pDst, dokanMountPointInfo[pCtx->index].UNCName, cbRemoteName);
+        CopyMemory(pDst, entry->UNCName, cbRemoteName);
         pDst += cbRemoteName / sizeof(WCHAR);
 
         pNetResource->lpComment = NULL;
@@ -775,14 +792,14 @@ DWORD APIENTRY NPEnumResource(__in HANDLE Enum, __in LPDWORD Count,
       }
 
       pCtx->index++;
+      entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry);
     } else if (pCtx->dwScope == RESOURCE_GLOBALNET) {
       DbgPrintW(L"NPEnumResource: RESOURCE_GLOBALNET: root %d\n", pCtx->fRoot);
 
       if (pCtx->fRoot) {
-        WCHAR *lpServerName = NULL;
+        const WCHAR *lpServerName = NULL;
         ULONG ulServerName = 0;
-        parseServerName(&dokanMountPointInfo[pCtx->index].UNCName[1], &lpServerName,
-          &ulServerName);
+        parseServerName(&entry->UNCName[1], &lpServerName, &ulServerName);
 
         /* Return server.
         * Determine the space needed for this entry.
@@ -824,10 +841,11 @@ DWORD APIENTRY NPEnumResource(__in HANDLE Enum, __in LPDWORD Count,
         cEntriesCopied++;
 
         pCtx->index++;
+        entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry);
       } else {
         /* How many bytes is needed for the current NETRESOURCE data. */
         ULONG cbRemoteName =
-          (lstrlenW(dokanMountPointInfo[pCtx->index].UNCName) + 1) * sizeof(WCHAR);
+            (ULONG)((wcslen(entry->UNCName) + 1u) * sizeof(WCHAR));
         cbEntry = sizeof(NETRESOURCE);
         /* Remote name: \\ + server + \ + name. */
         cbEntry += 1 * sizeof(WCHAR) + cbRemoteName;
@@ -853,7 +871,7 @@ DWORD APIENTRY NPEnumResource(__in HANDLE Enum, __in LPDWORD Count,
 
         pNetResource->lpRemoteName = pDst;
         *pDst++ = L'\\';
-        CopyMemory(pDst, dokanMountPointInfo[pCtx->index].UNCName, cbRemoteName);
+        CopyMemory(pDst, entry->UNCName, cbRemoteName);
         pDst += cbRemoteName / sizeof(WCHAR);
 
         pNetResource->lpComment = NULL;
@@ -868,6 +886,7 @@ DWORD APIENTRY NPEnumResource(__in HANDLE Enum, __in LPDWORD Count,
         pNetResource++;
 
         pCtx->index++;
+        entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry);
       }
     } else if (pCtx->dwScope == 6) {
       DbgPrintW(L"NPEnumResource: dwScope 6\n");
@@ -882,8 +901,7 @@ DWORD APIENTRY NPEnumResource(__in HANDLE Enum, __in LPDWORD Count,
   *Count = cEntriesCopied;
 
   if (cEntriesCopied == 0 && dwStatus == WN_SUCCESS) {
-    if (pCtx->index >= nbRead ||
-        wcscmp(dokanMountPointInfo[pCtx->index].UNCName, L"") == 0) {
+    if (pCtx->index >= nbRead || entry == NULL || entry->UNCName[0] == L'\0') {
       dwStatus = WN_NO_MORE_ENTRIES;
     } else {
       DbgPrintW(L"NPEnumResource: More Data Needed - %d\n", cbEntry);
