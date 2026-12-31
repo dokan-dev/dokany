@@ -221,6 +221,7 @@ void finish_named_stream_cleanup_locked(
 // open_existing_node_locked.
 void release_and_update_delete_state_locked(open_handle *handle,
                                             bool kernel_delete_pending,
+                                            bool clear_delete_on_close,
                                             bool allow_base_delete,
                                             bool update_last_access) {
   const std::shared_ptr<filenode>& node = handle->node;
@@ -234,6 +235,9 @@ void release_and_update_delete_state_locked(open_handle *handle,
   release_handle_counts_locked(node.get(), stream.get(),
                                handle->share_reservation_mask,
                                handle->opened_plain_base_file);
+  if (clear_delete_on_close) {
+    handle->opened_delete_on_close.store(false);
+  }
   const bool delete_on_close = handle->opened_delete_on_close.load();
   if (stream->is_named_stream_locked()) {
     finish_named_stream_cleanup_locked(
@@ -565,9 +569,9 @@ void fs_filenodes::cleanup_delete_directory_handle(open_handle *handle,
     const bool can_delete_dir = node != root_ && node->children.empty();
     {
       std::lock_guard<std::mutex> stream_lock(stream->stream_mutex);
-      release_and_update_delete_state_locked(handle, kernel_delete_pending,
-                                             can_delete_dir,
-                                             last_access_updates_enabled_);
+      release_and_update_delete_state_locked(
+          handle, kernel_delete_pending, /*clear_delete_on_close=*/false,
+          can_delete_dir, last_access_updates_enabled_);
     }
     unlinked = unlink_if_deleted_locked(node, can_delete_dir);
   }
@@ -575,7 +579,8 @@ void fs_filenodes::cleanup_delete_directory_handle(open_handle *handle,
 }
 
 void fs_filenodes::cleanup_handle(open_handle *handle,
-                                  bool kernel_delete_pending) {
+                                  bool kernel_delete_pending,
+                                  bool unpromoted_open_cancelled) {
   if (handle == nullptr || handle->node == nullptr ||
       handle->stream == nullptr) {
     return;
@@ -587,11 +592,15 @@ void fs_filenodes::cleanup_handle(open_handle *handle,
   const std::shared_ptr<filenode> &node = handle->node;
   const std::shared_ptr<file_stream> &stream = handle->stream;
 
+  const bool clear_delete_on_close =
+      unpromoted_open_cancelled && !kernel_delete_pending;
+
   // Take exclusive tree_mutex_ upfront only for directory base handles that
   // actively confirm deletion; ordinary directory/file/stream cleanups avoid
   // tree_mutex_ unless the last handle triggers an unlink.
   if (handle->is_directory_base_handle() &&
-      (handle->opened_delete_on_close.load() || kernel_delete_pending)) {
+      ((!clear_delete_on_close && handle->opened_delete_on_close.load()) ||
+       kernel_delete_pending)) {
     cleanup_delete_directory_handle(handle, kernel_delete_pending);
     return;
   }
@@ -601,9 +610,9 @@ void fs_filenodes::cleanup_handle(open_handle *handle,
     std::unique_lock<std::shared_mutex> node_lock(node->node_mutex);
     std::lock_guard<std::mutex> stream_lock(stream->stream_mutex);
     constexpr bool kAllowBaseDelete = true;
-    release_and_update_delete_state_locked(handle, kernel_delete_pending,
-                                           kAllowBaseDelete,
-                                           last_access_updates_enabled_);
+    release_and_update_delete_state_locked(
+        handle, kernel_delete_pending, clear_delete_on_close, kAllowBaseDelete,
+        last_access_updates_enabled_);
     need_tree_cleanup = !node->unlinked && node->delete_pending &&
                         node->total_open_handles == 0;
   }

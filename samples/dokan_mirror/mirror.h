@@ -56,11 +56,11 @@ void MirrorDbgPrint(_In_ LPCWSTR Format, ...);
 // Logs the requesting user's account and domain when g_DebugMode is enabled.
 void MirrorPrintUserName(_In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
-#define MirrorCheckFlag(val, flag)        \
-  do {                                    \
-    if ((val) & (flag)) {                 \
-      MirrorDbgPrint(L"\t" L#flag L"\n"); \
-    }                                     \
+#define MirrorCheckFlag(val, flag)       \
+  do {                                   \
+    if ((val) & (flag)) {                \
+      MirrorDbgPrint(L"\t" #flag L"\n"); \
+    }                                    \
   } while (0)
 
 #endif  // MIRROR_H_

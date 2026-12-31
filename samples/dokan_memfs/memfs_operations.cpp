@@ -146,6 +146,18 @@ memfs_createfile(LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
   return status;
 }
 
+// Returns true when an open was cancelled without dokan3.sys having promoted
+// its FILE_DELETE_ON_CLOSE flag to the FCB. On a real non-final IRP_MJ_CLEANUP
+// with FO_FILE_OPEN_CANCELLED, dokan3.sys is report-only and still sets
+// DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE when promoting deletion.
+static bool is_unpromoted_open_cancelled(
+    const DOKAN_FILE_INFO *dokan_file_info) {
+  constexpr ULONG kCancelMask = DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED |
+                                DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE;
+  return (dokan_file_info->Flags & kCancelMask) ==
+         DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED;
+}
+
 // IRP_MJ_CLEANUP contract: runs when the last user handle closes. Immediately
 // releases share reservations and unlinks delete-pending objects when the last
 // handle closes (delegating unlink timestamps and tunneling to fs_filenodes),
@@ -157,11 +169,12 @@ memfs_cleanup(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info) {
   if (fs == nullptr) {
     return;
   }
-  spdlog::info(L"Cleanup: {} DeletePending={}", file_name,
-               dokan_file_info->DeletePending != 0);
+  spdlog::info(L"Cleanup: {} DeletePending={} Flags={:#x}", file_name,
+               dokan_file_info->DeletePending != 0, dokan_file_info->Flags);
   open_handle* handle = get_open_handle(dokan_file_info);
   if (handle != nullptr) {
-    fs->cleanup_handle(handle, dokan_file_info->DeletePending != 0);
+    fs->cleanup_handle(handle, dokan_file_info->DeletePending != 0,
+                       is_unpromoted_open_cancelled(dokan_file_info));
   }
 }
 
@@ -179,9 +192,11 @@ memfs_closefile(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info) {
   fs_filenodes* fs = get_fs(dokan_file_info);
   if (fs != nullptr) {
     // Idempotent fallback in case CloseFile runs after abnormal teardown
-    // without a prior Cleanup. CloseFile receives a descriptor with
-    // per-request flags cleared, so DeletePending is always 0 here.
-    fs->cleanup_handle(handle.get(), /*kernel_delete_pending=*/false);
+    // without a prior Cleanup. CloseFile receives a fresh descriptor with
+    // DeletePending cleared; OPEN_CANCELLED is preserved on orphaned or
+    // locally rejected create retirement.
+    fs->cleanup_handle(handle.get(), /*kernel_delete_pending=*/false,
+                       is_unpromoted_open_cancelled(dokan_file_info));
   }
 }
 

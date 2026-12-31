@@ -2960,13 +2960,29 @@ struct OrphanHookState {
   std::atomic<ULONG64> close_dokan_ctx{UINT64_MAX};
   std::atomic<ULONG> cleanup_pid{0};
   std::atomic<ULONG> close_pid{0};
+  std::atomic<ULONG64> create_fcb_id{0};
+  std::atomic<int> set_disp_count{0};
   std::atomic<int> close_count{0};
   std::mutex meta_mu;
   std::wstring cleanup_path;
   std::wstring close_path;
+  DOKAN_FILE_INFO cleanup_info{};
+  DOKAN_FILE_INFO close_info{};
   fstest::core::UniqueHandle cleanup_ev;
   fstest::core::UniqueHandle close_ev;
 };
+
+void ExpectCleanFileInfoFields(const DOKAN_FILE_INFO &info,
+                               ULONG64 expected_fcb_id, ULONG expected_flags) {
+  EXPECT_EQ(info.StructSize, sizeof(DOKAN_FILE_INFO));
+  EXPECT_EQ(info.Flags, expected_flags);
+  EXPECT_EQ(info.FcbId, expected_fcb_id);
+  EXPECT_EQ(info.LockKey, 0u);
+  EXPECT_EQ(info.CaseSensitive, FALSE);
+  EXPECT_EQ(info.Reserved0, 0u);
+  EXPECT_EQ(info.ReservedPtr, nullptr);
+  EXPECT_NE(info.DokanOptions, nullptr);
+}
 
 void InstallCreateOrphanHooks(const CreateOrphanSpec &spec,
                               const std::shared_ptr<ControllableFs> &fs,
@@ -2994,6 +3010,7 @@ void InstallCreateOrphanHooks(const CreateOrphanSpec &spec,
       return false;
     }
     if (!hs->parked_once.exchange(true, std::memory_order_acq_rel)) {
+      hs->create_fcb_id.store(ctx.file_info->FcbId, std::memory_order_release);
       ctx.mutable_file_info->Context = tracked_ctx;
       if (!use_cancel &&
           GetDokanApi().ResetTimeout(/*timeout=*/1, ctx.file_info) != FALSE) {
@@ -3024,6 +3041,7 @@ void InstallCreateOrphanHooks(const CreateOrphanSpec &spec,
       {
         std::lock_guard<std::mutex> lock(hs->meta_mu);
         hs->cleanup_path = ctx.normalized_path;
+        hs->cleanup_info = *ctx.file_info;
       }
       hs->cleanup_count.fetch_add(1, std::memory_order_acq_rel);
       ::SetEvent(hs->cleanup_ev.get());
@@ -3044,9 +3062,17 @@ void InstallCreateOrphanHooks(const CreateOrphanSpec &spec,
       {
         std::lock_guard<std::mutex> lock(hs->meta_mu);
         hs->close_path = ctx.normalized_path;
+        hs->close_info = *ctx.file_info;
       }
       hs->close_count.fetch_add(1, std::memory_order_acq_rel);
       ::SetEvent(hs->close_ev.get());
+    }
+    return false;
+  });
+  fs->SetHook(FsOp::kSetDisposition, [tracked_ctx, hs](const OpContext &ctx,
+                                                       NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->Context == tracked_ctx) {
+      hs->set_disp_count.fetch_add(1, std::memory_order_acq_rel);
     }
     return false;
   });
@@ -3079,9 +3105,17 @@ void AssertOrphanCleanupAndClose(const std::shared_ptr<ControllableFs> &fs,
   const ULONG self_pid = ::GetCurrentProcessId();
   EXPECT_EQ(hs->cleanup_pid.load(std::memory_order_acquire), self_pid);
   EXPECT_EQ(hs->close_pid.load(std::memory_order_acquire), self_pid);
+  EXPECT_EQ(hs->set_disp_count.load(std::memory_order_acquire), 0);
+  const ULONG64 create_fcb_id =
+      hs->create_fcb_id.load(std::memory_order_acquire);
+  EXPECT_NE(create_fcb_id, 0u);
   std::lock_guard<std::mutex> lock(hs->meta_mu);
   EXPECT_EQ(hs->cleanup_path, L"\\ORPHAN_CREATE.BIN");
   EXPECT_EQ(hs->close_path, L"\\ORPHAN_CREATE.BIN");
+  ExpectCleanFileInfoFields(hs->cleanup_info, create_fcb_id,
+                            DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+  ExpectCleanFileInfoFields(hs->close_info, create_fcb_id,
+                            DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
 }
 
 void RunCreateOrphanSubcase(const CreateOrphanSpec &spec,
@@ -3383,6 +3417,9 @@ struct DirOrphanRaceState {
   std::atomic<ULONG64> close_dokan_ctx{UINT64_MAX};
   std::atomic<ULONG> cleanup_pid{0};
   std::atomic<ULONG> close_pid{0};
+  std::atomic<ULONG64> create_fcb_id{0};
+  DOKAN_FILE_INFO cleanup_info{};
+  DOKAN_FILE_INFO close_info{};
 
   bool Init(DWORD wait_ms) {
     self_pid = ::GetCurrentProcessId();
@@ -3403,6 +3440,8 @@ struct DirOrphanRaceState {
       active_key = std::move(key);
       active_ctx = ctx;
       parked_once = false;
+      cleanup_info = {};
+      close_info = {};
     }
     opener_path = std::move(path);
     opened_handle.reset();
@@ -3419,6 +3458,7 @@ struct DirOrphanRaceState {
     close_dokan_ctx.store(UINT64_MAX, std::memory_order_release);
     cleanup_pid.store(0, std::memory_order_release);
     close_pid.store(0, std::memory_order_release);
+    create_fcb_id.store(0, std::memory_order_release);
     ::ResetEvent(entered_ev.get());
     ::ResetEvent(release_ev.get());
     ::ResetEvent(cleanup_ev.get());
@@ -3462,6 +3502,7 @@ void InstallDirOrphanRaceHooks(const std::shared_ptr<ControllableFs> &fs,
       *status_out = STATUS_CANCELLED;
       return true;
     }
+    st->create_fcb_id.store(ctx.file_info->FcbId, std::memory_order_release);
     ctx.mutable_file_info->Context = tracked_ctx;
     ctx.mutable_file_info->IsDirectory = TRUE;
     ::SetEvent(st->entered_ev.get());
@@ -3489,6 +3530,10 @@ void InstallDirOrphanRaceHooks(const std::shared_ptr<ControllableFs> &fs,
     st->cleanup_dokan_ctx.store(ctx.file_info->DokanContext,
                                 std::memory_order_release);
     st->cleanup_pid.store(ctx.file_info->ProcessId, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->cleanup_info = *ctx.file_info;
+    }
     st->cleanup_count.fetch_add(1, std::memory_order_acq_rel);
     ::SetEvent(st->cleanup_ev.get());
     return false;
@@ -3509,6 +3554,10 @@ void InstallDirOrphanRaceHooks(const std::shared_ptr<ControllableFs> &fs,
     st->close_dokan_ctx.store(ctx.file_info->DokanContext,
                               std::memory_order_release);
     st->close_pid.store(ctx.file_info->ProcessId, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->close_info = *ctx.file_info;
+    }
     st->close_count.fetch_add(1, std::memory_order_acq_rel);
     ::SetEvent(st->close_ev.get());
     return false;
@@ -3581,6 +3630,16 @@ void RunDirOrphanRaceIteration(int iter, const ScopedMount &mount,
             st->close_seq.load(std::memory_order_acquire));
   EXPECT_TRUE(st->cleanup_is_dir.load(std::memory_order_acquire));
   EXPECT_TRUE(st->close_is_dir.load(std::memory_order_acquire));
+  const ULONG64 create_fcb_id =
+      st->create_fcb_id.load(std::memory_order_acquire);
+  EXPECT_NE(create_fcb_id, 0u);
+  DOKAN_FILE_INFO cleanup_info{};
+  DOKAN_FILE_INFO close_info{};
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    cleanup_info = st->cleanup_info;
+    close_info = st->close_info;
+  }
 
   if (!opened) {
     ++(*canceled_count);
@@ -3591,6 +3650,10 @@ void RunDirOrphanRaceIteration(int iter, const ScopedMount &mount,
     EXPECT_EQ(st->close_dokan_ctx.load(std::memory_order_acquire), 0u);
     EXPECT_EQ(st->cleanup_pid.load(std::memory_order_acquire), st->self_pid);
     EXPECT_EQ(st->close_pid.load(std::memory_order_acquire), st->self_pid);
+    ExpectCleanFileInfoFields(cleanup_info, create_fcb_id,
+                              DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+    ExpectCleanFileInfoFields(close_info, create_fcb_id,
+                              DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
 
     const auto std_info = fstest::core::QueryStandardInfo(pin_h.get());
     ASSERT_EQ(std_info.status, STATUS_SUCCESS)
@@ -3602,6 +3665,14 @@ void RunDirOrphanRaceIteration(int iter, const ScopedMount &mount,
         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
     EXPECT_TRUE(reopen_h.valid())
         << fstest::core::FormatWin32Error(::GetLastError());
+  } else {
+    // pin_h is still open, so closing the FILE_DELETE_ON_CLOSE directory handle
+    // is a non-final cleanup carrying HANDLE_DELETE_ON_CLOSE.
+    EXPECT_FALSE(st->cleanup_delete_pending.load(std::memory_order_acquire));
+    EXPECT_EQ(st->close_dokan_ctx.load(std::memory_order_acquire), 0u);
+    ExpectCleanFileInfoFields(cleanup_info, create_fcb_id,
+                              DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE);
+    ExpectCleanFileInfoFields(close_info, create_fcb_id, 0u);
   }
   pin_h.reset();
 }

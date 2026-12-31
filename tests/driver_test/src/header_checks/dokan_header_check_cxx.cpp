@@ -267,6 +267,67 @@ static_assert(offsetof(DOKAN_OPTIONS, ReservedPtr) + sizeof(PVOID) ==
 static_assert(std::is_same_v<decltype(DOKAN_OPTIONS::VolumeSecurityDescriptor),
                              const VOID *>);
 
+// DOKAN_FILE_INFO flags and layout (56 B on Win32, 64 B on x64/ARM64, 0
+// implicit padding even under ambient pack(1)).
+static_assert(DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED == (1u << 0));
+static_assert(DOKAN_FILE_INFO_FLAG_CHILD_PROBE == (1u << 1));
+static_assert(DOKAN_FILE_INFO_FLAG_NESTED == (1u << 2));
+static_assert(DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE == (1u << 3));
+static_assert((DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED +
+               DOKAN_FILE_INFO_FLAG_CHILD_PROBE + DOKAN_FILE_INFO_FLAG_NESTED +
+               DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE) ==
+              (DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED |
+               DOKAN_FILE_INFO_FLAG_CHILD_PROBE | DOKAN_FILE_INFO_FLAG_NESTED |
+               DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE));
+#if DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED != 1u || \
+    DOKAN_FILE_INFO_FLAG_CHILD_PROBE != 2u ||    \
+    DOKAN_FILE_INFO_FLAG_NESTED != 4u ||         \
+    DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE != 8u
+#error "DOKAN_FILE_INFO_FLAG_* macros must evaluate cleanly in #if expressions"
+#endif
+#if defined(DOKAN_FILE_INFO_FLAG_UNLINKED) ||           \
+    defined(DOKAN_FILE_INFO_FLAG_HAS_ACTIVE_SECTION) || \
+    defined(DOKAN_FILE_INFO_FLAG_STREAM_RENAME) ||      \
+    defined(DOKAN_FILE_INFO_FLAG_FLUSH_AND_PURGE)
+#error "Reserved 3.x DOKAN_FILE_INFO_FLAG_* bits must remain comment-only"
+#endif
+static_assert(sizeof(DOKAN_FILE_INFO) == (sizeof(void *) == 8 ? 64u : 56u));
+static_assert(sizeof(DOKAN_FILE_INFO) == 48u + 2u * sizeof(PVOID));
+static_assert((sizeof(DOKAN_FILE_INFO) & 7u) == 0u);
+static_assert(DOKAN_FILE_INFO_V3_0_SIZE == sizeof(DOKAN_FILE_INFO));
+static_assert(offsetof(DOKAN_FILE_INFO, StructSize) == 0u);
+static_assert(offsetof(DOKAN_FILE_INFO, Flags) == 4u);
+static_assert(offsetof(DOKAN_FILE_INFO, Context) == 8u);
+static_assert(offsetof(DOKAN_FILE_INFO, DokanContext) == 16u);
+static_assert(offsetof(DOKAN_FILE_INFO, FcbId) == 24u);
+static_assert(offsetof(DOKAN_FILE_INFO, ProcessId) == 32u);
+static_assert(offsetof(DOKAN_FILE_INFO, LockKey) == 36u);
+static_assert(offsetof(DOKAN_FILE_INFO, IsDirectory) == 40u);
+static_assert(offsetof(DOKAN_FILE_INFO, DeletePending) == 41u);
+static_assert(offsetof(DOKAN_FILE_INFO, PagingIo) == 42u);
+static_assert(offsetof(DOKAN_FILE_INFO, SynchronousIo) == 43u);
+static_assert(offsetof(DOKAN_FILE_INFO, Nocache) == 44u);
+static_assert(offsetof(DOKAN_FILE_INFO, WriteToEndOfFile) == 45u);
+static_assert(offsetof(DOKAN_FILE_INFO, CaseSensitive) == 46u);
+static_assert(offsetof(DOKAN_FILE_INFO, Reserved0) == 47u);
+static_assert(offsetof(DOKAN_FILE_INFO, DokanOptions) == 48u);
+static_assert(offsetof(DOKAN_FILE_INFO, ReservedPtr) == 48u + sizeof(void *));
+static_assert(offsetof(DOKAN_FILE_INFO, ReservedPtr) + sizeof(PVOID) ==
+              sizeof(DOKAN_FILE_INFO));
+static_assert(std::is_same_v<decltype(DOKAN_FILE_INFO::StructSize), ULONG>);
+static_assert(std::is_same_v<decltype(DOKAN_FILE_INFO::Flags), ULONG>);
+static_assert(std::is_same_v<decltype(DOKAN_FILE_INFO::FcbId), ULONG64>);
+static_assert(std::is_same_v<decltype(DOKAN_FILE_INFO::LockKey), ULONG>);
+static_assert(std::is_same_v<decltype(DOKAN_FILE_INFO::Reserved0), UCHAR>);
+static_assert(std::is_same_v<decltype(DOKAN_FILE_INFO::DokanOptions),
+                             const DOKAN_OPTIONS *>);
+static_assert(!std::is_convertible_v<decltype(DOKAN_FILE_INFO::DokanOptions),
+                                     PDOKAN_OPTIONS>);
+static_assert(std::is_same_v<decltype(DOKAN_FILE_INFO::ReservedPtr), PVOID>);
+template <typename T>
+concept HasProcessingContext = requires(const T &v) { v.ProcessingContext; };
+static_assert(!HasProcessingContext<DOKAN_FILE_INFO>);
+
 // DOKAN_OPERATIONS layout (104 B on Win32, 200 B on x64/ARM64, 0 tail padding).
 static_assert(sizeof(DOKAN_OPERATIONS) == (sizeof(void *) == 8 ? 200u : 104u));
 static_assert(DOKAN_OPERATIONS_V3_0_SIZE == sizeof(DOKAN_OPERATIONS));

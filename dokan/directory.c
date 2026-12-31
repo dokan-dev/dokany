@@ -176,9 +176,10 @@ static VOID DokanWriteDirectoryEntry(FILE_INFORMATION_CLASS DirectoryInfo,
 
 /**
  * \struct DOKAN_FILL_FIND_CONTEXT
- * \brief Per-dispatch fill context passed via DOKAN_FILE_INFO.ProcessingContext
- * so DokanFillFileData can latch allocation or validation failures even when a
- * filesystem ignores its non-zero return value.
+ * \brief Per-dispatch fill context stored on DOKAN_IO_EVENT.FillFindContext
+ * (resolved from DOKAN_FILE_INFO.DokanContext) so DokanFillFileData can latch
+ * allocation or validation failures even when a filesystem ignores its non-zero
+ * return value.
  */
 typedef struct _DOKAN_FILL_FIND_CONTEXT {
   /** Destination directory list collecting packed entries for the chunk. */
@@ -192,13 +193,14 @@ typedef struct _DOKAN_FILL_FIND_CONTEXT {
 
 int WINAPI DokanFillFileData(_In_ const DOKAN_FIND_DATA *FindData,
                              _In_ const DOKAN_FILE_INFO *FileInfo) {
-  assert(FileInfo != NULL && FileInfo->ProcessingContext != NULL);
-  if (FileInfo == NULL || FileInfo->ProcessingContext == NULL) {
+  if (FileInfo == NULL || FileInfo->DokanContext == 0) {
     return 1;
   }
+  const DOKAN_IO_EVENT *ioEvent =
+      (const DOKAN_IO_EVENT *)(UINT_PTR)FileInfo->DokanContext;
   PDOKAN_FILL_FIND_CONTEXT fillContext =
-      (PDOKAN_FILL_FIND_CONTEXT)FileInfo->ProcessingContext;
-  if (fillContext->FillError != STATUS_SUCCESS) {
+      (PDOKAN_FILL_FIND_CONTEXT)ioEvent->FillFindContext;
+  if (fillContext == NULL || fillContext->FillError != STATUS_SUCCESS) {
     return 1;
   }
   NTSTATUS status = DokanDirList_PushBack(fillContext->DirList, FindData);
@@ -586,7 +588,7 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
   DOKAN_FILL_FIND_CONTEXT fillContext;
   fillContext.DirList = dirList;
   fillContext.FillError = STATUS_SUCCESS;
-  IoEvent->DokanFileInfo.ProcessingContext = &fillContext;
+  IoEvent->FillFindContext = &fillContext;
 
   ULONG findFlags = 0;
   if (IoEvent->EventContext->Flags & SL_RETURN_SINGLE_ENTRY) {
@@ -669,6 +671,7 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
     DokanDirList_Clear(dirList);
     findFlags &= ~(ULONG)DOKAN_FIND_RESTART_SCAN;
   }
+  IoEvent->FillFindContext = NULL;
 
   if (fsStatus == STATUS_SUCCESS || fsStatus == STATUS_MORE_ENTRIES) {
     status = WriteDirectoryResults(IoEvent, dirList, baseIndex);
@@ -709,7 +712,6 @@ static NTSTATUS DispatchDirectoryInformationLocked(PDOKAN_IO_EVENT IoEvent,
     status = fsStatus;
   }
 
-  IoEvent->DokanFileInfo.ProcessingContext = NULL;
   return status;
 }
 

@@ -1070,6 +1070,7 @@ VOID DokanNotifyUnmounted(PDOKAN_INSTANCE DokanInstance) {
   if (DokanInstance->DokanOperations->Unmounted) {
     DOKAN_FILE_INFO fileInfo;
     RtlZeroMemory(&fileInfo, sizeof(DOKAN_FILE_INFO));
+    fileInfo.StructSize = sizeof(DOKAN_FILE_INFO);
     fileInfo.DokanOptions = DokanInstance->DokanOptions;
     // Ignore return value
     DokanInstance->DokanOperations->Unmounted(&fileInfo);

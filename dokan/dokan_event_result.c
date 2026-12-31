@@ -905,6 +905,9 @@ BOOL DokanSetupIoEventForProcessing(PDOKAN_IO_EVENT IoEvent) {
   const ULONG64 openId = IoEvent->EventContext->Context;
 
   IoEvent->DokanOpenInfo = NULL;
+  IoEvent->FillFindContext = NULL;
+  RtlZeroMemory(&IoEvent->DokanFileInfo, sizeof(IoEvent->DokanFileInfo));
+  IoEvent->DokanFileInfo.StructSize = sizeof(DOKAN_FILE_INFO);
   IoEvent->DokanFileInfo.DokanContext = (ULONG64)(UINT_PTR)IoEvent;
   IoEvent->DokanFileInfo.ProcessId = IoEvent->EventContext->ProcessId;
   IoEvent->DokanFileInfo.DokanOptions = IoEvent->DokanInstance->DokanOptions;
@@ -951,8 +954,9 @@ BOOL DokanSetupIoEventForProcessing(PDOKAN_IO_EVENT IoEvent) {
   IoEvent->DokanOpenInfo =
       CONTAINING_RECORD(entry, DOKAN_OPEN_INFO, TableEntry);
   IoEvent->DokanFileInfo.Context = IoEvent->DokanOpenInfo->UserContext;
+  IoEvent->DokanFileInfo.FcbId = IoEvent->DokanOpenInfo->FcbId;
   IoEvent->DokanFileInfo.IsDirectory =
-      (UCHAR)IoEvent->DokanOpenInfo->IsDirectory;
+      (UCHAR)(IoEvent->DokanOpenInfo->IsDirectory != 0);
 
   if (IoEvent->EventContext->FileFlags & DOKAN_PAGING_IO) {
     IoEvent->DokanFileInfo.PagingIo = 1;
@@ -1387,22 +1391,33 @@ PDOKAN_SHARED_FILENAME DokanOpenInfoAcquireFileName(
                                    OpenInfo->NameSlot);
 }
 
+typedef struct _DOKAN_RELEASED_OPEN {
+  ULONG64 UserContext;
+  ULONG64 FcbId;
+  ULONG ProcessId;
+  BOOL OrphanCleanupPending;
+  BOOL CleanedUp;
+  UCHAR IsDirectory;
+} DOKAN_RELEASED_OPEN;
+
 static VOID InitReleasedFileInfo(_Out_ PDOKAN_FILE_INFO FileInfo,
                                  _In_ const DOKAN_INSTANCE *Instance,
-                                 _In_ ULONG64 UserContext, _In_ ULONG ProcessId,
-                                 _In_ UCHAR IsDirectory) {
+                                 _In_ const DOKAN_RELEASED_OPEN *Released) {
   RtlZeroMemory(FileInfo, sizeof(*FileInfo));
-  FileInfo->Context = UserContext;
+  FileInfo->StructSize = sizeof(*FileInfo);
+  FileInfo->Flags =
+      Released->OrphanCleanupPending ? DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED : 0u;
+  FileInfo->Context = Released->UserContext;
+  FileInfo->FcbId = Released->FcbId;
+  FileInfo->ProcessId = Released->ProcessId;
+  FileInfo->IsDirectory = Released->IsDirectory;
   FileInfo->DokanOptions = Instance->DokanOptions;
-  FileInfo->ProcessId = ProcessId;
-  FileInfo->IsDirectory = IsDirectory;
 }
 
 static VOID InvokeReleasedOpenCallbacks(
     _Inout_ PDOKAN_INSTANCE Instance, _In_ LPCWSTR FileName,
-    _In_ BOOL OrphanCleanupPending, _In_ BOOL CleanedUp,
-    _In_ ULONG64 UserContext, _In_ ULONG ProcessId, _In_ UCHAR IsDirectory) {
-  if (OrphanCleanupPending &&
+    _In_ const DOKAN_RELEASED_OPEN *Released) {
+  if (Released->OrphanCleanupPending &&
       InterlockedCompareExchange(&Instance->UnmountedCalled, 0, 0) != 0) {
     return;
   }
@@ -1410,10 +1425,10 @@ static VOID InvokeReleasedOpenCallbacks(
   if (ops == NULL) {
     return;
   }
-  if (OrphanCleanupPending && !CleanedUp && ops->Cleanup != NULL) {
+  if (Released->OrphanCleanupPending && !Released->CleanedUp &&
+      ops->Cleanup != NULL) {
     DOKAN_FILE_INFO cleanupFileInfo;
-    InitReleasedFileInfo(&cleanupFileInfo, Instance, UserContext, ProcessId,
-                         IsDirectory);
+    InitReleasedFileInfo(&cleanupFileInfo, Instance, Released);
     ops->Cleanup(FileName, &cleanupFileInfo);
   }
   if (ops->CloseFile != NULL) {
@@ -1423,8 +1438,7 @@ static VOID InvokeReleasedOpenCallbacks(
     // above, always finish CloseFile so the pair is not split even if Unmounted
     // begins concurrently.
     DOKAN_FILE_INFO closeFileInfo;
-    InitReleasedFileInfo(&closeFileInfo, Instance, UserContext, ProcessId,
-                         IsDirectory);
+    InitReleasedFileInfo(&closeFileInfo, Instance, Released);
     ops->CloseFile(FileName, &closeFileInfo);
   }
 }
@@ -1445,13 +1459,15 @@ VOID DokanReleaseOpenInfo(PDOKAN_IO_EVENT IoEvent) {
   // recycle.
   PDOKAN_INSTANCE instance = IoEvent->DokanInstance;
   const BOOL closePending = openInfo->TableEntry.ClosePending;
-  const BOOL orphanCleanupPending = openInfo->TableEntry.OrphanCleanupPending;
-  const BOOL cleanedUp = (openInfo->CleanedUp != 0);
-  const ULONG processId = orphanCleanupPending
-                              ? openInfo->CreateProcessId
-                              : openInfo->TableEntry.CloseProcessId;
-  const ULONG64 userContext = openInfo->UserContext;
-  const UCHAR isDirectory = (UCHAR)openInfo->IsDirectory;
+  DOKAN_RELEASED_OPEN released;
+  released.OrphanCleanupPending = openInfo->TableEntry.OrphanCleanupPending;
+  released.CleanedUp = (openInfo->CleanedUp != 0);
+  released.ProcessId = released.OrphanCleanupPending
+                           ? openInfo->CreateProcessId
+                           : openInfo->TableEntry.CloseProcessId;
+  released.UserContext = openInfo->UserContext;
+  released.FcbId = openInfo->FcbId;
+  released.IsDirectory = (UCHAR)(openInfo->IsDirectory != 0);
   PDOKAN_SHARED_FILENAME fileNameForClose = NULL;
   if (closePending) {
     fileNameForClose = DokanOpenInfoAcquireFileName(openInfo);
@@ -1465,9 +1481,7 @@ VOID DokanReleaseOpenInfo(PDOKAN_IO_EVENT IoEvent) {
     IoEvent->EventResult->Context = 0;
   }
   if (fileNameForClose) {
-    InvokeReleasedOpenCallbacks(instance, fileNameForClose->Buffer,
-                                orphanCleanupPending, cleanedUp, userContext,
-                                processId, isDirectory);
+    InvokeReleasedOpenCallbacks(instance, fileNameForClose->Buffer, &released);
     DokanFilenameStringRelease(fileNameForClose);
   }
 }

@@ -1763,9 +1763,69 @@ struct DllSdAssignStats {
   std::atomic<int> oom_supersede_calls{0};
   std::atomic<int> race_probe_denied{0};
   std::atomic<int> race_post_creates{0};
+  std::atomic<int> race_cleanup_hooks{0};
   std::atomic<int> race_closes{0};
   std::atomic<uint64_t> race_node_id{0};
+  std::atomic<uint64_t> race_fcb_id{0};
+  std::atomic<int> exist_probe_creates{0};
+  std::atomic<int> exist_probe_cleanups{0};
+  std::atomic<int> exist_probe_closes{0};
+  std::atomic<int> exist_supersede_creates{0};
+  std::mutex info_mu;
+  DOKAN_FILE_INFO race_cleanup_info{};
+  DOKAN_FILE_INFO race_close_info{};
+  DOKAN_FILE_INFO exist_probe_create_info{};
+  DOKAN_FILE_INFO exist_probe_cleanup_info{};
+  DOKAN_FILE_INFO exist_probe_close_info{};
+  DOKAN_FILE_INFO exist_supersede_info{};
 };
+
+void ExpectFreshRetiredFileInfo(const DOKAN_FILE_INFO &info,
+                                ULONG64 expected_fcb_id, ULONG expected_flags,
+                                DWORD expected_pid) {
+  EXPECT_EQ(info.StructSize, sizeof(DOKAN_FILE_INFO));
+  EXPECT_EQ(info.Flags, expected_flags);
+  EXPECT_EQ(info.DokanContext, 0u);
+  EXPECT_EQ(info.FcbId, expected_fcb_id);
+  EXPECT_EQ(info.ProcessId, expected_pid);
+  EXPECT_EQ(info.LockKey, 0u);
+  EXPECT_EQ(info.DeletePending, FALSE);
+  EXPECT_EQ(info.CaseSensitive, FALSE);
+  EXPECT_EQ(info.Reserved0, 0u);
+  EXPECT_EQ(info.ReservedPtr, nullptr);
+  EXPECT_NE(info.DokanOptions, nullptr);
+}
+
+void RecordDllSdAssignTeardown(const OpContext &ctx, DllSdAssignStats *stats,
+                               DWORD self_pid, bool is_cleanup) {
+  if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid) {
+    return;
+  }
+  if (ctx.normalized_path == L"\\DLL_SD_EXIST_SUPERSEDE.BIN" &&
+      (ctx.file_info->Flags & DOKAN_FILE_INFO_FLAG_NESTED) != 0u) {
+    std::lock_guard<std::mutex> lock(stats->info_mu);
+    if (is_cleanup) {
+      stats->exist_probe_cleanup_info = *ctx.file_info;
+      stats->exist_probe_cleanups.fetch_add(1, std::memory_order_release);
+    } else {
+      stats->exist_probe_close_info = *ctx.file_info;
+      stats->exist_probe_closes.fetch_add(1, std::memory_order_release);
+    }
+    return;
+  }
+  const uint64_t target = stats->race_node_id.load(std::memory_order_acquire);
+  if (target == 0 || ctx.file_info->Context != target) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(stats->info_mu);
+  if (is_cleanup) {
+    stats->race_cleanup_info = *ctx.file_info;
+    stats->race_cleanup_hooks.fetch_add(1, std::memory_order_release);
+  } else {
+    stats->race_close_info = *ctx.file_info;
+    stats->race_closes.fetch_add(1, std::memory_order_release);
+  }
+}
 
 bool IsDllSdAssignExistenceProbe(const OpContext &ctx) {
   // Matches DokanPrepareSdAssignFailedCreate's FILE_OPEN probe (when the caller
@@ -1856,24 +1916,39 @@ void InstallDllSdAssignHooks(const std::shared_ptr<ControllableFs> &fs,
         if (ctx.normalized_path.rfind(L"\\DLL_SD_MISS_", 0) == 0 ||
             ctx.normalized_path.rfind(L"\\DLL_SD_OOM_", 0) == 0) {
           stats->missing_post_creates.fetch_add(1, std::memory_order_relaxed);
+        } else if (ctx.normalized_path == L"\\DLL_SD_EXIST_SUPERSEDE.BIN" &&
+                   (ctx.file_info->Flags & DOKAN_FILE_INFO_FLAG_NESTED) != 0u) {
+          std::lock_guard<std::mutex> lock(stats->info_mu);
+          stats->exist_probe_create_info = *ctx.file_info;
+          stats->exist_probe_creates.fetch_add(1, std::memory_order_release);
+        } else if (ctx.normalized_path == L"\\DLL_SD_EXIST_SUPERSEDE.BIN" &&
+                   ctx.create_disposition == fstest::nt::kFileSupersede) {
+          std::lock_guard<std::mutex> lock(stats->info_mu);
+          stats->exist_supersede_info = *ctx.file_info;
+          stats->exist_supersede_creates.fetch_add(1,
+                                                   std::memory_order_release);
         } else if (ctx.normalized_path == L"\\DLL_SD_RACE_SUPERSEDE.BIN" &&
                    ctx.create_disposition == fstest::nt::kFileSupersede) {
+          stats->race_fcb_id.store(ctx.file_info->FcbId,
+                                   std::memory_order_release);
           stats->race_node_id.store(ctx.file_info->Context,
                                     std::memory_order_release);
           stats->race_post_creates.fetch_add(1, std::memory_order_release);
         }
         return false;
       });
-  fs->SetHook(FsOp::kClose, [stats, self_pid](const OpContext &ctx,
-                                              NTSTATUS *) {
-    const uint64_t target = stats->race_node_id.load(std::memory_order_acquire);
-    if (target != 0 && ctx.file_info != nullptr &&
-        ctx.file_info->Context == target &&
-        ctx.file_info->ProcessId == self_pid) {
-      stats->race_closes.fetch_add(1, std::memory_order_relaxed);
-    }
-    return false;
-  });
+  fs->SetHook(FsOp::kCleanup,
+              [stats, self_pid](const OpContext &ctx, NTSTATUS *) {
+                RecordDllSdAssignTeardown(ctx, stats.get(), self_pid,
+                                          /*is_cleanup=*/true);
+                return false;
+              });
+  fs->SetHook(FsOp::kClose,
+              [stats, self_pid](const OpContext &ctx, NTSTATUS *) {
+                RecordDllSdAssignTeardown(ctx, stats.get(), self_pid,
+                                          /*is_cleanup=*/false);
+                return false;
+              });
 }
 
 // Verifies the dokan3.dll DispatchCreate bridge for
@@ -2015,7 +2090,41 @@ TEST(SecurityDispatchAndCompletionSuite,
     EXPECT_FALSE(handle.valid());
     EXPECT_EQ(stats->race_probe_denied.load(std::memory_order_acquire), 1);
     EXPECT_EQ(stats->race_post_creates.load(std::memory_order_acquire), 1);
-    EXPECT_EQ(stats->race_closes.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(stats->race_cleanup_hooks.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(stats->race_closes.load(std::memory_order_acquire), 1);
+    const uint64_t race_fcb_id =
+        stats->race_fcb_id.load(std::memory_order_acquire);
+    EXPECT_NE(race_fcb_id, 0u);
+    const DWORD self_pid = ::GetCurrentProcessId();
+    const int probe_creates =
+        stats->exist_probe_creates.load(std::memory_order_acquire);
+    EXPECT_GE(probe_creates, 1);
+    EXPECT_EQ(stats->exist_probe_cleanups.load(std::memory_order_acquire),
+              probe_creates);
+    EXPECT_EQ(stats->exist_probe_closes.load(std::memory_order_acquire),
+              probe_creates);
+    EXPECT_GE(stats->exist_supersede_creates.load(std::memory_order_acquire),
+              1);
+    {
+      std::lock_guard<std::mutex> lock(stats->info_mu);
+      ExpectFreshRetiredFileInfo(stats->race_cleanup_info, race_fcb_id,
+                                 DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED, self_pid);
+      ExpectFreshRetiredFileInfo(stats->race_close_info, race_fcb_id,
+                                 DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED, self_pid);
+      EXPECT_EQ(stats->exist_probe_create_info.StructSize,
+                sizeof(DOKAN_FILE_INFO));
+      EXPECT_EQ(stats->exist_probe_create_info.Flags,
+                DOKAN_FILE_INFO_FLAG_NESTED);
+      EXPECT_NE(stats->exist_probe_create_info.DokanContext, 0u);
+      const ULONG64 probe_fcb_id = stats->exist_probe_create_info.FcbId;
+      EXPECT_NE(probe_fcb_id, 0u);
+      ExpectFreshRetiredFileInfo(stats->exist_probe_cleanup_info, probe_fcb_id,
+                                 DOKAN_FILE_INFO_FLAG_NESTED, self_pid);
+      ExpectFreshRetiredFileInfo(stats->exist_probe_close_info, probe_fcb_id,
+                                 DOKAN_FILE_INFO_FLAG_NESTED, self_pid);
+      EXPECT_EQ(stats->exist_supersede_info.Flags, 0u);
+      EXPECT_EQ(stats->exist_supersede_info.FcbId, probe_fcb_id);
+    }
     const uint64_t race_id =
         stats->race_node_id.load(std::memory_order_acquire);
     ASSERT_NE(race_id, 0u);

@@ -177,6 +177,12 @@ typedef struct _DOKAN_OPEN_INFO {
    * before publishing this open and immutable until recycled.
    */
   ULONG64 UserContext;
+  /**
+   * Kernel FCB identifier from IRP_MJ_CREATE (see DOKAN_FILE_INFO.FcbId).
+   * Written once in DispatchCreate before publishing this open and immutable
+   * until recycled.
+   */
+  ULONG64 FcbId;
   /** Event Id */
   ULONG EventId;
   /** ProcessId from the originating IRP_MJ_CREATE, used on orphan teardown. */
@@ -290,6 +296,12 @@ typedef struct _DOKAN_IO_EVENT {
    * When it is free, the EventContext of this IoEvent is no longer safe to access.
    */
   PDOKAN_IO_BATCH IoBatch;
+  /**
+   * Per-dispatch directory enumeration fill context (DOKAN_FILL_FIND_CONTEXT),
+   * non-NULL only while FindFiles / FindFilesWithPattern is executing for this
+   * event. Resolved by DokanFillFileData via DOKAN_FILE_INFO.DokanContext.
+   */
+  PVOID FillFindContext;
   /**
    * TRUE when allocating EventResult failed and SendAndPullEventInformation
    * must send a stack-allocated fallback reply carrying FallbackStatus. Remains

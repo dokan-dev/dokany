@@ -82,14 +82,17 @@ set(DRIVER_TEST_SUITE_SOURCES
     src/suites/directory_query_test.cpp
     src/suites/fileinfo_test.cpp
     src/suites/removable_media_test.cpp
+    src/suites/sample_open_cancel_test.cpp
     src/suites/unload_test.cpp)
 
 # Compile shared dokan/ and sys/core/ C sources in an OBJECT library so they do
 # not inherit WIN32_LEAN_AND_MEAN (which hides NTSTATUS) from ntfs_helpers.
 add_library(dokan_event_result_obj OBJECT
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/cleanup.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/dokan_event_result.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/security.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/setfile.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/volume.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../sys/core/path_rules.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../sys/core/wire_validate.c")
 target_compile_definitions(dokan_event_result_obj PRIVATE
@@ -102,12 +105,71 @@ target_include_directories(dokan_event_result_obj PRIVATE
 if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND MSVC)
   target_compile_options(dokan_event_result_obj PRIVATE
       /W4 /utf-8 /clang:-Wall /clang:-Wextra /clang:-Wno-unused-function)
+  # Pre-existing unused-but-set `status` in DokanFsVolumeInformation
+  # (dokan/volume.c); keep out-of-scope error-return behavior untouched here.
+  set_source_files_properties(
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/volume.c"
+      PROPERTIES COMPILE_OPTIONS "/clang:-Wno-unused-but-set-variable")
 elseif(MSVC)
   target_compile_options(dokan_event_result_obj PRIVATE
       /W4 /utf-8 /MP /wd4505)
 endif()
 if(DRIVER_TEST_WERROR)
   target_compile_options(dokan_event_result_obj PRIVATE /WX)
+endif()
+
+# Compile dokan_memfs and dokan_mirror callback layers in separate OBJECT
+# libraries (with DOKAN_EXPORTING so sample_open_cancel_test.cpp forwards
+# Dokan* calls through GetDokanApi() without importing dokan3.dll, and a
+# minimal no-op spdlog stub so the spdlog submodule is not required).
+add_library(dokan_memfs_obj OBJECT
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../samples/dokan_memfs/filenode.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../samples/dokan_memfs/filenodes.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../samples/dokan_memfs/filenodes_create.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../samples/dokan_memfs/filenodes_move.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../samples/dokan_memfs/memfs.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../samples/dokan_memfs/memfs_helper.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../samples/dokan_memfs/memfs_operations.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../samples/dokan_memfs/memfs_security.cpp")
+target_compile_definitions(dokan_memfs_obj PRIVATE
+    DOKAN_EXPORTING
+    UNICODE
+    _UNICODE
+    _ENABLE_ATOMIC_ALIGNMENT_FIX
+    SPDLOG_WCHAR_TO_UTF8_SUPPORT)
+target_include_directories(dokan_memfs_obj PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../samples/dokan_memfs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/sample_stubs")
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MSVC)
+  target_compile_options(dokan_memfs_obj PRIVATE /W3 /utf-8)
+elseif(MSVC)
+  target_compile_options(dokan_memfs_obj PRIVATE
+      /W3 /utf-8 /MP /permissive- /Zc:__cplusplus)
+endif()
+if(DRIVER_TEST_WERROR)
+  target_compile_options(dokan_memfs_obj PRIVATE /WX)
+endif()
+
+add_library(dokan_mirror_obj OBJECT
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../samples/dokan_mirror/mirror_io.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../samples/dokan_mirror/mirror_operations.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../samples/dokan_mirror/mirror_path.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../samples/dokan_mirror/mirror_security.c")
+target_compile_definitions(dokan_mirror_obj PRIVATE
+    DOKAN_EXPORTING
+    UNICODE
+    _UNICODE)
+target_include_directories(dokan_mirror_obj PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../samples/dokan_mirror")
+if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND MSVC)
+  target_compile_options(dokan_mirror_obj PRIVATE /W4 /utf-8)
+elseif(MSVC)
+  target_compile_options(dokan_mirror_obj PRIVATE /W4 /utf-8 /MP)
+endif()
+if(DRIVER_TEST_WERROR)
+  target_compile_options(dokan_mirror_obj PRIVATE /WX)
 endif()
 
 # Compile-only C11 and C++20 checks for standalone dokan/dokan.h hygiene
@@ -152,6 +214,8 @@ add_executable(dokan_driver_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/dokan_filename.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/dokan_open_table.c"
     $<TARGET_OBJECTS:dokan_event_result_obj>
+    $<TARGET_OBJECTS:dokan_memfs_obj>
+    $<TARGET_OBJECTS:dokan_mirror_obj>
     ${DRIVER_TEST_HARNESS_SOURCES}
     ${DRIVER_TEST_SUITE_SOURCES})
 
@@ -191,7 +255,8 @@ target_link_libraries(dokan_driver_test PRIVATE
     fstest_cli_lib
     ntfs_helpers
     GTest::gtest
-    advapi32)
+    advapi32
+    ntdll)
 
 # Compiled with /utf-8 to match the linked ntfs_helpers and fstest_cli_lib
 # targets and protect third-party (<nlohmann/json.hpp>) and shared

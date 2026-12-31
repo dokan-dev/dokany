@@ -281,7 +281,8 @@ struct open_handle {
   const ACCESS_MASK granted_access;
   const uint8_t share_reservation_mask;
   // Initialized from FILE_DELETE_ON_CLOSE at open time; transitions only from
-  // true to false when cleared via FILE_DISPOSITION_ON_CLOSE under node_mutex.
+  // true to false under node_mutex when cleared via FILE_DISPOSITION_ON_CLOSE
+  // or on unpromoted cancelled-open cleanup.
   std::atomic<bool> opened_delete_on_close;
   const bool opened_for_backup_intent;
   const bool request_case_sensitive;

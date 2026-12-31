@@ -1290,17 +1290,95 @@ typedef struct _DOKAN_OPTIONS {
 #endif
 
 /**
+ * \defgroup DOKAN_FILE_INFO_FLAG DOKAN_FILE_INFO_FLAG
+ * \brief Per-callback flags reported in \ref DOKAN_FILE_INFO.Flags.
+ */
+/** @{ */
+
+/**
+ * Set on \ref DOKAN_OPERATIONS.Cleanup and \ref DOKAN_OPERATIONS.CloseFile when
+ * retiring an orphaned or locally rejected \c IRP_MJ_CREATE (no synthetic
+ * \ref DOKAN_OPERATIONS.SetFileDisposition is issued), and on a real
+ * \c IRP_MJ_CLEANUP when \c FO_FILE_OPEN_CANCELLED was already set on the
+ * closing \c FILE_OBJECT at kernel cleanup dispatch (report-only; see
+ * \ref DOKAN_OPERATIONS.Cleanup for \c FILE_DELETE_ON_CLOSE handling and
+ * \c FltCancelFileOpen / \c IoCancelFileOpen timing).
+ */
+#define DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED (1u << 0)
+
+/**
+ * Set on the isolated scratch \ref DOKAN_FILE_INFO used for the non-destructive
+ * \c SL_OPEN_TARGET_DIRECTORY child existence probe
+ * (\ref DOKAN_OPERATIONS.ZwCreateFile and, when the probe succeeds, its
+ * immediate \ref DOKAN_OPERATIONS.Cleanup and \ref DOKAN_OPERATIONS.CloseFile).
+ * \ref DOKAN_FILE_INFO.FcbId is always \c 0 on these calls, and the probe is
+ * never published as an open handle. \ref DOKAN_FILE_INFO.DokanContext is valid
+ * only during the probe's \ref DOKAN_OPERATIONS.ZwCreateFile (for
+ * \ref DokanOpenRequestorToken and \ref DokanResetTimeout) and is \c 0 during
+ * its \ref DOKAN_OPERATIONS.Cleanup and \ref DOKAN_OPERATIONS.CloseFile.
+ * Callbacks carrying this flag must complete synchronously (they cannot be
+ * claimed for asynchronous completion in future 3.x releases).
+ */
+#define DOKAN_FILE_INFO_FLAG_CHILD_PROBE (1u << 1)
+
+/**
+ * Set when the Dokan library invokes a callback internally while dispatching
+ * another request (such as the lazy \ref DOKAN_OPERATIONS.GetVolumeInformation
+ * call for \c FileIdInformation, the \c FILE_ATTRIBUTE_READONLY
+ * \ref DOKAN_OPERATIONS.GetFileInformation check before
+ * \ref DOKAN_OPERATIONS.SetFileDisposition, or a library-issued nested
+ * existence probe and its immediate teardown). Callbacks carrying this flag
+ * must complete synchronously (they cannot be claimed for asynchronous
+ * completion in future 3.x releases).
+ */
+#define DOKAN_FILE_INFO_FLAG_NESTED (1u << 2)
+
+/**
+ * Set on a non-final \ref DOKAN_OPERATIONS.Cleanup when the closing handle had
+ * \c FILE_DELETE_ON_CLOSE armed on an FCB that is not already POSIX-unlinked
+ * (so \ref DOKAN_FILE_INFO.DeletePending is \c FALSE on this call while the
+ * driver ensures pending deletion is promoted onto the FCB for the final
+ * handle's cleanup; suppressed when the FCB is already POSIX-unlinked).
+ */
+#define DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE (1u << 3)
+
+/*
+ * Reserved 3.x DOKAN_FILE_INFO.Flags bits (comment-only; always 0 in 3.0.0):
+ *   bit 4: DOKAN_FILE_INFO_FLAG_UNLINKED
+ *   bit 5: DOKAN_FILE_INFO_FLAG_HAS_ACTIVE_SECTION
+ *   bit 6: DOKAN_FILE_INFO_FLAG_STREAM_RENAME
+ *   bit 7: DOKAN_FILE_INFO_FLAG_FLUSH_AND_PURGE
+ *   bits 8..31: unassigned upstream 3.x pool
+ */
+
+/** @} */
+
+/**
  * \struct DOKAN_FILE_INFO
  * \brief Per-request Dokan file information for the current operation.
  *
- * Each request provides a per-request \c DOKAN_FILE_INFO descriptor borrowed
- * only for the duration of the callback; the library may reuse the same
- * descriptor across sequential callbacks dispatched for a single request. Only
- * \ref DOKAN_OPERATIONS.ZwCreateFile receives a mutable pointer (to populate
- * \ref Context and \ref IsDirectory); all other callbacks receive a pointer to
- * \c const \c DOKAN_FILE_INFO.
+ * Each request provides a per-request \c DOKAN_FILE_INFO descriptor (56 bytes
+ * on 32-bit targets, 64 bytes on 64-bit targets, 8-byte aligned, zero implicit
+ * padding) borrowed only for the duration of the callback. Only
+ * \ref DOKAN_OPERATIONS.ZwCreateFile receives a mutable pointer, and it must
+ * modify only \ref Context and \ref IsDirectory; all other fields are
+ * library-owned and must not be modified. All other callbacks receive a pointer
+ * to \c const \c DOKAN_FILE_INFO.
  */
 typedef struct _DOKAN_FILE_INFO {
+  /**
+   * Size of this structure, in bytes (at least \ref DOKAN_FILE_INFO_V3_0_SIZE;
+   * set to \c sizeof(DOKAN_FILE_INFO) by the loaded library on every callback).
+   * Callers compiled against a newer 3.x header must check
+   * \ref DOKAN_FILE_INFO.StructSize before reading any future 3.x tail field.
+   */
+  ULONG StructSize;
+  /**
+   * Bitmask of \ref DOKAN_FILE_INFO_FLAG values for the current callback
+   * invocation. Unassigned bits are \c 0 in 3.0.0; callers should ignore
+   * unknown bits added in future 3.x releases.
+   */
+  ULONG Flags;
   /**
    * Write-once per-open context value shared across operations on the same
    * handle. Set this field only in \ref DOKAN_OPERATIONS.ZwCreateFile; the
@@ -1317,27 +1395,37 @@ typedef struct _DOKAN_FILE_INFO {
    * directly here if \ref DOKAN_OPERATIONS.Cleanup closes or frees it.
    */
   ULONG64 Context;
-  /** Reserved. Used internally by Dokan library. Never modify. */
+  /**
+   * Reserved. Used internally by the Dokan library. Never modify. Set to \c 0
+   * when no live kernel request is bound to the callback (such as
+   * \ref DOKAN_OPERATIONS.Mounted, \ref DOKAN_OPERATIONS.Unmounted, every
+   * \ref DOKAN_OPERATIONS.CloseFile, and synthetic
+   * \ref DOKAN_OPERATIONS.Cleanup invocations).
+   */
   ULONG64 DokanContext;
   /**
-   * Pointer to the shared, library-owned snapshot of the \ref DOKAN_OPTIONS
-   * passed to \ref DokanMain or \ref DokanCreateFileSystem (never the caller's
-   * original pointer; \c StructSize is normalized and \c SectorSize /
-   * \c AllocationUnitSize are resolved to their effective defaults). Borrowed
-   * for the duration of the callback; treat as read-only and do not mutate or
-   * free it or its referenced buffers.
+   * Stable, non-zero per-mount identifier for the kernel FCB associated with
+   * the open, shared by all concurrent opens of the same kernel FCB for the
+   * lifetime of that FCB (and preserved through
+   * \ref DOKAN_OPERATIONS.CloseFile). Set to \c 0 on
+   * \ref DOKAN_OPERATIONS.Mounted, \ref DOKAN_OPERATIONS.Unmounted,
+   * handle-less volume-level calls (no associated open; \ref Context is also
+   * \c 0), nested lazy
+   * \ref DOKAN_OPERATIONS.GetVolumeInformation calls, and
+   * \ref DOKAN_FILE_INFO_FLAG_CHILD_PROBE calls.
    */
-  PDOKAN_OPTIONS DokanOptions;
-  /**
-   * Reserved. Used internally by Dokan library. Never modify.
-   * If the processing for the event requires extra data to be associated with it
-   * then a pointer to that data can be placed here
-   */
-  PVOID ProcessingContext;
+  ULONG64 FcbId;
   /**
    * Process ID for the thread that originally requested a given I/O operation.
    */
   ULONG ProcessId;
+  /**
+   * Byte-range lock key slot. Currently always \c 0; reserved for
+   * \ref DOKAN_OPERATIONS.LockFile and \ref DOKAN_OPERATIONS.UnlockFile and
+   * for future 3.x \ref DOKAN_OPERATIONS.ReadFile and
+   * \ref DOKAN_OPERATIONS.WriteFile user-mode lock extensions.
+   */
+  ULONG LockKey;
   /**
    * Requesting a directory file.
    * Must be set in \ref DOKAN_OPERATIONS.ZwCreateFile if the file appears to be a folder.
@@ -1382,7 +1470,37 @@ typedef struct _DOKAN_FILE_INFO {
    * a future \c dokan3.sys update adds per-request FCB case keying.
    */
   UCHAR CaseSensitive;
+  /** Reserved for future 3.x use. Always \c 0 in 3.0.0. */
+  UCHAR Reserved0;
+  /**
+   * Pointer to the shared, library-owned snapshot of the \ref DOKAN_OPTIONS
+   * passed to \ref DokanMain or \ref DokanCreateFileSystem (never the caller's
+   * original pointer; \c StructSize is normalized and \c SectorSize /
+   * \c AllocationUnitSize are resolved to their effective defaults). Borrowed
+   * for the duration of the callback; read-only, do not mutate or free it or
+   * its referenced buffers.
+   */
+  const DOKAN_OPTIONS *DokanOptions;
+  /**
+   * Reserved pointer for future 3.x use (keeps an even pointer count). Always
+   * \c NULL in 3.0.0.
+   */
+  PVOID ReservedPtr;
 } DOKAN_FILE_INFO, *PDOKAN_FILE_INFO;
+
+#if defined(_WIN64) || defined(__LP64__)
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_FILE_INFO layout
+ * (56 bytes on 32-bit targets, 64 bytes on 64-bit targets).
+ */
+#define DOKAN_FILE_INFO_V3_0_SIZE 64u
+#else
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_FILE_INFO layout
+ * (56 bytes on 32-bit targets, 64 bytes on 64-bit targets).
+ */
+#define DOKAN_FILE_INFO_V3_0_SIZE 56u
+#endif
 
 /**
  * Explicit zero-on-disk AllocationSize sentinel.
@@ -1649,6 +1767,66 @@ typedef struct _DOKAN_OPERATIONS {
   * lookup succeeds) and must not clear or undo a deletion already confirmed or
   * performed by the concurrent \c DeletePending Cleanup.
   *
+  * On a non-final \c IRP_MJ_CLEANUP where the closing handle had
+  * \c FILE_DELETE_ON_CLOSE armed on an FCB that is not already POSIX-unlinked,
+  * \ref DOKAN_FILE_INFO.Flags includes
+  * \ref DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE while
+  * \ref DOKAN_FILE_INFO.DeletePending is \c FALSE, because the driver ensures
+  * pending deletion is promoted onto the FCB for the final handle's Cleanup
+  * (suppressed when the FCB is already POSIX-unlinked).
+  *
+  * \ref DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED is set in
+  * \ref DOKAN_FILE_INFO.Flags in two situations:
+  * - **Synthetic retirement of an orphaned or rejected \c IRP_MJ_CREATE**
+  *   (including a \c FILE_SUPERSEDE create rejected locally before open-table
+  *   publication when kernel security-descriptor assignment failed): Cleanup is
+  *   called (unless already started for that open) followed by \ref CloseFile,
+  *   both with \ref DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED,
+  *   \c DeletePending = \c FALSE, \c DokanContext = \c 0,
+  *   \c CaseSensitive = \c FALSE, the open's \c FcbId, and the originating
+  *   create's \c ProcessId. No synthetic \ref SetFileDisposition call is made.
+  *   For published orphaned creates, retirement is deferred until any
+  *   already-admitted requests on that open finish. It is skipped if
+  *   \ref Unmounted has already begun when retirement checks the unmount state,
+  *   and is never invoked during the final teardown drain after worker threads
+  *   are joined; however, a retirement already admitted past that check before
+  *   \ref Unmounted began may still invoke Cleanup and/or \ref CloseFile
+  *   concurrently with or after \ref Unmounted (and once admitted, its Cleanup
+  *   and \ref CloseFile pair is not split).
+  * - **Real \c IRP_MJ_CLEANUP with \c FO_FILE_OPEN_CANCELLED already set** on
+  *   the closing \c FILE_OBJECT at kernel cleanup dispatch: this bit is
+  *   report-only. The driver does not suppress \c FILE_DELETE_ON_CLOSE
+  *   promotion or close-time notifications (matching observed NTFS and FastFAT
+  *   behavior on Windows 11 build 26300), so \c DeletePending and
+  *   \ref DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE reflect normal kernel
+  *   delete state (including any prior handle's pending delete). On tested
+  *   Windows builds, \c FltCancelFileOpen and \c IoCancelFileOpen set
+  *   \c FO_FILE_OPEN_CANCELLED after \c IRP_MJ_CLEANUP completes (prior to
+  *   \c IRP_MJ_CLOSE), so cancels issued through those routines do not set this
+  *   flag during Cleanup, and the subsequent \c IRP_MJ_CLOSE \ref CloseFile
+  *   does not carry it in 3.0.0.
+  *
+  * Filesystems that latch \c FILE_DELETE_ON_CLOSE per handle during
+  * \ref ZwCreateFile must clear that handle's latched delete-on-close when
+  * \ref DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED is set, \c DeletePending is
+  * \c FALSE, and \ref DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE is clear,
+  * while preserving any delete-pending state already set by another handle.
+  * Clearing the latch does not roll back creation of a newly created object
+  * (such as an orphaned \c FILE_CREATE or \c FILE_OPEN_IF create).
+  * Keep delete-on-close armed when
+  * \ref DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE is set so user-mode state
+  * stays aligned with the driver's FCB-level promotion.
+  *
+  * When an \c SL_OPEN_TARGET_DIRECTORY child existence probe succeeds, Cleanup
+  * runs immediately on a fresh descriptor with
+  * \ref DOKAN_FILE_INFO_FLAG_CHILD_PROBE, \c FcbId = \c 0,
+  * \c DokanContext = \c 0, \c DeletePending = \c FALSE, and
+  * \c CaseSensitive = \c FALSE (and any library-issued nested existence probe
+  * likewise retires with \ref DOKAN_FILE_INFO_FLAG_NESTED and
+  * \c DokanContext = \c 0). Do not call \ref DokanResetTimeout or
+  * \ref DokanOpenRequestorToken from synthetic Cleanup calls (where
+  * \c DokanContext is \c 0).
+  *
   * Other callbacks on the same handle (including overlapped I/O and paging
   * \ref ReadFile or \ref WriteFile) may run concurrently with and after
   * Cleanup. Synchronize any mutable state inside the object referenced by
@@ -1668,20 +1846,49 @@ typedef struct _DOKAN_OPERATIONS {
   *
   * Release the per-open state referenced by \ref DOKAN_FILE_INFO.Context.
   *
-  * CloseFile runs after \c IRP_MJ_CLOSE is accepted and all requests already
-  * admitted for that open have finished. Once \c IRP_MJ_CLOSE is accepted, no
-  * new requests are admitted for that open (late canceled or timed-out requests
+  * For a published open, CloseFile runs after \c IRP_MJ_CLOSE (or an
+  * orphaned-create retirement notification) is accepted and all requests
+  * already admitted for that open have finished. Once accepted, no new
+  * requests are admitted for that open (late canceled or timed-out requests
   * are rejected with \c STATUS_INVALID_HANDLE), though a request admitted just
-  * before \c IRP_MJ_CLOSE may still invoke its callback before CloseFile runs.
-  * On \c IRP_MJ_CLOSE, CloseFile receives a fresh descriptor carrying the
-  * open's \ref DOKAN_FILE_INFO.Context, \c IsDirectory, \c DokanOptions, and
-  * the close event's \c ProcessId, with per-request flags cleared. Do not call
-  * \ref DokanResetTimeout or \ref DokanOpenRequestorToken from CloseFile.
+  * beforehand may still invoke its callback before CloseFile runs.
+  *
+  * Every CloseFile invocation receives a fresh \ref DOKAN_FILE_INFO descriptor
+  * with \c StructSize set to \c sizeof(DOKAN_FILE_INFO), the open's
+  * \ref DOKAN_FILE_INFO.Context, \c FcbId, \c IsDirectory, and
+  * \c DokanOptions, and with \c DokanContext = \c 0, \c LockKey = \c 0,
+  * \c DeletePending = \c FALSE, \c CaseSensitive = \c FALSE, all other
+  * per-request I/O flags cleared, \c Reserved0 = \c 0, and
+  * \c ReservedPtr = \c NULL:
+  * - On \c IRP_MJ_CLOSE, \c ProcessId is the close event's process ID and
+  *   \c Flags is \c 0 (even if \ref Cleanup saw
+  *   \ref DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED from \c FO_FILE_OPEN_CANCELLED).
+  * - On orphaned or locally rejected \c IRP_MJ_CREATE retirement, \c ProcessId
+  *   is the originating create's process ID and \c Flags is
+  *   \ref DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED (no synthetic
+  *   \ref SetFileDisposition call is made; published orphan retirement is
+  *   deferred until already-admitted requests finish, is skipped if
+  *   \ref Unmounted has already begun when retirement checks the unmount state,
+  *   and is never invoked during the final teardown drain after worker threads
+  *   are joined, though a retirement already admitted past that check before
+  *   \ref Unmounted began may still run concurrently with or after
+  *   \ref Unmounted without splitting its \ref Cleanup and CloseFile pair).
+  * - On \c SL_OPEN_TARGET_DIRECTORY child-probe teardown, \c FcbId is \c 0,
+  *   \c ProcessId is the originating create's process ID, and \c Flags is
+  *   \ref DOKAN_FILE_INFO_FLAG_CHILD_PROBE.
+  * - On teardown of a library-issued nested existence probe, \c ProcessId is
+  *   the originating create's process ID and \c Flags is
+  *   \ref DOKAN_FILE_INFO_FLAG_NESTED.
+  *
+  * Do not call \ref DokanResetTimeout or \ref DokanOpenRequestorToken from
+  * CloseFile.
   *
   * CloseFile may run without a prior \ref Cleanup if \c IRP_MJ_CLEANUP was
   * skipped (for example on allocation failure or unmount), canceled, or timed
   * out, so release any remaining backing resources here before freeing the
-  * context object.
+  * context object (and clear any latched per-handle \c FILE_DELETE_ON_CLOSE if
+  * \ref DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED is set and
+  * \ref DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE is clear).
   *
   * \param FileName File path requested by the Kernel on the FileSystem.
   * \param DokanFileInfo Information about the file or directory.
@@ -1763,6 +1970,11 @@ typedef struct _DOKAN_OPERATIONS {
   * \brief GetFileInformation Dokan API callback
   *
   * Get NT-native metadata for a file or directory.
+  *
+  * When Dokan queries \c FILE_ATTRIBUTE_READONLY internally before invoking
+  * \ref SetFileDisposition, it passes a copy of the request's
+  * \ref DOKAN_FILE_INFO with \ref DOKAN_FILE_INFO_FLAG_NESTED set (preserving
+  * \c Context and \c FcbId); that nested call must complete synchronously.
   *
   * \param FileName File path requested by the Kernel on the FileSystem.
   * \param Buffer \ref DOKAN_FILE_INFORMATION struct to fill (zero-initialized by Dokan before the call).
@@ -2156,7 +2368,10 @@ typedef struct _DOKAN_OPERATIONS {
   * The returned \p VolumeSerialNumber is cached per mounted instance and is
   * also used to populate \c FileIdInformation::VolumeSerialNumber. If a
   * \c FileIdInformation query arrives before any volume query has succeeded,
-  * Dokan may invoke \ref GetVolumeInformation lazily to populate the cache.
+  * Dokan may invoke \ref GetVolumeInformation lazily to populate the cache
+  * using a fresh \ref DOKAN_FILE_INFO with \c Context = \c 0, \c FcbId = \c 0,
+  * and \ref DOKAN_FILE_INFO_FLAG_NESTED set (which must complete
+  * synchronously).
   *
   * \param VolumeNameBuffer A pointer to a buffer that receives the name of a specified volume.
   * \param VolumeNameSize The length of a volume name buffer.

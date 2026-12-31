@@ -88,7 +88,14 @@ ordinary non-delete cleanups operate directly on the pinned `open_handle`
   `memfs_closefile` (`IRP_MJ_CLOSE`). Post-cleanup `PagingIo` reads and writes
   (such as active memory-mapped views after rename replacement) therefore keep
   accessing the original unlinked `file_stream`, and `PagingIo` writes clamp to
-  current `EndOfFile` without extending the stream.
+  current `EndOfFile` without extending the stream. When
+  `DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED` is set with `DeletePending == FALSE` and
+  `DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE` clear, `memfs_cleanup` (and the
+  `memfs_closefile` fallback) clears only that handle's latched
+  `FILE_DELETE_ON_CLOSE` flag while preserving any delete-pending state set by
+  another handle; it does not roll back creation of a newly created object (such
+  as an orphaned `FILE_CREATE` or `FILE_OPEN_IF` create), leaving it in place
+  like an orphaned create without `FILE_DELETE_ON_CLOSE`.
 - **Create Dispositions & `STATUS_OBJECT_NAME_COLLISION`:**
   For `FILE_OPEN_IF`, `FILE_OVERWRITE_IF`, and `FILE_SUPERSEDE`, returning
   `STATUS_OBJECT_NAME_COLLISION` with a valid `Context` tells Dokan that an

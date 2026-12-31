@@ -147,9 +147,11 @@ DokanSetDispositionInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
   if (DokanOperations->GetFileInformation && DeleteFileFlag &&
       (dispositionFlags & FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE) == 0) {
     DOKAN_FILE_INFORMATION dokanFileInfo;
+    DOKAN_FILE_INFO nestedFileInfo = *FileInfo;
     ZeroMemory(&dokanFileInfo, sizeof(DOKAN_FILE_INFORMATION));
-    result =
-        DokanOperations->GetFileInformation(FileName, &dokanFileInfo, FileInfo);
+    nestedFileInfo.Flags |= DOKAN_FILE_INFO_FLAG_NESTED;
+    result = DokanOperations->GetFileInformation(FileName, &dokanFileInfo,
+                                                 &nestedFileInfo);
 
     if (result == STATUS_SUCCESS &&
         (dokanFileInfo.FileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {

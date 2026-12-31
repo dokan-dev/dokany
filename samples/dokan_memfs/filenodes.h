@@ -111,7 +111,14 @@ class fs_filenodes {
                           bool *is_directory_out,
                           std::unique_ptr<open_handle> *handle_out);
 
-  void cleanup_handle(open_handle* handle, bool kernel_delete_pending);
+  // When unpromoted_open_cancelled is true (caller verified
+  // DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED is set and
+  // DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE is clear) and
+  // kernel_delete_pending is false, clears handle->opened_delete_on_close
+  // before updating node/stream delete state while preserving any
+  // delete-pending state set by another handle.
+  void cleanup_handle(open_handle *handle, bool kernel_delete_pending,
+                      bool unpromoted_open_cancelled);
 
   NTSTATUS set_disposition(open_handle* handle, ULONG disposition_flags);
 

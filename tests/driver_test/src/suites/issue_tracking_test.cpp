@@ -2236,10 +2236,12 @@ bool TryReadMappedByte(const volatile uint8_t *addr, uint8_t *value_out,
 }
 
 bool HasZeroPerRequestCloseFields(const DOKAN_FILE_INFO &info) noexcept {
-  return info.DokanContext == 0 && info.ProcessingContext == nullptr &&
+  return info.StructSize == sizeof(DOKAN_FILE_INFO) && info.Flags == 0u &&
+         info.DokanContext == 0 && info.LockKey == 0u &&
          info.DeletePending == 0 && info.PagingIo == 0 &&
          info.SynchronousIo == 0 && info.Nocache == 0 &&
-         info.WriteToEndOfFile == 0 && info.CaseSensitive == 0;
+         info.WriteToEndOfFile == 0 && info.CaseSensitive == 0 &&
+         info.Reserved0 == 0 && info.ReservedPtr == nullptr;
 }
 
 constexpr ULONG64 kBogusReadCtx = 0xDEADBEEFCAFE0001ULL;
@@ -2719,6 +2721,7 @@ struct DeferredCloseState {
   std::atomic<bool> arm_read{false};
   std::atomic<bool> arm_close{false};
   std::atomic<ULONG64> created_ctx{0};
+  std::atomic<ULONG64> created_fcb_id{0};
   std::atomic<bool> parked_read{false};
   std::atomic<ULONG64> read_ctx{0};
   std::atomic<UCHAR> read_nocache{0};
@@ -2755,6 +2758,7 @@ void InstallDeferredCloseHooks(const std::shared_ptr<ControllableFs> &fs,
         ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
         (ctx.create_options & FILE_NO_INTERMEDIATE_BUFFERING) != 0) {
       st->created_ctx.store(ctx.file_info->Context, std::memory_order_release);
+      st->created_fcb_id.store(ctx.file_info->FcbId, std::memory_order_release);
     }
     return false;
   });
@@ -2860,7 +2864,10 @@ TEST(IssueTrackingSuite,
   auto file = std::make_shared<UniqueHandle>(std::move(*open_res.value));
 
   const ULONG64 created_ctx = st->created_ctx.load(std::memory_order_acquire);
+  const ULONG64 created_fcb_id =
+      st->created_fcb_id.load(std::memory_order_acquire);
   ASSERT_NE(created_ctx, 0u);
+  ASSERT_NE(created_fcb_id, 0u);
 
   {
     AsyncRequestGuard read_guard;
@@ -2923,6 +2930,7 @@ TEST(IssueTrackingSuite,
   EXPECT_EQ(st->close_count.load(std::memory_order_acquire), 1);
   EXPECT_TRUE(st->close_saw_read_exited.load(std::memory_order_acquire));
   EXPECT_EQ(st->close_info.Context, created_ctx);
+  EXPECT_EQ(st->close_info.FcbId, created_fcb_id);
   EXPECT_NE(st->close_info.DokanOptions, nullptr);
   EXPECT_EQ(st->close_info.IsDirectory, 0u);
   EXPECT_TRUE(HasZeroPerRequestCloseFields(st->close_info));
