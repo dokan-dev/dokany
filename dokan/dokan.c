@@ -43,10 +43,65 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #define DOKAN_INIT_FLAG_VALID_MASK \
   (DOKAN_INIT_FLAG_DEBUG | DOKAN_INIT_FLAG_STDERR)
 
+// Standard 3.x feature bits supported by this dokan3.dll build. Intersected
+// with caller RequestedFeatures (and checked against RequiredFeatures) so a
+// newer 3.x caller running on a 3.0 DLL and a newer 3.x driver cannot activate
+// wire or callback features this DLL cannot dispatch; the loaded driver still
+// enforces its own compile-time SupportedFeatures mask for
+// DOKAN_FEATURE_NETWORK_FS and DOKAN_FEATURE_OPTIONAL_FSCTLS.
+#define DOKAN_DLL_SUPPORTED_STANDARD_FEATURES \
+  (DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS)
+
+C_ASSERT(DOKAN_MAKE_VERSION(3, 0, 0) == 0x00030000u);
+C_ASSERT(DOKAN_MINIMUM_COMPATIBLE_VERSION == 0x00030000u);
+C_ASSERT(DOKAN_VERSION_MAJOR(DOKAN_VERSION) == 3u);
+C_ASSERT(DOKAN_VERSION >= DOKAN_MINIMUM_COMPATIBLE_VERSION);
+
+C_ASSERT(DOKAN_OPTION_POSIX_UNLINK_RENAME == DOKAN_EVENT_POSIX_UNLINK_RENAME);
+C_ASSERT(DOKAN_OPTION_PRIVATE_MASK == DOKAN_EVENT_PRIVATE_MASK);
+C_ASSERT((DOKAN_OPTION_VALID_STANDARD_MASK & DOKAN_OPTION_PRIVATE_MASK) ==
+         0ULL);
+C_ASSERT((DOKAN_DLL_SUPPORTED_STANDARD_FEATURES & DOKAN_FEATURE_PRIVATE_MASK) ==
+         0ULL);
+
 C_ASSERT(sizeof(DOKAN_INIT_OPTIONS) == DOKAN_INIT_OPTIONS_V3_0_SIZE);
 C_ASSERT(sizeof(DOKAN_INIT_OPTIONS) == 8u + 2u * sizeof(PVOID));
 C_ASSERT(offsetof(DOKAN_INIT_OPTIONS, LogContext) + sizeof(PVOID) ==
          sizeof(DOKAN_INIT_OPTIONS));
+
+C_ASSERT(sizeof(DOKAN_OPTIONS) == DOKAN_OPTIONS_V3_0_SIZE);
+C_ASSERT(sizeof(DOKAN_OPTIONS) == 64u + 6u * sizeof(PVOID));
+C_ASSERT((sizeof(DOKAN_OPTIONS) & 7u) == 0u);
+C_ASSERT(offsetof(DOKAN_OPTIONS, StructSize) == 0u);
+C_ASSERT(offsetof(DOKAN_OPTIONS, Version) == 4u);
+C_ASSERT(offsetof(DOKAN_OPTIONS, Options) == 8u);
+C_ASSERT(offsetof(DOKAN_OPTIONS, GlobalContext) == 16u);
+C_ASSERT(offsetof(DOKAN_OPTIONS, RequestedFeatures) == 24u);
+C_ASSERT(offsetof(DOKAN_OPTIONS, RequiredFeatures) == 32u);
+C_ASSERT(offsetof(DOKAN_OPTIONS, Timeout) == 40u);
+C_ASSERT(offsetof(DOKAN_OPTIONS, AllocationUnitSize) == 44u);
+C_ASSERT(offsetof(DOKAN_OPTIONS, SectorSize) == 48u);
+C_ASSERT(offsetof(DOKAN_OPTIONS, VolumeSecurityDescriptorLength) == 52u);
+C_ASSERT(offsetof(DOKAN_OPTIONS, LogLevel) == 56u);
+C_ASSERT(offsetof(DOKAN_OPTIONS, SingleThread) == 60u);
+C_ASSERT(offsetof(DOKAN_OPTIONS, Reserved0) == 61u);
+C_ASSERT(offsetof(DOKAN_OPTIONS, MountPoint) == 64u);
+C_ASSERT(offsetof(DOKAN_OPTIONS, UNCName) == 64u + sizeof(PVOID));
+C_ASSERT(offsetof(DOKAN_OPTIONS, VolumeSecurityDescriptor) ==
+         64u + 2u * sizeof(PVOID));
+C_ASSERT(offsetof(DOKAN_OPTIONS, LogCallback) == 64u + 3u * sizeof(PVOID));
+C_ASSERT(offsetof(DOKAN_OPTIONS, LogContext) == 64u + 4u * sizeof(PVOID));
+C_ASSERT(offsetof(DOKAN_OPTIONS, ReservedPtr) == 64u + 5u * sizeof(PVOID));
+C_ASSERT(offsetof(DOKAN_OPTIONS, ReservedPtr) + sizeof(PVOID) ==
+         sizeof(DOKAN_OPTIONS));
+
+C_ASSERT(sizeof(DOKAN_OPERATIONS) == DOKAN_OPERATIONS_V3_0_SIZE);
+C_ASSERT(sizeof(DOKAN_OPERATIONS) == 8u + 24u * sizeof(void *));
+C_ASSERT(offsetof(DOKAN_OPERATIONS, StructSize) == 0u);
+C_ASSERT(offsetof(DOKAN_OPERATIONS, Reserved0) == 4u);
+C_ASSERT(offsetof(DOKAN_OPERATIONS, ZwCreateFile) == 8u);
+C_ASSERT(offsetof(DOKAN_OPERATIONS, FindStreams) + sizeof(void *) ==
+         sizeof(DOKAN_OPERATIONS));
 
 // Keep the shared PRIVATE control-export function-pointer typedefs in
 // dokan/dokanc.h locked to the exported prototypes across all architectures.
@@ -82,20 +137,28 @@ _Static_assert(_Generic(&DokanSetDebugMode,
 //   g_LifecycleLock -> g_InstanceCriticalSection -> g_LogLock
 //   openInfo->DirScanLock -> openInfo->CriticalSection -> g_LogLock
 // g_LogFlags packs DOKAN_INIT_FLAG_DEBUG and DOKAN_INIT_FLAG_STDERR into one
-// LONG updated with a single InterlockedExchange (preventing torn flag pairs
-// across concurrent callers) and read with ReadNoFence so disabled DbgPrint
-// sites stay a single fence-free load (inlined in Release builds via
-// WholeProgramOptimization) and flag-only updates never block on an active
-// LogCallback. g_LogLock is held shared across LogCallback invocations so the
-// final DokanShutdown (acquiring it exclusive) waits for every in-flight
-// callback, including detached DokanBroadcastCallback workers, before
-// returning.
+// LONG updated with a single InterlockedExchange under g_LogLock (preventing
+// torn flag pairs across concurrent readers) and read with ReadNoFence so
+// disabled process-default DbgPrint sites stay fence-free (inlined in Release
+// builds via WholeProgramOptimization).
+//
+// g_CurrentLogConfig holds the active mount's thread-local DOKAN_LOG_CONFIG
+// (set and restored within the referent's lifetime via
+// DokanSetThreadLogConfig). DokanIsDebugLogEnabled and DokanLogWrite inspect
+// it first; per-instance LogCallback invocations bypass g_LogLock and are
+// drained by DeleteDokanInstance's cleanup-group join (and by caller-scoped
+// API frames, which must finish before DokanCloseHandle). g_LogLock is held
+// shared only across process-default LogCallback invocations so the final
+// DokanShutdown (acquiring it exclusive) waits for every in-flight
+// process-default callback, including detached DokanBroadcastCallback workers,
+// before returning.
 static SRWLOCK g_LifecycleLock = SRWLOCK_INIT;
 static SRWLOCK g_LogLock = SRWLOCK_INIT;
 static volatile LONG g_LogFlags = 0;
 static DOKAN_LOG_CALLBACK g_LogCallback = NULL;
 static PVOID g_LogContext = NULL;
 static __declspec(thread) BOOL g_InLogCallback = FALSE;
+static __declspec(thread) const DOKAN_LOG_CONFIG *g_CurrentLogConfig = NULL;
 
 // Dokan DLL critical section (initialized on 0 -> 1 DokanInit, deleted on
 // 1 -> 0 DokanShutdown).
@@ -108,7 +171,18 @@ LIST_ENTRY g_InstanceList;
 // DokanCreateFileSystem so uninitialized callers fail without locking.
 static volatile LONG g_DokanInitialized = 0;
 
+const DOKAN_LOG_CONFIG *DokanSetThreadLogConfig(
+    _In_opt_ const DOKAN_LOG_CONFIG *Config) {
+  const DOKAN_LOG_CONFIG *prev = g_CurrentLogConfig;
+  g_CurrentLogConfig = Config;
+  return prev;
+}
+
 BOOL DokanIsDebugLogEnabled(VOID) {
+  const DOKAN_LOG_CONFIG *cfg = g_CurrentLogConfig;
+  if (cfg != NULL) {
+    return cfg->MaxLevel >= DOKAN_LOG_LEVEL_DEBUG;
+  }
   return ((ULONG)ReadNoFence(&g_LogFlags) & DOKAN_INIT_FLAG_DEBUG) != 0u;
 }
 
@@ -179,34 +253,58 @@ static VOID DokanWriteBuiltInLog(BOOL UseStdErr, _In_opt_z_ LPCSTR MessageA,
   }
 }
 
+static BOOL InvokeLogCallback(_In_ DOKAN_LOG_CALLBACK Callback,
+                              _In_opt_ PVOID Context, _In_ ULONG Level,
+                              _In_opt_z_ LPCSTR MessageA,
+                              _In_opt_z_ LPCWSTR MessageW) {
+  if (MessageW != NULL) {
+    g_InLogCallback = TRUE;
+    Callback(Level, MessageW, Context);
+    g_InLogCallback = FALSE;
+    return TRUE;
+  }
+  if (MessageA != NULL) {
+    return InvokeLogCallbackFromAnsi(Callback, Context, Level, MessageA);
+  }
+  return FALSE;
+}
+
 static VOID DokanLogWrite(_In_ ULONG Level, _In_opt_z_ LPCSTR MessageA,
                           _In_opt_z_ LPCWSTR MessageW) {
   if ((MessageA == NULL && MessageW == NULL) || g_InLogCallback) {
     return;
   }
-  const DWORD savedError = GetLastError();
-  BOOL handled = FALSE;
-  AcquireSRWLockShared(&g_LogLock);
-  const ULONG flags = (ULONG)ReadNoFence(&g_LogFlags);
-  if (Level == DOKAN_LOG_LEVEL_DEBUG && (flags & DOKAN_INIT_FLAG_DEBUG) == 0u) {
-    ReleaseSRWLockShared(&g_LogLock);
-    SetLastError(savedError);
+  const DOKAN_LOG_CONFIG *cfg = g_CurrentLogConfig;
+  if (cfg != NULL &&
+      (Level == DOKAN_LOG_LEVEL_DEFAULT || Level > cfg->MaxLevel)) {
     return;
   }
-  const BOOL useStdErr = (flags & DOKAN_INIT_FLAG_STDERR) != 0u;
-  DOKAN_LOG_CALLBACK callback = g_LogCallback;
-  PVOID context = g_LogContext;
-  if (callback != NULL) {
-    if (MessageW != NULL) {
-      g_InLogCallback = TRUE;
-      callback(Level, MessageW, context);
-      g_InLogCallback = FALSE;
-      handled = TRUE;
-    } else {
-      handled = InvokeLogCallbackFromAnsi(callback, context, Level, MessageA);
+  const DWORD savedError = GetLastError();
+  BOOL handled = FALSE;
+  BOOL useStdErr = FALSE;
+  if (cfg != NULL && cfg->LogCallback != NULL) {
+    // Per-instance callbacks are drained when DeleteDokanInstance joins the
+    // instance's threadpool cleanup group (not via g_LogLock).
+    useStdErr = cfg->UseStdErr;
+    handled = InvokeLogCallback(cfg->LogCallback, cfg->LogContext, Level,
+                                MessageA, MessageW);
+  } else {
+    AcquireSRWLockShared(&g_LogLock);
+    const ULONG flags = (ULONG)ReadNoFence(&g_LogFlags);
+    if (cfg == NULL && Level == DOKAN_LOG_LEVEL_DEBUG &&
+        (flags & DOKAN_INIT_FLAG_DEBUG) == 0u) {
+      ReleaseSRWLockShared(&g_LogLock);
+      SetLastError(savedError);
+      return;
     }
+    useStdErr = (cfg != NULL && cfg->UseStdErr) ||
+                ((flags & DOKAN_INIT_FLAG_STDERR) != 0u);
+    if (g_LogCallback != NULL) {
+      handled = InvokeLogCallback(g_LogCallback, g_LogContext, Level, MessageA,
+                                  MessageW);
+    }
+    ReleaseSRWLockShared(&g_LogLock);
   }
-  ReleaseSRWLockShared(&g_LogLock);
   if (!handled) {
     DokanWriteBuiltInLog(useStdErr, MessageA, MessageW);
   }
@@ -381,6 +479,9 @@ VOID DeleteDokanInstance(PDOKAN_INSTANCE DokanInstance) {
   { RemoveEntryList(&DokanInstance->ListEntry); }
   LeaveCriticalSection(&g_InstanceCriticalSection);
   CloseHandle(DokanInstance->DeviceClosedWaitHandle);
+  free(DokanInstance->OwnedMountPoint);
+  free(DokanInstance->OwnedUNCName);
+  free(DokanInstance->OwnedVolumeSecurityDescriptor);
   free(DokanInstance);
 }
 
@@ -628,12 +729,14 @@ VOID FreeIoEventResult(PEVENT_INFORMATION EventResult, ULONG EventResultSize,
   }
 }
 
-// Returns TRUE when ownership of IoEvent transfers to the submitted work item.
-// Returns FALSE (leaving IoEvent owned by the caller) if shutdown has begun or
-// CreateThreadpoolWork fails.
-static BOOL QueueIoEvent(PDOKAN_IO_EVENT IoEvent, PTP_WORK_CALLBACK Callback) {
-  PDOKAN_INSTANCE dokanInstance = IoEvent->DokanInstance;
-  DOKAN_INSTANCE_THREADINFO *threadInfo = &dokanInstance->ThreadInfo;
+// Creates and submits a threadpool work item under QueueLock. Returns TRUE when
+// ownership of IoEvent transfers to the submitted work item. On FALSE, IoEvent
+// remains owned by the caller, and *ErrorOut is ERROR_SUCCESS if shutdown has
+// begun or a non-zero Win32 error code if CreateThreadpoolWork failed.
+static BOOL TrySubmitIoEvent(_In_ PDOKAN_IO_EVENT IoEvent,
+                             _In_ PTP_WORK_CALLBACK Callback,
+                             _Out_ DWORD *ErrorOut) {
+  DOKAN_INSTANCE_THREADINFO *threadInfo = &IoEvent->DokanInstance->ThreadInfo;
   PTP_WORK work = NULL;
   DWORD lastError = ERROR_SUCCESS;
   BOOL stopping = FALSE;
@@ -652,18 +755,30 @@ static BOOL QueueIoEvent(PDOKAN_IO_EVENT IoEvent, PTP_WORK_CALLBACK Callback) {
   }
   ReleaseSRWLockShared(&threadInfo->QueueLock);
 
-  if (stopping) {
-    return FALSE;
+  if (!stopping && work == NULL && lastError == ERROR_SUCCESS) {
+    lastError = ERROR_OUTOFMEMORY;
   }
-  if (work == NULL) {
+  *ErrorOut = lastError;
+  return work != NULL;
+}
+
+// Returns TRUE when ownership of IoEvent transfers to the submitted work item.
+// Returns FALSE (leaving IoEvent owned by the caller) if shutdown has begun or
+// CreateThreadpoolWork fails (releasing and failing the mounted instance).
+static BOOL QueueIoEvent(PDOKAN_IO_EVENT IoEvent, PTP_WORK_CALLBACK Callback) {
+  DWORD lastError = ERROR_SUCCESS;
+  if (TrySubmitIoEvent(IoEvent, Callback, &lastError)) {
+    return TRUE;
+  }
+  if (lastError != ERROR_SUCCESS) {
+    PDOKAN_INSTANCE dokanInstance = IoEvent->DokanInstance;
     DbgPrintW(L"Dokan Error: CreateThreadpoolWork() has returned error "
               L"code %u.\n",
               lastError);
     SendReleaseIRP(dokanInstance->DeviceName);
     OnDeviceIoCtlFailed(dokanInstance, lastError);
-    return FALSE;
   }
-  return TRUE;
+  return FALSE;
 }
 
 DWORD SendOverlappedDeviceIoControl(
@@ -737,6 +852,10 @@ static BOOL ValidateEventContextBatch(_In_ const DOKAN_IO_BATCH *IoBatch,
   *OutBatchCount = count;
   return TRUE;
 }
+
+static VOID CALLBACK DispatchBatchIoWorkCallback(PTP_CALLBACK_INSTANCE Instance,
+                                                 PVOID Parameter,
+                                                 PTP_WORK Work);
 
 VOID CALLBACK DispatchBatchIoCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Parameter,
                                PTP_WORK Work) {
@@ -829,12 +948,23 @@ VOID CALLBACK DispatchBatchIoCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Para
       // 4 - All batched events are dispatched to the thread pool except the last event that is executed on the current thread.
       // Note: Single thread mode has batching disabled and therefore only has one event which is executed on the main thread.
       if (eventContextBatchCount &&
-          !QueueIoEvent(ioEvent, DispatchBatchIoCallback)) {
+          !QueueIoEvent(ioEvent, DispatchBatchIoWorkCallback)) {
         DokanRetireRemainingBatch(ioBatch, ioEvent, eventContextBatchCount);
         return;
       }
     }
   }
+}
+
+static VOID CALLBACK DispatchBatchIoWorkCallback(PTP_CALLBACK_INSTANCE Instance,
+                                                 PVOID Parameter,
+                                                 PTP_WORK Work) {
+  PDOKAN_IO_EVENT ioEvent = (PDOKAN_IO_EVENT)Parameter;
+  assert(ioEvent != NULL && ioEvent->DokanInstance != NULL);
+  const DOKAN_LOG_CONFIG logConfig = ioEvent->DokanInstance->LogConfig;
+  const DOKAN_LOG_CONFIG *prevLogConfig = DokanSetThreadLogConfig(&logConfig);
+  DispatchBatchIoCallback(Instance, Parameter, Work);
+  (void)DokanSetThreadLogConfig(prevLogConfig);
 }
 
 VOID CALLBACK DispatchDedicatedIoCallback(PTP_CALLBACK_INSTANCE Instance,
@@ -892,6 +1022,34 @@ VOID CALLBACK DispatchDedicatedIoCallback(PTP_CALLBACK_INSTANCE Instance,
   }
 }
 
+static VOID CALLBACK DispatchDedicatedIoWorkCallback(
+    PTP_CALLBACK_INSTANCE Instance, PVOID Parameter, PTP_WORK Work) {
+  PDOKAN_IO_EVENT ioEvent = (PDOKAN_IO_EVENT)Parameter;
+  assert(ioEvent != NULL && ioEvent->DokanInstance != NULL);
+  const DOKAN_LOG_CONFIG logConfig = ioEvent->DokanInstance->LogConfig;
+  const DOKAN_LOG_CONFIG *prevLogConfig = DokanSetThreadLogConfig(&logConfig);
+  DispatchDedicatedIoCallback(Instance, Parameter, Work);
+  (void)DokanSetThreadLogConfig(prevLogConfig);
+}
+
+BOOL DOKANAPI DokanGetActiveFeatures(_In_ DOKAN_HANDLE DokanInstance,
+                                     _Out_ PULONG64 ActiveFeatures) {
+  if (ActiveFeatures != NULL) {
+    *ActiveFeatures = 0ULL;
+  }
+  const DOKAN_INSTANCE *instance = (const DOKAN_INSTANCE *)DokanInstance;
+  if (instance == NULL) {
+    SetLastError(ERROR_INVALID_HANDLE);
+    return FALSE;
+  }
+  if (ActiveFeatures == NULL) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  *ActiveFeatures = instance->ActiveFeatures;
+  return TRUE;
+}
+
 BOOL DOKANAPI DokanIsFileSystemRunning(_In_ DOKAN_HANDLE DokanInstance) {
   DOKAN_INSTANCE *instance = (DOKAN_INSTANCE *)DokanInstance;
   if (!instance) {
@@ -935,6 +1093,9 @@ VOID DOKANAPI DokanCloseHandle(_In_ DOKAN_HANDLE DokanInstance) {
   if (!instance) {
     return;
   }
+  // Keep a stack copy because DeleteDokanInstance frees instance.
+  const DOKAN_LOG_CONFIG logConfig = instance->LogConfig;
+  const DOKAN_LOG_CONFIG *prevLogConfig = DokanSetThreadLogConfig(&logConfig);
   // make sure the driver is unmounted
   instance->FileSystemStopped = TRUE;
   DokanRemoveMountPoint(instance->MountPoint);
@@ -942,10 +1103,11 @@ VOID DOKANAPI DokanCloseHandle(_In_ DOKAN_HANDLE DokanInstance) {
   EnterCriticalSection(&g_InstanceCriticalSection);
   DeleteDokanInstance(instance);
   LeaveCriticalSection(&g_InstanceCriticalSection);
+  (void)DokanSetThreadLogConfig(prevLogConfig);
 }
 
-int DOKANAPI DokanMain(PDOKAN_OPTIONS DokanOptions,
-                       PDOKAN_OPERATIONS DokanOperations) {
+int DOKANAPI DokanMain(_In_ const DOKAN_OPTIONS *DokanOptions,
+                       _In_ const DOKAN_OPERATIONS *DokanOperations) {
   DOKAN_HANDLE instance = NULL;
   int returnCode;
   returnCode = DokanCreateFileSystem(DokanOptions, DokanOperations, &instance);
@@ -953,7 +1115,11 @@ int DOKANAPI DokanMain(PDOKAN_OPTIONS DokanOptions,
     return returnCode;
   }
   DokanWaitForFileSystemClosed(instance, INFINITE);
-  DeleteDokanInstance((DOKAN_INSTANCE *)instance);
+  DOKAN_INSTANCE *dokanInstance = (DOKAN_INSTANCE *)instance;
+  const DOKAN_LOG_CONFIG logConfig = dokanInstance->LogConfig;
+  const DOKAN_LOG_CONFIG *prevLogConfig = DokanSetThreadLogConfig(&logConfig);
+  DeleteDokanInstance(dokanInstance);
+  (void)DokanSetThreadLogConfig(prevLogConfig);
   return returnCode;
 }
 
@@ -1032,72 +1198,452 @@ static int ValidateCreateFileSystemMountOptions(
   return DOKAN_SUCCESS;
 }
 
-int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
-                                   _In_ PDOKAN_OPERATIONS DokanOperations,
-                                   _Out_ DOKAN_HANDLE *DokanInstance) {
-  PDOKAN_INSTANCE dokanInstance;
-  WCHAR rawDeviceName[MAX_PATH];
-
-  if (DokanInstance) {
-    *DokanInstance = NULL;
+static BOOL IsZeroByteRange(const UCHAR *Bytes, size_t Start, size_t End) {
+  for (size_t i = Start; i < End; ++i) {
+    if (Bytes[i] != 0u) {
+      return FALSE;
+    }
   }
+  return TRUE;
+}
 
-  if (InterlockedCompareExchange(&g_DokanInitialized, 0, 0) <= 0) {
-    SetLastError(ERROR_NOT_READY);
-    return DOKAN_NOT_INITIALIZED_ERROR;
+// Resolve ntdll.dll exports dynamically (dokan3.dll does not link ntdll.lib),
+// matching DokanGetUpcaseUnicodeCharFn in directory.c.
+static FARPROC ResolveNtdllProc(_Inout_ PINIT_ONCE InitOnce,
+                                _In_z_ LPCSTR ProcName,
+                                _Inout_ FARPROC *CachedProc) {
+  BOOL pending = FALSE;
+  if (InitOnceBeginInitialize(InitOnce, 0, &pending, NULL) && pending) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll != NULL) {
+      *CachedProc = GetProcAddress(ntdll, ProcName);
+    }
+    InitOnceComplete(InitOnce, 0, NULL);
   }
+  return *CachedProc;
+}
 
-  // Keep legacy DOKAN_OPTION_DEBUG/DOKAN_OPTION_STDERR updates on the
-  // process-default sink until per-instance DOKAN_OPTIONS logging replaces
-  // them; any LogCallback registered in DokanInit stays intact.
-  const BOOL debugMode = (DokanOptions->Options & DOKAN_OPTION_DEBUG) != 0;
-  const BOOL useStdErr = (DokanOptions->Options & DOKAN_OPTION_STDERR) != 0;
-  DokanSetProcessLogFlags(debugMode, useStdErr);
+typedef BOOLEAN(NTAPI *DOKAN_RTL_VALID_RELATIVE_SD_FN)(
+    PSECURITY_DESCRIPTOR SecurityDescriptorInput,
+    ULONG SecurityDescriptorLength, SECURITY_INFORMATION RequiredInformation);
 
-  if (debugMode) {
-    DbgPrintW(L"Dokan: debug mode on\n");
-  }
+typedef struct _DOKAN_OWNED_OPTIONS_BUFFERS {
+  PWSTR MountPoint;
+  PWSTR UNCName;
+  PVOID VolumeSecurityDescriptor;
+} DOKAN_OWNED_OPTIONS_BUFFERS;
 
-  if (useStdErr) {
-    DbgPrintW(L"Dokan: use stderr\n");
-    DokanSetProcessLogFlags(/*DebugMode=*/TRUE, /*UseStdErr=*/TRUE);
-  }
+static VOID FreeOwnedOptionsBuffers(
+    _Inout_ DOKAN_OWNED_OPTIONS_BUFFERS *Buffers) {
+  free(Buffers->MountPoint);
+  free(Buffers->UNCName);
+  free(Buffers->VolumeSecurityDescriptor);
+  ZeroMemory(Buffers, sizeof(*Buffers));
+}
 
-  int optionStatus = ValidateCreateFileSystemMountOptions(DokanOptions);
-  if (optionStatus != DOKAN_SUCCESS) {
+static int ValidateAndCopyOptions(_In_ const DOKAN_OPTIONS *Options,
+                                  _Out_ PDOKAN_OPTIONS Snapshot) {
+  ZeroMemory(Snapshot, sizeof(*Snapshot));
+  const ULONG structSize = Options->StructSize;
+  if (structSize < DOKAN_OPTIONS_V3_0_SIZE || (structSize & 7u) != 0u) {
     SetLastError(ERROR_INVALID_PARAMETER);
-    return optionStatus;
+    return DOKAN_INVALID_PARAMETER_ERROR;
   }
-
-  if (DokanOptions->Version < DOKAN_MINIMUM_COMPATIBLE_VERSION) {
+  // Copy the 3.0 prefix once before checking fields so caller memory is not
+  // re-read after validation (C_ASSERT above pins sizeof == V3_0_SIZE).
+  memcpy(Snapshot, Options, DOKAN_OPTIONS_V3_0_SIZE);
+  // Check minimum before major so neither operand is redundant at 3.0.0; keep
+  // DOKAN_VERSION_ERROR without calling SetLastError (matches prior contract).
+  if (Snapshot->Version < DOKAN_MINIMUM_COMPATIBLE_VERSION ||
+      DOKAN_VERSION_MAJOR(Snapshot->Version) != 3u) {
     DokanDbgPrintW(
-        L"Dokan Error: Incompatible version (%d), minimum is (%d) \n",
-        DokanOptions->Version, DOKAN_MINIMUM_COMPATIBLE_VERSION);
+        L"Dokan Error: Incompatible version (0x%08lx), expected major 3 and "
+        L"minimum (0x%08lx)\n",
+        Snapshot->Version, (ULONG)DOKAN_MINIMUM_COMPATIBLE_VERSION);
     return DOKAN_VERSION_ERROR;
   }
+  if (!IsZeroByteRange((const UCHAR *)Options, sizeof(DOKAN_OPTIONS),
+                       (size_t)structSize)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return DOKAN_INVALID_PARAMETER_ERROR;
+  }
+  const BOOL hasReserved =
+      Snapshot->Reserved0[0] != 0u || Snapshot->Reserved0[1] != 0u ||
+      Snapshot->Reserved0[2] != 0u || Snapshot->ReservedPtr != NULL;
+  const ULONG64 unknownStdOptions =
+      (Snapshot->Options & ~DOKAN_OPTION_PRIVATE_MASK) &
+      ~DOKAN_OPTION_VALID_STANDARD_MASK;
+  const ULONG64 stdReq =
+      Snapshot->RequestedFeatures & ~DOKAN_FEATURE_PRIVATE_MASK;
+  const ULONG64 stdNeed =
+      Snapshot->RequiredFeatures & ~DOKAN_FEATURE_PRIVATE_MASK;
+  const BOOL sdMismatch = (Snapshot->VolumeSecurityDescriptor == NULL) !=
+                          (Snapshot->VolumeSecurityDescriptorLength == 0u);
+  if (hasReserved || Snapshot->LogLevel > DOKAN_LOG_LEVEL_DEBUG ||
+      unknownStdOptions != 0ULL || (stdNeed & ~stdReq) != 0ULL || sdMismatch) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return DOKAN_INVALID_PARAMETER_ERROR;
+  }
+  // Normalize snapshot StructSize so newer 3.x callbacks running on a 3.0 DLL
+  // never read past the 3.0 snapshot.
+  Snapshot->StructSize = (ULONG)sizeof(*Snapshot);
+  return DOKAN_SUCCESS;
+}
 
-  if (DokanOptions->SingleThread) {
+static BOOL ValidateAndCopyOperations(_In_ const DOKAN_OPERATIONS *Operations,
+                                      _Out_ PDOKAN_OPERATIONS Snapshot) {
+  ZeroMemory(Snapshot, sizeof(*Snapshot));
+  const ULONG structSize = Operations->StructSize;
+  if (structSize < DOKAN_OPERATIONS_V3_0_SIZE ||
+      ((structSize - 8u) % (ULONG)sizeof(void *)) != 0u) {
+    return FALSE;
+  }
+  // Copy only the 3.0 prefix (C_ASSERT above pins sizeof == V3_0_SIZE);
+  // complete unknown trailing 3.x callback pointers are ignored.
+  memcpy(Snapshot, Operations, DOKAN_OPERATIONS_V3_0_SIZE);
+  if (Snapshot->Reserved0 != 0u) {
+    return FALSE;
+  }
+  Snapshot->StructSize = (ULONG)sizeof(*Snapshot);
+  return TRUE;
+}
+
+static DOKAN_LOG_CONFIG BuildInstanceLogConfig(
+    _In_ const DOKAN_OPTIONS *Options) {
+  DOKAN_LOG_CONFIG cfg;
+  cfg.UseStdErr = (Options->Options & DOKAN_OPTION_STDERR) != 0ULL;
+  cfg.LogCallback = Options->LogCallback;
+  cfg.LogContext = (Options->LogCallback != NULL) ? Options->LogContext : NULL;
+  if (Options->LogLevel != DOKAN_LOG_LEVEL_DEFAULT) {
+    cfg.MaxLevel = Options->LogLevel;
+  } else if ((Options->Options & DOKAN_OPTION_DEBUG) != 0ULL) {
+    cfg.MaxLevel = DOKAN_LOG_LEVEL_DEBUG;
+  } else if (cfg.LogCallback == NULL &&
+             ((ULONG)ReadNoFence(&g_LogFlags) & DOKAN_INIT_FLAG_DEBUG) != 0u) {
+    cfg.MaxLevel = DOKAN_LOG_LEVEL_DEBUG;
+  } else {
+    cfg.MaxLevel = DOKAN_LOG_LEVEL_INFO;
+  }
+  return cfg;
+}
+
+static int DuplicateBoundedWideString(
+    _In_opt_ LPCWSTR Source, _In_ size_t MaxCharsIncludingNul,
+    _In_z_ LPCWSTR FieldName, _Outptr_result_maybenull_ PWSTR *OutCopy) {
+  *OutCopy = NULL;
+  if (Source == NULL) {
+    return DOKAN_SUCCESS;
+  }
+  const size_t len = wcsnlen(Source, MaxCharsIncludingNul);
+  if (len >= MaxCharsIncludingNul) {
+    DokanDbgPrintW(
+        L"Dokan Error: %s exceeds maximum length of %Iu characters.\n",
+        FieldName, MaxCharsIncludingNul - 1u);
+    SetLastError(ERROR_FILENAME_EXCED_RANGE);
+    return DOKAN_MOUNT_POINT_ERROR;
+  }
+  PWSTR copy = (PWSTR)malloc((len + 1u) * sizeof(WCHAR));
+  if (copy == NULL) {
+    SetLastError(ERROR_OUTOFMEMORY);
+    return DOKAN_RESOURCE_ERROR;
+  }
+  memcpy(copy, Source, len * sizeof(WCHAR));
+  copy[len] = L'\0';
+  *OutCopy = copy;
+  return DOKAN_SUCCESS;
+}
+
+static int CopyAndValidateVolumeSecurityDescriptor(
+    _In_opt_ const VOID *Source, _In_ ULONG Length,
+    _Outptr_result_maybenull_ PVOID *OutCopy) {
+  static INIT_ONCE initOnce = INIT_ONCE_STATIC_INIT;
+  static FARPROC cachedValidSd = NULL;
+
+  *OutCopy = NULL;
+  if (Source == NULL || Length == 0u) {
+    return DOKAN_SUCCESS;
+  }
+  if (Length < (ULONG)sizeof(SECURITY_DESCRIPTOR_RELATIVE) ||
+      Length > VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE) {
+    DokanDbgPrintW(
+        L"Dokan Error: Invalid VolumeSecurityDescriptorLength %lu "
+        L"(must be in [%Iu, %u]).\n",
+        Length, sizeof(SECURITY_DESCRIPTOR_RELATIVE),
+        (unsigned int)VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE);
+    SetLastError(ERROR_INVALID_SECURITY_DESCR);
+    return DOKAN_INVALID_PARAMETER_ERROR;
+  }
+  PVOID copy = malloc((size_t)Length);
+  if (copy == NULL) {
+    SetLastError(ERROR_OUTOFMEMORY);
+    return DOKAN_RESOURCE_ERROR;
+  }
+  memcpy(copy, Source, (size_t)Length);
+
+  SECURITY_DESCRIPTOR_RELATIVE header;
+  memcpy(&header, copy, sizeof(header));
+  if ((header.Control & SE_SELF_RELATIVE) == 0) {
+    free(copy);
+    DokanDbgPrintW(
+        L"Dokan Error: VolumeSecurityDescriptor must be self-relative.\n");
+    SetLastError(ERROR_INVALID_SECURITY_DESCR);
+    return DOKAN_INVALID_PARAMETER_ERROR;
+  }
+
+  FARPROC proc = ResolveNtdllProc(
+      &initOnce, "RtlValidRelativeSecurityDescriptor", &cachedValidSd);
+  if (proc == NULL) {
+    free(copy);
+    SetLastError(ERROR_PROC_NOT_FOUND);
+    return DOKAN_RESOURCE_ERROR;
+  }
+  DOKAN_RTL_VALID_RELATIVE_SD_FN validFn = NULL;
+  memcpy(&validFn, &proc, sizeof(validFn));
+
+  // Reject both !SE_DACL_PRESENT and a NULL DACL (Dacl == 0); Owner, Group,
+  // and SACL remain accepted when structurally valid and ignored by the driver.
+  BOOL daclPresent = FALSE;
+  BOOL daclDefaulted = FALSE;
+  PACL dacl = NULL;
+  if (!validFn(copy, Length, DACL_SECURITY_INFORMATION) ||
+      !GetSecurityDescriptorDacl(copy, &daclPresent, &dacl, &daclDefaulted) ||
+      !daclPresent || dacl == NULL) {
+    free(copy);
+    DokanDbgPrintW(
+        L"Dokan Error: VolumeSecurityDescriptor must be valid and contain a "
+        L"present, non-NULL DACL.\n");
+    SetLastError(ERROR_INVALID_SECURITY_DESCR);
+    return DOKAN_INVALID_PARAMETER_ERROR;
+  }
+  *OutCopy = copy;
+  return DOKAN_SUCCESS;
+}
+
+static int PrepareMountSnapshotBuffers(
+    _Inout_ PDOKAN_OPTIONS Options,
+    _Out_ DOKAN_OWNED_OPTIONS_BUFFERS *Buffers) {
+  const size_t kMaxMountPointChars =
+      sizeof(((PDOKAN_INSTANCE)0)->MountPoint) / sizeof(WCHAR);
+  const size_t kMaxUncNameChars =
+      sizeof(((PDOKAN_INSTANCE)0)->UNCName) / sizeof(WCHAR);
+  ZeroMemory(Buffers, sizeof(*Buffers));
+
+  int status = CopyAndValidateVolumeSecurityDescriptor(
+      Options->VolumeSecurityDescriptor,
+      Options->VolumeSecurityDescriptorLength,
+      &Buffers->VolumeSecurityDescriptor);
+  if (status != DOKAN_SUCCESS) {
+    return status;
+  }
+  Options->VolumeSecurityDescriptor = Buffers->VolumeSecurityDescriptor;
+
+  status = DuplicateBoundedWideString(Options->MountPoint, kMaxMountPointChars,
+                                      L"MountPoint", &Buffers->MountPoint);
+  if (status != DOKAN_SUCCESS) {
+    return status;
+  }
+  Options->MountPoint = Buffers->MountPoint;
+
+  // Validate mount-option combinations before bounding UNCName so a non-network
+  // mount with a non-empty UNCName reports ERROR_INVALID_PARAMETER.
+  status = ValidateCreateFileSystemMountOptions(Options);
+  if (status != DOKAN_SUCCESS) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return status;
+  }
+
+  status = DuplicateBoundedWideString(Options->UNCName, kMaxUncNameChars,
+                                      L"UNCName", &Buffers->UNCName);
+  if (status != DOKAN_SUCCESS) {
+    return status;
+  }
+  Options->UNCName = Buffers->UNCName;
+  // Re-check the owned copy in case the caller mutated UNCName between
+  // ValidateCreateFileSystemMountOptions and DuplicateBoundedWideString.
+  if ((Options->Options & DOKAN_OPTION_NETWORK) == 0ULL &&
+      Buffers->UNCName != NULL && Buffers->UNCName[0] != L'\0') {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return DOKAN_MOUNT_POINT_ERROR;
+  }
+
+  ULONG resolvedSectorSize = 0;
+  ULONG resolvedAllocationUnitSize = 0;
+  if (!CheckAllocationUnitSectorSize(Options, &resolvedSectorSize,
+                                     &resolvedAllocationUnitSize)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return DOKAN_INVALID_PARAMETER_ERROR;
+  }
+  // Resolve 0 defaults on the owned snapshot only; caller memory is const.
+  Options->SectorSize = resolvedSectorSize;
+  Options->AllocationUnitSize = resolvedAllocationUnitSize;
+  return DOKAN_SUCCESS;
+}
+
+static int InitInstanceMountStrings(_Inout_ PDOKAN_INSTANCE DokanInstance) {
+  const DOKAN_OPTIONS *options = &DokanInstance->DokanOptionsSnapshot;
+  assert(options->MountPoint != NULL);
+  wcscpy_s(DokanInstance->MountPoint, ARRAYSIZE(DokanInstance->MountPoint),
+           options->MountPoint);
+  const size_t mountPointLen = wcslen(DokanInstance->MountPoint);
+  if (IsMountPointDriveLetter(DokanInstance->MountPoint)) {
+    if (!IsValidDriveLetter(DokanInstance->MountPoint[0])) {
+      DokanDbgPrintW(
+          L"Dokan Error: Invalid drive letter mount point \"%s\" (must be "
+          L"A-Z).\n",
+          DokanInstance->MountPoint);
+      SetLastError(ERROR_INVALID_PARAMETER);
+      return DOKAN_MOUNT_POINT_ERROR;
+    }
+    // When mount manager is enabled we will try to release the busy letter if
+    // we own it or get one assigned; otherwise fail here.
+    if ((options->Options & DOKAN_OPTION_MOUNT_MANAGER) == 0ULL &&
+        !CheckDriveLetterAvailability(DokanInstance->MountPoint[0])) {
+      DokanDbgPrintW(L"Dokan Error: Drive letter \"%c:\" is already in use.\n",
+                     ToUpperAsciiDriveLetter(DokanInstance->MountPoint[0]));
+      return DOKAN_MOUNT_ERROR;
+    }
+  } else if (mountPointLen > 0 && mountPointLen < 4) {
+    // The kernel treats any non-empty MountPoint shorter than 4 chars as a
+    // drive letter (sys/init.c), whereas no valid directory mount point is
+    // shorter than "C:\a". Reject malformed short strings here so userland
+    // and kernel never disagree on mount-point type.
+    DokanDbgPrintW(
+        L"Dokan Error: Invalid mount point \"%s\" (must be an A-Z drive "
+        L"letter or a directory path).\n",
+        DokanInstance->MountPoint);
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return DOKAN_MOUNT_POINT_ERROR;
+  }
+  if (options->UNCName != NULL) {
+    wcscpy_s(DokanInstance->UNCName, ARRAYSIZE(DokanInstance->UNCName),
+             options->UNCName);
+  }
+  return DOKAN_SUCCESS;
+}
+
+static VOID AbortStartupPullThreads(_Inout_ PDOKAN_INSTANCE DokanInstance) {
+  // Claim UnmountedCalled before releasing so neither this thread nor any
+  // already-queued pull thread invokes DokanNotifyUnmounted (including unowned
+  // DeleteVolumeMountPoint on legacy directory mounts); DokanMount and Mounted
+  // have not run yet. SendReleaseIRP also releases the DokanStart mount (no
+  // keepalive handle yet).
+  (void)InterlockedAdd(&DokanInstance->UnmountedCalled, 1);
+  SendReleaseIRP(DokanInstance->DeviceName);
+}
+
+static BOOL StartInstancePullThreads(_Inout_ PDOKAN_INSTANCE DokanInstance,
+                                     _In_ DWORD MainPullThreadCount) {
+  PTP_WORK_CALLBACK ioCallback = DokanInstance->AllowIpcBatching
+                                     ? &DispatchBatchIoWorkCallback
+                                     : &DispatchDedicatedIoWorkCallback;
+  for (DWORD x = 0; x < MainPullThreadCount; ++x) {
+    PDOKAN_IO_EVENT ioEvent = PopIoEventBuffer();
+    if (!ioEvent) {
+      DokanDbgPrintW(L"Dokan Error: IoEvent allocation failed.");
+      AbortStartupPullThreads(DokanInstance);
+      return FALSE;
+    }
+    ioEvent->DokanInstance = DokanInstance;
+    DWORD submitError = ERROR_SUCCESS;
+    if (!TrySubmitIoEvent(ioEvent, ioCallback, &submitError)) {
+      if (submitError != ERROR_SUCCESS) {
+        DbgPrintW(
+            L"Dokan Error: CreateThreadpoolWork() has returned error "
+            L"code %u.\n",
+            submitError);
+      }
+      PushIoEventBuffer(ioEvent);
+      AbortStartupPullThreads(DokanInstance);
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+static VOID OpenInstanceControlHandles(_Inout_ PDOKAN_INSTANCE DokanInstance,
+                                       _In_z_ LPCWSTR RawDeviceName) {
+  DokanInstance->KeepaliveHandle =
+      CreateFile(RawDeviceName,                       // lpFileName
+                 0,                                   // dwDesiredAccess
+                 FILE_SHARE_READ | FILE_SHARE_WRITE,  // dwShareMode
+                 NULL,                                // lpSecurityAttributes
+                 OPEN_EXISTING,                       // dwCreationDistribution
+                 0,                                   // dwFlagsAndAttributes
+                 NULL                                 // hTemplateFile
+      );
+  if (DokanInstance->KeepaliveHandle == INVALID_HANDLE_VALUE) {
+    // Not fatal because the keepalive handle is only needed for abnormal
+    // termination cases.
+    DbgPrintW(L"Failed to open keepalive handle: %s error %lu\n", RawDeviceName,
+              GetLastError());
+  } else {
+    DWORD keepaliveBytesReturned = 0;
+    if (!DeviceIoControl(DokanInstance->KeepaliveHandle,
+                         FSCTL_ACTIVATE_KEEPALIVE, NULL, 0, NULL, 0,
+                         &keepaliveBytesReturned, NULL)) {
+      DbgPrintW(L"Failed to activate keepalive handle.\n");
+    }
+  }
+
+  DokanInstance->NotifyHandle =
+      CreateFile(RawDeviceName,                       // lpFileName
+                 0,                                   // dwDesiredAccess
+                 FILE_SHARE_READ | FILE_SHARE_WRITE,  // dwShareMode
+                 NULL,                                // lpSecurityAttributes
+                 OPEN_EXISTING,                       // dwCreationDistribution
+                 0,                                   // dwFlagsAndAttributes
+                 NULL                                 // hTemplateFile
+      );
+  if (DokanInstance->NotifyHandle == INVALID_HANDLE_VALUE) {
+    DbgPrintW(L"Failed to open notify handle: %s error %lu\n", RawDeviceName,
+              GetLastError());
+  }
+}
+
+static int DokanCreateFileSystemScoped(
+    _Inout_ PDOKAN_OPTIONS OptionsSnapshot,
+    _In_ const DOKAN_OPERATIONS *OperationsSnapshot,
+    _In_ const DOKAN_LOG_CONFIG *LogConfig,
+    _Inout_opt_ DOKAN_HANDLE *DokanInstance) {
+  WCHAR rawDeviceName[MAX_PATH];
+
+  if ((OptionsSnapshot->Options & DOKAN_OPTION_DEBUG) != 0ULL) {
+    DbgPrintW(L"Dokan: debug mode on\n");
+  }
+  if ((OptionsSnapshot->Options & DOKAN_OPTION_STDERR) != 0ULL) {
+    DbgPrintW(L"Dokan: use stderr\n");
+  }
+  if (OptionsSnapshot->SingleThread) {
     DbgPrintW(L"Dokan Info: Single thread mode enabled.\n");
   }
 
-  const ULONG callerSectorSize = DokanOptions->SectorSize;
-  const ULONG callerAllocationUnitSize = DokanOptions->AllocationUnitSize;
-  ULONG resolvedSectorSize = 0;
-  ULONG resolvedAllocationUnitSize = 0;
-  if (!CheckAllocationUnitSectorSize(DokanOptions, &resolvedSectorSize,
-                                     &resolvedAllocationUnitSize)) {
-    SetLastError(ERROR_INVALID_PARAMETER);
-    return DOKAN_ERROR;
-  }
-  dokanInstance = NewDokanInstance(
-      (DokanOptions->Options & DOKAN_OPTION_CASE_SENSITIVE) != 0,
-      (DokanOptions->Options & DOKAN_OPTION_ALT_STREAM) != 0);
-  if (!dokanInstance) {
-    return DOKAN_DRIVER_INSTALL_ERROR;
+  DOKAN_OWNED_OPTIONS_BUFFERS owned;
+  int prepStatus = PrepareMountSnapshotBuffers(OptionsSnapshot, &owned);
+  if (prepStatus != DOKAN_SUCCESS) {
+    const DWORD lastError = GetLastError();
+    FreeOwnedOptionsBuffers(&owned);
+    SetLastError(lastError);
+    return prepStatus;
   }
 
-  dokanInstance->DokanOptions = DokanOptions;
-  dokanInstance->DokanOperations = DokanOperations;
+  PDOKAN_INSTANCE dokanInstance = NewDokanInstance(
+      (OptionsSnapshot->Options & DOKAN_OPTION_CASE_SENSITIVE) != 0ULL,
+      (OptionsSnapshot->Options & DOKAN_OPTION_ALT_STREAM) != 0ULL);
+  if (!dokanInstance) {
+    FreeOwnedOptionsBuffers(&owned);
+    SetLastError(ERROR_OUTOFMEMORY);
+    return DOKAN_RESOURCE_ERROR;
+  }
+
+  dokanInstance->DokanOptionsSnapshot = *OptionsSnapshot;
+  dokanInstance->DokanOperationsSnapshot = *OperationsSnapshot;
+  dokanInstance->OwnedMountPoint = owned.MountPoint;
+  dokanInstance->OwnedUNCName = owned.UNCName;
+  dokanInstance->OwnedVolumeSecurityDescriptor = owned.VolumeSecurityDescriptor;
+  dokanInstance->DokanOptions = &dokanInstance->DokanOptionsSnapshot;
+  dokanInstance->DokanOperations = &dokanInstance->DokanOperationsSnapshot;
+  dokanInstance->LogConfig = *LogConfig;
+
   dokanInstance->GlobalDevice =
       CreateFile(DOKAN_GLOBAL_DEVICE_NAME,           // lpFileName
                  0,                                  // dwDesiredAccess
@@ -1116,56 +1662,19 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
   }
 
   DbgPrint("Global device opened\n");
-  if (DokanOptions->MountPoint != NULL) {
-    wcscpy_s(dokanInstance->MountPoint,
-             sizeof(dokanInstance->MountPoint) / sizeof(WCHAR),
-             DokanOptions->MountPoint);
-    size_t mountPointLen = wcslen(dokanInstance->MountPoint);
-    if (IsMountPointDriveLetter(dokanInstance->MountPoint)) {
-      if (!IsValidDriveLetter(dokanInstance->MountPoint[0])) {
-        DokanDbgPrintW(
-            L"Dokan Error: Invalid drive letter mount point \"%s\" (must be "
-            L"A-Z).\n",
-            dokanInstance->MountPoint);
-        DeleteDokanInstance(dokanInstance);
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return DOKAN_MOUNT_POINT_ERROR;
-      }
-      // When mount manager is enabled we will try to release the busy letter if
-      // we own it or get one assigned but otherwise we just fail here.
-      if (!(DokanOptions->Options & DOKAN_OPTION_MOUNT_MANAGER) &&
-          !CheckDriveLetterAvailability(dokanInstance->MountPoint[0])) {
-        DokanDbgPrintW(
-            L"Dokan Error: Drive letter \"%c:\" is already in use.\n",
-            ToUpperAsciiDriveLetter(dokanInstance->MountPoint[0]));
-        DeleteDokanInstance(dokanInstance);
-        return DOKAN_MOUNT_ERROR;
-      }
-    } else if (mountPointLen > 0 && mountPointLen < 4) {
-      // The kernel treats any non-empty MountPoint shorter than 4 chars as a
-      // drive letter (sys/init.c), whereas no valid directory mount point is
-      // shorter than "C:\a". Reject malformed short strings here so userland
-      // and kernel never disagree on mount-point type.
-      DokanDbgPrintW(
-          L"Dokan Error: Invalid mount point \"%s\" (must be an A-Z drive "
-          L"letter or a directory path).\n",
-          dokanInstance->MountPoint);
-      DeleteDokanInstance(dokanInstance);
-      SetLastError(ERROR_INVALID_PARAMETER);
-      return DOKAN_MOUNT_POINT_ERROR;
-    }
-  }
-
-  if (DokanOptions->UNCName != NULL) {
-    wcscpy_s(dokanInstance->UNCName, sizeof(dokanInstance->UNCName) / sizeof(WCHAR),
-             DokanOptions->UNCName);
+  int mountStringStatus = InitInstanceMountStrings(dokanInstance);
+  if (mountStringStatus != DOKAN_SUCCESS) {
+    const DWORD lastError = GetLastError();
+    DeleteDokanInstance(dokanInstance);
+    SetLastError(lastError);
+    return mountStringStatus;
   }
 
   // Finalize pull-thread count and IPC batching setting before DokanStart so
   // the kernel receives the same DOKAN_EVENT_ALLOW_IPC_BATCHING setting that
-  // userland uses when queueing pull callbacks, without mutating DokanOptions.
+  // userland uses when queueing pull callbacks, without mutating the snapshot.
   DWORD mainPullThreadCount = ResolvePullThreadsAndIpcBatching(
-      DokanOptions, &dokanInstance->AllowIpcBatching);
+      &dokanInstance->DokanOptionsSnapshot, &dokanInstance->AllowIpcBatching);
   DbgPrintW(L"Dokan: Using %lu main pull threads with ipc batching: %d\n",
             mainPullThreadCount, dokanInstance->AllowIpcBatching);
 
@@ -1195,93 +1704,25 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
     return DOKAN_DRIVER_INSTALL_ERROR;
   }
 
-  // Commit resolved geometry defaults only after DokanStart and opening the raw
-  // device succeed, and before pull threads read FileInfo->DokanOptions.
-  // Restore caller values after DeleteDokanInstance joins the thread pool on
-  // any remaining failure path below.
-  DokanOptions->SectorSize = resolvedSectorSize;
-  DokanOptions->AllocationUnitSize = resolvedAllocationUnitSize;
-
-  PTP_WORK_CALLBACK ioCallback = &DispatchDedicatedIoCallback;
-  if (dokanInstance->AllowIpcBatching) {
-    ioCallback = &DispatchBatchIoCallback;
-  }
-  for (DWORD x = 0; x < mainPullThreadCount; ++x) {
-    PDOKAN_IO_EVENT ioEvent = PopIoEventBuffer();
-    if (!ioEvent) {
-      DokanDbgPrintW(L"Dokan Error: IoEvent allocation failed.");
-      // Claim UnmountedCalled before releasing so woken pull threads skip
-      // DokanNotifyUnmounted (including unowned DeleteVolumeMountPoint on
-      // legacy directory mounts); DokanMount and Mounted have not run yet.
-      // SendReleaseIRP also releases the DokanStart mount (no keepalive yet).
-      (void)InterlockedAdd(&dokanInstance->UnmountedCalled, 1);
-      SendReleaseIRP(dokanInstance->DeviceName);
-      DeleteDokanInstance(dokanInstance);
-      DokanOptions->SectorSize = callerSectorSize;
-      DokanOptions->AllocationUnitSize = callerAllocationUnitSize;
-      return DOKAN_MOUNT_ERROR;
-    }
-    ioEvent->DokanInstance = dokanInstance;
-    if (!QueueIoEvent(ioEvent, ioCallback)) {
-      PushIoEventBuffer(ioEvent);
-      DeleteDokanInstance(dokanInstance);
-      DokanOptions->SectorSize = callerSectorSize;
-      DokanOptions->AllocationUnitSize = callerAllocationUnitSize;
-      return DOKAN_MOUNT_ERROR;
-    }
+  if (!StartInstancePullThreads(dokanInstance, mainPullThreadCount)) {
+    DeleteDokanInstance(dokanInstance);
+    return DOKAN_MOUNT_ERROR;
   }
 
-  if (!DokanMount(dokanInstance, DokanOptions)) {
+  if (!DokanMount(dokanInstance, &dokanInstance->DokanOptionsSnapshot)) {
     SendReleaseIRP(dokanInstance->DeviceName);
     DokanDbgPrintW(L"Dokan Error: Failed to mount volume at \"%s\".\n",
                    dokanInstance->MountPoint);
     DeleteDokanInstance(dokanInstance);
-    DokanOptions->SectorSize = callerSectorSize;
-    DokanOptions->AllocationUnitSize = callerAllocationUnitSize;
     return DOKAN_MOUNT_ERROR;
   }
 
-  dokanInstance->KeepaliveHandle =
-      CreateFile(rawDeviceName,                       // lpFileName
-                 0,                                   // dwDesiredAccess
-                 FILE_SHARE_READ | FILE_SHARE_WRITE,  // dwShareMode
-                 NULL,                                // lpSecurityAttributes
-                 OPEN_EXISTING,                       // dwCreationDistribution
-                 0,                                   // dwFlagsAndAttributes
-                 NULL                                 // hTemplateFile
-      );
-  if (dokanInstance->KeepaliveHandle == INVALID_HANDLE_VALUE) {
-    // We don't consider this a fatal error because the keepalive handle is only
-    // needed for abnormal termination cases anyway.
-    DbgPrintW(L"Failed to open keepalive handle: %s error %d\n", rawDeviceName,
-              GetLastError());
-  } else {
-    DWORD keepalive_bytes_returned = 0;
-    if (!DeviceIoControl(dokanInstance->KeepaliveHandle,
-                         FSCTL_ACTIVATE_KEEPALIVE, NULL, 0, NULL, 0,
-                         &keepalive_bytes_returned, NULL)) {
-      DbgPrintW(L"Failed to activate keepalive handle.\n");
-    }
-  }
+  OpenInstanceControlHandles(dokanInstance, rawDeviceName);
 
-  dokanInstance->NotifyHandle =
-      CreateFile(rawDeviceName,                       // lpFileName
-                 0,                                   // dwDesiredAccess
-                 FILE_SHARE_READ | FILE_SHARE_WRITE,  // dwShareMode
-                 NULL,                                // lpSecurityAttributes
-                 OPEN_EXISTING,                       // dwCreationDistribution
-                 0,                                   // dwFlagsAndAttributes
-                 NULL                                 // hTemplateFile
-      );
-  if (dokanInstance->NotifyHandle == INVALID_HANDLE_VALUE) {
-    DbgPrintW(L"Failed to open notify handle: %s error %d\n", rawDeviceName,
-              GetLastError());
-  }
-
-  // Here we should have been mounter by mountmanager thanks to
-  // IOCTL_MOUNTDEV_QUERY_SUGGESTED_LINK_NAME
-  DbgPrintW(L"Dokan Information: mounted: %s -> %s\n", dokanInstance->MountPoint,
-            dokanInstance->DeviceName);
+  // Here we should have been mounted by mountmanager thanks to
+  // IOCTL_MOUNTDEV_QUERY_SUGGESTED_LINK_NAME.
+  DbgPrintW(L"Dokan Information: mounted: %s -> %s\n",
+            dokanInstance->MountPoint, dokanInstance->DeviceName);
 
   // Arm Vcb->HasEventWait synchronously before invoking Mounted so immediate
   // file opens enter normal event dispatch instead of racing pull-thread start.
@@ -1291,23 +1732,67 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
         dokanInstance->MountPoint, GetLastError());
     SendReleaseIRP(dokanInstance->DeviceName);
     DeleteDokanInstance(dokanInstance);
-    DokanOptions->SectorSize = callerSectorSize;
-    DokanOptions->AllocationUnitSize = callerAllocationUnitSize;
     return DOKAN_MOUNT_ERROR;
   }
 
-  if (DokanOperations->Mounted) {
-    DOKAN_FILE_INFO fileInfo;
-    RtlZeroMemory(&fileInfo, sizeof(DOKAN_FILE_INFO));
-    fileInfo.DokanOptions = DokanOptions;
-    // Ignore return value
-    DokanOperations->Mounted(dokanInstance->MountPoint, &fileInfo);
-  }
-
+  // Publish *DokanInstance before invoking Mounted so the callback can query
+  // the handle (for example via DokanGetActiveFeatures). No thread may call
+  // DokanCloseHandle on it until DokanCreateFileSystem has returned.
   if (DokanInstance) {
     *DokanInstance = (DOKAN_HANDLE)dokanInstance;
   }
+
+  if (dokanInstance->DokanOperationsSnapshot.Mounted) {
+    DOKAN_FILE_INFO fileInfo;
+    RtlZeroMemory(&fileInfo, sizeof(DOKAN_FILE_INFO));
+    fileInfo.DokanOptions = &dokanInstance->DokanOptionsSnapshot;
+    // Ignore return value
+    dokanInstance->DokanOperationsSnapshot.Mounted(dokanInstance->MountPoint,
+                                                   &fileInfo);
+  }
   return DOKAN_SUCCESS;
+}
+
+int DOKANAPI DokanCreateFileSystem(_In_ const DOKAN_OPTIONS *DokanOptions,
+                                   _In_ const DOKAN_OPERATIONS *DokanOperations,
+                                   _Out_ DOKAN_HANDLE *DokanInstance) {
+  if (DokanInstance) {
+    *DokanInstance = NULL;
+  }
+
+  if (InterlockedCompareExchange(&g_DokanInitialized, 0, 0) <= 0) {
+    SetLastError(ERROR_NOT_READY);
+    return DOKAN_NOT_INITIALIZED_ERROR;
+  }
+
+  // Clear any enclosing mount's thread-local log scope during header validation
+  // so malformed or wrong-major nested calls route to the process-default sink
+  // instead of an unrelated mount or an unvalidated LogCallback pointer.
+  const DOKAN_LOG_CONFIG *prevLogConfig = DokanSetThreadLogConfig(NULL);
+  DOKAN_OPTIONS optionsSnapshot = {0};
+  DOKAN_OPERATIONS operationsSnapshot = {0};
+  int status = DOKAN_INVALID_PARAMETER_ERROR;
+  if (DokanOptions == NULL || DokanOperations == NULL) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+  } else {
+    status = ValidateAndCopyOptions(DokanOptions, &optionsSnapshot);
+    if (status == DOKAN_SUCCESS &&
+        !ValidateAndCopyOperations(DokanOperations, &operationsSnapshot)) {
+      SetLastError(ERROR_INVALID_PARAMETER);
+      status = DOKAN_INVALID_PARAMETER_ERROR;
+    }
+  }
+  // Keep callLogConfig in the same scope as the restore below so TLS never
+  // holds a pointer past its referent's lifetime.
+  DOKAN_LOG_CONFIG callLogConfig = {0};
+  if (status == DOKAN_SUCCESS) {
+    callLogConfig = BuildInstanceLogConfig(&optionsSnapshot);
+    (void)DokanSetThreadLogConfig(&callLogConfig);
+    status = DokanCreateFileSystemScoped(&optionsSnapshot, &operationsSnapshot,
+                                         &callLogConfig, DokanInstance);
+  }
+  (void)DokanSetThreadLogConfig(prevLogConfig);
+  return status;
 }
 
 VOID GetRawDeviceName(LPCWSTR DeviceName, LPWSTR DestinationBuffer,
@@ -1427,25 +1912,15 @@ BOOL SendGlobalReleaseIRP(LPCWSTR MountPoint) {
 
 typedef ULONG(NTAPI *DOKAN_RTL_NTSTATUS_TO_DOS_ERROR_FN)(NTSTATUS Status);
 
-// Resolve RtlNtStatusToDosError dynamically from ntdll.dll (since dokan3.dll
-// does not link ntdll.lib), matching DokanGetUpcaseUnicodeCharFn in
-// directory.c.
 static DWORD DokanNtStatusToDosError(NTSTATUS Status) {
   static INIT_ONCE initOnce = INIT_ONCE_STATIC_INIT;
-  static DOKAN_RTL_NTSTATUS_TO_DOS_ERROR_FN convertFn = NULL;
+  static FARPROC cachedConvert = NULL;
 
-  BOOL pending = FALSE;
-  if (InitOnceBeginInitialize(&initOnce, 0, &pending, NULL) && pending) {
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (ntdll != NULL) {
-      FARPROC proc = GetProcAddress(ntdll, "RtlNtStatusToDosError");
-      if (proc != NULL) {
-        memcpy(&convertFn, &proc, sizeof(convertFn));
-      }
-    }
-    InitOnceComplete(&initOnce, 0, NULL);
-  }
-  if (convertFn != NULL) {
+  FARPROC proc =
+      ResolveNtdllProc(&initOnce, "RtlNtStatusToDosError", &cachedConvert);
+  if (proc != NULL) {
+    DOKAN_RTL_NTSTATUS_TO_DOS_ERROR_FN convertFn = NULL;
+    memcpy(&convertFn, &proc, sizeof(convertFn));
     return (DWORD)convertFn(Status);
   }
   return ERROR_MR_MID_NOT_FOUND;
@@ -1558,6 +2033,7 @@ static int ApplyDokanStartResponse(_Inout_ PDOKAN_INSTANCE DokanInstance,
   }
   DokanInstance->MountId = DriverInfo->MountId;
   DokanInstance->DeviceNumber = DriverInfo->DeviceNumber;
+  DokanInstance->ActiveFeatures = DriverInfo->ActiveFeatures;
   memcpy(DokanInstance->DeviceName, DriverInfo->DeviceName,
          devLen * sizeof(WCHAR));
   DokanInstance->DeviceName[devLen] = L'\0';
@@ -1586,6 +2062,17 @@ int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance) {
   BOOL driverLetter = IsMountPointDriveLetter(DokanInstance->MountPoint);
   int status = DOKAN_SUCCESS;
 
+  const ULONG64 stdRequired = DokanInstance->DokanOptions->RequiredFeatures &
+                              ~DOKAN_FEATURE_PRIVATE_MASK;
+  if ((stdRequired & ~DOKAN_DLL_SUPPORTED_STANDARD_FEATURES) != 0ULL) {
+    DokanDbgPrint(
+        "Dokan Error: RequiredFeatures 0x%llx requests a standard feature "
+        "unsupported by this Dokan library.\n",
+        (unsigned long long)stdRequired);
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return DOKAN_START_ERROR;
+  }
+
   driverInfo = malloc(sizeof(EVENT_DRIVER_INFO));
   if (!driverInfo) {
     DbgPrint("Failed to allocate event driver info\n");
@@ -1593,13 +2080,17 @@ int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance) {
   }
 
   ULONG sdBytes = DokanInstance->DokanOptions->VolumeSecurityDescriptorLength;
-  if (sdBytes > VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE) {
+  const VOID *sdPtr = DokanInstance->DokanOptions->VolumeSecurityDescriptor;
+  const BOOL sdMismatch = (sdBytes == 0u) != (sdPtr == NULL);
+  if (sdMismatch || sdBytes > VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE) {
     DokanDbgPrint(
         "Dokan Error: Invalid volume security descriptor length "
         "provided %lu\n",
         sdBytes);
     free(driverInfo);
-    return DOKAN_START_ERROR;
+    SetLastError(sdMismatch ? ERROR_INVALID_PARAMETER
+                            : ERROR_INVALID_SECURITY_DESCR);
+    return DOKAN_INVALID_PARAMETER_ERROR;
   }
 
   size_t mpBytes = wcsnlen(DokanInstance->MountPoint,
@@ -1639,50 +2130,20 @@ int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance) {
   eventStart->StructSize = sizeof(EVENT_START);
   eventStart->UserVersion = DOKAN_DRIVER_VERSION;
   eventStart->MinorVersion = DOKAN_DRIVER_MINOR_VERSION;
-  if (DokanInstance->DokanOptions->Options & DOKAN_OPTION_ALT_STREAM) {
-    eventStart->Flags |= DOKAN_EVENT_ALTERNATIVE_STREAM_ON;
-  }
-  if (DokanInstance->DokanOptions->Options & DOKAN_OPTION_NETWORK) {
+  const ULONG64 options = DokanInstance->DokanOptions->Options;
+  if ((options & DOKAN_OPTION_NETWORK) != 0ULL) {
     eventStart->DeviceType = DOKAN_NETWORK_FILE_SYSTEM;
   }
-  if (DokanInstance->DokanOptions->Options & DOKAN_OPTION_REMOVABLE) {
-    eventStart->Flags |= DOKAN_EVENT_REMOVABLE;
-  }
-  if (DokanInstance->DokanOptions->Options & DOKAN_OPTION_WRITE_PROTECT) {
-    eventStart->Flags |= DOKAN_EVENT_WRITE_PROTECT;
-  }
-  if (DokanInstance->DokanOptions->Options & DOKAN_OPTION_MOUNT_MANAGER) {
-    eventStart->Flags |= DOKAN_EVENT_MOUNT_MANAGER;
-    mountManager = TRUE;
-  }
-  if (DokanInstance->DokanOptions->Options & DOKAN_OPTION_CURRENT_SESSION) {
-    eventStart->Flags |= DOKAN_EVENT_CURRENT_SESSION;
-  }
-  if (DokanInstance->DokanOptions->Options & DOKAN_OPTION_FILELOCK_USER_MODE) {
-    eventStart->Flags |= DOKAN_EVENT_FILELOCK_USER_MODE;
-  }
-  if (DokanInstance->DokanOptions->Options &
-      DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE) {
-    eventStart->Flags |= DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT;
-  }
-  if (DokanInstance->DokanOptions->Options & DOKAN_OPTION_CASE_SENSITIVE) {
-    eventStart->Flags |= DOKAN_EVENT_CASE_SENSITIVE;
-  }
-  if (DokanInstance->DokanOptions->Options &
-      DOKAN_OPTION_DISPATCH_DRIVER_LOGS) {
-    eventStart->Flags |= DOKAN_EVENT_DISPATCH_DRIVER_LOGS;
-  }
-  if (DokanInstance->AllowIpcBatching) {
-    eventStart->Flags |= DOKAN_EVENT_ALLOW_IPC_BATCHING;
-  }
-  if (driverLetter && mountManager &&
-      !CheckDriveLetterAvailability(DokanInstance->MountPoint[0])) {
-    eventStart->Flags |= DOKAN_EVENT_DRIVE_LETTER_IN_USE;
-  }
-  // Interim 3.0 bridge (#1659): opt dokan3.dll mounts into POSIX rename until
-  // DOKAN_OPTION_POSIX_UNLINK_RENAME is added to dokan/dokan.h in a follow-up
-  // change, at which point this becomes conditional on that option bit.
-  eventStart->Flags |= DOKAN_EVENT_POSIX_UNLINK_RENAME;
+  mountManager = (options & DOKAN_OPTION_MOUNT_MANAGER) != 0ULL;
+  const BOOL driveLetterInUse =
+      driverLetter && mountManager &&
+      !CheckDriveLetterAvailability(DokanInstance->MountPoint[0]);
+  eventStart->Flags = DokanBuildEventStartFlags(
+      options, DokanInstance->AllowIpcBatching, driveLetterInUse);
+  eventStart->RequestedFeatures =
+      DokanInstance->DokanOptions->RequestedFeatures &
+      (DOKAN_DLL_SUPPORTED_STANDARD_FEATURES | DOKAN_FEATURE_PRIVATE_MASK);
+  eventStart->RequiredFeatures = DokanInstance->DokanOptions->RequiredFeatures;
 
   PUCHAR rawStart = (PUCHAR)eventStart;
   if (mpBytes > 0) {
@@ -1698,8 +2159,7 @@ int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance) {
   if (sdBytes > 0) {
     eventStart->VolumeSecurityDescriptorOffset = (ULONG)sdOffset;
     eventStart->VolumeSecurityDescriptorLength = sdBytes;
-    memcpy(rawStart + sdOffset,
-           DokanInstance->DokanOptions->VolumeSecurityDescriptor, sdBytes);
+    memcpy(rawStart + sdOffset, sdPtr, sdBytes);
   }
 
   eventStart->IrpTimeout = DokanInstance->DokanOptions->Timeout;
@@ -2118,11 +2578,9 @@ static BOOL ValidateAndCopyInitOptions(
   if ((Snapshot->Flags & ~DOKAN_INIT_FLAG_VALID_MASK) != 0u) {
     return FALSE;
   }
-  const UCHAR *bytes = (const UCHAR *)Options;
-  for (ULONG i = (ULONG)sizeof(DOKAN_INIT_OPTIONS); i < structSize; ++i) {
-    if (bytes[i] != 0u) {
-      return FALSE;
-    }
+  if (!IsZeroByteRange((const UCHAR *)Options, sizeof(DOKAN_INIT_OPTIONS),
+                       (size_t)structSize)) {
+    return FALSE;
   }
   Snapshot->StructSize = (ULONG)sizeof(*Snapshot);
   return TRUE;
@@ -2387,8 +2845,12 @@ static BOOL DokanNotifyPath(_In_ DOKAN_HANDLE DokanInstance,
                                  &byteLength)) {
     return FALSE;
   }
-  return SendNotifyRelativePath(instance, FilePath, relativePath, byteLength,
-                                CompletionFilter, Action);
+  const DOKAN_LOG_CONFIG *prevLogConfig =
+      DokanSetThreadLogConfig(&instance->LogConfig);
+  const BOOL ok = SendNotifyRelativePath(instance, FilePath, relativePath,
+                                         byteLength, CompletionFilter, Action);
+  (void)DokanSetThreadLogConfig(prevLogConfig);
+  return ok;
 }
 
 BOOL DOKANAPI DokanNotifyCreate(_In_ DOKAN_HANDLE DokanInstance,
@@ -2436,13 +2898,16 @@ BOOL DOKANAPI DokanNotifyRename(_In_ DOKAN_HANDLE DokanInstance,
   }
   ULONG completionFilter =
       IsDirectory ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME;
-  if (!SendNotifyRelativePath(instance, OldPath, oldRelativePath, oldByteLength,
-                              completionFilter,
-                              IsInSameDirectory ? FILE_ACTION_RENAMED_OLD_NAME
-                                                : FILE_ACTION_REMOVED)) {
-    return FALSE;
+  const DOKAN_LOG_CONFIG *prevLogConfig =
+      DokanSetThreadLogConfig(&instance->LogConfig);
+  BOOL ok = SendNotifyRelativePath(
+      instance, OldPath, oldRelativePath, oldByteLength, completionFilter,
+      IsInSameDirectory ? FILE_ACTION_RENAMED_OLD_NAME : FILE_ACTION_REMOVED);
+  if (ok) {
+    ok = SendNotifyRelativePath(
+        instance, NewPath, newRelativePath, newByteLength, completionFilter,
+        IsInSameDirectory ? FILE_ACTION_RENAMED_NEW_NAME : FILE_ACTION_ADDED);
   }
-  return SendNotifyRelativePath(
-      instance, NewPath, newRelativePath, newByteLength, completionFilter,
-      IsInSameDirectory ? FILE_ACTION_RENAMED_NEW_NAME : FILE_ACTION_ADDED);
+  (void)DokanSetThreadLogConfig(prevLogConfig);
+  return ok;
 }

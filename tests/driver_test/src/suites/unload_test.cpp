@@ -2844,6 +2844,7 @@ void RunDllEmptyUncNetworkMount(const std::wstring &mount_point,
                       std::vector<uint8_t>(kPayload.begin(), kPayload.end()));
   state->ops = state->fs->BuildOperations();
   state->mount_point = mount_point;
+  state->opts.StructSize = sizeof(state->opts);
   state->opts.Version = DOKAN_VERSION;
   state->opts.Options = DOKAN_OPTION_NETWORK;
   state->opts.GlobalContext =

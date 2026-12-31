@@ -53,6 +53,12 @@ struct MountConfig {
   // immediately before DokanCreateFileSystem, allowing tests to wrap or install
   // individual callbacks while keeping ScopedMount's lifecycle guarantees.
   std::function<void(DOKAN_OPERATIONS *)> customize_ops;
+  ULONG version = DOKAN_VERSION;
+  ULONG64 requested_features = 0;
+  ULONG64 required_features = 0;
+  ULONG log_level = DOKAN_LOG_LEVEL_DEFAULT;
+  DOKAN_LOG_CALLBACK log_callback = nullptr;
+  PVOID log_context = nullptr;
 };
 
 // RAII owner for an in-process DokanCreateFileSystem mount backed by a
@@ -95,9 +101,9 @@ class ScopedMount {
   std::shared_ptr<ControllableFs> fs_;
   DOKAN_HANDLE instance_ = nullptr;
   bool closed_wait_complete_ = false;
-  // Heap-owned bundle holding ControllableFs, mount-point storage,
-  // DOKAN_OPTIONS, and DOKAN_OPERATIONS because dokan3.dll stores raw pointers
-  // to DokanOptions and DokanOperations until DokanCloseHandle returns.
+  // Heap-owned bundle keeping the ControllableFs shared_ptr (referenced via
+  // DOKAN_OPTIONS.GlobalContext) alive until DokanCloseHandle returns;
+  // dokan3.dll deep-copies DOKAN_OPTIONS and DOKAN_OPERATIONS at mount time.
   // Intentionally leaked alongside instance_ if unmount times out.
   PinnedMountContext *pinned_context_ = nullptr;
 };

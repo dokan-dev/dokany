@@ -713,6 +713,7 @@ void ExpectCreateFileSystemRejectsUncCase(MountKind kind, ULONG64 options,
   state->ops = state->fs->BuildOperations();
   state->mp = slot.mount_point();
   state->unc = unc_name;
+  state->opts.StructSize = sizeof(state->opts);
   state->opts.Version = DOKAN_VERSION;
   state->opts.Options = options;
   state->opts.GlobalContext =

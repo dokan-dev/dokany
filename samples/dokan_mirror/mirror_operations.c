@@ -2088,6 +2088,7 @@ MirrorUnmounted(const DOKAN_FILE_INFO *DokanFileInfo) {
 
 void MirrorInitOperations(_Out_ PDOKAN_OPERATIONS Operations) {
   ZeroMemory(Operations, sizeof(*Operations));
+  Operations->StructSize = sizeof(*Operations);
   Operations->ZwCreateFile = MirrorCreateFile;
   Operations->Cleanup = MirrorCleanup;
   Operations->CloseFile = MirrorCloseFile;

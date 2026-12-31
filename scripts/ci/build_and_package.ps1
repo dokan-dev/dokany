@@ -133,7 +133,7 @@ Write-Host "Installer version: $installerVersion"
 $changelogPath = Join-Path $repoRoot 'CHANGELOG.md'
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $changelogLines = [System.IO.File]::ReadAllLines($changelogPath, $utf8NoBom)
-$versionRegex = [regex]'\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5}\.[0-9]{1,5}\b'
+$versionRegex = [regex]'\b[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\b'
 $stampedChangelog = $false
 for ($i = 0; $i -lt [Math]::Min(10, $changelogLines.Length); $i++) {
     if ($versionRegex.IsMatch($changelogLines[$i])) {

@@ -54,12 +54,15 @@ BOOL DOKANAPI DokanResetTimeout(ULONG Timeout,
   eventInfo->SerialNumber = ioEvent->EventContext->SerialNumber;
   eventInfo->Operation.ResetTimeout.Timeout = Timeout;
   GetRawDeviceName(ioEvent->DokanInstance->DeviceName, rawDeviceName, MAX_PATH);
+  const DOKAN_LOG_CONFIG *prevLogConfig =
+      DokanSetThreadLogConfig(&ioEvent->DokanInstance->LogConfig);
   status = SendToDevice(rawDeviceName, FSCTL_RESET_TIMEOUT, eventInfo,
                         eventInfoSize, NULL, 0, &returnedLength);
   if (!status) {
     DbgPrintW(L"Failed to Reset Timeout for %llu with timeout: %lu\n",
               (unsigned long long)ioEvent->EventContext->SerialNumber, Timeout);
   }
+  (void)DokanSetThreadLogConfig(prevLogConfig);
   free(eventInfo);
   return status;
 }

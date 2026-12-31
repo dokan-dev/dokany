@@ -134,6 +134,8 @@ bool BindExports(HMODULE module, DokanApi *api, std::string *error_out) {
          LoadExport(module, "DokanShutdown", &api->Shutdown, error_out) &&
          LoadExport(module, "DokanCreateFileSystem", &api->CreateFileSystem,
                     error_out) &&
+         LoadExport(module, "DokanGetActiveFeatures", &api->GetActiveFeatures,
+                    error_out) &&
          LoadExport(module, "DokanIsFileSystemRunning",
                     &api->IsFileSystemRunning, error_out) &&
          LoadExport(module, "DokanWaitForFileSystemClosed",

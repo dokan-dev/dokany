@@ -89,6 +89,8 @@ HANDLE DOKANAPI DokanOpenRequestorToken(const DOKAN_FILE_INFO *DokanFileInfo) {
     return INVALID_HANDLE_VALUE;
   }
 
+  const DOKAN_LOG_CONFIG *prevLogConfig =
+      DokanSetThreadLogConfig(&ioEvent->DokanInstance->LogConfig);
   handle = DokanOpenRequestorTokenForEvent(ioEvent);
   if (handle == INVALID_HANDLE_VALUE) {
     DWORD err = GetLastError();
@@ -96,5 +98,6 @@ HANDLE DOKANAPI DokanOpenRequestorToken(const DOKAN_FILE_INFO *DokanFileInfo) {
               (unsigned long long)ioEvent->EventContext->SerialNumber);
     SetLastError(err);
   }
+  (void)DokanSetThreadLogConfig(prevLogConfig);
   return handle;
 }

@@ -34,3 +34,4 @@ DokanRegisterWaitForFileSystemClosed
 DokanUnregisterWaitForFileSystemClosed
 DokanCloseHandle
 DokanDriverUnload PRIVATE
+DokanGetActiveFeatures

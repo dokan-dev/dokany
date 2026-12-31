@@ -60,50 +60,54 @@ void memfs::start() {
 
   tree_ = std::make_unique<fs_filenodes>(config_.case_sensitive);
 
-  // Retain dokan_options_ and dokan_operations_ on the memfs instance:
-  // DokanCreateFileSystem stores both raw pointers for the lifetime of the
-  // mount until DokanCloseHandle. config_.mount_point and config_.unc_name
-  // stay immutable for the mount.
-  dokan_options_ = std::make_unique<DOKAN_OPTIONS>();
-  dokan_operations_ = make_memfs_operations();
-  dokan_options_->Version = DOKAN_VERSION;
-  dokan_options_->Options = DOKAN_OPTION_ALT_STREAM;
+  // DokanCreateFileSystem deep-copies both DOKAN_OPTIONS (including MountPoint
+  // and UNCName) and DOKAN_OPERATIONS into an instance-owned snapshot, so both
+  // structs live on the stack for the duration of this call.
+  DOKAN_OPTIONS dokan_options{};
+  const DOKAN_OPERATIONS dokan_operations = make_memfs_operations();
+  dokan_options.StructSize = sizeof(dokan_options);
+  dokan_options.Version = DOKAN_VERSION;
+  // memfs_movefile honors FILE_RENAME_POSIX_SEMANTICS and resolves open-handle
+  // I/O through Context; without this opt-in, dokan3.sys rejects POSIX renames
+  // with STATUS_NOT_SUPPORTED.
+  dokan_options.Options =
+      DOKAN_OPTION_ALT_STREAM | DOKAN_OPTION_POSIX_UNLINK_RENAME;
   if (config_.case_sensitive) {
-    dokan_options_->Options |= DOKAN_OPTION_CASE_SENSITIVE;
+    dokan_options.Options |= DOKAN_OPTION_CASE_SENSITIVE;
   }
-  dokan_options_->MountPoint = config_.mount_point.c_str();
-  dokan_options_->SingleThread = config_.single_thread;
+  dokan_options.MountPoint = config_.mount_point.c_str();
+  dokan_options.SingleThread = config_.single_thread;
   if (config_.debug_log) {
-    dokan_options_->Options |= DOKAN_OPTION_STDERR | DOKAN_OPTION_DEBUG;
+    dokan_options.Options |= DOKAN_OPTION_STDERR | DOKAN_OPTION_DEBUG;
     if (config_.dispatch_driver_logs) {
-      dokan_options_->Options |= DOKAN_OPTION_DISPATCH_DRIVER_LOGS;
+      dokan_options.Options |= DOKAN_OPTION_DISPATCH_DRIVER_LOGS;
     }
   } else {
     spdlog::set_level(spdlog::level::err);
   }
   if (config_.network_drive) {
-    dokan_options_->Options |= DOKAN_OPTION_NETWORK;
-    dokan_options_->UNCName = config_.unc_name.c_str();
+    dokan_options.Options |= DOKAN_OPTION_NETWORK;
+    dokan_options.UNCName = config_.unc_name.c_str();
     if (config_.enable_network_unmount) {
-      dokan_options_->Options |= DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE;
+      dokan_options.Options |= DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE;
     }
   } else if (config_.removable_drive) {
-    dokan_options_->Options |= DOKAN_OPTION_REMOVABLE;
+    dokan_options.Options |= DOKAN_OPTION_REMOVABLE;
   } else {
-    dokan_options_->Options |= DOKAN_OPTION_MOUNT_MANAGER;
+    dokan_options.Options |= DOKAN_OPTION_MOUNT_MANAGER;
   }
 
   if (config_.current_session &&
-      (dokan_options_->Options & DOKAN_OPTION_MOUNT_MANAGER) == 0) {
-    dokan_options_->Options |= DOKAN_OPTION_CURRENT_SESSION;
+      (dokan_options.Options & DOKAN_OPTION_MOUNT_MANAGER) == 0) {
+    dokan_options.Options |= DOKAN_OPTION_CURRENT_SESSION;
   }
 
-  dokan_options_->Timeout = config_.timeout;
-  dokan_options_->GlobalContext =
+  dokan_options.Timeout = config_.timeout;
+  dokan_options.GlobalContext =
       static_cast<ULONG64>(reinterpret_cast<uintptr_t>(this));
 
-  const NTSTATUS status = DokanCreateFileSystem(dokan_options_.get(),
-                                                &dokan_operations_, &instance_);
+  const int status =
+      DokanCreateFileSystem(&dokan_options, &dokan_operations, &instance_);
   switch (status) {
     case DOKAN_SUCCESS:
       break;
@@ -136,8 +140,7 @@ void memfs::start() {
 void memfs::wait() {
   if (instance_ != nullptr) {
     DokanWaitForFileSystemClosed(instance_, INFINITE);
-    // Release instance resources while dokan_options_, dokan_operations_, and
-    // tree_ remain alive.
+    // Release instance resources while tree_ remains alive.
     DokanCloseHandle(instance_);
     instance_ = nullptr;
   }

@@ -30,6 +30,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/handle.h"
 #include "fstest/core/ntdll.h"
 #include "fstest/core/path.h"
+#include "fstest/core/security.h"
 #include "fstest/core/status.h"
 #include "sys/public.h"
 
@@ -43,6 +44,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -369,7 +371,8 @@ bool ResolveExport(HMODULE module, const char *name, Fn *out) {
 }
 
 struct LifecycleExports {
-  using FnMain = int(DOKANAPI *)(PDOKAN_OPTIONS, PDOKAN_OPERATIONS);
+  using FnMain = int(DOKANAPI *)(const DOKAN_OPTIONS *,
+                                 const DOKAN_OPERATIONS *);
   using FnSetDebugMode = DOKAN_SET_DEBUG_MODE_FN;
   using FnServiceDelete = DOKAN_SERVICE_DELETE_FN;
 
@@ -469,6 +472,13 @@ size_t LogCount(LogCapture *capture) {
   return capture->entries.size();
 }
 
+size_t LogCountAtLevel(LogCapture *capture, ULONG level) {
+  std::lock_guard<std::mutex> lock(capture->mu);
+  return static_cast<size_t>(
+      std::count_if(capture->entries.begin(), capture->entries.end(),
+                    [level](const LogEntry &e) { return e.level == level; }));
+}
+
 bool ExpectInvalidInit(const LifecycleExports &fn,
                        const DOKAN_INIT_OPTIONS *opts, const char *label) {
   ::SetLastError(ERROR_SUCCESS);
@@ -551,9 +561,11 @@ bool CheckPreInitErrors(const LifecycleExports &fn) {
   }
 
   auto opts = std::make_unique<DOKAN_OPTIONS>();
+  opts->StructSize = static_cast<ULONG>(sizeof(*opts));
   opts->Version = DOKAN_VERSION;
   opts->MountPoint = L"";
   DOKAN_OPERATIONS ops{};
+  ops.StructSize = static_cast<ULONG>(sizeof(ops));
   DOKAN_HANDLE handle =
       reinterpret_cast<DOKAN_HANDLE>(static_cast<uintptr_t>(1));
   ::SetLastError(ERROR_SUCCESS);
@@ -593,8 +605,11 @@ bool CheckRefcountUnwindAndReinit(const LifecycleExports &fn, int refcount,
     return false;
   }
   auto mount_opts = std::make_unique<DOKAN_OPTIONS>();
+  mount_opts->StructSize = static_cast<ULONG>(sizeof(*mount_opts));
+  mount_opts->Version = DOKAN_VERSION;
   mount_opts->MountPoint = L"";
   DOKAN_OPERATIONS mount_ops{};
+  mount_ops.StructSize = static_cast<ULONG>(sizeof(mount_ops));
   DOKAN_HANDLE handle = nullptr;
   static_cast<void>(fn.create_fs(mount_opts.get(), &mount_ops, &handle));
   const int shutdown_rc = fn.shutdown();
@@ -664,15 +679,17 @@ bool CheckLogCallbackAndRefcount(const LifecycleExports &fn) {
     return false;
   }
 
-  // Trigger formatted wide DbgPrintW and DokanDbgPrintW without mounting, and
-  // confirm the log sink preserves LastError across a clobbering callback
-  // (the Version=0 path returns DOKAN_VERSION_ERROR without calling
-  // SetLastError).
+  // Trigger formatted wide DokanDbgPrintW without mounting, and confirm the log
+  // sink preserves LastError across a clobbering callback (the Version=0 path
+  // returns DOKAN_VERSION_ERROR without calling SetLastError and runs before
+  // activating any per-instance LogCallback).
   auto mount_opts = std::make_unique<DOKAN_OPTIONS>();
+  mount_opts->StructSize = static_cast<ULONG>(sizeof(*mount_opts));
   mount_opts->Version = 0;
   mount_opts->MountPoint = L"M:\\";
   mount_opts->Options = DOKAN_OPTION_DEBUG;
   DOKAN_OPERATIONS mount_ops{};
+  mount_ops.StructSize = static_cast<ULONG>(sizeof(mount_ops));
   DOKAN_HANDLE handle = nullptr;
   ::SetLastError(ERROR_CRC);
   const int ver_rc = fn.create_fs(mount_opts.get(), &mount_ops, &handle);
@@ -685,9 +702,22 @@ bool CheckLogCallbackAndRefcount(const LifecycleExports &fn) {
     return false;
   }
 
-  const std::wstring expected_ver =
-      L"Incompatible version (0), minimum is (" +
-      std::to_wstring(DOKAN_MINIMUM_COMPATIBLE_VERSION) + L")";
+  // Trigger a formatted wide DbgPrintW through the per-instance scope falling
+  // back to the DokanInit callback when DOKAN_OPTIONS.LogCallback is NULL.
+  mount_opts->Version = DOKAN_VERSION;
+  mount_opts->MountPoint = L"";
+  const int mp_rc = fn.create_fs(mount_opts.get(), &mount_ops, &handle);
+  if (mp_rc != DOKAN_MOUNT_POINT_ERROR) {
+    std::fprintf(stderr, "Expected DOKAN_MOUNT_POINT_ERROR, got rc=%d\n",
+                 mp_rc);
+    return false;
+  }
+
+  wchar_t expected_ver[128]{};
+  std::swprintf(expected_ver, std::size(expected_ver),
+                L"Incompatible version (0x00000000), expected major 3 and "
+                L"minimum (0x%08lx)",
+                static_cast<unsigned long>(DOKAN_MINIMUM_COMPATIBLE_VERSION));
   if (!HasLogContaining(&cap1, DOKAN_LOG_LEVEL_DEBUG, L"0x92004") ||
       !HasLogContaining(&cap1, DOKAN_LOG_LEVEL_DEBUG,
                         L"Dokan: debug mode on") ||
@@ -801,6 +831,153 @@ int RunStdErrCase(const LifecycleExports &fn, ULONG flags, bool use_callback) {
         !HasLogContaining(&cap, DOKAN_LOG_LEVEL_DEBUG, L"0x92004")) {
       return 23;
     }
+  }
+  return 0;
+}
+
+int RunMountOptionStdErrCase(const LifecycleExports &fn,
+                             ULONG64 mount_options) {
+  if (fn.init(nullptr) != DOKAN_SUCCESS) {
+    return 40;
+  }
+  DOKAN_OPTIONS opts{};
+  opts.StructSize = static_cast<ULONG>(sizeof(opts));
+  opts.Version = DOKAN_VERSION;
+  opts.Options = mount_options;
+  opts.MountPoint = L"";
+  DOKAN_OPERATIONS ops{};
+  ops.StructSize = static_cast<ULONG>(sizeof(ops));
+  DOKAN_HANDLE handle = nullptr;
+  const int rc = fn.create_fs(&opts, &ops, &handle);
+  if (rc != DOKAN_MOUNT_POINT_ERROR) {
+    static_cast<void>(fn.shutdown());
+    return 41;
+  }
+  // Subsequent process-global log calls must NOT inherit DOKAN_OPTION_STDERR or
+  // DOKAN_OPTION_DEBUG from the preceding DokanCreateFileSystem call.
+  static_cast<void>(fn.service_delete(kInvalidServiceName));
+  static_cast<void>(fn.set_debug_mode(0xFFFFFFFFu));
+  return (fn.shutdown() == DOKAN_SUCCESS) ? 0 : 42;
+}
+
+int CallEmptyMountWithLog(const LifecycleExports &fn, ULONG version,
+                          ULONG64 options, ULONG log_level, bool single_thread,
+                          LogCapture *cap) {
+  DOKAN_OPTIONS opts{};
+  opts.StructSize = static_cast<ULONG>(sizeof(opts));
+  opts.Version = version;
+  opts.Options = options;
+  opts.LogLevel = log_level;
+  opts.SingleThread = static_cast<BOOLEAN>(single_thread);
+  opts.MountPoint = (version == DOKAN_VERSION) ? L"" : L"M:\\";
+  if (cap != nullptr) {
+    opts.LogCallback = &CaptureLogCallback;
+    opts.LogContext = cap;
+  }
+  DOKAN_OPERATIONS ops{};
+  ops.StructSize = static_cast<ULONG>(sizeof(ops));
+  DOKAN_HANDLE handle = nullptr;
+  return fn.create_fs(&opts, &ops, &handle);
+}
+
+bool CheckMountLogFallbackWithoutGlobalDebug(const LifecycleExports &fn) {
+  LogCapture init_cap;
+  DOKAN_INIT_OPTIONS init_opts{};
+  init_opts.StructSize = static_cast<ULONG>(sizeof(init_opts));
+  init_opts.LogCallback = &CaptureLogCallback;
+  init_opts.LogContext = &init_cap;
+  if (fn.init(&init_opts) != DOKAN_SUCCESS) {
+    return false;
+  }
+
+  // LogCallback == NULL falls back to DokanInit sink with per-mount DEBUG, and
+  // leaves process-default DEBUG off afterward.
+  bool ok = CallEmptyMountWithLog(fn, DOKAN_VERSION, DOKAN_OPTION_DEBUG,
+                                  DOKAN_LOG_LEVEL_DEFAULT, false,
+                                  nullptr) == DOKAN_MOUNT_POINT_ERROR;
+  static_cast<void>(fn.set_debug_mode(0xFFFFFFFFu));
+  ok = ok &&
+       HasLogContaining(&init_cap, DOKAN_LOG_LEVEL_DEBUG,
+                        L"Dokan: debug mode on") &&
+       HasLogContaining(&init_cap, DOKAN_LOG_LEVEL_ERROR,
+                        L"MountPoint cannot be empty") &&
+       !HasLogContaining(&init_cap, DOKAN_LOG_LEVEL_DEBUG, L"0x92004");
+
+  const size_t init_before = LogCount(&init_cap);
+  // Explicit LogLevel = ERROR suppresses DEBUG even with DOKAN_OPTION_DEBUG.
+  LogCapture err_cap;
+  ok = ok &&
+       CallEmptyMountWithLog(fn, DOKAN_VERSION, DOKAN_OPTION_DEBUG,
+                             DOKAN_LOG_LEVEL_ERROR, true,
+                             &err_cap) == DOKAN_MOUNT_POINT_ERROR &&
+       LogCountAtLevel(&err_cap, DOKAN_LOG_LEVEL_DEBUG) == 0u &&
+       HasLogContaining(&err_cap, DOKAN_LOG_LEVEL_ERROR,
+                        L"MountPoint cannot be empty");
+
+  // Explicit LogLevel = DEBUG enables DEBUG without DOKAN_OPTION_DEBUG.
+  LogCapture dbg_cap;
+  ok = ok &&
+       CallEmptyMountWithLog(fn, DOKAN_VERSION, 0ULL, DOKAN_LOG_LEVEL_DEBUG,
+                             true, &dbg_cap) == DOKAN_MOUNT_POINT_ERROR &&
+       HasLogContaining(&dbg_cap, DOKAN_LOG_LEVEL_DEBUG,
+                        L"Single thread mode enabled");
+
+  // DOKAN_OPTION_STDERR alone does not enable DEBUG on a per-instance sink.
+  LogCapture stderr_cap;
+  ok = ok &&
+       CallEmptyMountWithLog(fn, DOKAN_VERSION, DOKAN_OPTION_STDERR,
+                             DOKAN_LOG_LEVEL_DEFAULT, true,
+                             &stderr_cap) == DOKAN_MOUNT_POINT_ERROR &&
+       LogCountAtLevel(&stderr_cap, DOKAN_LOG_LEVEL_DEBUG) == 0u &&
+       HasLogContaining(&stderr_cap, DOKAN_LOG_LEVEL_ERROR,
+                        L"MountPoint cannot be empty") &&
+       LogCount(&init_cap) == init_before;
+
+  // Wrong-major DOKAN_OPTIONS must not invoke its unvalidated LogCallback.
+  LogCapture wrong_ver_cap;
+  ok = ok &&
+       CallEmptyMountWithLog(fn, DOKAN_MAKE_VERSION(4, 0, 0), 0ULL,
+                             DOKAN_LOG_LEVEL_DEFAULT, false,
+                             &wrong_ver_cap) == DOKAN_VERSION_ERROR &&
+       LogCount(&wrong_ver_cap) == 0u &&
+       HasLogContaining(&init_cap, DOKAN_LOG_LEVEL_ERROR,
+                        L"Incompatible version (0x00040000)");
+
+  return (fn.shutdown() == DOKAN_SUCCESS) && ok;
+}
+
+bool CheckMountLogInheritanceWithGlobalDebug(const LifecycleExports &fn) {
+  LogCapture init_cap;
+  DOKAN_INIT_OPTIONS init_opts{};
+  init_opts.StructSize = static_cast<ULONG>(sizeof(init_opts));
+  init_opts.Flags = DOKAN_INIT_FLAG_DEBUG;
+  init_opts.LogCallback = &CaptureLogCallback;
+  init_opts.LogContext = &init_cap;
+  if (fn.init(&init_opts) != DOKAN_SUCCESS) {
+    return false;
+  }
+  // Per-instance callback does not inherit global DEBUG when LogLevel is
+  // DEFAULT, whereas LogCallback == NULL inherits it.
+  LogCapture inst_cap;
+  bool ok =
+      CallEmptyMountWithLog(fn, DOKAN_VERSION, 0ULL, DOKAN_LOG_LEVEL_DEFAULT,
+                            true, &inst_cap) == DOKAN_MOUNT_POINT_ERROR &&
+      LogCountAtLevel(&inst_cap, DOKAN_LOG_LEVEL_DEBUG) == 0u &&
+      LogCount(&init_cap) == 0u;
+  ok = ok &&
+       CallEmptyMountWithLog(fn, DOKAN_VERSION, 0ULL, DOKAN_LOG_LEVEL_DEFAULT,
+                             true, nullptr) == DOKAN_MOUNT_POINT_ERROR &&
+       HasLogContaining(&init_cap, DOKAN_LOG_LEVEL_DEBUG,
+                        L"Single thread mode enabled");
+  return (fn.shutdown() == DOKAN_SUCCESS) && ok;
+}
+
+int RunMountLogFallbackCase(const LifecycleExports &fn) {
+  if (!CheckMountLogFallbackWithoutGlobalDebug(fn)) {
+    return 43;
+  }
+  if (!CheckMountLogInheritanceWithGlobalDebug(fn)) {
+    return 44;
   }
   return 0;
 }
@@ -959,6 +1136,16 @@ int RunInitLifecycleHelper(const std::vector<std::wstring> &args) {
     return RunStdErrCase(fn, DOKAN_INIT_FLAG_STDERR | DOKAN_INIT_FLAG_DEBUG,
                          /*use_callback=*/true);
   }
+  if (test_case == L"mount-stderr-only") {
+    return RunMountOptionStdErrCase(fn, DOKAN_OPTION_STDERR);
+  }
+  if (test_case == L"mount-stderr-debug") {
+    return RunMountOptionStdErrCase(fn,
+                                    DOKAN_OPTION_STDERR | DOKAN_OPTION_DEBUG);
+  }
+  if (test_case == L"mount-log-fallback") {
+    return RunMountLogFallbackCase(fn);
+  }
   if (test_case == L"stress") {
     return RunConcurrentStressCase(fn);
   }
@@ -1042,11 +1229,12 @@ TEST(HarnessSmokeTest, ExportTableMatchesPublicAndPrivateContract) {
   const auto &api = GetDokanApi();
   ASSERT_NE(api.module, nullptr);
 
-  static const std::array<const char *, 25> kPublicExports = {
+  static const std::array<const char *, 26> kPublicExports = {
       "DokanInit",
       "DokanShutdown",
       "DokanMain",
       "DokanCreateFileSystem",
+      "DokanGetActiveFeatures",
       "DokanIsFileSystemRunning",
       "DokanWaitForFileSystemClosed",
       "DokanRegisterWaitForFileSystemClosed",
@@ -1097,8 +1285,8 @@ TEST(HarnessSmokeTest, ExportTableMatchesPublicAndPrivateContract) {
   DWORD num_functions = 0;
   std::set<std::string> actual;
   ASSERT_TRUE(ReadLoadedPeExportNames(api.module, &num_functions, &actual));
-  EXPECT_EQ(num_functions, 31u);
-  EXPECT_EQ(actual.size(), 31u);
+  EXPECT_EQ(num_functions, 32u);
+  EXPECT_EQ(actual.size(), 32u);
   EXPECT_EQ(actual, expected);
 
   // Smoke-call PRIVATE DokanSetDebugMode via GetProcAddress with an invalid
@@ -1163,8 +1351,16 @@ TEST(HarnessSmokeTest, DokanCtlVersionListAndPrivateUnloadSmoke) {
                                 timeout_ms, &exit_code, &output, &error))
       << error;
   EXPECT_EQ(exit_code, 0u) << output;
-  EXPECT_NE(output.find("Dokan version :"), std::string::npos) << output;
-  EXPECT_NE(output.find("Dokan driver version : 0x"), std::string::npos)
+  EXPECT_EQ(GetDokanApi().Version(), static_cast<ULONG>(DOKAN_VERSION));
+  char expected_ver[64]{};
+  std::snprintf(expected_ver, sizeof(expected_ver),
+                "Dokan version : %lu.%lu.%lu (0x%08lx)",
+                static_cast<unsigned long>(DOKAN_VERSION_MAJOR(DOKAN_VERSION)),
+                static_cast<unsigned long>(DOKAN_VERSION_MINOR(DOKAN_VERSION)),
+                static_cast<unsigned long>(DOKAN_VERSION_PATCH(DOKAN_VERSION)),
+                static_cast<unsigned long>(DOKAN_VERSION));
+  EXPECT_NE(output.find(expected_ver), std::string::npos) << output;
+  EXPECT_NE(output.find("Dokan driver version : 0x00000300"), std::string::npos)
       << output;
 
   ASSERT_TRUE(RunConsoleCommand(dokanctl, QuoteWindowsArg(dokanctl) + L" /l a",
@@ -1191,6 +1387,893 @@ TEST(HarnessSmokeTest, DokanCtlVersionListAndPrivateUnloadSmoke) {
   ULONG raw_version = 0;
   ASSERT_TRUE(QueryDriverVersionRaw(&raw_version, timeout_ms, &error)) << error;
   EXPECT_EQ(raw_version, static_cast<ULONG>(DOKAN_DRIVER_VERSION));
+}
+
+DOKAN_OPTIONS MakeValidTestOptions(LPCWSTR mount_point) {
+  DOKAN_OPTIONS opts{};
+  opts.StructSize = static_cast<ULONG>(sizeof(opts));
+  opts.Version = DOKAN_VERSION;
+  opts.Options = DOKAN_OPTION_CURRENT_SESSION;
+  opts.MountPoint = mount_point;
+  return opts;
+}
+
+void PoisonBytes(void *ptr, size_t size) noexcept {
+  auto *bytes = static_cast<volatile uint8_t *>(ptr);
+  for (size_t i = 0; i < size; ++i) {
+    bytes[i] = 0xA5u;
+  }
+}
+
+void ExpectCreateFsRejected(const DOKAN_OPTIONS *opts,
+                            const DOKAN_OPERATIONS *ops, int expected_rc,
+                            DWORD expected_err, const char *label,
+                            DWORD timeout_ms, bool *unexpected_mount) {
+  SCOPED_TRACE(label);
+  const auto &api = GetDokanApi();
+  DOKAN_HANDLE handle =
+      reinterpret_cast<DOKAN_HANDLE>(static_cast<uintptr_t>(1));
+  ::SetLastError(ERROR_CRC);
+  const int rc = api.CreateFileSystem(opts, ops, &handle);
+  const DWORD err = ::GetLastError();
+  if (rc == DOKAN_SUCCESS && handle != nullptr) {
+    *unexpected_mount = true;
+    if (opts != nullptr && opts->MountPoint != nullptr) {
+      static_cast<void>(api.RemoveMountPoint(opts->MountPoint));
+    }
+    if (api.WaitForFileSystemClosed(handle, timeout_ms) == WAIT_OBJECT_0) {
+      api.CloseHandle(handle);
+    } else {
+      MarkMountAbandoned();
+    }
+    ADD_FAILURE() << "DokanCreateFileSystem unexpectedly succeeded";
+    return;
+  }
+  EXPECT_EQ(rc, expected_rc);
+  EXPECT_EQ(err, expected_err);
+  EXPECT_EQ(handle, nullptr);
+}
+
+std::vector<uint8_t> MakeRawRelativeSd(SECURITY_DESCRIPTOR_CONTROL control) {
+  SECURITY_DESCRIPTOR_RELATIVE rel{};
+  rel.Revision = SECURITY_DESCRIPTOR_REVISION;
+  rel.Control = control;
+  std::vector<uint8_t> bytes(sizeof(rel), 0u);
+  std::memcpy(bytes.data(), &rel, sizeof(rel));
+  return bytes;
+}
+
+bool SddlToBytes(const wchar_t *sddl, std::vector<uint8_t> *out,
+                 std::string *error_out) {
+  auto sd = fstest::core::SddlToSecurityDescriptor(sddl);
+  if (!sd.ok()) {
+    *error_out = fstest::core::FormatWin32Error(sd.error);
+    return false;
+  }
+  const DWORD len = ::GetSecurityDescriptorLength(sd.value->get());
+  if (len == 0u) {
+    *error_out = "GetSecurityDescriptorLength returned 0";
+    return false;
+  }
+  out->resize(len);
+  std::memcpy(out->data(), sd.value->get(), len);
+  return true;
+}
+
+void CheckRejectedOptionsFields(const std::wstring &mp,
+                                const DOKAN_OPERATIONS &valid_ops,
+                                DWORD timeout_ms, bool *unexpected_mount) {
+  constexpr size_t kExtOptsSize = sizeof(DOKAN_OPTIONS) + 16u;
+  alignas(DOKAN_OPTIONS) std::array<uint8_t, kExtOptsSize> buf{};
+  auto *ext = reinterpret_cast<DOKAN_OPTIONS *>(buf.data());
+  const auto reset = [&] {
+    buf.fill(0);
+    *ext = MakeValidTestOptions(mp.c_str());
+  };
+
+  const ULONG bad_sizes[] = {
+      0u,
+      DOKAN_OPTIONS_V3_0_SIZE - 8u,
+      DOKAN_OPTIONS_V3_0_SIZE - 1u,
+      static_cast<ULONG>(sizeof(DOKAN_OPTIONS)) + 1u,
+      static_cast<ULONG>(sizeof(DOKAN_OPTIONS)) + 4u,
+      static_cast<ULONG>(sizeof(DOKAN_OPTIONS)) + 7u,
+  };
+  for (const ULONG sz : bad_sizes) {
+    reset();
+    ext->StructSize = sz;
+    ExpectCreateFsRejected(ext, &valid_ops, DOKAN_INVALID_PARAMETER_ERROR,
+                           ERROR_INVALID_PARAMETER, "bad options StructSize",
+                           timeout_ms, unexpected_mount);
+  }
+  for (const size_t idx : {sizeof(DOKAN_OPTIONS), kExtOptsSize - 1u}) {
+    reset();
+    ext->StructSize = static_cast<ULONG>(kExtOptsSize);
+    buf[idx] = 0x01u;
+    ExpectCreateFsRejected(ext, &valid_ops, DOKAN_INVALID_PARAMETER_ERROR,
+                           ERROR_INVALID_PARAMETER, "non-zero options tail",
+                           timeout_ms, unexpected_mount);
+  }
+  for (size_t i = 0; i < 3u; ++i) {
+    reset();
+    ext->Reserved0[i] = 1u;
+    ExpectCreateFsRejected(ext, &valid_ops, DOKAN_INVALID_PARAMETER_ERROR,
+                           ERROR_INVALID_PARAMETER, "non-zero Reserved0",
+                           timeout_ms, unexpected_mount);
+  }
+  int sentinel = 0;
+  reset();
+  ext->ReservedPtr = &sentinel;
+  ExpectCreateFsRejected(ext, &valid_ops, DOKAN_INVALID_PARAMETER_ERROR,
+                         ERROR_INVALID_PARAMETER, "non-null ReservedPtr",
+                         timeout_ms, unexpected_mount);
+
+  for (const ULONG level : {DOKAN_LOG_LEVEL_DEBUG + 1u, 0xFFFFFFFFu}) {
+    reset();
+    ext->LogLevel = level;
+    ExpectCreateFsRejected(ext, &valid_ops, DOKAN_INVALID_PARAMETER_ERROR,
+                           ERROR_INVALID_PARAMETER, "bad LogLevel", timeout_ms,
+                           unexpected_mount);
+  }
+  for (const unsigned int bit : {14u, 18u, 20u, 55u}) {
+    reset();
+    ext->Options |= (1ULL << bit);
+    ExpectCreateFsRejected(ext, &valid_ops, DOKAN_INVALID_PARAMETER_ERROR,
+                           ERROR_INVALID_PARAMETER, "unknown standard option",
+                           timeout_ms, unexpected_mount);
+  }
+  const ULONG bad_versions[] = {
+      0u,
+      300u,
+      DOKAN_MAKE_VERSION(2, 3, 0),
+      DOKAN_MAKE_VERSION(2, 255, 255),
+      DOKAN_MAKE_VERSION(4, 0, 0),
+  };
+  for (const ULONG ver : bad_versions) {
+    reset();
+    ext->Version = ver;
+    // DOKAN_VERSION_ERROR leaves caller LastError (ERROR_CRC) untouched.
+    ExpectCreateFsRejected(ext, &valid_ops, DOKAN_VERSION_ERROR, ERROR_CRC,
+                           "incompatible Version", timeout_ms,
+                           unexpected_mount);
+  }
+}
+
+void CheckRejectedOperationsAndStrings(const std::wstring &mp, DWORD timeout_ms,
+                                       bool *unexpected_mount) {
+  const DOKAN_OPTIONS valid_opts = MakeValidTestOptions(mp.c_str());
+  constexpr size_t kExtOpsSize = sizeof(DOKAN_OPERATIONS) + sizeof(void *);
+  alignas(DOKAN_OPERATIONS) std::array<uint8_t, kExtOpsSize> ops_buf{};
+  auto *ext_ops = reinterpret_cast<DOKAN_OPERATIONS *>(ops_buf.data());
+
+  const ULONG bad_ops_sizes[] = {
+      0u,
+      DOKAN_OPERATIONS_V3_0_SIZE - static_cast<ULONG>(sizeof(void *)),
+      DOKAN_OPERATIONS_V3_0_SIZE - 1u,
+      static_cast<ULONG>(sizeof(DOKAN_OPERATIONS)) + 1u,
+      static_cast<ULONG>(sizeof(DOKAN_OPERATIONS)) +
+          static_cast<ULONG>(sizeof(void *)) - 1u,
+#if defined(_WIN64)
+      static_cast<ULONG>(sizeof(DOKAN_OPERATIONS)) + 4u,
+#endif
+  };
+  for (const ULONG sz : bad_ops_sizes) {
+    ops_buf.fill(0);
+    ext_ops->StructSize = sz;
+    ExpectCreateFsRejected(&valid_opts, ext_ops, DOKAN_INVALID_PARAMETER_ERROR,
+                           ERROR_INVALID_PARAMETER, "bad ops StructSize",
+                           timeout_ms, unexpected_mount);
+  }
+
+  ops_buf.fill(0);
+  ext_ops->StructSize = static_cast<ULONG>(sizeof(DOKAN_OPERATIONS));
+  ext_ops->Reserved0 = 1u;
+  ExpectCreateFsRejected(&valid_opts, ext_ops, DOKAN_INVALID_PARAMETER_ERROR,
+                         ERROR_INVALID_PARAMETER, "non-zero ops Reserved0",
+                         timeout_ms, unexpected_mount);
+
+  // Complete non-NULL trailing callback pointer is accepted and ignored.
+  ops_buf.fill(0);
+  ext_ops->StructSize = static_cast<ULONG>(kExtOpsSize);
+  const uintptr_t fake_cb = static_cast<uintptr_t>(0xDEADBEEFu);
+  std::memcpy(ops_buf.data() + sizeof(DOKAN_OPERATIONS), &fake_cb,
+              sizeof(fake_cb));
+  DOKAN_OPTIONS empty_mp = MakeValidTestOptions(L"");
+  ExpectCreateFsRejected(
+      &empty_mp, ext_ops, DOKAN_MOUNT_POINT_ERROR, ERROR_INVALID_PARAMETER,
+      "complete trailing ops pointer accepted", timeout_ms, unexpected_mount);
+
+  // Oversized MountPoint (>= MAX_PATH) and UNCName (>= 64) fail cleanly without
+  // triggering a CRT invalid-parameter abort in wcscpy_s.
+  DOKAN_OPERATIONS valid_ops{};
+  valid_ops.StructSize = static_cast<ULONG>(sizeof(valid_ops));
+  const std::wstring long_mp = L"C:\\" + std::wstring(MAX_PATH - 3u, L'a');
+  DOKAN_OPTIONS long_mp_opts = MakeValidTestOptions(long_mp.c_str());
+  long_mp_opts.Options = 0ULL;
+  ExpectCreateFsRejected(&long_mp_opts, &valid_ops, DOKAN_MOUNT_POINT_ERROR,
+                         ERROR_FILENAME_EXCED_RANGE, "oversized MountPoint",
+                         timeout_ms, unexpected_mount);
+
+  const std::wstring long_unc = L"\\" + std::wstring(63u, L'u');
+  DOKAN_OPTIONS long_unc_net = MakeValidTestOptions(mp.c_str());
+  long_unc_net.Options = DOKAN_OPTION_NETWORK | DOKAN_OPTION_CURRENT_SESSION;
+  long_unc_net.UNCName = long_unc.c_str();
+  ExpectCreateFsRejected(&long_unc_net, &valid_ops, DOKAN_MOUNT_POINT_ERROR,
+                         ERROR_FILENAME_EXCED_RANGE,
+                         "oversized network UNCName", timeout_ms,
+                         unexpected_mount);
+
+  DOKAN_OPTIONS long_unc_local = MakeValidTestOptions(mp.c_str());
+  long_unc_local.UNCName = long_unc.c_str();
+  ExpectCreateFsRejected(&long_unc_local, &valid_ops, DOKAN_MOUNT_POINT_ERROR,
+                         ERROR_INVALID_PARAMETER,
+                         "oversized non-network UNCName", timeout_ms,
+                         unexpected_mount);
+}
+
+TEST(HarnessSmokeTest, CreateFileSystemValidatesOptionsAndOperationsStructs) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  const DOKAN_OPTIONS valid_opts =
+      MakeValidTestOptions(slot.mount_point().c_str());
+  DOKAN_OPERATIONS valid_ops{};
+  valid_ops.StructSize = static_cast<ULONG>(sizeof(valid_ops));
+  bool unexpected_mount = false;
+
+  ExpectCreateFsRejected(nullptr, &valid_ops, DOKAN_INVALID_PARAMETER_ERROR,
+                         ERROR_INVALID_PARAMETER, "null options", timeout_ms,
+                         &unexpected_mount);
+  ExpectCreateFsRejected(&valid_opts, nullptr, DOKAN_INVALID_PARAMETER_ERROR,
+                         ERROR_INVALID_PARAMETER, "null operations", timeout_ms,
+                         &unexpected_mount);
+  ExpectCreateFsRejected(nullptr, nullptr, DOKAN_INVALID_PARAMETER_ERROR,
+                         ERROR_INVALID_PARAMETER, "null both", timeout_ms,
+                         &unexpected_mount);
+
+  LifecycleExports::FnMain dokan_main = nullptr;
+  ASSERT_TRUE(ResolveExport(GetDokanApi().module, "DokanMain", &dokan_main));
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_EQ(dokan_main(nullptr, &valid_ops), DOKAN_INVALID_PARAMETER_ERROR);
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_EQ(dokan_main(&valid_opts, nullptr), DOKAN_INVALID_PARAMETER_ERROR);
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+
+  CheckRejectedOptionsFields(slot.mount_point(), valid_ops, timeout_ms,
+                             &unexpected_mount);
+  CheckRejectedOperationsAndStrings(slot.mount_point(), timeout_ms,
+                                    &unexpected_mount);
+  if (!unexpected_mount) {
+    slot_guard.Disarm();
+  }
+}
+
+TEST(HarnessSmokeTest, CreateFileSystemValidatesVolumeSecurityDescriptor) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::string error;
+  std::vector<uint8_t> valid_sd;
+  std::vector<uint8_t> full_sd;
+  std::vector<uint8_t> owner_only_sd;
+  ASSERT_TRUE(SddlToBytes(L"D:(A;;GA;;;WD)", &valid_sd, &error)) << error;
+  ASSERT_TRUE(SddlToBytes(L"O:BAG:SYD:(A;;GA;;;WD)S:(AU;SAFA;GA;;;WD)",
+                          &full_sd, &error))
+      << error;
+  ASSERT_TRUE(SddlToBytes(L"O:BA", &owner_only_sd, &error)) << error;
+
+  {
+    MountSlot slot;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    SlotAbandonGuard slot_guard(&slot);
+    DOKAN_OPERATIONS ops{};
+    ops.StructSize = static_cast<ULONG>(sizeof(ops));
+    bool unexpected_mount = false;
+
+    const auto check_sd = [&](const void *ptr, ULONG len, DWORD expected_err,
+                              const char *label) {
+      DOKAN_OPTIONS opts = MakeValidTestOptions(slot.mount_point().c_str());
+      opts.VolumeSecurityDescriptor = ptr;
+      opts.VolumeSecurityDescriptorLength = len;
+      ExpectCreateFsRejected(&opts, &ops, DOKAN_INVALID_PARAMETER_ERROR,
+                             expected_err, label, timeout_ms,
+                             &unexpected_mount);
+    };
+
+    check_sd(nullptr, static_cast<ULONG>(sizeof(SECURITY_DESCRIPTOR_RELATIVE)),
+             ERROR_INVALID_PARAMETER, "null ptr with nonzero len");
+    check_sd(valid_sd.data(), 0u, ERROR_INVALID_PARAMETER,
+             "non-null ptr with zero len");
+    check_sd(valid_sd.data(), 1u, ERROR_INVALID_SECURITY_DESCR, "len 1");
+    check_sd(valid_sd.data(),
+             static_cast<ULONG>(sizeof(SECURITY_DESCRIPTOR_RELATIVE)) - 1u,
+             ERROR_INVALID_SECURITY_DESCR, "len below relative header");
+    std::vector<uint8_t> oversized(VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE + 1u, 0);
+    check_sd(oversized.data(), static_cast<ULONG>(oversized.size()),
+             ERROR_INVALID_SECURITY_DESCR, "len above max");
+    check_sd(valid_sd.data(), static_cast<ULONG>(valid_sd.size() - 1u),
+             ERROR_INVALID_SECURITY_DESCR, "truncated valid SD");
+
+    SECURITY_DESCRIPTOR abs_sd{};
+    ASSERT_NE(
+        ::InitializeSecurityDescriptor(&abs_sd, SECURITY_DESCRIPTOR_REVISION),
+        FALSE);
+    ACL empty_dacl{};
+    ASSERT_NE(::InitializeAcl(&empty_dacl, sizeof(empty_dacl), ACL_REVISION),
+              FALSE);
+    ASSERT_NE(
+        ::SetSecurityDescriptorDacl(&abs_sd, /*bDaclPresent=*/TRUE, &empty_dacl,
+                                    /*bDaclDefaulted=*/FALSE),
+        FALSE);
+    check_sd(&abs_sd, static_cast<ULONG>(sizeof(abs_sd)),
+             ERROR_INVALID_SECURITY_DESCR, "absolute SD");
+
+    ASSERT_GE(valid_sd.size(), sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+    std::vector<uint8_t> raw_non_rel = valid_sd;
+    SECURITY_DESCRIPTOR_RELATIVE non_rel_hdr{};
+    std::memcpy(&non_rel_hdr, raw_non_rel.data(), sizeof(non_rel_hdr));
+    non_rel_hdr.Control &= static_cast<SECURITY_DESCRIPTOR_CONTROL>(
+        ~static_cast<unsigned int>(SE_SELF_RELATIVE));
+    std::memcpy(raw_non_rel.data(), &non_rel_hdr, sizeof(non_rel_hdr));
+    check_sd(raw_non_rel.data(), static_cast<ULONG>(raw_non_rel.size()),
+             ERROR_INVALID_SECURITY_DESCR, "missing SE_SELF_RELATIVE");
+
+    const auto raw_no_dacl = MakeRawRelativeSd(SE_SELF_RELATIVE);
+    check_sd(raw_no_dacl.data(), static_cast<ULONG>(raw_no_dacl.size()),
+             ERROR_INVALID_SECURITY_DESCR, "raw !SE_DACL_PRESENT");
+    check_sd(owner_only_sd.data(), static_cast<ULONG>(owner_only_sd.size()),
+             ERROR_INVALID_SECURITY_DESCR, "SDDL O:BA !SE_DACL_PRESENT");
+
+    const auto raw_null_dacl =
+        MakeRawRelativeSd(SE_SELF_RELATIVE | SE_DACL_PRESENT);
+    check_sd(raw_null_dacl.data(), static_cast<ULONG>(raw_null_dacl.size()),
+             ERROR_INVALID_SECURITY_DESCR, "raw SE_DACL_PRESENT with Dacl==0");
+
+    if (!unexpected_mount) {
+      slot_guard.Disarm();
+    }
+  }
+
+  // Explicit DACL and valid Owner/Group/SACL (ignored by driver) are accepted.
+  for (const auto *sd_bytes : {&valid_sd, &full_sd}) {
+    auto fs = ControllableFs::Create(L"ValidSdVol");
+    MountConfig cfg;
+    cfg.extra_options = DOKAN_OPTION_CURRENT_SESSION;
+    cfg.volume_security_descriptor = *sd_bytes;
+    ScopedMount mount;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+}
+
+struct SnapshotProbe {
+  DOKAN_HANDLE *handle_slot = nullptr;
+  uintptr_t caller_opts_addr = 0;
+  uintptr_t caller_mp_addr = 0;
+  uintptr_t caller_sd_addr = 0;
+  std::wstring expected_mp;
+  std::vector<uint8_t> expected_sd;
+  ULONG expected_version = 0;
+  ULONG64 expected_options = 0;
+  ULONG64 expected_req_features = 0;
+  ULONG expected_sector = 0;
+  ULONG expected_alloc = 0;
+  decltype(DOKAN_OPERATIONS::Mounted) orig_mounted = nullptr;
+  decltype(DOKAN_OPERATIONS::ReadFile) orig_read = nullptr;
+  decltype(DOKAN_OPERATIONS::Unmounted) orig_unmounted = nullptr;
+  std::atomic<bool> caller_freed{false};
+  std::atomic<DOKAN_HANDLE> mounted_handle{nullptr};
+  std::atomic<bool> mounted_get_features_ok{false};
+  std::atomic<ULONG64> mounted_features{0};
+  std::atomic<bool> mounted_snapshot_ok{false};
+  std::atomic<int> post_free_read_checks{0};
+  std::atomic<bool> read_snapshot_ok{true};
+  std::atomic<bool> unmounted_snapshot_ok{false};
+};
+
+bool SnapshotMatches(const SnapshotProbe &probe, const DOKAN_OPTIONS *snap) {
+  if (snap == nullptr ||
+      reinterpret_cast<uintptr_t>(snap) == probe.caller_opts_addr) {
+    return false;
+  }
+  if (snap->StructSize != static_cast<ULONG>(sizeof(DOKAN_OPTIONS)) ||
+      snap->Version != probe.expected_version ||
+      snap->Options != probe.expected_options ||
+      snap->RequestedFeatures != probe.expected_req_features ||
+      snap->SectorSize != probe.expected_sector ||
+      snap->AllocationUnitSize != probe.expected_alloc) {
+    return false;
+  }
+  if (snap->MountPoint == nullptr ||
+      reinterpret_cast<uintptr_t>(snap->MountPoint) == probe.caller_mp_addr ||
+      probe.expected_mp != snap->MountPoint) {
+    return false;
+  }
+  if (snap->VolumeSecurityDescriptorLength !=
+      static_cast<ULONG>(probe.expected_sd.size())) {
+    return false;
+  }
+  if (probe.expected_sd.empty()) {
+    return snap->VolumeSecurityDescriptor == nullptr;
+  }
+  return snap->VolumeSecurityDescriptor != nullptr &&
+         reinterpret_cast<uintptr_t>(snap->VolumeSecurityDescriptor) !=
+             probe.caller_sd_addr &&
+         std::memcmp(snap->VolumeSecurityDescriptor, probe.expected_sd.data(),
+                     probe.expected_sd.size()) == 0;
+}
+
+NTSTATUS DOKAN_CALLBACK ProbeMounted(LPCWSTR mount_point,
+                                     const DOKAN_FILE_INFO *info) {
+  auto probe = std::static_pointer_cast<SnapshotProbe>(
+      ControllableFs::UserDataFromInfo(info));
+  if (probe != nullptr) {
+    const DOKAN_HANDLE h =
+        (probe->handle_slot != nullptr) ? *probe->handle_slot : nullptr;
+    probe->mounted_handle.store(h, std::memory_order_release);
+    if (h != nullptr) {
+      ULONG64 features = 0;
+      const BOOL ok = GetDokanApi().GetActiveFeatures(h, &features);
+      probe->mounted_get_features_ok.store(ok != FALSE,
+                                           std::memory_order_release);
+      probe->mounted_features.store(features, std::memory_order_release);
+    }
+    probe->mounted_snapshot_ok.store(
+        SnapshotMatches(*probe, info->DokanOptions), std::memory_order_release);
+    if (probe->orig_mounted != nullptr) {
+      return probe->orig_mounted(mount_point, info);
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS DOKAN_CALLBACK ProbeReadFile(LPCWSTR file_name, LPVOID buffer,
+                                      DWORD buffer_length, LPDWORD read_length,
+                                      LONGLONG offset,
+                                      const DOKAN_FILE_INFO *info) {
+  auto probe = std::static_pointer_cast<SnapshotProbe>(
+      ControllableFs::UserDataFromInfo(info));
+  if (probe != nullptr && probe->caller_freed.load(std::memory_order_acquire)) {
+    if (!SnapshotMatches(*probe, info->DokanOptions)) {
+      probe->read_snapshot_ok.store(false, std::memory_order_release);
+    }
+    probe->post_free_read_checks.fetch_add(1, std::memory_order_acq_rel);
+  }
+  if (probe != nullptr && probe->orig_read != nullptr) {
+    return probe->orig_read(file_name, buffer, buffer_length, read_length,
+                            offset, info);
+  }
+  return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS DOKAN_CALLBACK ProbeUnmounted(const DOKAN_FILE_INFO *info) {
+  auto probe = std::static_pointer_cast<SnapshotProbe>(
+      ControllableFs::UserDataFromInfo(info));
+  if (probe != nullptr) {
+    probe->unmounted_snapshot_ok.store(
+        SnapshotMatches(*probe, info->DokanOptions), std::memory_order_release);
+    if (probe->orig_unmounted != nullptr) {
+      return probe->orig_unmounted(info);
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
+void ExpectMountListMasksPrivateBits(const std::wstring &mount_point) {
+  std::wstring device_name;
+  std::string error;
+  ASSERT_TRUE(FindActiveMountPoint(mount_point, &device_name, &error)) << error;
+  ULONG count = 0;
+  PDOKAN_MOUNT_POINT_INFO list =
+      GetDokanApi().GetMountPointList(/*uncOnly=*/FALSE, &count);
+  ASSERT_NE(list, nullptr);
+  bool found = false;
+  for (ULONG i = 0; i < count; ++i) {
+    if (device_name == list[i].DeviceName) {
+      found = true;
+      EXPECT_EQ(list[i].MountOptions & DOKAN_EVENT_PRIVATE_MASK, 0ULL);
+    }
+  }
+  GetDokanApi().ReleaseMountPointList(list);
+  EXPECT_TRUE(found);
+}
+
+TEST(HarnessSmokeTest,
+     CreateFileSystemSnapshotsOptionsAndPublishesHandleBeforeMounted) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const auto &api = GetDokanApi();
+  std::string error;
+  std::vector<uint8_t> expected_sd;
+  ASSERT_TRUE(SddlToBytes(L"D:(A;;GA;;;WD)", &expected_sd, &error)) << error;
+
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring expected_mp = slot.mount_point();
+
+  auto fs = ControllableFs::Create(L"SnapshotVol");
+  const std::vector<uint8_t> payload = {'s', 'n', 'a', 'p', '3'};
+  fs->SeedFile(L"\\hello.txt", payload);
+  auto fs_holder = std::make_unique<std::shared_ptr<ControllableFs>>(fs);
+
+  constexpr size_t kExtOptsSize = sizeof(DOKAN_OPTIONS) + 8u;
+  constexpr size_t kExtOpsSize = sizeof(DOKAN_OPERATIONS) + sizeof(void *);
+  auto opts_storage = std::make_unique<uint64_t[]>(kExtOptsSize / 8u);
+  auto ops_storage = std::make_unique<uint64_t[]>((kExtOpsSize + 7u) / 8u);
+  auto mp_storage = std::make_unique<WCHAR[]>(expected_mp.size() + 1u);
+  std::memcpy(mp_storage.get(), expected_mp.c_str(),
+              (expected_mp.size() + 1u) * sizeof(WCHAR));
+  auto sd_storage = std::make_unique<uint8_t[]>(expected_sd.size());
+  std::memcpy(sd_storage.get(), expected_sd.data(), expected_sd.size());
+
+  auto *caller_opts = reinterpret_cast<DOKAN_OPTIONS *>(opts_storage.get());
+  auto *caller_ops = reinterpret_cast<DOKAN_OPERATIONS *>(ops_storage.get());
+  *caller_ops = fs->BuildOperations();
+
+  DOKAN_HANDLE handle = nullptr;
+  constexpr ULONG kVersion = DOKAN_MAKE_VERSION(3, 12, 5);
+  constexpr ULONG64 kOptions =
+      DOKAN_OPTION_CURRENT_SESSION | (1ULL << 56u) | (1ULL << 63u);
+  constexpr ULONG64 kReqFeatures = DOKAN_FEATURE_NETWORK_FS |
+                                   DOKAN_FEATURE_OPTIONAL_FSCTLS |
+                                   (1ULL << 20u) | (1ULL << 56u);
+
+  auto probe = std::make_shared<SnapshotProbe>();
+  probe->handle_slot = &handle;
+  probe->caller_opts_addr = reinterpret_cast<uintptr_t>(caller_opts);
+  probe->caller_mp_addr = reinterpret_cast<uintptr_t>(mp_storage.get());
+  probe->caller_sd_addr = reinterpret_cast<uintptr_t>(sd_storage.get());
+  probe->expected_mp = expected_mp;
+  probe->expected_sd = expected_sd;
+  probe->expected_version = kVersion;
+  probe->expected_options = kOptions;
+  probe->expected_req_features = kReqFeatures;
+  probe->expected_sector = 4096u;
+  probe->expected_alloc = 4096u;
+  probe->orig_mounted = caller_ops->Mounted;
+  probe->orig_read = caller_ops->ReadFile;
+  probe->orig_unmounted = caller_ops->Unmounted;
+  fs->SetUserData(probe);
+
+  caller_ops->StructSize = static_cast<ULONG>(kExtOpsSize);
+  caller_ops->Mounted = &ProbeMounted;
+  caller_ops->ReadFile = &ProbeReadFile;
+  caller_ops->Unmounted = &ProbeUnmounted;
+  const uintptr_t trailing_cb = static_cast<uintptr_t>(0xCAFEBABEu);
+  std::memcpy(
+      reinterpret_cast<uint8_t *>(ops_storage.get()) + sizeof(DOKAN_OPERATIONS),
+      &trailing_cb, sizeof(trailing_cb));
+
+  caller_opts->StructSize = static_cast<ULONG>(kExtOptsSize);
+  caller_opts->Version = kVersion;
+  caller_opts->Options = kOptions;
+  caller_opts->GlobalContext =
+      static_cast<ULONG64>(reinterpret_cast<uintptr_t>(fs_holder.get()));
+  caller_opts->RequestedFeatures = kReqFeatures;
+  caller_opts->SectorSize = 4096u;
+  caller_opts->AllocationUnitSize = 0u;
+  caller_opts->MountPoint = mp_storage.get();
+  caller_opts->VolumeSecurityDescriptor = sd_storage.get();
+  caller_opts->VolumeSecurityDescriptorLength =
+      static_cast<ULONG>(expected_sd.size());
+
+  const int rc = api.CreateFileSystem(caller_opts, caller_ops, &handle);
+  ASSERT_EQ(rc, DOKAN_SUCCESS)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_NE(handle, nullptr);
+
+  // Caller struct must remain completely unmutated (including 0 default).
+  EXPECT_EQ(caller_opts->StructSize, static_cast<ULONG>(kExtOptsSize));
+  EXPECT_EQ(caller_opts->SectorSize, 4096u);
+  EXPECT_EQ(caller_opts->AllocationUnitSize, 0u);
+
+  // Poison and free all caller-owned inputs immediately after mount returns.
+  PoisonBytes(opts_storage.get(), kExtOptsSize);
+  PoisonBytes(ops_storage.get(), kExtOpsSize);
+  PoisonBytes(mp_storage.get(), (expected_mp.size() + 1u) * sizeof(WCHAR));
+  PoisonBytes(sd_storage.get(), expected_sd.size());
+  opts_storage.reset();
+  ops_storage.reset();
+  mp_storage.reset();
+  sd_storage.reset();
+  probe->caller_freed.store(true, std::memory_order_release);
+
+  EXPECT_EQ(probe->mounted_handle.load(std::memory_order_acquire), handle);
+  EXPECT_TRUE(probe->mounted_get_features_ok.load(std::memory_order_acquire));
+  EXPECT_EQ(probe->mounted_features.load(std::memory_order_acquire),
+            DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS);
+  EXPECT_TRUE(probe->mounted_snapshot_ok.load(std::memory_order_acquire));
+
+  ExpectMountListMasksPrivateBits(expected_mp);
+
+  if (WaitForDispatchReady(fs, expected_mp, timeout_ms, &error)) {
+    const std::wstring path = fstest::core::JoinPath(expected_mp, L"hello.txt");
+    fstest::core::UniqueHandle h(
+        ::CreateFileW(path.c_str(), GENERIC_READ,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    EXPECT_TRUE(h.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+    if (h.valid()) {
+      std::vector<uint8_t> buf(payload.size(), 0u);
+      DWORD read = 0;
+      EXPECT_NE(::ReadFile(h.get(), buf.data(), static_cast<DWORD>(buf.size()),
+                           &read, nullptr),
+                FALSE);
+      EXPECT_EQ(read, static_cast<DWORD>(payload.size()));
+      EXPECT_EQ(buf, payload);
+    }
+  } else {
+    ADD_FAILURE() << error;
+  }
+
+  static_cast<void>(api.RemoveMountPoint(expected_mp.c_str()));
+  if (api.WaitForFileSystemClosed(handle, timeout_ms) == WAIT_OBJECT_0) {
+    api.CloseHandle(handle);
+    slot_guard.Disarm();
+  } else {
+    MarkMountAbandoned();
+    static_cast<void>(fs_holder.release());
+    FAIL() << "Timed out unmounting snapshot test volume";
+  }
+
+  EXPECT_GT(probe->post_free_read_checks.load(std::memory_order_acquire), 0);
+  EXPECT_TRUE(probe->read_snapshot_ok.load(std::memory_order_acquire));
+  EXPECT_TRUE(probe->unmounted_snapshot_ok.load(std::memory_order_acquire));
+
+  // Verify 0/0 geometry resolves to 512/512 on the snapshot.
+  auto fs_def = ControllableFs::Create(L"DefGeomVol");
+  auto def_probe = std::make_shared<SnapshotProbe>();
+  MountSlot def_slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&def_slot, &error)) << error;
+  SlotAbandonGuard def_guard(&def_slot);
+  def_probe->expected_mp = def_slot.mount_point();
+  def_probe->expected_version = DOKAN_VERSION;
+  def_probe->expected_options = DOKAN_OPTION_CURRENT_SESSION;
+  def_probe->expected_sector = 512u;
+  def_probe->expected_alloc = 512u;
+  fs_def->SetUserData(def_probe);
+  MountConfig def_cfg;
+  def_cfg.explicit_mount_point = def_slot.mount_point();
+  def_cfg.extra_options = DOKAN_OPTION_CURRENT_SESSION;
+  def_cfg.sector_size = 0u;
+  def_cfg.allocation_unit_size = 0u;
+  def_cfg.customize_ops = [def_probe](DOKAN_OPERATIONS *ops) {
+    def_probe->orig_mounted = ops->Mounted;
+    ops->Mounted = &ProbeMounted;
+  };
+  ScopedMount def_mount;
+  ASSERT_TRUE(def_mount.Mount(fs_def, def_cfg, &error)) << error;
+  EXPECT_TRUE(def_probe->mounted_snapshot_ok.load(std::memory_order_acquire));
+  ASSERT_TRUE(def_mount.Unmount(timeout_ms, &error)) << error;
+  def_guard.Disarm();
+}
+
+TEST(HarnessSmokeTest, GetActiveFeaturesAndFeatureNegotiation) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const auto &api = GetDokanApi();
+  ASSERT_NE(api.GetActiveFeatures, nullptr);
+
+  ULONG64 out = 0xFFFFFFFFFFFFFFFFULL;
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_EQ(api.GetActiveFeatures(nullptr, &out), FALSE);
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_INVALID_HANDLE));
+  EXPECT_EQ(out, 0ULL);
+
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_EQ(api.GetActiveFeatures(nullptr, nullptr), FALSE);
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_INVALID_HANDLE));
+
+  std::string error;
+  {
+    MountSlot slot;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    SlotAbandonGuard slot_guard(&slot);
+    DOKAN_OPERATIONS ops{};
+    ops.StructSize = static_cast<ULONG>(sizeof(ops));
+    bool unexpected_mount = false;
+
+    DOKAN_OPTIONS opts = MakeValidTestOptions(slot.mount_point().c_str());
+    opts.RequestedFeatures = DOKAN_FEATURE_NETWORK_FS;
+    opts.RequiredFeatures = DOKAN_FEATURE_OPTIONAL_FSCTLS;
+    ExpectCreateFsRejected(
+        &opts, &ops, DOKAN_INVALID_PARAMETER_ERROR, ERROR_INVALID_PARAMETER,
+        "required not subset (DOKAN_FEATURE_OPTIONAL_FSCTLS)", timeout_ms,
+        &unexpected_mount);
+
+    opts.RequestedFeatures = 0ULL;
+    opts.RequiredFeatures = DOKAN_FEATURE_NETWORK_FS;
+    ExpectCreateFsRejected(&opts, &ops, DOKAN_INVALID_PARAMETER_ERROR,
+                           ERROR_INVALID_PARAMETER,
+                           "required not subset (DOKAN_FEATURE_NETWORK_FS)",
+                           timeout_ms, &unexpected_mount);
+
+    opts.RequestedFeatures = (1ULL << 20u);
+    opts.RequiredFeatures = (1ULL << 20u);
+    ExpectCreateFsRejected(&opts, &ops, DOKAN_START_ERROR, ERROR_NOT_SUPPORTED,
+                           "unmet required standard feature", timeout_ms,
+                           &unexpected_mount);
+    if (!unexpected_mount) {
+      slot_guard.Disarm();
+    }
+  }
+
+  struct FeatureCase {
+    ULONG64 requested;
+    ULONG64 required;
+    ULONG64 expected_active;
+  };
+  constexpr FeatureCase kCases[] = {
+      {0ULL, 0ULL, 0ULL},
+      {DOKAN_FEATURE_OPTIONAL_FSCTLS, 0ULL, DOKAN_FEATURE_OPTIONAL_FSCTLS},
+      {DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS |
+           (1ULL << 20u) | (1ULL << 56u),
+       DOKAN_FEATURE_NETWORK_FS | (1ULL << 63u),
+       DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS},
+  };
+  for (const FeatureCase &tc : kCases) {
+    SCOPED_TRACE(tc.requested);
+    auto fs = ControllableFs::Create(L"FeatVol");
+    MountConfig cfg;
+    cfg.extra_options = DOKAN_OPTION_CURRENT_SESSION;
+    cfg.requested_features = tc.requested;
+    cfg.required_features = tc.required;
+    ScopedMount mount;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+
+    ::SetLastError(ERROR_SUCCESS);
+    EXPECT_EQ(api.GetActiveFeatures(mount.dokan_handle(), nullptr), FALSE);
+    EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+
+    ULONG64 active = 0xFFFFFFFFFFFFFFFFULL;
+    EXPECT_NE(api.GetActiveFeatures(mount.dokan_handle(), &active), FALSE);
+    EXPECT_EQ(active, tc.expected_active);
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
+}
+
+TEST(HarnessSmokeTest, PerInstanceLoggingStdErrDecouplingAndIsolation) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+
+  std::string stderr_only;
+  RunLifecycleSubprocess(L"mount-stderr-only", timeout_ms, &stderr_only);
+  EXPECT_NE(stderr_only.find("MountPoint cannot be empty"), std::string::npos)
+      << stderr_only;
+  EXPECT_EQ(stderr_only.find("Dokan: use stderr"), std::string::npos)
+      << stderr_only;
+  EXPECT_EQ(stderr_only.find("Dokan: debug mode on"), std::string::npos)
+      << stderr_only;
+  EXPECT_EQ(stderr_only.find(kInvalidServiceNameAscii), std::string::npos)
+      << stderr_only;
+  EXPECT_EQ(stderr_only.find("0x92004"), std::string::npos) << stderr_only;
+
+  std::string stderr_debug;
+  RunLifecycleSubprocess(L"mount-stderr-debug", timeout_ms, &stderr_debug);
+  EXPECT_NE(stderr_debug.find("Dokan: debug mode on"), std::string::npos)
+      << stderr_debug;
+  EXPECT_NE(stderr_debug.find("Dokan: use stderr"), std::string::npos)
+      << stderr_debug;
+  EXPECT_NE(stderr_debug.find("MountPoint cannot be empty"), std::string::npos)
+      << stderr_debug;
+  EXPECT_EQ(stderr_debug.find(kInvalidServiceNameAscii), std::string::npos)
+      << stderr_debug;
+  EXPECT_EQ(stderr_debug.find("0x92004"), std::string::npos) << stderr_debug;
+
+  std::string fallback_out;
+  RunLifecycleSubprocess(L"mount-log-fallback", timeout_ms, &fallback_out);
+
+  // Live mount with DOKAN_OPTION_STDERR alone must emit zero DEBUG messages.
+  // Pin each LogCapture via ControllableFs::SetUserData so it stays alive with
+  // ScopedMount's pinned context even if Mount() or Unmount() abandons a
+  // still-live instance on unmount timeout.
+  std::string error;
+  {
+    auto cap = std::make_shared<LogCapture>();
+    auto fs = ControllableFs::Create(L"StdErrOnlyVol");
+    fs->SetUserData(cap);
+    fs->SeedFile(L"\\hello.txt", std::vector<uint8_t>{'x'});
+    MountConfig cfg;
+    cfg.extra_options = DOKAN_OPTION_CURRENT_SESSION | DOKAN_OPTION_STDERR;
+    cfg.log_callback = &CaptureLogCallback;
+    cfg.log_context = cap.get();
+    ScopedMount mount;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    EXPECT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+    const bool unmounted = mount.Unmount(timeout_ms, &error);
+    EXPECT_TRUE(unmounted) << error;
+    if (unmounted) {
+      EXPECT_EQ(LogCountAtLevel(cap.get(), DOKAN_LOG_LEVEL_DEBUG), 0u);
+    }
+  }
+
+  // Two simultaneous mounts (A: dedicated worker via single_thread; B: batched
+  // worker via DOKAN_OPTION_ALLOW_IPC_BATCHING) must keep logs isolated across
+  // mount, worker-thread I/O, and unmount.
+  auto cap_a = std::make_shared<LogCapture>();
+  auto cap_b = std::make_shared<LogCapture>();
+  auto fs_a = ControllableFs::Create(L"LogIsoA");
+  auto fs_b = ControllableFs::Create(L"LogIsoB");
+  fs_a->SetUserData(cap_a);
+  fs_b->SetUserData(cap_b);
+  fs_a->SeedFile(L"\\a.txt", std::vector<uint8_t>{'a', 'a'});
+  fs_b->SeedFile(L"\\b.txt", std::vector<uint8_t>{'b', 'b'});
+
+  MountConfig cfg_a;
+  cfg_a.extra_options = DOKAN_OPTION_CURRENT_SESSION | DOKAN_OPTION_DEBUG;
+  cfg_a.single_thread = true;
+  cfg_a.log_callback = &CaptureLogCallback;
+  cfg_a.log_context = cap_a.get();
+
+  MountConfig cfg_b;
+  cfg_b.extra_options = DOKAN_OPTION_CURRENT_SESSION | DOKAN_OPTION_DEBUG |
+                        DOKAN_OPTION_ALLOW_IPC_BATCHING;
+  cfg_b.log_callback = &CaptureLogCallback;
+  cfg_b.log_context = cap_b.get();
+
+  ScopedMount mount_a;
+  ScopedMount mount_b;
+  ASSERT_TRUE(mount_a.Mount(fs_a, cfg_a, &error)) << error;
+  if (!mount_b.Mount(fs_b, cfg_b, &error)) {
+    std::string unmount_err;
+    EXPECT_TRUE(mount_a.Unmount(timeout_ms, &unmount_err)) << unmount_err;
+    FAIL() << error;
+  }
+  const std::wstring mounted_a = L"mounted: " + mount_a.mount_point();
+  const std::wstring mounted_b = L"mounted: " + mount_b.mount_point();
+
+  if (WaitForDispatchReady(fs_a, mount_a, timeout_ms, &error) &&
+      WaitForDispatchReady(fs_b, mount_b, timeout_ms, &error)) {
+    fstest::core::UniqueHandle ha(
+        ::CreateFileW(mount_a.Path(L"a.txt").c_str(), GENERIC_WRITE,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    fstest::core::UniqueHandle hb(
+        ::CreateFileW(mount_b.Path(L"b.txt").c_str(), GENERIC_WRITE,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    EXPECT_TRUE(ha.valid());
+    EXPECT_TRUE(hb.valid());
+    if (ha.valid()) {
+      EXPECT_NE(::FlushFileBuffers(ha.get()), FALSE);
+    }
+    if (hb.valid()) {
+      const char data[4] = {'1', '2', '3', '4'};
+      DWORD written = 0;
+      EXPECT_NE(::WriteFile(hb.get(), data, sizeof(data), &written, nullptr),
+                FALSE);
+      EXPECT_EQ(written, 4u);
+    }
+    EXPECT_TRUE(
+        HasLogContaining(cap_a.get(), DOKAN_LOG_LEVEL_DEBUG, L"###Flush"));
+    EXPECT_FALSE(
+        HasLogContaining(cap_a.get(), DOKAN_LOG_LEVEL_DEBUG, L"###WriteFile"));
+    EXPECT_TRUE(
+        HasLogContaining(cap_b.get(), DOKAN_LOG_LEVEL_DEBUG, L"###WriteFile"));
+    EXPECT_FALSE(
+        HasLogContaining(cap_b.get(), DOKAN_LOG_LEVEL_DEBUG, L"###Flush"));
+  } else {
+    ADD_FAILURE() << error;
+  }
+
+  std::string unmount_err_b;
+  std::string unmount_err_a;
+  const bool unmounted_b = mount_b.Unmount(timeout_ms, &unmount_err_b);
+  const bool unmounted_a = mount_a.Unmount(timeout_ms, &unmount_err_a);
+  EXPECT_TRUE(unmounted_b) << unmount_err_b;
+  EXPECT_TRUE(unmounted_a) << unmount_err_a;
+  if (unmounted_a && unmounted_b) {
+    EXPECT_TRUE(
+        HasLogContaining(cap_a.get(), DOKAN_LOG_LEVEL_DEBUG, mounted_a));
+    EXPECT_FALSE(
+        HasLogContaining(cap_a.get(), DOKAN_LOG_LEVEL_DEBUG, mounted_b));
+    EXPECT_TRUE(
+        HasLogContaining(cap_b.get(), DOKAN_LOG_LEVEL_DEBUG, mounted_b));
+    EXPECT_FALSE(
+        HasLogContaining(cap_b.get(), DOKAN_LOG_LEVEL_DEBUG, mounted_a));
+    EXPECT_EQ(cap_a->active_calls.load(), 0);
+    EXPECT_EQ(cap_b->active_calls.load(), 0);
+  }
 }
 
 }  // namespace

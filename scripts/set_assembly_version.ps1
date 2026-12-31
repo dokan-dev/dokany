@@ -76,7 +76,7 @@ function Get-DokanChangelogVersion {
 
     $resolvedPath = Resolve-ExistingPath -Path $Path -PathType Leaf -Description 'Changelog file'
     $lines = [System.IO.File]::ReadAllLines($resolvedPath, $script:Utf8NoBom)
-    $versionRegex = [regex]'\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5}\.[0-9]{1,5}\b'
+    $versionRegex = [regex]'\b[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\b'
 
     $limit = [Math]::Min(10, $lines.Length)
     for ($i = 0; $i -lt $limit; $i++) {
@@ -186,20 +186,21 @@ $effectiveVersionXml = if ([string]::IsNullOrWhiteSpace($VersionXmlPath)) { [Sys
 
 $productVersion = Get-DokanChangelogVersion -Path $effectiveChangelog
 
-# DOKAN_VERSION is a 3-digit integer (Major*100 + Minor*10 + Build), and
-# PE/MSI revision numbers are 16-bit unsigned integers (0..65535).
-if ($productVersion.Major -lt 0 -or $productVersion.Major -gt 9 -or
-    $productVersion.Minor -lt 0 -or $productVersion.Minor -gt 9 -or
-    $productVersion.Build -lt 0 -or $productVersion.Build -gt 9 -or
+# DOKAN_VERSION packs Major (16 bits, 0..65535), Minor (8 bits, 0..255), and
+# Build/patch (8 bits, 0..255) via DOKAN_MAKE_VERSION; PE/MSI revision numbers
+# are 16-bit unsigned integers (0..65535).
+if ($productVersion.Major -lt 0 -or $productVersion.Major -gt 65535 -or
+    $productVersion.Minor -lt 0 -or $productVersion.Minor -gt 255 -or
+    $productVersion.Build -lt 0 -or $productVersion.Build -gt 255 -or
     $productVersion.Revision -lt 0 -or $productVersion.Revision -gt 65535) {
-    throw "Version '$productVersion' is outside supported Dokan bounds (Major/Minor/Build 0..9, Revision 0..65535)."
+    throw "Version '$productVersion' is outside supported Dokan bounds (Major 0..65535, Minor 0..255, Build 0..255, Revision 0..65535)."
 }
 
 $revPadded = $productVersion.Revision.ToString('0000', [System.Globalization.CultureInfo]::InvariantCulture)
 $versionDot = "$($productVersion.Major).$($productVersion.Minor).$($productVersion.Build).$revPadded"
 $versionComma = "$($productVersion.Major),$($productVersion.Minor),$($productVersion.Build),$revPadded"
 $baseVersion = "$($productVersion.Major).$($productVersion.Minor).$($productVersion.Build)"
-$dokanVersionInt = "$($productVersion.Major)$($productVersion.Minor)$($productVersion.Build)"
+$dokanVersionMacro = "#define DOKAN_VERSION DOKAN_MAKE_VERSION($($productVersion.Major), $($productVersion.Minor), $($productVersion.Build))"
 $dokanMajorMacro = "#define DOKAN_MAJOR_API_VERSION L`"$($productVersion.Major)`""
 
 Update-VersionXml -Path $effectiveVersionXml -ProductVersion $productVersion
@@ -218,7 +219,7 @@ Update-VersionedFile -Path (Join-Path $resolvedRepoRoot 'Dokan.props') -LogMessa
 )
 
 Update-VersionedFile -Path ([System.IO.Path]::Combine($resolvedRepoRoot, 'dokan', 'dokan.h')) -LogMessage 'Updated dokan/dokan.h' -Replacements @(
-    @{ Pattern = '#define DOKAN_VERSION [0-9]{3}'; Replacement = "#define DOKAN_VERSION $dokanVersionInt" },
+    @{ Pattern = '(?m)^#define DOKAN_VERSION DOKAN_MAKE_VERSION\(\s*[0-9]+\s*,\s*[0-9]+\s*,\s*[0-9]+\s*\)'; Replacement = $dokanVersionMacro },
     @{ Pattern = '#define DOKAN_MAJOR_API_VERSION L"[0-9]+"'; Replacement = $dokanMajorMacro }
 )
 

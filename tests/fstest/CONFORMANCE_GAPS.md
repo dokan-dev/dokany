@@ -759,8 +759,9 @@ Likewise, `DokanValidateRenameInput` (`sys/fileinfo.c`, via
 `FILE_RENAME_POSIX_SEMANTICS` behind the per-mount
 `DOKAN_EVENT_POSIX_UNLINK_RENAME` wire flag (`1ULL << 13`, returning
 `STATUS_NOT_SUPPORTED` without forwarding when unset; `DokanStart` in
-`dokan/dokan.c` temporarily sets it until `DOKAN_OPTION_POSIX_UNLINK_RENAME` is
-added to `dokan/dokan.h`,
+`dokan/dokan.c` forwards it via `DokanBuildEventStartFlags` only when the
+caller sets `DOKAN_OPTION_POSIX_UNLINK_RENAME` in `DOKAN_OPTIONS.Options`, and
+both `dokan_mirror` and `dokan_memfs` opt in,
 [#1659](https://github.com/dokan-dev/dokany/issues/1659)), and
 `PopulateRenameEventInformations` copies the
 validated 32-bit `Flags` to `DOKAN_OPERATIONS::MoveFile`. `MirrorMoveFile`

@@ -42,6 +42,7 @@ TEST(ControllableFsSuite,
   ASSERT_NE(ops.CloseFile, nullptr);
 
   DOKAN_OPTIONS opts{};
+  opts.StructSize = sizeof(opts);
   opts.GlobalContext = static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&fs));
 
   int post_calls = 0;

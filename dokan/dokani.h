@@ -43,6 +43,13 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 extern "C" {
 #endif
 
+typedef struct _DOKAN_LOG_CONFIG {
+  ULONG MaxLevel;
+  BOOL UseStdErr;
+  DOKAN_LOG_CALLBACK LogCallback;
+  PVOID LogContext;
+} DOKAN_LOG_CONFIG;
+
 typedef struct _DOKAN_INSTANCE_THREADINFO {
   PTP_POOL ThreadPool;
   PTP_CLEANUP_GROUP CleanupGroup;
@@ -81,10 +88,27 @@ typedef struct _DOKAN_INSTANCE {
   ULONG DeviceNumber;
   /** Mount ID */
   ULONG MountId;
-  /** DOKAN_OPTIONS linked to the mount */
+  /** Points to DokanOptionsSnapshot (owned by this instance). */
   PDOKAN_OPTIONS DokanOptions;
-  /** DOKAN_OPERATIONS linked to the mount */
+  /** Points to DokanOperationsSnapshot (owned by this instance). */
   PDOKAN_OPERATIONS DokanOperations;
+  /** Owned deep-copy snapshot of caller DOKAN_OPTIONS (StructSize normalized).
+   */
+  DOKAN_OPTIONS DokanOptionsSnapshot;
+  /** Owned snapshot of caller DOKAN_OPERATIONS (StructSize normalized). */
+  DOKAN_OPERATIONS DokanOperationsSnapshot;
+  /** Owned copy of caller DOKAN_OPTIONS.MountPoint (or NULL). */
+  PWSTR OwnedMountPoint;
+  /** Owned copy of caller DOKAN_OPTIONS.UNCName (or NULL). */
+  PWSTR OwnedUNCName;
+  /** Owned copy of caller DOKAN_OPTIONS.VolumeSecurityDescriptor (or NULL). */
+  PVOID OwnedVolumeSecurityDescriptor;
+  /** Immutable per-instance log sink configuration (set before worker start).
+   */
+  DOKAN_LOG_CONFIG LogConfig;
+  /** Negotiated feature bitmask returned in EVENT_DRIVER_INFO.ActiveFeatures.
+   */
+  ULONG64 ActiveFeatures;
   /** Current list entry informations */
   LIST_ENTRY ListEntry;
   /** Global Dokan Kernel device handle */
@@ -283,6 +307,20 @@ typedef struct _DOKAN_IO_EVENT {
 
 
 int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance);
+
+// Sets the calling thread's active per-instance log configuration (or NULL to
+// route to the process-default DokanInit sink) and returns the previous pointer
+// so callers restore it on scope exit.
+const DOKAN_LOG_CONFIG *DokanSetThreadLogConfig(
+    _In_opt_ const DOKAN_LOG_CONFIG *Config);
+
+// Translates validated SDK DOKAN_OPTION_* bits into wire EVENT_START.Flags,
+// forwarding DOKAN_OPTION_PRIVATE_MASK (bits 56..63) unchanged and keeping
+// DOKAN_OPTION_DEBUG, DOKAN_OPTION_STDERR, and DOKAN_OPTION_NETWORK out of
+// EVENT_START.Flags.
+ULONG64 DokanBuildEventStartFlags(_In_ ULONG64 Options,
+                                  _In_ BOOL AllowIpcBatching,
+                                  _In_ BOOL DriveLetterInUse);
 
 BOOL SendToDevice(LPCWSTR DeviceName, DWORD IoControlCode, PVOID InputBuffer,
                   ULONG InputLength, PVOID OutputBuffer, ULONG OutputLength,

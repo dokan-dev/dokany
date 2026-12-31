@@ -23,7 +23,7 @@ Dokan integration plumbing from the in-memory storage engine:
 | File | Responsibility |
 | :--- | :--- |
 | `main.cpp` | `wmain`, CLI option parsing into `memfs_config` (`/l`, `/b`, `/m`, `/n`, `/c`, `/t`, `/d`, `/i`, `/x`, `/e`), synchronized `Ctrl+C` unmount hook, and deterministic stack RAII `DokanInit` / `DokanShutdown` lifetime. |
-| `memfs.h` / `memfs.cpp` | `memfs_config` value options and `memfs` mount owner: retains `DOKAN_OPTIONS` and `DOKAN_OPERATIONS` for the mount lifetime until `DokanCloseHandle`, synchronizes active mount-point tracking, and invokes `DokanCreateFileSystem` / `DokanWaitForFileSystemClosed` / `DokanRemoveMountPoint`. |
+| `memfs.h` / `memfs.cpp` | `memfs_config` value options and `memfs` mount owner: builds stack-local `DOKAN_OPTIONS` and `DOKAN_OPERATIONS` (deep-copied by `DokanCreateFileSystem`), keeps `fs_filenodes` alive until `DokanCloseHandle`, synchronizes active mount-point tracking, and invokes `DokanCreateFileSystem` / `DokanWaitForFileSystemClosed` / `DokanRemoveMountPoint`. |
 | `memfs_operations.h` / `memfs_operations.cpp` | Thin `DOKAN_OPERATIONS` adapter dispatching every callback via `DOKAN_FILE_INFO::Context` (`open_handle*`) with zero direct storage locking. |
 
 <!-- markdownlint-enable MD013 -->
@@ -149,7 +149,8 @@ populated during `ZwCreateFile`, so `open_handle` captures it at open time.
 `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` allows replacing a read-only target
 when paired with `FILE_RENAME_REPLACE_IF_EXISTS` and the opener holds
 `FILE_WRITE_ATTRIBUTES` on the target (or `SeRestorePrivilege` with backup
-intent). `FILE_RENAME_POSIX_SEMANTICS` paired with
+intent). `memfs::start` opts into `DOKAN_OPTION_POSIX_UNLINK_RENAME`, so
+`FILE_RENAME_POSIX_SEMANTICS` paired with
 `FILE_RENAME_REPLACE_IF_EXISTS` allows replacing an open regular file (by a
 file) or an open or closed empty directory (by a directory) when every active
 non-metadata open across its streams grants `FILE_SHARE_DELETE`; the displaced

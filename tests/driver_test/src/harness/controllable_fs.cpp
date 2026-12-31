@@ -223,6 +223,7 @@ ControllableFs::ControllableFs(std::wstring volume_label)
 
 DOKAN_OPERATIONS ControllableFs::BuildOperations() noexcept {
   DOKAN_OPERATIONS ops{};
+  ops.StructSize = sizeof(ops);
   ops.ZwCreateFile = &ThunkCreate;
   ops.Cleanup = &ThunkCleanup;
   ops.CloseFile = &ThunkClose;

@@ -100,9 +100,15 @@ bool ScopedMount::Mount(std::shared_ptr<ControllableFs> fs,
   if (config.customize_ops) {
     config.customize_ops(&pinned->operations);
   }
-  pinned->options.Version = DOKAN_VERSION;
+  pinned->options.StructSize = sizeof(pinned->options);
+  pinned->options.Version = config.version;
   pinned->options.SingleThread = static_cast<BOOLEAN>(config.single_thread);
   pinned->options.Options = config.extra_options;
+  pinned->options.RequestedFeatures = config.requested_features;
+  pinned->options.RequiredFeatures = config.required_features;
+  pinned->options.LogLevel = config.log_level;
+  pinned->options.LogCallback = config.log_callback;
+  pinned->options.LogContext = config.log_context;
   if (config.kind == MountKind::kMountManagerDrive) {
     pinned->options.Options |= DOKAN_OPTION_MOUNT_MANAGER;
   }
@@ -123,9 +129,8 @@ bool ScopedMount::Mount(std::shared_ptr<ControllableFs> fs,
     }
     pinned->options.VolumeSecurityDescriptorLength =
         static_cast<ULONG>(config.volume_security_descriptor.size());
-    std::memcpy(pinned->options.VolumeSecurityDescriptor,
-                config.volume_security_descriptor.data(),
-                config.volume_security_descriptor.size());
+    pinned->options.VolumeSecurityDescriptor =
+        config.volume_security_descriptor.data();
   }
 
   DOKAN_HANDLE handle = nullptr;

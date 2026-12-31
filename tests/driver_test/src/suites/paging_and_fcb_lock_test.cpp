@@ -1335,9 +1335,11 @@ TEST(PagingAndFcbLockSuite, DokanRenameFcbAvlLifetimeStress) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   const int iters = GetTestConfig().rename_iters;
   auto fs = ControllableFs::Create();
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_POSIX_UNLINK_RENAME;
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   std::wstring device_name;

@@ -31,8 +31,10 @@ namespace dokan_driver_test {
 struct DokanApi {
   using FnInit = int(DOKANAPI *)(const DOKAN_INIT_OPTIONS *);
   using FnShutdown = int(DOKANAPI *)();
-  using FnCreateFileSystem = int(DOKANAPI *)(PDOKAN_OPTIONS, PDOKAN_OPERATIONS,
+  using FnCreateFileSystem = int(DOKANAPI *)(const DOKAN_OPTIONS *,
+                                             const DOKAN_OPERATIONS *,
                                              DOKAN_HANDLE *);
+  using FnGetActiveFeatures = BOOL(DOKANAPI *)(DOKAN_HANDLE, PULONG64);
   using FnIsFileSystemRunning = BOOL(DOKANAPI *)(DOKAN_HANDLE);
   using FnWaitForFileSystemClosed = DWORD(DOKANAPI *)(DOKAN_HANDLE, DWORD);
   using FnCloseHandle = VOID(DOKANAPI *)(DOKAN_HANDLE);
@@ -61,6 +63,7 @@ struct DokanApi {
   FnInit Init = nullptr;
   FnShutdown Shutdown = nullptr;
   FnCreateFileSystem CreateFileSystem = nullptr;
+  FnGetActiveFeatures GetActiveFeatures = nullptr;
   FnIsFileSystemRunning IsFileSystemRunning = nullptr;
   FnWaitForFileSystemClosed WaitForFileSystemClosed = nullptr;
   FnCloseHandle CloseHandle = nullptr;

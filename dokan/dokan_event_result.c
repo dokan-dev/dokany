@@ -32,6 +32,44 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 C_ASSERT(BATCH_EVENT_CONTEXT_SIZE >= DOKAN_EVENT_CONTEXT_V3_0_SIZE);
 C_ASSERT(sizeof(EVENT_CONTEXT) >= DOKAN_EVENT_CONTEXT_V3_0_SIZE);
 
+typedef struct _DOKAN_OPTION_FLAG_MAP {
+  ULONG64 OptionBit;
+  ULONG64 EventBit;
+} DOKAN_OPTION_FLAG_MAP;
+
+ULONG64 DokanBuildEventStartFlags(_In_ ULONG64 Options,
+                                  _In_ BOOL AllowIpcBatching,
+                                  _In_ BOOL DriveLetterInUse) {
+  static const DOKAN_OPTION_FLAG_MAP kFlagMap[] = {
+      {DOKAN_OPTION_ALT_STREAM, DOKAN_EVENT_ALTERNATIVE_STREAM_ON},
+      {DOKAN_OPTION_REMOVABLE, DOKAN_EVENT_REMOVABLE},
+      {DOKAN_OPTION_WRITE_PROTECT, DOKAN_EVENT_WRITE_PROTECT},
+      {DOKAN_OPTION_MOUNT_MANAGER, DOKAN_EVENT_MOUNT_MANAGER},
+      {DOKAN_OPTION_CURRENT_SESSION, DOKAN_EVENT_CURRENT_SESSION},
+      {DOKAN_OPTION_FILELOCK_USER_MODE, DOKAN_EVENT_FILELOCK_USER_MODE},
+      {DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE,
+       DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT},
+      {DOKAN_OPTION_CASE_SENSITIVE, DOKAN_EVENT_CASE_SENSITIVE},
+      {DOKAN_OPTION_DISPATCH_DRIVER_LOGS, DOKAN_EVENT_DISPATCH_DRIVER_LOGS},
+      {DOKAN_OPTION_POSIX_UNLINK_RENAME, DOKAN_EVENT_POSIX_UNLINK_RENAME},
+  };
+  // Forward implementation-private bits 56..63 unchanged; standard upstream
+  // dokan3.sys masks them off before applying mount flags.
+  ULONG64 flags = Options & DOKAN_OPTION_PRIVATE_MASK;
+  for (size_t i = 0; i < ARRAYSIZE(kFlagMap); ++i) {
+    if ((Options & kFlagMap[i].OptionBit) != 0ULL) {
+      flags |= kFlagMap[i].EventBit;
+    }
+  }
+  if (AllowIpcBatching) {
+    flags |= DOKAN_EVENT_ALLOW_IPC_BATCHING;
+  }
+  if (DriveLetterInUse) {
+    flags |= DOKAN_EVENT_DRIVE_LETTER_IN_USE;
+  }
+  return flags;
+}
+
 BOOL DokanValidateEventContextFrame(_In_reads_bytes_opt_(RemainingBytes)
                                         const EVENT_CONTEXT *Context,
                                     _In_ size_t RemainingBytes,
