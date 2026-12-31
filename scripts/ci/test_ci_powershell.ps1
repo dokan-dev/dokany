@@ -692,7 +692,7 @@ if ([System.IO.File]::ReadAllText((Join-Path $savFixture 'dokan_wix/version.xml'
     throw 'set_assembly_version.ps1 -WhatIf on unmodified CHANGELOG.md unexpectedly modified version.xml'
 }
 $clText = [System.IO.File]::ReadAllText($fixtureChangelog, $utf8NoBom)
-$clText = ([regex]'\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5}\.[0-9]{1,5}\b').Replace($clText, '3.1.2.0042', 1)
+$clText = ([regex]'\b[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\b').Replace($clText, '3.1.2.0042', 1)
 [System.IO.File]::WriteAllText($fixtureChangelog, $clText, $utf8NoBom)
 if (-not ([regex]'## \[(?!3\.1\.2\.0042\])\d+\.\d+\.\d+\.\d+\]').IsMatch($clText)) {
     throw 'Fixture CHANGELOG.md lost historical versions during test setup'
@@ -757,7 +757,10 @@ if (-not $propsText.Contains('<DOKANAPIVersion>3</DOKANAPIVersion>') -or -not $p
     throw "Dokan.props not updated as expected:`n$propsText"
 }
 $dokanHText = [System.IO.File]::ReadAllText((Join-Path $savFixture 'dokan/dokan.h'), $utf8NoBom)
-if (-not $dokanHText.Contains('#define DOKAN_VERSION 312') -or -not $dokanHText.Contains('#define DOKAN_MAJOR_API_VERSION L"3"') -or $dokanHText.Contains("`r`n")) {
+if (-not $dokanHText.Contains('#define DOKAN_VERSION DOKAN_MAKE_VERSION(3, 1, 2)') -or
+    -not $dokanHText.Contains('#define DOKAN_MINIMUM_COMPATIBLE_VERSION DOKAN_MAKE_VERSION(3, 0, 0)') -or
+    -not $dokanHText.Contains('#define DOKAN_MAJOR_API_VERSION L"3"') -or
+    $dokanHText.Contains("`r`n")) {
     throw 'dokan/dokan.h not updated as expected or line endings changed'
 }
 $publicHText = [System.IO.File]::ReadAllText((Join-Path $savFixture 'sys/public.h'), $utf8NoBom)
@@ -765,28 +768,60 @@ if (-not $publicHText.Contains('#define DOKAN_MAJOR_API_VERSION L"3"') -or $publ
     throw 'sys/public.h not updated as expected or line endings changed'
 }
 
-# Negative cases: missing version, out-of-range component, missing version.xml anchor
+# Multi-digit and boundary packed-version positive cases (must preserve DOKAN_MINIMUM_COMPATIBLE_VERSION)
+$multiChangelog = Join-Path $savFixture 'MULTI_CHANGELOG.md'
+foreach ($pos in @(
+    @{ Ver = '3.10.12.1000'; Macro = '#define DOKAN_VERSION DOKAN_MAKE_VERSION(3, 10, 12)'; Major = '3' },
+    @{ Ver = '65535.255.255.65535'; Macro = '#define DOKAN_VERSION DOKAN_MAKE_VERSION(65535, 255, 255)'; Major = '65535' }
+)) {
+    [System.IO.File]::WriteAllText($multiChangelog, "## [Unreleased] - $($pos.Ver)`n", $utf8NoBom)
+    $posParams = @{
+        ChangelogPath  = $multiChangelog
+        VersionXmlPath = (Join-Path $savFixture 'dokan_wix/version.xml')
+        RepoRoot       = $savFixture
+    }
+    & $savScriptPath @posParams | Out-Null
+    $posHeader = [System.IO.File]::ReadAllText((Join-Path $savFixture 'dokan/dokan.h'), $utf8NoBom)
+    $expectedMajor = '#define DOKAN_MAJOR_API_VERSION L"' + $pos.Major + '"'
+    if (-not $posHeader.Contains($pos.Macro) -or
+        -not $posHeader.Contains('#define DOKAN_MINIMUM_COMPATIBLE_VERSION DOKAN_MAKE_VERSION(3, 0, 0)') -or
+        -not $posHeader.Contains($expectedMajor) -or
+        $posHeader.Contains("`r`n")) {
+        throw "dokan/dokan.h not updated as expected for $($pos.Ver)"
+    }
+}
+
+# Negative cases: missing version, out-of-range components, missing version.xml anchor
 $badChangelog = Join-Path $savFixture 'BAD_CHANGELOG.md'
+$oorChangelog = Join-Path $savFixture 'OOR_CHANGELOG.md'
 [System.IO.File]::WriteAllText($badChangelog, "# Change Log`nNo version here`n", $utf8NoBom)
 foreach ($neg in @(
-    @{ Name = 'missing-version'; Cl = $badChangelog; Xml = (Join-Path $savFixture 'dokan_wix/version.xml') },
-    @{ Name = 'out-of-range'; Cl = (Join-Path $savFixture 'OOR_CHANGELOG.md'); Xml = (Join-Path $savFixture 'dokan_wix/version.xml') },
-    @{ Name = 'missing-xml-anchor'; Cl = $fixtureChangelog; Xml = (Join-Path $savFixture 'dokan_wix/bad_version.xml') }
+    @{ Name = 'missing-version'; Cl = $badChangelog; Xml = (Join-Path $savFixture 'dokan_wix/version.xml'); Ver = ''; Expect = '' },
+    @{ Name = 'out-of-range-minor'; Cl = $oorChangelog; Xml = (Join-Path $savFixture 'dokan_wix/version.xml'); Ver = '3.256.0.1000'; Expect = 'outside supported Dokan bounds' },
+    @{ Name = 'out-of-range-patch'; Cl = $oorChangelog; Xml = (Join-Path $savFixture 'dokan_wix/version.xml'); Ver = '3.0.256.1000'; Expect = 'outside supported Dokan bounds' },
+    @{ Name = 'out-of-range-major'; Cl = $oorChangelog; Xml = (Join-Path $savFixture 'dokan_wix/version.xml'); Ver = '65536.0.0.1000'; Expect = 'outside supported Dokan bounds' },
+    @{ Name = 'out-of-range-revision'; Cl = $oorChangelog; Xml = (Join-Path $savFixture 'dokan_wix/version.xml'); Ver = '3.0.0.65536'; Expect = 'outside supported Dokan bounds' },
+    @{ Name = 'missing-xml-anchor'; Cl = $fixtureChangelog; Xml = (Join-Path $savFixture 'dokan_wix/bad_version.xml'); Ver = ''; Expect = '' }
 )) {
-    if ($neg.Name -eq 'out-of-range') {
-        [System.IO.File]::WriteAllText($neg.Cl, "## [Unreleased] - 3.10.0.1000`n", $utf8NoBom)
+    if (-not [string]::IsNullOrEmpty($neg.Ver)) {
+        [System.IO.File]::WriteAllText($neg.Cl, "## [Unreleased] - $($neg.Ver)`n", $utf8NoBom)
     } elseif ($neg.Name -eq 'missing-xml-anchor') {
         [System.IO.File]::WriteAllText($neg.Xml, "<Include>`n<?define MajorVersion=`"3`" ?>`n</Include>`n", $utf8NoBom)
     }
     $threw = $false
+    $errMsg = ''
     try {
         $savScript = (Resolve-Path 'scripts/set_assembly_version.ps1').Path
         $savParams = @{ ChangelogPath = $neg.Cl; VersionXmlPath = $neg.Xml; RepoRoot = $savFixture }
         & $savScript @savParams | Out-Null
     } catch {
         $threw = $true
+        $errMsg = $_.Exception.Message
     }
     if (-not $threw) { throw "set_assembly_version.ps1 unexpectedly accepted $($neg.Name)" }
+    if (-not [string]::IsNullOrEmpty($neg.Expect) -and -not $errMsg.Contains($neg.Expect)) {
+        throw "set_assembly_version.ps1 rejected $($neg.Name) with unexpected error: $errMsg"
+    }
 }
 Write-Output 'scripts/set_assembly_version.ps1 unit tests passed.'
 

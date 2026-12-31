@@ -57,7 +57,8 @@ struct fuse_chan {
 
   typedef int(__stdcall *DokanInitType)(const DOKAN_INIT_OPTIONS *);
   typedef int(__stdcall *DokanShutdownType)();
-  typedef int(__stdcall *DokanMainType)(PDOKAN_OPTIONS, PDOKAN_OPERATIONS);
+  typedef int(__stdcall *DokanMainType)(const DOKAN_OPTIONS *,
+                                        const DOKAN_OPERATIONS *);
   typedef BOOL(__stdcall *DokanUnmountType)(WCHAR DriveLetter);
   typedef BOOL(__stdcall *DokanRemoveMountPointType)(LPCWSTR MountPoint);
   DokanInitType ResolvedDokanInit = nullptr;

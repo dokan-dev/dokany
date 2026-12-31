@@ -3898,9 +3898,11 @@ TEST(TeardownAndMountSuite,
   std::vector<uint8_t> page_b(4096u, 0x42u);
   fs->SeedFile(L"\\a.bin", page_a);
   fs->SeedFile(L"\\b.bin", page_b);
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_POSIX_UNLINK_RENAME;
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   std::wstring device_name;

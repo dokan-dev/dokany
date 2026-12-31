@@ -473,6 +473,7 @@ int fuse_interrupted(void) {
 static DOKAN_OPERATIONS make_dokan_operations() {
   DOKAN_OPERATIONS ops;
   ZeroMemory(&ops, sizeof(DOKAN_OPERATIONS));
+  ops.StructSize = sizeof(ops);
   ops.ZwCreateFile = FuseCreateFile;
   ops.Cleanup = FuseCleanup;
   ops.CloseFile = FuseCloseFile;
@@ -521,64 +522,58 @@ int do_fuse_loop(struct fuse *fs, bool mt) {
                          fileumask, dirumask, fs->conf.fsname, fs->conf.volname,
                          fs->conf.uncname, fs->conf.max_read);
 
-  // Parse Dokan options
-  PDOKAN_OPTIONS dokanOptions = static_cast<PDOKAN_OPTIONS>(malloc(sizeof(DOKAN_OPTIONS)));
-  if (dokanOptions == nullptr) {
-    return -1;
-  }
-  ZeroMemory(dokanOptions, sizeof(DOKAN_OPTIONS));
+  // Parse Dokan options (DokanMain deep-copies them into an owned snapshot).
+  DOKAN_OPTIONS dokanOptions{};
 
   wchar_t uncName[MAX_PATH + 1];
-  dokanOptions->GlobalContext = reinterpret_cast<ULONG64>(&impl);
+  dokanOptions.GlobalContext = reinterpret_cast<ULONG64>(&impl);
   if (fs->conf.mountManager)
-    dokanOptions->Options |= DOKAN_OPTION_MOUNT_MANAGER;
+    dokanOptions.Options |= DOKAN_OPTION_MOUNT_MANAGER;
   else {
     if (fs->conf.removableDrive) {
-      dokanOptions->Options |= DOKAN_OPTION_REMOVABLE;
+      dokanOptions.Options |= DOKAN_OPTION_REMOVABLE;
     }
     if (fs->conf.networkDrive) {
-      dokanOptions->Options |= DOKAN_OPTION_NETWORK;
+      dokanOptions.Options |= DOKAN_OPTION_NETWORK;
       if (fs->conf.uncname) {
         mbstowcs(uncName, fs->conf.uncname, MAX_PATH);
-        dokanOptions->UNCName = uncName;
+        dokanOptions.UNCName = uncName;
       }
     }
   }
 
   wchar_t mount[MAX_PATH + 1];
   if (utf8_to_wchar_buf(fs->ch->mountpoint.c_str(), mount, MAX_PATH) == -1) {
-    free(dokanOptions);
     return -1;
   }
 
-  dokanOptions->Version = DOKAN_VERSION;
-  dokanOptions->MountPoint = mount;
-  dokanOptions->SingleThread = !mt;
-  dokanOptions->Timeout = fs->conf.timeoutInSec * 1000;
-  dokanOptions->AllocationUnitSize = fs->conf.allocationUnitSize;
-  dokanOptions->SectorSize = fs->conf.sectorSize;
+  dokanOptions.StructSize = sizeof(DOKAN_OPTIONS);
+  dokanOptions.Version = DOKAN_VERSION;
+  dokanOptions.MountPoint = mount;
+  dokanOptions.SingleThread = !mt;
+  dokanOptions.Timeout = fs->conf.timeoutInSec * 1000;
+  dokanOptions.AllocationUnitSize = fs->conf.allocationUnitSize;
+  dokanOptions.SectorSize = fs->conf.sectorSize;
 
   // Debug
   if (fs->conf.debug)
-    dokanOptions->Options |= DOKAN_OPTION_DEBUG | DOKAN_OPTION_STDERR;
+    dokanOptions.Options |= DOKAN_OPTION_DEBUG | DOKAN_OPTION_STDERR;
 
   // Read only
-  if (fs->conf.readonly)
-    dokanOptions->Options |= DOKAN_OPTION_WRITE_PROTECT;
+  if (fs->conf.readonly) dokanOptions.Options |= DOKAN_OPTION_WRITE_PROTECT;
 
   // Allow IPC batching
   if (fs->conf.allowIpcBatching)
-    dokanOptions->Options |= DOKAN_OPTION_ALLOW_IPC_BATCHING;
+    dokanOptions.Options |= DOKAN_OPTION_ALLOW_IPC_BATCHING;
 
   // Load Dokan DLL
   if (!fs->ch->init()) {
-    free(dokanOptions);
     return -1; // Couldn't load DLL. TODO: UGLY!!
   }
 
   // The main loop!
   fs->within_loop = true;
-  int res = fs->ch->ResolvedDokanMain(dokanOptions, &dokanOperations);
+  int res = fs->ch->ResolvedDokanMain(&dokanOptions, &dokanOperations);
   fs->within_loop = false;
   return res;
 }
@@ -605,11 +600,14 @@ bool fuse_chan::init() {
 
   // check version
   typedef ULONG(__stdcall * DokanVersionType)();
-  DokanVersionType ResolvedDokanVersion;
-  ResolvedDokanVersion =
-      reinterpret_cast<DokanVersionType>(GetProcAddress(dokanDll, "DokanVersion"));
-  if (!ResolvedDokanVersion || ResolvedDokanVersion() < DOKAN_VERSION)
+  DokanVersionType ResolvedDokanVersion = nullptr;
+  if (!ResolveDokanExport(dokanDll, "DokanVersion", &ResolvedDokanVersion))
     return false;
+  const ULONG loadedVersion = ResolvedDokanVersion();
+  if (loadedVersion < DOKAN_VERSION || DOKAN_VERSION_MAJOR(loadedVersion) !=
+                                           DOKAN_VERSION_MAJOR(DOKAN_VERSION)) {
+    return false;
+  }
 
   DokanInitType dokanInit = nullptr;
   DokanShutdownType dokanShutdown = nullptr;

@@ -224,6 +224,159 @@ _Static_assert(_Generic(&DokanShutdown,
                        default: 0) == 1,
                "DokanShutdown signature");
 
+// Packed DOKAN_VERSION encoding.
+_Static_assert(DOKAN_MAKE_VERSION(3, 0, 0) == 0x00030000u,
+               "DOKAN_MAKE_VERSION(3, 0, 0)");
+_Static_assert(DOKAN_MAKE_VERSION(3, 12, 5) == 0x00030C05u,
+               "DOKAN_MAKE_VERSION(3, 12, 5)");
+_Static_assert(DOKAN_MAKE_VERSION(65535, 255, 255) == 0xFFFFFFFFu,
+               "DOKAN_MAKE_VERSION max");
+_Static_assert(DOKAN_VERSION_MAJOR(0x00030C05u) == 3u, "DOKAN_VERSION_MAJOR");
+_Static_assert(DOKAN_VERSION_MINOR(0x00030C05u) == 12u, "DOKAN_VERSION_MINOR");
+_Static_assert(DOKAN_VERSION_PATCH(0x00030C05u) == 5u, "DOKAN_VERSION_PATCH");
+_Static_assert(DOKAN_VERSION_MAJOR(0xFFFFFEFDu) == 65535u,
+               "DOKAN_VERSION_MAJOR max");
+_Static_assert(DOKAN_VERSION_MINOR(0xFFFFFEFDu) == 254u,
+               "DOKAN_VERSION_MINOR high");
+_Static_assert(DOKAN_VERSION_PATCH(0xFFFFFEFDu) == 253u,
+               "DOKAN_VERSION_PATCH high");
+_Static_assert(DOKAN_MAKE_VERSION(3, 0x102, 0x105) == 0x00030205u,
+               "DOKAN_MAKE_VERSION masks components");
+_Static_assert(DOKAN_VERSION_MAJOR(DOKAN_VERSION) == 3u,
+               "DOKAN_VERSION major must be 3");
+_Static_assert(DOKAN_VERSION >= DOKAN_MINIMUM_COMPATIBLE_VERSION,
+               "DOKAN_VERSION >= DOKAN_MINIMUM_COMPATIBLE_VERSION");
+_Static_assert(DOKAN_MINIMUM_COMPATIBLE_VERSION == 0x00030000u,
+               "DOKAN_MINIMUM_COMPATIBLE_VERSION");
+#if DOKAN_VERSION < DOKAN_MAKE_VERSION(3, 0, 0) ||              \
+    DOKAN_VERSION_MAJOR(DOKAN_VERSION) != 3u ||                 \
+    DOKAN_VERSION_MINOR(DOKAN_MAKE_VERSION(3, 12, 5)) != 12u || \
+    DOKAN_VERSION_PATCH(DOKAN_MAKE_VERSION(3, 12, 5)) != 5u ||  \
+    DOKAN_MAKE_VERSION(65535, 255, 255) != 0xFFFFFFFFu
+#error "DOKAN_VERSION macros must evaluate cleanly in #if expressions"
+#endif
+
+// Option and feature bitmasks (bits 0..13 standard, bits 56..63 private).
+_Static_assert(DOKAN_OPTION_POSIX_UNLINK_RENAME == (1ULL << 13),
+               "DOKAN_OPTION_POSIX_UNLINK_RENAME");
+_Static_assert(DOKAN_OPTION_PRIVATE_MASK == 0xFF00000000000000ULL,
+               "DOKAN_OPTION_PRIVATE_MASK");
+_Static_assert(DOKAN_OPTION_VALID_STANDARD_MASK == 0x3FFFULL,
+               "DOKAN_OPTION_VALID_STANDARD_MASK");
+_Static_assert(
+    (DOKAN_OPTION_DEBUG + DOKAN_OPTION_STDERR + DOKAN_OPTION_ALT_STREAM +
+     DOKAN_OPTION_WRITE_PROTECT + DOKAN_OPTION_NETWORK +
+     DOKAN_OPTION_REMOVABLE + DOKAN_OPTION_MOUNT_MANAGER +
+     DOKAN_OPTION_CURRENT_SESSION + DOKAN_OPTION_FILELOCK_USER_MODE +
+     DOKAN_OPTION_CASE_SENSITIVE + DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE +
+     DOKAN_OPTION_DISPATCH_DRIVER_LOGS + DOKAN_OPTION_ALLOW_IPC_BATCHING +
+     DOKAN_OPTION_POSIX_UNLINK_RENAME) == DOKAN_OPTION_VALID_STANDARD_MASK,
+    "DOKAN_OPTION_* bits must be distinct (sum == OR)");
+_Static_assert((DOKAN_OPTION_VALID_STANDARD_MASK & DOKAN_OPTION_PRIVATE_MASK) ==
+                   0ULL,
+               "DOKAN_OPTION_VALID_STANDARD_MASK disjoint from private mask");
+_Static_assert(DOKAN_FEATURE_NETWORK_FS == (1ULL << 0),
+               "DOKAN_FEATURE_NETWORK_FS");
+_Static_assert(DOKAN_FEATURE_OPTIONAL_FSCTLS == (1ULL << 1),
+               "DOKAN_FEATURE_OPTIONAL_FSCTLS");
+_Static_assert(DOKAN_FEATURE_PRIVATE_MASK == 0xFF00000000000000ULL,
+               "DOKAN_FEATURE_PRIVATE_MASK");
+_Static_assert(((DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS) &
+                DOKAN_FEATURE_PRIVATE_MASK) == 0ULL,
+               "DOKAN_FEATURE_* disjoint from private mask");
+
+// DOKAN_OPTIONS layout (88 B on Win32, 112 B on x64/ARM64, 0 implicit padding).
+_Static_assert(sizeof(DOKAN_OPTIONS) == (sizeof(void *) == 8 ? 112u : 88u),
+               "DOKAN_OPTIONS size");
+_Static_assert(DOKAN_OPTIONS_V3_0_SIZE == sizeof(DOKAN_OPTIONS),
+               "DOKAN_OPTIONS_V3_0_SIZE");
+_Static_assert(offsetof(DOKAN_OPTIONS, StructSize) == 0u,
+               "DOKAN_OPTIONS.StructSize offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, Version) == 4u,
+               "DOKAN_OPTIONS.Version offset");
+_Static_assert(sizeof(((DOKAN_OPTIONS *)0)->Version) == 4u,
+               "DOKAN_OPTIONS.Version size");
+_Static_assert(offsetof(DOKAN_OPTIONS, Options) == 8u,
+               "DOKAN_OPTIONS.Options offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, GlobalContext) == 16u,
+               "DOKAN_OPTIONS.GlobalContext offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, RequestedFeatures) == 24u,
+               "DOKAN_OPTIONS.RequestedFeatures offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, RequiredFeatures) == 32u,
+               "DOKAN_OPTIONS.RequiredFeatures offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, Timeout) == 40u,
+               "DOKAN_OPTIONS.Timeout offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, AllocationUnitSize) == 44u,
+               "DOKAN_OPTIONS.AllocationUnitSize offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, SectorSize) == 48u,
+               "DOKAN_OPTIONS.SectorSize offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, VolumeSecurityDescriptorLength) == 52u,
+               "DOKAN_OPTIONS.VolumeSecurityDescriptorLength offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, LogLevel) == 56u,
+               "DOKAN_OPTIONS.LogLevel offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, SingleThread) == 60u,
+               "DOKAN_OPTIONS.SingleThread offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, Reserved0) == 61u,
+               "DOKAN_OPTIONS.Reserved0 offset");
+_Static_assert(sizeof(((DOKAN_OPTIONS *)0)->Reserved0) == 3u,
+               "DOKAN_OPTIONS.Reserved0 size");
+_Static_assert(offsetof(DOKAN_OPTIONS, MountPoint) == 64u,
+               "DOKAN_OPTIONS.MountPoint offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, UNCName) == 64u + sizeof(void *),
+               "DOKAN_OPTIONS.UNCName offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, VolumeSecurityDescriptor) ==
+                   64u + 2u * sizeof(void *),
+               "DOKAN_OPTIONS.VolumeSecurityDescriptor offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, LogCallback) ==
+                   64u + 3u * sizeof(void *),
+               "DOKAN_OPTIONS.LogCallback offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, LogContext) == 64u + 4u * sizeof(void *),
+               "DOKAN_OPTIONS.LogContext offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, ReservedPtr) ==
+                   64u + 5u * sizeof(void *),
+               "DOKAN_OPTIONS.ReservedPtr offset");
+_Static_assert(offsetof(DOKAN_OPTIONS, ReservedPtr) + sizeof(PVOID) ==
+                   sizeof(DOKAN_OPTIONS),
+               "DOKAN_OPTIONS zero tail padding");
+_Static_assert(_Generic(((DOKAN_OPTIONS *)0)->VolumeSecurityDescriptor,
+                       const VOID *: 1,
+                       default: 0) == 1,
+               "DOKAN_OPTIONS.VolumeSecurityDescriptor must be const VOID *");
+
+// DOKAN_OPERATIONS layout (104 B on Win32, 200 B on x64/ARM64, 0 tail padding).
+_Static_assert(sizeof(DOKAN_OPERATIONS) == (sizeof(void *) == 8 ? 200u : 104u),
+               "DOKAN_OPERATIONS size");
+_Static_assert(DOKAN_OPERATIONS_V3_0_SIZE == sizeof(DOKAN_OPERATIONS),
+               "DOKAN_OPERATIONS_V3_0_SIZE");
+_Static_assert(offsetof(DOKAN_OPERATIONS, StructSize) == 0u,
+               "DOKAN_OPERATIONS.StructSize offset");
+_Static_assert(offsetof(DOKAN_OPERATIONS, Reserved0) == 4u,
+               "DOKAN_OPERATIONS.Reserved0 offset");
+_Static_assert(offsetof(DOKAN_OPERATIONS, ZwCreateFile) == 8u,
+               "DOKAN_OPERATIONS.ZwCreateFile offset");
+_Static_assert(offsetof(DOKAN_OPERATIONS, FindStreams) ==
+                   8u + 23u * sizeof(void *),
+               "DOKAN_OPERATIONS.FindStreams offset");
+_Static_assert(offsetof(DOKAN_OPERATIONS, FindStreams) + sizeof(void *) ==
+                   sizeof(DOKAN_OPERATIONS),
+               "DOKAN_OPERATIONS zero tail padding");
+
+_Static_assert(_Generic(&DokanMain,
+                       int(__stdcall *)(const DOKAN_OPTIONS *,
+                                        const DOKAN_OPERATIONS *): 1,
+                       default: 0) == 1,
+               "DokanMain signature");
+_Static_assert(_Generic(&DokanCreateFileSystem,
+                       int(__stdcall *)(const DOKAN_OPTIONS *,
+                                        const DOKAN_OPERATIONS *,
+                                        DOKAN_HANDLE *): 1,
+                       default: 0) == 1,
+               "DokanCreateFileSystem signature");
+_Static_assert(_Generic(&DokanGetActiveFeatures,
+                       BOOL(__stdcall *)(DOKAN_HANDLE, PULONG64): 1,
+                       default: 0) == 1,
+               "DokanGetActiveFeatures signature");
+
 // Published IRP timeout constants (exercised against the driver in
 // cancel_test.cpp).
 _Static_assert(DOKAN_IRP_TIMEOUT_DEFAULT_MS == 15000u,
@@ -248,6 +401,8 @@ _Static_assert(FILE_OPEN_REPARSE_POINT == 0x00200000,
 _Static_assert(FILE_OPEN_NO_RECALL == 0x00400000, "FILE_OPEN_NO_RECALL");
 _Static_assert(FILE_OPEN_FOR_FREE_SPACE_QUERY == 0x00800000,
                "FILE_OPEN_FOR_FREE_SPACE_QUERY");
+_Static_assert(FILE_SUPPORTS_POSIX_UNLINK_RENAME == 0x00000400,
+               "FILE_SUPPORTS_POSIX_UNLINK_RENAME");
 
 // All public structs keep natural /Zp8 alignment even under ambient pack(1).
 _Static_assert(_Alignof(DOKAN_UNICODE_STRING) == sizeof(void *),

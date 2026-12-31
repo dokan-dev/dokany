@@ -4212,6 +4212,7 @@ int RunNotifyCloseRaceHelper(const std::vector<std::wstring> &args) {
     ctx->fs->SeedDirectory(L"\\quiet");
     ctx->mount_point = mount_point;
     ctx->operations = ctx->fs->BuildOperations();
+    ctx->options.StructSize = sizeof(ctx->options);
     ctx->options.Version = DOKAN_VERSION;
     ctx->options.GlobalContext =
         static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&ctx->fs));
@@ -4471,7 +4472,8 @@ int RunNetMountExitHelper(const std::vector<std::wstring> &args) {
     std::fprintf(stderr, "[net-mount-exit] %s\n", error.c_str());
     return 11;
   }
-  using FnDokanMain = int(DOKANAPI *)(PDOKAN_OPTIONS, PDOKAN_OPERATIONS);
+  using FnDokanMain =
+      int(DOKANAPI *)(const DOKAN_OPTIONS *, const DOKAN_OPERATIONS *);
   FnDokanMain dokan_main = nullptr;
   if (!ResolveProc(runtime.api().module, "DokanMain", &dokan_main)) {
     std::fprintf(stderr, "[net-mount-exit] missing DokanMain export\n");
@@ -4504,6 +4506,7 @@ int RunNetMountExitHelper(const std::vector<std::wstring> &args) {
   };
 
   DOKAN_OPTIONS opts{};
+  opts.StructSize = sizeof(opts);
   opts.Version = DOKAN_VERSION;
   opts.GlobalContext = static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&fs));
   opts.MountPoint = mount_point.c_str();

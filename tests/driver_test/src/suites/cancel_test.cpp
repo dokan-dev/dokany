@@ -1974,9 +1974,11 @@ TEST(CancelSuite, RetriedCreateAfterRenamedFcbUsesRequestedPath) {
   fs->SeedFile(L"\\disp_target.bin", orig_bytes);
   fs->SeedFile(L"\\disp_src.bin", repl_bytes);
 
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_POSIX_UNLINK_RENAME;
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   {

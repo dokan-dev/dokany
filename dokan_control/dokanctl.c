@@ -297,11 +297,17 @@ static int DispatchOption(WCHAR option, int argc, PWCHAR argv[],
     // No admin rights required
     case L'l':
       return HandleListOption();
-    case L'v':
+    case L'v': {
+      const ULONG version = DokanVersion();
       fprintf(stdout, "dokanctl : %s %s\n", __DATE__, __TIME__);
-      fprintf(stdout, "Dokan version : %lu\n", DokanVersion());
-      fprintf(stdout, "Dokan driver version : 0x%lx\n", DokanDriverVersion());
+      fprintf(stdout, "Dokan version : %lu.%lu.%lu (0x%08lx)\n",
+              (unsigned long)DOKAN_VERSION_MAJOR(version),
+              (unsigned long)DOKAN_VERSION_MINOR(version),
+              (unsigned long)DOKAN_VERSION_PATCH(version),
+              (unsigned long)version);
+      fprintf(stdout, "Dokan driver version : 0x%08lx\n", DokanDriverVersion());
       return EXIT_SUCCESS;
+    }
     default:
       return DefaultCaseOption();
   }

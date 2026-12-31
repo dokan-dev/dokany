@@ -1072,9 +1072,11 @@ TEST(RenameFlagsSuite, MoveFileReceivesExFlagsAndLegacyReplaceFlag) {
     return false;
   });
 
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_POSIX_UNLINK_RENAME;
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   {
@@ -1688,6 +1690,19 @@ MountConfig MakeLongRenameIrpTimeoutConfig(DWORD wait_ms) noexcept {
   const uint64_t scaled = static_cast<uint64_t>(wait_ms) * 3u;
   cfg.timeout_ms = static_cast<ULONG>(
       (std::min)(scaled, static_cast<uint64_t>(kMaxDriverIrpTimeoutMs)));
+  return cfg;
+}
+
+MountConfig MakePosixRenameConfig(ULONG64 extra_options = 0ULL) noexcept {
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_POSIX_UNLINK_RENAME | extra_options;
+  return cfg;
+}
+
+MountConfig MakePosixLongRenameIrpTimeoutConfig(
+    DWORD wait_ms, ULONG64 extra_options = 0ULL) noexcept {
+  MountConfig cfg = MakeLongRenameIrpTimeoutConfig(wait_ms);
+  cfg.extra_options = DOKAN_OPTION_POSIX_UNLINK_RENAME | extra_options;
   return cfg;
 }
 
@@ -3206,7 +3221,7 @@ TEST(RenameFlagsSuite,
 
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(mount.Mount(fs, MakePosixRenameConfig(), &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   const std::wstring src_path = mount.Path(L"w\\src.bin");
@@ -3384,7 +3399,7 @@ TEST(RenameFlagsSuite, PosixReplaceMoveFileNotSupportedLeavesFcbsIntact) {
 
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(mount.Mount(fs, MakePosixRenameConfig(), &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   const std::wstring src_path = mount.Path(L"src.bin");
@@ -3458,7 +3473,7 @@ TEST(RenameFlagsSuite, PosixReplacePreDispatchRejectionsSkipMoveFile) {
   });
 
   ScopedMount mount;
-  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(mount.Mount(fs, MakePosixRenameConfig(), &error)) << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   fstest::core::UniqueHandle src_h(::CreateFileW(
@@ -3638,7 +3653,8 @@ TEST(RenameFlagsSuite, PosixReplaceBreaksTargetHandleOplockBeforeShareCheck) {
 
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+  ASSERT_TRUE(
+      mount.Mount(fs, MakePosixLongRenameIrpTimeoutConfig(wait_ms), &error))
       << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
@@ -3787,7 +3803,8 @@ void RunAbortedPosixReplaceDetachesTargetCase(bool use_timeout,
 
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+  ASSERT_TRUE(
+      mount.Mount(fs, MakePosixLongRenameIrpTimeoutConfig(wait_ms), &error))
       << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
@@ -3975,7 +3992,8 @@ void RunCanceledPosixReplaceUncommittedReplyCase(NTSTATUS reply_status,
 
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+  ASSERT_TRUE(
+      mount.Mount(fs, MakePosixLongRenameIrpTimeoutConfig(wait_ms), &error))
       << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
@@ -4074,8 +4092,8 @@ TEST(RenameFlagsSuite,
   fs->SeedFile(L"\\dst.bin", std::vector<uint8_t>(16u, 0x11u));
   fs->SeedFile(L"\\dst.bin:ads", std::vector<uint8_t>(16u, 0x33u));
 
-  MountConfig cfg = MakeLongRenameIrpTimeoutConfig(wait_ms);
-  cfg.extra_options = DOKAN_OPTION_ALT_STREAM;
+  MountConfig cfg =
+      MakePosixLongRenameIrpTimeoutConfig(wait_ms, DOKAN_OPTION_ALT_STREAM);
   ScopedMount mount;
   std::string error;
   ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
@@ -4178,7 +4196,8 @@ TEST(RenameFlagsSuite, PosixReplaceSerializesConcurrentCreateOnAbsentTarget) {
 
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+  ASSERT_TRUE(
+      mount.Mount(fs, MakePosixLongRenameIrpTimeoutConfig(wait_ms), &error))
       << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
@@ -4275,7 +4294,8 @@ TEST(RenameFlagsSuite, PosixReplaceWaitsForInFlightTargetCreate) {
 
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+  ASSERT_TRUE(
+      mount.Mount(fs, MakePosixLongRenameIrpTimeoutConfig(wait_ms), &error))
       << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
@@ -4396,7 +4416,8 @@ TEST(RenameFlagsSuite, PosixReplaceOfSourceDuringInFlightRenameSkipsReinsert) {
 
   ScopedMount mount;
   std::string error;
-  ASSERT_TRUE(mount.Mount(fs, MakeLongRenameIrpTimeoutConfig(wait_ms), &error))
+  ASSERT_TRUE(
+      mount.Mount(fs, MakePosixLongRenameIrpTimeoutConfig(wait_ms), &error))
       << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
@@ -4528,8 +4549,7 @@ TEST(RenameFlagsSuite, PosixReplaceDirectoryCleansUpArmedNotifyWaiter) {
   fs->SeedDirectory(L"\\ed");
   fs->SeedDirectory(L"\\ed::$INDEX_ALLOCATION");
 
-  MountConfig cfg;
-  cfg.extra_options = DOKAN_OPTION_ALT_STREAM;
+  MountConfig cfg = MakePosixRenameConfig(DOKAN_OPTION_ALT_STREAM);
   ScopedMount mount;
   std::string error;
   ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
@@ -4618,6 +4638,114 @@ TEST(RenameFlagsSuite, PosixReplaceDirectoryCleansUpArmedNotifyWaiter) {
   idx_h.reset();
   ed_h.reset();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+void RunSdkPosixOptionGateCase(bool enable_posix) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs =
+      ControllableFs::Create(enable_posix ? L"SdkPosixOn" : L"SdkPosixOff");
+  fs->SeedFile(L"\\src.bin", std::vector<uint8_t>{'a', 'b'});
+  fs->SeedFile(L"\\disp.bin", std::vector<uint8_t>{'c'});
+
+  struct Observed {
+    std::mutex mu;
+    std::vector<ULONG> move_flags;
+    std::atomic<int> disp_calls{0};
+  };
+  auto observed = std::make_shared<Observed>();
+  fs->SetHook(FsOp::kMoveFile, [observed](const OpContext &ctx, NTSTATUS *) {
+    std::lock_guard<std::mutex> lock(observed->mu);
+    observed->move_flags.push_back(ctx.rename_flags);
+    return false;
+  });
+  fs->SetHook(FsOp::kSetDisposition, [observed](const OpContext &, NTSTATUS *) {
+    observed->disp_calls.fetch_add(1, std::memory_order_acq_rel);
+    return false;
+  });
+
+  MountConfig cfg;
+  if (enable_posix) {
+    cfg.extra_options = DOKAN_OPTION_POSIX_UNLINK_RENAME;
+  }
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  {
+    fstest::core::UniqueHandle src_h(
+        ::CreateFileW(mount.Path(L"src.bin").c_str(),
+                      DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(src_h.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+
+    const ULONG kPosix = fstest::nt::kFileRenamePosixSemantics;
+    const ULONG kPosixReplace = fstest::nt::kFileRenameReplaceIfExists | kPosix;
+    if (!enable_posix) {
+      for (const ULONG flags : {kPosix, kPosixReplace}) {
+        SCOPED_TRACE(flags);
+        const auto res = fstest::core::SetRenameInfoEx(
+            src_h.get(), L"posix_dst.bin", nullptr, flags);
+        EXPECT_EQ(res.status, STATUS_NOT_SUPPORTED)
+            << fstest::core::FormatNtStatus(res.status);
+      }
+      {
+        std::lock_guard<std::mutex> lock(observed->mu);
+        EXPECT_TRUE(observed->move_flags.empty());
+      }
+      const auto plain =
+          fstest::core::SetRenameInfoEx(src_h.get(), L"plain_dst.bin", nullptr,
+                                        fstest::nt::kFileRenameReplaceIfExists);
+      EXPECT_EQ(plain.status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(plain.status);
+      std::lock_guard<std::mutex> lock(observed->mu);
+      ASSERT_EQ(observed->move_flags.size(), 1u);
+      EXPECT_EQ(observed->move_flags[0],
+                fstest::nt::kFileRenameReplaceIfExists);
+    } else {
+      const auto r1 = fstest::core::SetRenameInfoEx(
+          src_h.get(), L"posix_dst.bin", nullptr, kPosix);
+      EXPECT_EQ(r1.status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(r1.status);
+      const auto r2 = fstest::core::SetRenameInfoEx(
+          src_h.get(), L"posix_dst2.bin", nullptr, kPosixReplace);
+      EXPECT_EQ(r2.status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(r2.status);
+      std::lock_guard<std::mutex> lock(observed->mu);
+      ASSERT_EQ(observed->move_flags.size(), 2u);
+      EXPECT_EQ(observed->move_flags[0], kPosix);
+      EXPECT_EQ(observed->move_flags[1], kPosixReplace);
+    }
+  }
+
+  if (fstest::core::GetOsInfo().build >= fstest::core::kBuildWin10_1709) {
+    fstest::core::UniqueHandle disp_h(::CreateFileW(
+        mount.Path(L"disp.bin").c_str(), DELETE | SYNCHRONIZE, kShareAll,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(disp_h.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    const auto disp_res = fstest::core::SetDispositionEx(
+        disp_h.get(), fstest::nt::kFileDispositionDelete |
+                          fstest::nt::kFileDispositionPosixSemantics);
+    EXPECT_EQ(disp_res.status, STATUS_NOT_SUPPORTED)
+        << fstest::core::FormatNtStatus(disp_res.status);
+    EXPECT_EQ(observed->disp_calls.load(std::memory_order_acquire), 0);
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(RenameFlagsSuite,
+     SdkOptionGatesPosixRenameAndKeepsPosixDispositionRejected) {
+  {
+    SCOPED_TRACE("without_DOKAN_OPTION_POSIX_UNLINK_RENAME");
+    ASSERT_NO_FATAL_FAILURE(RunSdkPosixOptionGateCase(/*enable_posix=*/false));
+  }
+  {
+    SCOPED_TRACE("with_DOKAN_OPTION_POSIX_UNLINK_RENAME");
+    ASSERT_NO_FATAL_FAILURE(RunSdkPosixOptionGateCase(/*enable_posix=*/true));
+  }
 }
 
 }  // namespace

@@ -7933,5 +7933,61 @@ TEST(DokanEventResultSuite, DokanDllQueryVolumeTruncationMatchesNtfs) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+TEST(DokanEventResultSuite, BuildEventStartFlagsMapsStandardAndPrivateBits) {
+  EXPECT_EQ(DokanBuildEventStartFlags(0ULL, FALSE, FALSE), 0ULL);
+
+  // DEBUG, STDERR, and NETWORK never map into EVENT_START.Flags; IPC batching
+  // comes strictly from the resolved AllowIpcBatching argument; reserved
+  // standard bits (such as SDK-only bit 18 and unassigned bit 20) are omitted.
+  constexpr ULONG64 kUnmapped =
+      DOKAN_OPTION_DEBUG | DOKAN_OPTION_STDERR | DOKAN_OPTION_NETWORK |
+      DOKAN_OPTION_ALLOW_IPC_BATCHING | (1ULL << 18u) | (1ULL << 20u);
+  EXPECT_EQ(DokanBuildEventStartFlags(kUnmapped, FALSE, FALSE), 0ULL);
+
+  struct FlagCase {
+    ULONG64 option_bit;
+    ULONG64 event_bit;
+  };
+  constexpr FlagCase kCases[] = {
+      {DOKAN_OPTION_ALT_STREAM, DOKAN_EVENT_ALTERNATIVE_STREAM_ON},
+      {DOKAN_OPTION_REMOVABLE, DOKAN_EVENT_REMOVABLE},
+      {DOKAN_OPTION_WRITE_PROTECT, DOKAN_EVENT_WRITE_PROTECT},
+      {DOKAN_OPTION_MOUNT_MANAGER, DOKAN_EVENT_MOUNT_MANAGER},
+      {DOKAN_OPTION_CURRENT_SESSION, DOKAN_EVENT_CURRENT_SESSION},
+      {DOKAN_OPTION_FILELOCK_USER_MODE, DOKAN_EVENT_FILELOCK_USER_MODE},
+      {DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE,
+       DOKAN_EVENT_ENABLE_NETWORK_UNMOUNT},
+      {DOKAN_OPTION_CASE_SENSITIVE, DOKAN_EVENT_CASE_SENSITIVE},
+      {DOKAN_OPTION_DISPATCH_DRIVER_LOGS, DOKAN_EVENT_DISPATCH_DRIVER_LOGS},
+      {DOKAN_OPTION_POSIX_UNLINK_RENAME, DOKAN_EVENT_POSIX_UNLINK_RENAME},
+  };
+  ULONG64 all_opts = 0ULL;
+  ULONG64 all_events = 0ULL;
+  for (const FlagCase &tc : kCases) {
+    SCOPED_TRACE(tc.option_bit);
+    EXPECT_EQ(DokanBuildEventStartFlags(tc.option_bit, FALSE, FALSE),
+              tc.event_bit);
+    all_opts |= tc.option_bit;
+    all_events |= tc.event_bit;
+  }
+
+  EXPECT_EQ(DokanBuildEventStartFlags(0ULL, TRUE, FALSE),
+            DOKAN_EVENT_ALLOW_IPC_BATCHING);
+  EXPECT_EQ(DokanBuildEventStartFlags(0ULL, FALSE, TRUE),
+            DOKAN_EVENT_DRIVE_LETTER_IN_USE);
+
+  // Private bits 56..63 are forwarded unchanged.
+  constexpr ULONG64 kPriv56 = 1ULL << 56u;
+  constexpr ULONG64 kPriv63 = 1ULL << 63u;
+  EXPECT_EQ(DokanBuildEventStartFlags(kPriv56, FALSE, FALSE), kPriv56);
+  EXPECT_EQ(DokanBuildEventStartFlags(kPriv63, FALSE, FALSE), kPriv63);
+  EXPECT_EQ(DokanBuildEventStartFlags(DOKAN_OPTION_PRIVATE_MASK, FALSE, FALSE),
+            DOKAN_EVENT_PRIVATE_MASK);
+  EXPECT_EQ(DokanBuildEventStartFlags(all_opts | kUnmapped | kPriv56 | kPriv63,
+                                      TRUE, TRUE),
+            all_events | DOKAN_EVENT_ALLOW_IPC_BATCHING |
+                DOKAN_EVENT_DRIVE_LETTER_IN_USE | kPriv56 | kPriv63);
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

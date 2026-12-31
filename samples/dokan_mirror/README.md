@@ -118,7 +118,8 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   the `:stream` suffix to NTFS `FileRenameInformationEx` (or legacy
   `FileRenameInformation` fallback).
 - **Extended Rename Flags (`FileRenameInformationEx`):**
-  `MirrorMoveFile` issues `FileRenameInformationEx` (class 65) with an explicit
+  `mirror.c` opts into `DOKAN_OPTION_POSIX_UNLINK_RENAME`, and `MirrorMoveFile`
+  issues `FileRenameInformationEx` (class 65) with an explicit
   forwarded mask (`FILE_RENAME_REPLACE_IF_EXISTS`,
   `FILE_RENAME_POSIX_SEMANTICS`,
   `FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE`,

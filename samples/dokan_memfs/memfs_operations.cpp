@@ -619,6 +619,7 @@ static NTSTATUS DOKAN_CALLBACK memfs_findstreams(
 
 DOKAN_OPERATIONS make_memfs_operations() {
   DOKAN_OPERATIONS ops{};
+  ops.StructSize = sizeof(ops);
   ops.ZwCreateFile = memfs_createfile;
   ops.Cleanup = memfs_cleanup;
   ops.CloseFile = memfs_closefile;

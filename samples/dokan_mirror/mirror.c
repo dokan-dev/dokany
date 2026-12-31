@@ -218,7 +218,7 @@ static void ShowUsage(void) {
           "  /t Single thread\t\t\t\t Only use a single thread to process events.\n\t\t\t\t\t\t This is highly not recommended as can easily create a bottleneck.\n"
           "  /g IPC Batching\t\t\t\t Pull batches of events from the driver instead of a single one and execute them parallelly.\n\t\t\t\t\t\t Only recommended for slow (remote) mirrored device.\n"
           "  /d (enable debug output)\t\t\t Enable debug output to an attached debugger.\n"
-          "  /s (use stderr for output)\t\t\t Enable debug output to stderr.\n"
+          "  /s (use stderr for output)\t\t\t Send log output to stderr (combine with /d for debug logs).\n"
           "  /m (use removable drive)\t\t\t Show device as removable media.\n"
           "  /w (write-protect drive)\t\t\t Read only filesystem.\n"
           "  /b (case sensitive drive)\t\t\t Supports case-sensitive file names.\n"
@@ -372,6 +372,7 @@ static BOOL ParseCommandLine(ULONG argc, PWCHAR argv[],
   BOOL explicitSectorSize = FALSE;
 
   ZeroMemory(DokanOptions, sizeof(*DokanOptions));
+  DokanOptions->StructSize = sizeof(*DokanOptions);
   DokanOptions->Version = DOKAN_VERSION;
 
   if (argc < 3) {
@@ -520,7 +521,11 @@ static BOOL ParseCommandLine(ULONG argc, PWCHAR argv[],
   if (g_UseStdErr) {
     DokanOptions->Options |= DOKAN_OPTION_STDERR;
   }
-  DokanOptions->Options |= DOKAN_OPTION_ALT_STREAM;
+  // MirrorMoveFile forwards FILE_RENAME_POSIX_SEMANTICS to the backing volume
+  // and resolves open-handle I/O through Context; without this opt-in,
+  // dokan3.sys rejects POSIX renames with STATUS_NOT_SUPPORTED.
+  DokanOptions->Options |=
+      DOKAN_OPTION_ALT_STREAM | DOKAN_OPTION_POSIX_UNLINK_RENAME;
 
   ApplyDefaultVolumeGeometry(DokanOptions, explicitAllocationUnit,
                              explicitSectorSize);
@@ -570,9 +575,7 @@ static void PrintDokanStatus(int Status) {
 
 int __cdecl wmain(ULONG argc, PWCHAR argv[]) {
   DOKAN_OPERATIONS dokanOperations;
-  // Static storage avoids a >16 KiB stack frame from
-  // DOKAN_OPTIONS.VolumeSecurityDescriptor.
-  static DOKAN_OPTIONS dokanOptions;
+  DOKAN_OPTIONS dokanOptions;
 
   if (!ParseCommandLine(argc, argv, &dokanOptions)) {
     return EXIT_FAILURE;

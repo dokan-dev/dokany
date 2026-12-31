@@ -2898,6 +2898,7 @@ TEST(FileInfoSuite, CreateFileSystemRejectsInvalidGeometryWithoutMutating) {
     state->fs = ControllableFs::Create(L"BadGeom");
     state->ops = state->fs->BuildOperations();
     state->mp = slot.mount_point();
+    state->opts.StructSize = sizeof(state->opts);
     state->opts.Version = DOKAN_VERSION;
     state->opts.Options = DOKAN_OPTION_CURRENT_SESSION;
     state->opts.GlobalContext =
@@ -2922,7 +2923,7 @@ TEST(FileInfoSuite, CreateFileSystemRejectsInvalidGeometryWithoutMutating) {
       ADD_FAILURE() << "DokanCreateFileSystem unexpectedly succeeded";
       continue;
     }
-    EXPECT_EQ(rc, DOKAN_ERROR);
+    EXPECT_EQ(rc, DOKAN_INVALID_PARAMETER_ERROR);
     EXPECT_EQ(handle, nullptr);
     EXPECT_EQ(last_error, static_cast<DWORD>(ERROR_INVALID_PARAMETER));
     EXPECT_EQ(state->opts.SectorSize, tc.sector);
@@ -2936,6 +2937,7 @@ TEST(FileInfoSuite, CreateFileSystemRejectsInvalidGeometryWithoutMutating) {
     state->fs = ControllableFs::Create(L"LateFailGeom");
     state->ops = state->fs->BuildOperations();
     state->mp = L"1:";
+    state->opts.StructSize = sizeof(state->opts);
     state->opts.Version = DOKAN_VERSION;
     // Omit DOKAN_OPTION_CURRENT_SESSION so "1:" passes early
     // ValidateCreateFileSystemMountOptions and fails after

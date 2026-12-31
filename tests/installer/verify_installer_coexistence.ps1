@@ -814,8 +814,8 @@ function Test-Dokan3InstalledLayout {
 
     $ctlRes = Invoke-ProcessCaptured -FilePath (Join-Path $envRoot 'dokanctl.exe') -ArgumentList '/v'
     Confirm-Condition ($ctlRes.ExitCode -eq 0) "dokanctl /v failed (exit $($ctlRes.ExitCode)): $($ctlRes.StdErr)"
-    Confirm-Condition ($ctlRes.StdOut -match 'Dokan version\s*:\s*3\d{2}') "dokanctl /v did not report 3.x library version: $($ctlRes.StdOut)"
-    Confirm-Condition ($ctlRes.StdOut -match 'Dokan driver version\s*:\s*0x300\b') "dokanctl /v did not report driver version 0x300: $($ctlRes.StdOut)"
+    Confirm-Condition ($ctlRes.StdOut -match 'Dokan version\s*:\s*3\.\d+\.\d+') "dokanctl /v did not report 3.x library version: $($ctlRes.StdOut)"
+    Confirm-Condition ($ctlRes.StdOut -match 'Dokan driver version\s*:\s*0x00000300\b') "dokanctl /v did not report driver version 0x00000300: $($ctlRes.StdOut)"
 
     $sysVer = (Get-Item -LiteralPath (Join-Path $sys32 'drivers\dokan3.sys')).VersionInfo.FileVersion
     return @{

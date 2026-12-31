@@ -7,7 +7,7 @@ Checks that:
      export entries (bare public names or ``<name> PRIVATE``), and lists the
      exact expected public and ``PRIVATE`` counts.
   2. Public exports in ``dokan/dokan.def`` match ``DOKANAPI`` declarations in
-     ``dokan/dokan.h`` 1:1 (25 functions).
+     ``dokan/dokan.h`` 1:1 (26 functions).
   3. ``PRIVATE`` exports in ``dokan/dokan.def`` match ``DOKANAPI`` declarations
      in ``dokan/dokanc.h`` and ``EXPECTED_PRIVATE_EXPORTS`` 1:1 (6 functions).
   4. Removed/internal symbols (``DokanUseStdErr``, ``DokanDebugMode``,
@@ -27,7 +27,7 @@ import shutil
 import subprocess
 import sys
 
-EXPECTED_PUBLIC_COUNT = 25
+EXPECTED_PUBLIC_COUNT = 26
 EXPECTED_PRIVATE_EXPORTS: frozenset[str] = frozenset({
     'DokanServiceInstall',
     'DokanServiceDelete',

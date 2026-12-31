@@ -118,10 +118,55 @@ extern "C" {
 /** Major API version string used to construct driver and service names. */
 #define DOKAN_MAJOR_API_VERSION L"3"
 #endif
-/** The current Dokan version (300 means ver 3.0.0). \ref DOKAN_OPTIONS.Version */
-#define DOKAN_VERSION 300
-/** Minimum Dokan version (ver 3.0.0) accepted. */
-#define DOKAN_MINIMUM_COMPATIBLE_VERSION 300
+/**
+ * \brief Pack a Dokan major, minor, and patch version into a 32-bit unsigned
+ *        value.
+ *
+ * Encodes \a major in bits 16..31 (0..65535), \a minor in bits 8..15 (0..255),
+ * and \a patch in bits 0..7 (0..255), masking each component to its field
+ * width. Cast-free so it and \ref DOKAN_VERSION can be evaluated in \c \#if
+ * preprocessor expressions.
+ *
+ * \param major Major version component (0..65535).
+ * \param minor Minor version component (0..255).
+ * \param patch Patch version component (0..255).
+ * \return Packed unsigned version value (fits in \c ULONG).
+ */
+#define DOKAN_MAKE_VERSION(major, minor, patch) \
+  ((((major) & 0xFFFFu) << 16) | (((minor) & 0xFFu) << 8) | ((patch) & 0xFFu))
+/**
+ * \brief Extract the major version component (bits 16..31) from a packed Dokan
+ *        version (cast-free; usable in \c \#if expressions).
+ * \param v Packed version created with \ref DOKAN_MAKE_VERSION.
+ * \return Major version component (0..65535).
+ */
+#define DOKAN_VERSION_MAJOR(v) (((v) & 0xFFFF0000u) >> 16)
+/**
+ * \brief Extract the minor version component (bits 8..15) from a packed Dokan
+ *        version (cast-free; usable in \c \#if expressions).
+ * \param v Packed version created with \ref DOKAN_MAKE_VERSION.
+ * \return Minor version component (0..255).
+ */
+#define DOKAN_VERSION_MINOR(v) (((v) & 0xFF00u) >> 8)
+/**
+ * \brief Extract the patch version component (bits 0..7) from a packed Dokan
+ *        version (cast-free; usable in \c \#if expressions).
+ * \param v Packed version created with \ref DOKAN_MAKE_VERSION.
+ * \return Patch version component (0..255).
+ */
+#define DOKAN_VERSION_PATCH(v) ((v) & 0xFFu)
+/**
+ * The current packed Dokan version (\c 0x00030000u for version 3.0.0).
+ * \see DOKAN_MAKE_VERSION
+ * \see DOKAN_OPTIONS.Version
+ */
+#define DOKAN_VERSION DOKAN_MAKE_VERSION(3, 0, 0)
+/**
+ * Minimum packed Dokan 3.x version accepted (\c 0x00030000u for version 3.0.0).
+ * \see DOKAN_MAKE_VERSION
+ * \see DOKAN_OPTIONS.Version
+ */
+#define DOKAN_MINIMUM_COMPATIBLE_VERSION DOKAN_MAKE_VERSION(3, 0, 0)
 /** Driver file name including the DOKAN_MAJOR_API_VERSION */
 #define DOKAN_DRIVER_NAME L"dokan" DOKAN_MAJOR_API_VERSION L".sys"
 /** Network provider name including the DOKAN_MAJOR_API_VERSION */
@@ -383,6 +428,16 @@ extern "C" {
 #define FILE_RENAME_FORCE_RESIZE_SR 0x00000180
 #endif
 
+#ifndef FILE_SUPPORTS_POSIX_UNLINK_RENAME
+/**
+ * Volume attribute flag indicating support for POSIX-style unlink and rename.
+ * Do not advertise this flag from \ref DOKAN_OPERATIONS.GetVolumeInformation
+ * until \c FILE_DISPOSITION_POSIX_SEMANTICS is also supported in a future
+ * Dokan 3.x release.
+ */
+#define FILE_SUPPORTS_POSIX_UNLINK_RENAME 0x00000400
+#endif
+
 #ifndef DOS_STAR
 /** DOS wildcard: matches zero or more characters without consuming the last
  * '.'. */
@@ -407,9 +462,23 @@ extern "C" {
  */
 /** @{ */
 
-/** Enable ouput debug message */
+/**
+ * Enable verbose debug log messages (\ref DOKAN_LOG_LEVEL_DEBUG) for this mount
+ * instance when \ref DOKAN_OPTIONS.LogLevel is \ref DOKAN_LOG_LEVEL_DEFAULT.
+ * Does not modify the process-default log flags configured by \ref DokanInit.
+ */
 #define DOKAN_OPTION_DEBUG 1ULL
-/** Enable ouput debug message to stderr */
+/**
+ * Direct this mount instance's built-in log output to \c stderr instead of
+ * \c OutputDebugString when neither \ref DOKAN_OPTIONS.LogCallback nor
+ * \ref DOKAN_INIT_OPTIONS.LogCallback is active.
+ *
+ * Setting this flag does not enable \ref DOKAN_OPTION_DEBUG on its own and does
+ * not modify the process-default log flags configured by \ref DokanInit. When a
+ * log callback is active, messages are delivered to that callback instead
+ * (narrow messages fall back to the built-in sink only if UTF-16 conversion
+ * fails).
+ */
 #define DOKAN_OPTION_STDERR (1ULL << 1)
 /**
  * Enable the use of alternate stream paths in the form
@@ -423,6 +492,13 @@ extern "C" {
  * Use network drive - Dokan network provider needs to be installed and a
  * non-\c NULL \ref DOKAN_OPTIONS.UNCName provided (pass `L""` to omit MUP UNC
  * registration).
+ *
+ * Requires a drive-letter \ref DOKAN_OPTIONS.MountPoint; directory mount points
+ * are rejected with \ref DOKAN_MOUNT_POINT_ERROR, and an empty or \c NULL
+ * \ref DOKAN_OPTIONS.MountPoint is rejected for all mounts (including network
+ * mounts) with \ref DOKAN_MOUNT_POINT_ERROR. Cannot be combined with
+ * \ref DOKAN_OPTION_MOUNT_MANAGER. A non-empty \ref DOKAN_OPTIONS.UNCName on a
+ * non-network mount is also rejected with \ref DOKAN_MOUNT_POINT_ERROR.
  *
  * When \ref DOKAN_OPTIONS.UNCName is non-empty on a network mount, the kernel
  * driver registers a machine-global Multiple UNC Provider (MUP) redirector via
@@ -448,8 +524,13 @@ extern "C" {
  * \ref DOKAN_OPTION_CURRENT_SESSION (for per-session drive letters), as global
  * non-MountManager mounts require a privileged caller.
  *
- * Cannot be combined with \ref DOKAN_OPTION_NETWORK. \ref DokanMain and
- * \ref DokanCreateFileSystem reject the combination with
+ * Global-namespace delegation: this option remains permitted for unsandboxed
+ * non-elevated callers and creates machine-global `\GLOBAL??` symbolic links
+ * and \c MountedDevices registry entries via the Windows Mount Manager.
+ *
+ * Cannot be combined with \ref DOKAN_OPTION_NETWORK or
+ * \ref DOKAN_OPTION_CURRENT_SESSION. \ref DokanMain and
+ * \ref DokanCreateFileSystem reject either combination with
  * \ref DOKAN_MOUNT_POINT_ERROR (and the kernel driver rejects it with
  * \c STATUS_INVALID_PARAMETER).
  *
@@ -460,18 +541,23 @@ extern "C" {
 #define DOKAN_OPTION_MOUNT_MANAGER (1ULL << 6)
 /**
  * Mount the drive on current session only.
- * Required for non-elevated drive-letter mounts that do not use
- * \ref DOKAN_OPTION_MOUNT_MANAGER. When combined with \ref DOKAN_OPTION_NETWORK
- * and a non-empty \ref DOKAN_OPTIONS.UNCName, the drive-letter symbolic link is
- * still created in the caller's DOS device map (which is global for
- * \c LocalSystem), while the MUP UNC registration is machine-global and still
- * requires an unsandboxed caller that is an elevated administrator or has
- * \c SeLoadDriverPrivilege enabled (see \ref DOKAN_OPTION_NETWORK).
- * Note: As Windows process only have on sessionID which is here used to define
- * what is the current session, impersonation will not work if someone attend to
- * mount for a user from another one (like system service). Has no effect on
- * drive-letter \ref DOKAN_OPTION_MOUNT_MANAGER mounts, which are always
- * globally visible. See issue #1196
+ * Requires a drive-letter \ref DOKAN_OPTIONS.MountPoint and is mutually
+ * exclusive with \ref DOKAN_OPTION_MOUNT_MANAGER (\ref DokanMain and
+ * \ref DokanCreateFileSystem reject the combination or any non-drive-letter
+ * mount point with \ref DOKAN_MOUNT_POINT_ERROR; the kernel driver rejects the
+ * \ref DOKAN_OPTION_MOUNT_MANAGER combination and empty mount points with
+ * \c STATUS_INVALID_PARAMETER, while non-empty directory mount points are
+ * rejected by the library). Required for non-elevated drive-letter
+ * mounts that do not use \ref DOKAN_OPTION_MOUNT_MANAGER. When combined with
+ * \ref DOKAN_OPTION_NETWORK and a non-empty \ref DOKAN_OPTIONS.UNCName, the
+ * drive-letter symbolic link is still created in the caller's DOS device map
+ * (which is global for \c LocalSystem), while the MUP UNC registration is
+ * machine-global and still requires an unsandboxed caller that is an elevated
+ * administrator or has \c SeLoadDriverPrivilege enabled (see
+ * \ref DOKAN_OPTION_NETWORK).
+ * Note: Because a Windows process has only one session ID (used here to define
+ * the current session), impersonation does not mount into another user's
+ * session (for example, from a system service). See issue #1196.
  */
 #define DOKAN_OPTION_CURRENT_SESSION (1ULL << 7)
 /**
@@ -513,20 +599,102 @@ extern "C" {
  * storage).
  */
 #define DOKAN_OPTION_ALLOW_IPC_BATCHING (1ULL << 12)
+/**
+ * Opt in to POSIX-style rename semantics (\c FILE_RENAME_POSIX_SEMANTICS) on
+ * \ref DOKAN_OPERATIONS.MoveFile.
+ *
+ * When unset, the kernel driver rejects \c FileRenameInformationEx requests
+ * carrying \c FILE_RENAME_POSIX_SEMANTICS with \c STATUS_NOT_SUPPORTED without
+ * forwarding them to user mode. When set, the filesystem must satisfy the
+ * \c FILE_RENAME_POSIX_SEMANTICS contract documented on
+ * \ref DOKAN_OPERATIONS.MoveFile (including resolving handle I/O and deletion
+ * via \ref DOKAN_FILE_INFO.Context rather than by path).
+ *
+ * \c FILE_DISPOSITION_POSIX_SEMANTICS remains rejected with
+ * \c STATUS_NOT_SUPPORTED in Dokan 3.0.0 even when this option is set; do not
+ * advertise \c FILE_SUPPORTS_POSIX_UNLINK_RENAME from
+ * \ref DOKAN_OPERATIONS.GetVolumeInformation until
+ * \c FILE_DISPOSITION_POSIX_SEMANTICS ships in a future Dokan 3.x release.
+ */
+#define DOKAN_OPTION_POSIX_UNLINK_RENAME (1ULL << 13)
+/**
+ * Bitmask of all standard \ref DOKAN_OPTION flags defined in this header
+ * (bits 0..13). Standard bits in 14..55 outside this mask are rejected by
+ * \ref DokanMain and \ref DokanCreateFileSystem with
+ * \ref DOKAN_INVALID_PARAMETER_ERROR.
+ */
+#define DOKAN_OPTION_VALID_STANDARD_MASK                                     \
+  (DOKAN_OPTION_DEBUG | DOKAN_OPTION_STDERR | DOKAN_OPTION_ALT_STREAM |      \
+   DOKAN_OPTION_WRITE_PROTECT | DOKAN_OPTION_NETWORK |                       \
+   DOKAN_OPTION_REMOVABLE | DOKAN_OPTION_MOUNT_MANAGER |                     \
+   DOKAN_OPTION_CURRENT_SESSION | DOKAN_OPTION_FILELOCK_USER_MODE |          \
+   DOKAN_OPTION_CASE_SENSITIVE | DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE | \
+   DOKAN_OPTION_DISPATCH_DRIVER_LOGS | DOKAN_OPTION_ALLOW_IPC_BATCHING |     \
+   DOKAN_OPTION_POSIX_UNLINK_RENAME)
+/**
+ * Upper-byte mask (bits 56..63) permanently reserved for
+ * implementation-private \ref DOKAN_OPTIONS.Options flags. Never assigned or
+ * rejected by standard upstream Dokan; forwarded unchanged to the kernel mount
+ * request, where the standard upstream driver masks them off.
+ */
+#define DOKAN_OPTION_PRIVATE_MASK 0xFF00000000000000ULL
 
 /*
  * Option bit-numbering contract (matching wire DOKAN_EVENT_* in sys/public.h):
  * - Bits 0..12 are translated explicitly between SDK DOKAN_OPTION_* and wire
  *   DOKAN_EVENT_* (never cast directly).
  * - Bits 13..55 use 1:1 bit numbering between DOKAN_OPTION_* and wire
- *   DOKAN_EVENT_*, except bit 18, which is reserved for SDK-only use
- *   (DOKAN_OPTION_ASYNC, #1386) and remains reserved-zero on the wire.
- *   Multi-value policies belong in extensible struct tails rather than option
- *   bits.
- * - Bits 56..63 (0xFF00000000000000ULL) are permanently reserved for
- *   implementation-private flags and are never assigned by standard upstream
- *   code.
+ *   DOKAN_EVENT_*, except bit 18, which is reserved for SDK-only use and
+ *   remains reserved-zero on the wire. Reserved bits below are comment-only and
+ *   rejected until implemented:
+ *     bit 14: DOKAN_OPTION_SAME_USER_SESSIONS (#1328)
+ *     bit 15: DOKAN_OPTION_TARGET_SESSION (#1196)
+ *     bit 16: DOKAN_OPTION_NO_INITIAL_MOUNT (#136)
+ *     bit 17: DOKAN_OPTION_REMOTE_DISK (#1331; single vetted mode, never raw
+ *             DeviceCharacteristics)
+ *     bit 18: DOKAN_OPTION_ASYNC (#1386; SDK-only, reserved-zero on the wire)
+ *     bits 19..55: unassigned upstream 3.x pool (multi-value policies belong in
+ *             extensible struct tails rather than option bits)
+ * - Bits 56..63 (DOKAN_OPTION_PRIVATE_MASK, 0xFF00000000000000ULL) are
+ *   permanently reserved for implementation-private flags and are never
+ *   assigned by standard upstream code.
  */
+
+/** @} */
+
+/**
+ * \defgroup DOKAN_FEATURE DOKAN_FEATURE
+ * \brief Negotiated 3.x feature bits used with
+ *        \ref DOKAN_OPTIONS.RequestedFeatures,
+ *        \ref DOKAN_OPTIONS.RequiredFeatures, and
+ *        \ref DokanGetActiveFeatures.
+ */
+/** @{ */
+
+#ifndef DOKAN_FEATURE_NETWORK_FS
+/**
+ * Network file system redirector support (\c DOKAN_ENABLE_NETWORK_FS) compiled
+ * into the loaded driver.
+ */
+#define DOKAN_FEATURE_NETWORK_FS (1ULL << 0)
+#endif
+#ifndef DOKAN_FEATURE_OPTIONAL_FSCTLS
+/**
+ * Optional FSCTL support (\c DOKAN_ENABLE_OPTIONAL_FSCTLS, including
+ * \ref DokanResetTimeout and \ref DokanOpenRequestorToken) compiled into the
+ * loaded driver.
+ */
+#define DOKAN_FEATURE_OPTIONAL_FSCTLS (1ULL << 1)
+#endif
+#ifndef DOKAN_FEATURE_PRIVATE_MASK
+/**
+ * Upper-byte mask (bits 56..63) permanently reserved for
+ * implementation-private feature bits. Never assigned or rejected by standard
+ * upstream Dokan; excluded from standard subset and support checks and
+ * forwarded unchanged to the kernel mount request.
+ */
+#define DOKAN_FEATURE_PRIVATE_MASK 0xFF00000000000000ULL
+#endif
 
 /** @} */
 
@@ -558,18 +726,18 @@ extern "C" {
 /**
  * Enable verbose process-default debug logging (\ref DOKAN_LOG_LEVEL_DEBUG).
  *
- * Applied on the \c 0 to \c 1 \ref DokanInit transition. Note that
- * \ref DokanCreateFileSystem and \ref DokanMain currently still update the
- * process-default debug and \c stderr flags from \ref DOKAN_OPTION_DEBUG and
- * \ref DOKAN_OPTION_STDERR while leaving \ref DOKAN_INIT_OPTIONS.LogCallback
- * intact.
+ * Applied on the \c 0 to \c 1 \ref DokanInit transition.
+ * \ref DokanCreateFileSystem and \ref DokanMain do not modify this
+ * process-default flag; individual mounts configure logging through
+ * \ref DOKAN_OPTION_DEBUG, \ref DOKAN_OPTION_STDERR,
+ * \ref DOKAN_OPTIONS.LogLevel, and \ref DOKAN_OPTIONS.LogCallback.
  */
 #define DOKAN_INIT_FLAG_DEBUG (1u << 0)
 /**
  * Direct the built-in process-default log sink to \c stderr instead of
  * \c OutputDebugString when \ref DOKAN_INIT_OPTIONS.LogCallback is \c NULL.
  *
- * Unlike legacy \ref DOKAN_OPTION_STDERR, setting this flag does not enable
+ * Like \ref DOKAN_OPTION_STDERR, setting this flag does not enable
  * \ref DOKAN_INIT_FLAG_DEBUG on its own. When
  * \ref DOKAN_INIT_OPTIONS.LogCallback is non-\c NULL, emitted messages are
  * delivered to the callback instead of \c stderr or \c OutputDebugString.
@@ -713,14 +881,27 @@ typedef DOKAN_HANDLE *PDOKAN_HANDLE;
  * \ref DokanWaitForFileSystemClosed). Re-entrant library log emissions on the
  * same thread while a callback is executing are suppressed.
  *
- * The callback and \a Context must remain valid until the final
- * \ref DokanShutdown call (dropping the initialization reference count from
- * \c 1 to \c 0) returns; that call waits for any in-flight callback
- * invocations to finish before returning.
+ * For a process-default callback (\ref DOKAN_INIT_OPTIONS.LogCallback), the
+ * callback and \a Context must remain valid until the final \ref DokanShutdown
+ * call (dropping the initialization reference count from \c 1 to \c 0) returns;
+ * that call waits for any in-flight callback invocations to finish before
+ * returning.
+ *
+ * For a per-instance callback (\ref DOKAN_OPTIONS.LogCallback), both the
+ * callback and \a Context must remain valid until \ref DokanCloseHandle,
+ * \ref DokanMain, or a failing \ref DokanCreateFileSystem returns (or until the
+ * final \ref DokanShutdown returns if the instance handle was left open). All
+ * external API calls taking the \ref DOKAN_HANDLE (such as
+ * \ref DokanNotifyCreate) must also finish before \ref DokanCloseHandle is
+ * called, because \ref DokanCloseHandle frees the instance and its stored log
+ * configuration. Detached shell/volume-broadcast callbacks are not joined by
+ * \ref DokanCloseHandle and always route to the process-default \ref DokanInit
+ * sink instead of \ref DOKAN_OPTIONS.LogCallback.
  *
  * \param Level One of the \ref DOKAN_LOG_LEVEL severity constants.
  * \param Message NUL-terminated UTF-16 formatted diagnostic message.
- * \param Context Opaque pointer supplied in \ref DOKAN_INIT_OPTIONS.LogContext.
+ * \param Context Opaque pointer supplied in \ref DOKAN_INIT_OPTIONS.LogContext
+ *        or \ref DOKAN_OPTIONS.LogContext.
  */
 typedef VOID(DOKAN_CALLBACK *DOKAN_LOG_CALLBACK)(_In_ ULONG Level,
                                                  _In_z_ LPCWSTR Message,
@@ -775,36 +956,71 @@ typedef struct _DOKAN_INIT_OPTIONS {
 
 /**
  * \struct DOKAN_OPTIONS
- * \brief Dokan mount options used to describe Dokan device behavior.
+ * \brief Extensible Dokan mount options describing Dokan device behavior.
+ *
+ * Zero-initialize this structure and set \ref DOKAN_OPTIONS.StructSize to
+ * \c sizeof(DOKAN_OPTIONS). Callers compiled against a newer 3.x header may
+ * pass a larger \ref DOKAN_OPTIONS.StructSize that is a multiple of 8 bytes
+ * provided every trailing byte in `[sizeof(DOKAN_OPTIONS), StructSize)` is
+ * zero.
+ *
+ * \ref DokanMain and \ref DokanCreateFileSystem never mutate the caller's
+ * structure and deep-copy it (including \ref DOKAN_OPTIONS.MountPoint,
+ * \ref DOKAN_OPTIONS.UNCName, and \ref DOKAN_OPTIONS.VolumeSecurityDescriptor)
+ * into a library-owned snapshot. Callbacks borrow that shared, read-only
+ * snapshot via \ref DOKAN_FILE_INFO.DokanOptions (never the caller's original
+ * pointer) and must not mutate or free it or its referenced buffers; its
+ * \ref DOKAN_OPTIONS.StructSize is normalized to the loaded library's
+ * \c sizeof(DOKAN_OPTIONS) and \ref DOKAN_OPTIONS.SectorSize /
+ * \ref DOKAN_OPTIONS.AllocationUnitSize are resolved to their effective
+ * non-zero defaults.
+ *
  * \see DokanMain
+ * \see DokanCreateFileSystem
  */
 typedef struct _DOKAN_OPTIONS {
-  /** Version of the Dokan features requested without dots (version "123" is equal to Dokan version 1.2.3). */
-  USHORT Version;
-  /** Only use a single thread to process events. This is highly not recommended as can easily create a bottleneck. */
-  BOOLEAN SingleThread;
-  /** Features enabled for the mount. See \ref DOKAN_OPTION. */
+  /**
+   * Size of this structure, in bytes. Must be at least
+   * \ref DOKAN_OPTIONS_V3_0_SIZE and a multiple of 8.
+   */
+  ULONG StructSize;
+  /**
+   * Packed Dokan API version requested by the caller (set to
+   * \ref DOKAN_VERSION or build with \ref DOKAN_MAKE_VERSION). Must have major
+   * version \c 3 and be at least \ref DOKAN_MINIMUM_COMPATIBLE_VERSION; newer
+   * \c 3.x minor and patch versions are accepted and governed by
+   * \ref DOKAN_OPTIONS.StructSize and \ref DOKAN_OPTIONS.RequiredFeatures.
+   */
+  ULONG Version;
+  /**
+   * Option flags enabled for the mount. See \ref DOKAN_OPTION. Unknown standard
+   * bits (outside \ref DOKAN_OPTION_VALID_STANDARD_MASK and
+   * \ref DOKAN_OPTION_PRIVATE_MASK) are rejected with
+   * \ref DOKAN_INVALID_PARAMETER_ERROR.
+   */
   ULONG64 Options;
-  /** FileSystem can store anything here. */
+  /** Opaque caller-defined value stored on the mount snapshot. */
   ULONG64 GlobalContext;
   /**
-   * Mount point. It can be a drive letter like \c "M:\\" (or \c "M:" / \c "M")
-   * or an existing empty folder path matching \c "X:\\subpath" (such as
-   * \c "C:\\mount\\dokan") on an NTFS partition without \c ".." segments.
+   * Bitmask of \ref DOKAN_FEATURE bits requested for the mount. Standard bits
+   * (0..55) are intersected with the features supported by both the loaded
+   * library and the loaded kernel driver; unsupported optional standard bits
+   * remain inactive without failing the mount. Query the negotiated mask via
+   * \ref DokanGetActiveFeatures. Bits in \ref DOKAN_FEATURE_PRIVATE_MASK are
+   * forwarded unchanged to the kernel mount request.
    */
-  LPCWSTR MountPoint;
+  ULONG64 RequestedFeatures;
   /**
-   * UNC Name for the Network Redirector.
-   * Must be non-\c NULL for \ref DOKAN_OPTION_NETWORK drive-letter mounts (pass
-   * `L""` to omit MUP UNC registration). A non-empty value on a network mount
-   * registers a machine-global MUP provider and requires a privileged caller
-   * even when \ref DOKAN_OPTION_CURRENT_SESSION is set; see
-   * \ref DOKAN_OPTION_NETWORK.
-   * \see <a
-   * href="https://msdn.microsoft.com/en-us/library/windows/hardware/ff556761(v=vs.85).aspx">Support
-   * for UNC Naming</a>
+   * Bitmask of \ref DOKAN_FEATURE bits required for the mount. Standard bits
+   * (0..55) must be a subset of the standard bits in \ref RequestedFeatures
+   * (otherwise rejected with \ref DOKAN_INVALID_PARAMETER_ERROR and
+   * \c ERROR_INVALID_PARAMETER). If any required standard bit is not supported
+   * by both the loaded library and the loaded kernel driver, the mount fails
+   * with \ref DOKAN_START_ERROR and \c ERROR_NOT_SUPPORTED. Bits in
+   * \ref DOKAN_FEATURE_PRIVATE_MASK are excluded from standard checks and
+   * forwarded unchanged to the kernel mount request.
    */
-  LPCWSTR UNCName;
+  ULONG64 RequiredFeatures;
   /**
    * Maximum time, in milliseconds, that the driver waits for each pending
    * request to complete before timing it out.
@@ -830,15 +1046,121 @@ typedef struct _DOKAN_OPTIONS {
    * (including when keepalive activation failed).
    */
   ULONG Timeout;
-  /** Allocation Unit Size of the volume. This will affect the file size. */
+  /**
+   * Allocation unit (cluster) size of the volume, in bytes. Setting \c 0
+   * selects the default (\c 512, or the resolved \ref SectorSize when
+   * \ref SectorSize is non-zero). Non-zero values must be a power of two in
+   * `[512, 33554432]` (512 B to 32 MiB) and at least the resolved
+   * \ref SectorSize; invalid values fail with
+   * \ref DOKAN_INVALID_PARAMETER_ERROR (\c ERROR_INVALID_PARAMETER) without
+   * mutating the caller's structure.
+   */
   ULONG AllocationUnitSize;
-  /** Sector Size of the volume. This will affect the file size. */
+  /**
+   * Sector size of the volume, in bytes. Setting \c 0 selects the default
+   * (\c 512). Non-zero values must be a power of two in `[512, 32768]`; invalid
+   * values fail with \ref DOKAN_INVALID_PARAMETER_ERROR
+   * (\c ERROR_INVALID_PARAMETER) without mutating the caller's structure.
+   */
   ULONG SectorSize;
-  /** Length of the optional VolumeSecurityDescriptor provided. Set 0 will disable the option. */
+  /**
+   * Length, in bytes, of the optional self-relative security descriptor pointed
+   * to by \ref VolumeSecurityDescriptor. Must be \c 0 if and only if
+   * \ref VolumeSecurityDescriptor is \c NULL; when non-zero, must be between
+   * \c sizeof(SECURITY_DESCRIPTOR_RELATIVE) and
+   * \ref VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE inclusive (20 to 16384 bytes).
+   */
   ULONG VolumeSecurityDescriptorLength;
-  /** Optional Volume Security descriptor. See <a href="https://docs.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-initializesecuritydescriptor">InitializeSecurityDescriptor</a> */
-  CHAR VolumeSecurityDescriptor[VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE];
+  /**
+   * Maximum \ref DOKAN_LOG_LEVEL severity emitted for this mount instance.
+   * \ref DOKAN_LOG_LEVEL_DEFAULT (\c 0) selects \ref DOKAN_LOG_LEVEL_DEBUG when
+   * \ref DOKAN_OPTION_DEBUG is set (or when \ref DOKAN_OPTIONS.LogCallback is
+   * \c NULL and \ref DOKAN_INIT_FLAG_DEBUG is set on the process-default sink),
+   * and \ref DOKAN_LOG_LEVEL_INFO otherwise. Explicit values from
+   * \ref DOKAN_LOG_LEVEL_ERROR through \ref DOKAN_LOG_LEVEL_DEBUG override both
+   * \ref DOKAN_OPTION_DEBUG and \ref DOKAN_INIT_FLAG_DEBUG. Values above
+   * \ref DOKAN_LOG_LEVEL_DEBUG are rejected with
+   * \ref DOKAN_INVALID_PARAMETER_ERROR.
+   */
+  ULONG LogLevel;
+  /**
+   * Only use a single thread to process events. This is strongly discouraged
+   * because it can easily create a bottleneck.
+   */
+  BOOLEAN SingleThread;
+  /** Reserved for future 3.x use. All three bytes must be \c 0. */
+  UCHAR Reserved0[3];
+  /**
+   * Non-empty NUL-terminated mount point (up to `MAX_PATH - 1` wide characters;
+   * deep-copied during mount). May be a drive letter such as \c "M:\\" (or
+   * \c "M:" / \c "M") or an existing empty folder path matching
+   * \c "X:\\subpath" (such as \c "C:\\mount\\dokan") on an NTFS partition
+   * without \c ".." segments. Empty or \c NULL values are rejected with
+   * \ref DOKAN_MOUNT_POINT_ERROR.
+   */
+  LPCWSTR MountPoint;
+  /**
+   * Optional NUL-terminated UNC name for the Network Redirector (up to 63 wide
+   * characters; deep-copied during mount). Must be non-\c NULL for
+   * \ref DOKAN_OPTION_NETWORK drive-letter mounts (pass `L""` to omit MUP UNC
+   * registration), and must be \c NULL or `L""` when \ref DOKAN_OPTION_NETWORK
+   * is not set. A non-empty value on a network mount registers a machine-global
+   * MUP provider and requires a privileged caller even when
+   * \ref DOKAN_OPTION_CURRENT_SESSION is set; see \ref DOKAN_OPTION_NETWORK.
+   * \see <a
+   * href="https://msdn.microsoft.com/en-us/library/windows/hardware/ff556761(v=vs.85).aspx">Support
+   * for UNC Naming</a>
+   */
+  LPCWSTR UNCName;
+  /**
+   * Optional pointer to a self-relative \c SECURITY_DESCRIPTOR
+   * (\c SE_SELF_RELATIVE) of \ref VolumeSecurityDescriptorLength bytes (at most
+   * \ref VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE = 16384 bytes), deep-copied during
+   * \ref DokanCreateFileSystem and \ref DokanMain. Must be \c NULL if and only
+   * if \ref VolumeSecurityDescriptorLength is \c 0 (a mismatch fails with
+   * \ref DOKAN_INVALID_PARAMETER_ERROR and \c ERROR_INVALID_PARAMETER).
+   *
+   * When non-\c NULL, the descriptor must be a valid self-relative security
+   * descriptor containing a present, non-\c NULL DACL. Descriptors without
+   * \c SE_DACL_PRESENT or with a \c NULL DACL are rejected with
+   * \ref DOKAN_INVALID_PARAMETER_ERROR and \c ERROR_INVALID_SECURITY_DESCR;
+   * callers wanting permissive access must pass an explicit DACL such as
+   * `D:(A;;GA;;;WD)`. Only the DACL is applied to the volume device; \c Owner,
+   * \c Group, and \c SACL components are accepted (when structurally valid) and
+   * ignored.
+   */
+  const VOID *VolumeSecurityDescriptor;
+  /**
+   * Optional per-instance log callback, or \c NULL to fall back to the
+   * process-default sink registered with \ref DokanInit (with
+   * \ref DOKAN_OPTION_STDERR selecting \c stderr on the built-in sink when
+   * \ref DOKAN_INIT_OPTIONS.LogCallback is also \c NULL). See
+   * \ref DOKAN_LOG_CALLBACK for threading, re-entrancy, and lifetime rules.
+   */
+  DOKAN_LOG_CALLBACK LogCallback;
+  /**
+   * Opaque caller context forwarded to \ref DOKAN_OPTIONS.LogCallback, or
+   * \c NULL. Ignored when \ref DOKAN_OPTIONS.LogCallback is \c NULL.
+   */
+  PVOID LogContext;
+  /** Reserved pointer for future 3.x use (keeps an even pointer count). Must be
+   * \c NULL. */
+  PVOID ReservedPtr;
 } DOKAN_OPTIONS, *PDOKAN_OPTIONS;
+
+#if defined(_WIN64) || defined(__LP64__)
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_OPTIONS layout
+ * (88 bytes on 32-bit targets, 112 bytes on 64-bit targets).
+ */
+#define DOKAN_OPTIONS_V3_0_SIZE 112u
+#else
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_OPTIONS layout
+ * (88 bytes on 32-bit targets, 112 bytes on 64-bit targets).
+ */
+#define DOKAN_OPTIONS_V3_0_SIZE 88u
+#endif
 
 /**
  * \struct DOKAN_FILE_INFO
@@ -870,7 +1192,14 @@ typedef struct _DOKAN_FILE_INFO {
   ULONG64 Context;
   /** Reserved. Used internally by Dokan library. Never modify. */
   ULONG64 DokanContext;
-  /** A pointer to DOKAN_OPTIONS which was passed to \ref DokanMain or \ref DokanCreateFileSystem. */
+  /**
+   * Pointer to the shared, library-owned snapshot of the \ref DOKAN_OPTIONS
+   * passed to \ref DokanMain or \ref DokanCreateFileSystem (never the caller's
+   * original pointer; \c StructSize is normalized and \c SectorSize /
+   * \c AllocationUnitSize are resolved to their effective defaults). Borrowed
+   * for the duration of the callback; treat as read-only and do not mutate or
+   * free it or its referenced buffers.
+   */
   PDOKAN_OPTIONS DokanOptions;
   /**
    * Reserved. Used internally by Dokan library. Never modify.
@@ -1099,8 +1428,24 @@ typedef BOOL(WINAPI *PFillFindStreamData)(
  * All callbacks can be set to \c NULL or return \c STATUS_NOT_IMPLEMENTED
  * if supporting one of them is not desired. Be aware that returning such values to important callbacks
  * such as DOKAN_OPERATIONS.ZwCreateFile / DOKAN_OPERATIONS.ReadFile / ... would make the filesystem not work or become unstable.
+ *
+ * Zero-initialize this structure and set \ref DOKAN_OPERATIONS.StructSize to
+ * \c sizeof(DOKAN_OPERATIONS). Callers compiled against a newer 3.x header may
+ * pass a larger \ref DOKAN_OPERATIONS.StructSize whose trailing callback area
+ * is an exact multiple of `sizeof(void *)` (`(StructSize - 8) % sizeof(void *) == 0`);
+ * complete unknown trailing function pointers are ignored, while partial
+ * trailing pointers are rejected with \ref DOKAN_INVALID_PARAMETER_ERROR.
  */
 typedef struct _DOKAN_OPERATIONS {
+  /**
+   * Size of this structure, in bytes. Must be at least
+   * \ref DOKAN_OPERATIONS_V3_0_SIZE and satisfy
+   * `(StructSize - 8) % sizeof(void *) == 0`.
+   */
+  ULONG StructSize;
+  /** Reserved for future 3.x use. Must be \c 0. */
+  ULONG Reserved0;
+
   /**
   * \brief CreateFile Dokan API callback
   *
@@ -1480,7 +1825,10 @@ typedef struct _DOKAN_OPERATIONS {
   *   passthrough filesystems that enable \c SeManageVolumePrivilege on their own
   *   process must not forward them without impersonating the caller (including
   *   when opening the backing handle) or verifying caller privilege.
-  * - \c FILE_RENAME_POSIX_SEMANTICS enables POSIX-style rename semantics. Without
+  * - \c FILE_RENAME_POSIX_SEMANTICS enables POSIX-style rename semantics when
+  *   the mount sets \ref DOKAN_OPTION_POSIX_UNLINK_RENAME (when unset,
+  *   \c dokan3.sys rejects the request with \c STATUS_NOT_SUPPORTED without
+  *   invoking this callback). Without
   *   \c FILE_RENAME_REPLACE_IF_EXISTS, an existing distinct target still fails
   *   with \c STATUS_OBJECT_NAME_COLLISION. With \c FILE_RENAME_REPLACE_IF_EXISTS
   *   on a non-stream rename, an open file (or empty directory when renaming a
@@ -1713,6 +2061,16 @@ typedef struct _DOKAN_OPERATIONS {
   * If \ref DOKAN_OPTION_MOUNT_MANAGER is enabled and the drive letter requested is busy,
   * the MountPoint can contain a different drive letter that the mount manager assigned us.
   *
+  * When invoked from \ref DokanCreateFileSystem, \c *DokanInstance is already
+  * populated before this callback runs (so it may be passed to query APIs such
+  * as \ref DokanGetActiveFeatures). Because this callback executes on the
+  * creator thread rather than in the instance's worker pool,
+  * \ref DokanCloseHandle must not be called on that handle from this callback
+  * or from any other thread until \ref DokanCreateFileSystem has returned and
+  * all other outstanding external calls using the handle have completed. This
+  * callback may queue a teardown request, provided \ref DokanCloseHandle does
+  * not execute until \ref DokanCreateFileSystem returns.
+  *
   * \param MountPoint The mount point assign to the instance.
   * \param DokanFileInfo Information about the file or directory.
   * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result. The value is currently not used by the library.
@@ -1806,6 +2164,20 @@ typedef struct _DOKAN_OPERATIONS {
 
 // clang-format on
 
+#if defined(_WIN64) || defined(__LP64__)
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_OPERATIONS layout
+ * (104 bytes on 32-bit targets, 200 bytes on 64-bit targets).
+ */
+#define DOKAN_OPERATIONS_V3_0_SIZE 200u
+#else
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_OPERATIONS layout
+ * (104 bytes on 32-bit targets, 200 bytes on 64-bit targets).
+ */
+#define DOKAN_OPERATIONS_V3_0_SIZE 104u
+#endif
+
 #pragma pack(pop)
 
 /**
@@ -1841,7 +2213,10 @@ typedef struct _DOKAN_OPERATIONS {
 #define DOKAN_MOUNT_POINT_ERROR (-6)
 /**
  * Dokan mount failed.
- * Requested an incompatible version.
+ * Requested an incompatible version. Leaves \c GetLastError() unchanged when
+ * \ref DOKAN_OPTIONS.Version is rejected by the library; on a kernel driver
+ * version mismatch, sets \c GetLastError() to \c ERROR_REVISION_MISMATCH (or
+ * the Win32 error mapped from a non-zero driver failure status).
  */
 #define DOKAN_VERSION_ERROR (-7)
 /**
@@ -1851,8 +2226,11 @@ typedef struct _DOKAN_OPERATIONS {
  */
 #define DOKAN_NOT_INITIALIZED_ERROR (-8)
 /**
- * A caller-supplied parameter, \c StructSize, flag bit, or reserved/trailing
- * field is invalid. Sets \c GetLastError() to \c ERROR_INVALID_PARAMETER.
+ * A caller-supplied parameter, \c StructSize, flag bit, volume geometry,
+ * security descriptor, or reserved/trailing field is invalid. Sets
+ * \c GetLastError() to \c ERROR_INVALID_PARAMETER (or
+ * \c ERROR_INVALID_SECURITY_DESCR for an invalid non-empty
+ * \ref DOKAN_OPTIONS.VolumeSecurityDescriptor).
  */
 #define DOKAN_INVALID_PARAMETER_ERROR (-9)
 /**
@@ -1935,17 +2313,22 @@ int DOKANAPI DokanShutdown(VOID);
 /**
  * \brief Mount a new Dokan Volume.
  *
- * This function block until the device is unmounted.
+ * This function blocks until the device is unmounted.
  * If the mount fails, it will directly return a \ref DokanMainResult error.
- * 
- * See \ref DokanCreateFileSystem to create mount Dokan Volume asynchronously.
+ * Both \a DokanOptions (including referenced strings and
+ * \ref DOKAN_OPTIONS.VolumeSecurityDescriptor) and \a DokanOperations are
+ * validated and deep-copied into a library-owned snapshot without mutating
+ * caller memory.
  *
- * \param DokanOptions a \ref DOKAN_OPTIONS that describe the mount.
- * \param DokanOperations Instance of \ref DOKAN_OPERATIONS that will be called for each request made by the kernel.
+ * See \ref DokanCreateFileSystem to mount a Dokan Volume asynchronously.
+ *
+ * \param DokanOptions A \ref DOKAN_OPTIONS structure describing the mount.
+ * \param DokanOperations A \ref DOKAN_OPERATIONS table of callbacks invoked for
+ *        each request made by the kernel.
  * \return \ref DokanMainResult status.
  */
-int DOKANAPI DokanMain(PDOKAN_OPTIONS DokanOptions,
-                       PDOKAN_OPERATIONS DokanOperations);
+int DOKANAPI DokanMain(_In_ const DOKAN_OPTIONS *DokanOptions,
+                       _In_ const DOKAN_OPERATIONS *DokanOperations);
 
 /**
  * \brief Mount a new Dokan Volume.
@@ -1955,21 +2338,59 @@ int DOKANAPI DokanMain(PDOKAN_OPTIONS DokanOptions,
  * set to \c ERROR_NOT_READY.
  *
  * This function returns directly on device mount or on failure.
- * See \ref DokanMainResult for possible errors.
+ * See \ref DokanMainResult for possible errors. Both \a DokanOptions (including
+ * \ref DOKAN_OPTIONS.MountPoint, \ref DOKAN_OPTIONS.UNCName, and
+ * \ref DOKAN_OPTIONS.VolumeSecurityDescriptor) and \a DokanOperations are
+ * validated and deep-copied into a library-owned snapshot without mutating
+ * caller memory, so the caller may modify or free them once this function
+ * returns (while keeping any \ref DOKAN_OPTIONS.GlobalContext target and
+ * \ref DOKAN_OPTIONS.LogCallback / \ref DOKAN_OPTIONS.LogContext valid until
+ * \ref DokanCloseHandle returns).
+ *
+ * On success, \c *DokanInstance is populated before
+ * \ref DOKAN_OPERATIONS.Mounted is invoked so \ref DOKAN_OPERATIONS.Mounted may
+ * query it (for example via \ref DokanGetActiveFeatures). Callers must not
+ * execute \ref DokanCloseHandle on \c *DokanInstance from any thread (neither
+ * synchronously inside \ref DOKAN_OPERATIONS.Mounted nor asynchronously on
+ * another thread) until \ref DokanCreateFileSystem has returned and all other
+ * outstanding external API calls using the handle have completed; queuing a
+ * teardown request is permitted only if \ref DokanCloseHandle is deferred until
+ * after this function returns.
  *
  * \ref DokanWaitForFileSystemClosed can be used to wait until the device is
- * unmount.
+ * unmounted.
  *
- * \param DokanOptions a \ref DOKAN_OPTIONS that describe the mount.
- * \param DokanOperations Instance of \ref DOKAN_OPERATIONS that will be called
- * for each request made by the kernel.
- * \param DokanInstance Dokan mount instance context that can be used for
- * related instance calls like \ref DokanIsFileSystemRunning .
+ * \param DokanOptions A \ref DOKAN_OPTIONS structure describing the mount.
+ * \param DokanOperations A \ref DOKAN_OPERATIONS table of callbacks invoked for
+ *        each request made by the kernel.
+ * \param DokanInstance Receives the Dokan mount instance handle for related
+ *        instance calls such as \ref DokanIsFileSystemRunning and
+ *        \ref DokanGetActiveFeatures (populated before
+ *        \ref DOKAN_OPERATIONS.Mounted runs; cleared to \c NULL on failure).
  * \return \ref DokanMainResult status.
  */
-int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
-                                   _In_ PDOKAN_OPERATIONS DokanOperations,
+int DOKANAPI DokanCreateFileSystem(_In_ const DOKAN_OPTIONS *DokanOptions,
+                                   _In_ const DOKAN_OPERATIONS *DokanOperations,
                                    _Out_ DOKAN_HANDLE *DokanInstance);
+
+/**
+ * \brief Retrieve the feature bitmask negotiated for a mounted file system.
+ *
+ * Safe to call once \c *DokanInstance has been populated by
+ * \ref DokanCreateFileSystem (including from inside
+ * \ref DOKAN_OPERATIONS.Mounted); every call must return before
+ * \ref DokanCloseHandle is called.
+ *
+ * \param DokanInstance The Dokan mount handle created by
+ *        \ref DokanCreateFileSystem.
+ * \param ActiveFeatures Receives the negotiated \ref DOKAN_FEATURE bitmask
+ *        (cleared to \c 0 on failure when non-\c NULL).
+ * \return \c TRUE on success, or \c FALSE on failure with \c GetLastError() set
+ *         to \c ERROR_INVALID_HANDLE if \a DokanInstance is \c NULL, or
+ *         \c ERROR_INVALID_PARAMETER if \a ActiveFeatures is \c NULL.
+ */
+BOOL DOKANAPI DokanGetActiveFeatures(_In_ DOKAN_HANDLE DokanInstance,
+                                     _Out_ PULONG64 ActiveFeatures);
 
 /**
  * \brief Check if the FileSystem is still running or not.
@@ -2035,10 +2456,17 @@ BOOL DOKANAPI DokanUnregisterWaitForFileSystemClosed(_In_ HANDLE WaitHandle,
 
 /**
  * \brief Unmount the Dokan instance.
- * 
+ *
  * Unmount and wait until all resources of the \c DokanInstance are released.
- * 
- * \param DokanInstance The dokan mount context created by \ref DokanCreateFileSystem .
+ * Must not be called on any thread until \ref DokanCreateFileSystem has
+ * returned (including \ref DOKAN_OPERATIONS.Mounted, which may only queue a
+ * deferred teardown request) and all other outstanding external API calls
+ * taking \a DokanInstance (such as \ref DokanGetActiveFeatures,
+ * \ref DokanIsFileSystemRunning, \ref DokanWaitForFileSystemClosed, or
+ * \ref DokanNotifyCreate) have returned.
+ *
+ * \param DokanInstance The dokan mount context created by \ref
+ * DokanCreateFileSystem .
  */
 VOID DOKANAPI DokanCloseHandle(_In_ DOKAN_HANDLE DokanInstance);
 
@@ -2087,9 +2515,14 @@ BOOL DOKANAPI DokanIsNameInExpression(_In_opt_ LPCWSTR Expression,
                                       _In_ BOOL IgnoreCase);
 
 /**
- * \brief Get the version of Dokan.
- * The returned ULONG is the version number without the dots.
- * \return The version of Dokan
+ * \brief Get the packed version of the loaded Dokan library.
+ *
+ * Returns a \c ULONG encoded with \ref DOKAN_MAKE_VERSION (for example,
+ * \c 0x00030000u for version 3.0.0). Extract components with
+ * \ref DOKAN_VERSION_MAJOR, \ref DOKAN_VERSION_MINOR, and
+ * \ref DOKAN_VERSION_PATCH.
+ *
+ * \return The packed Dokan library version.
  */
 ULONG DOKANAPI DokanVersion(void);
 

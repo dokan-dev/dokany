@@ -4316,6 +4316,7 @@ class ScopedVdlMount {
     state->mount_point = mp;
     state->ops = state->fs->BuildOperations();
     state->ops.SetValidDataLength = &StubSetValidDataLength;
+    state->opts.StructSize = sizeof(state->opts);
     state->opts.Version = DOKAN_VERSION;
     state->opts.Options = options;
     state->opts.GlobalContext =
@@ -16379,6 +16380,7 @@ bool CheckCreateFileSystemRejected(const wchar_t *mount_point,
   auto state = std::make_unique<PinnedState>();
   state->fs = ControllableFs::Create(L"RejectStartVol");
   state->ops = state->fs->BuildOperations();
+  state->opts.StructSize = sizeof(state->opts);
   state->opts.Version = DOKAN_VERSION;
   state->opts.Options = options;
   state->opts.GlobalContext =
@@ -17320,6 +17322,7 @@ bool CheckDllEmptyUncNetworkMountAllowed(
                       std::vector<uint8_t>(kPayload.begin(), kPayload.end()));
   state->ops = state->fs->BuildOperations();
   state->mp_storage = mount_point;
+  state->opts.StructSize = sizeof(state->opts);
   state->opts.Version = DOKAN_VERSION;
   state->opts.Options = kOptions;
   state->opts.GlobalContext =
