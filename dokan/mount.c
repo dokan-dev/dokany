@@ -21,8 +21,12 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "dokani.h"
+#include "core/path_rules.h"
+#include "core/wire_validate.h"
 #include <dbt.h>
 #include <shlobj.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <strsafe.h>
 
@@ -541,6 +545,55 @@ static VOID LogMountPointError(LPCWSTR Operation, LPCWSTR MountPoint,
   }
 }
 
+// Returns TRUE when Path starts with "<ASCII letter>:\" and contains no '/'
+// so prepending "\\?\" accesses paths >= MAX_PATH without relying on Win32
+// LongPathsEnabled or altering forward-slash normalization.
+static BOOL CanPrependExtendedPrefix(_In_reads_(Length) LPCWSTR Path,
+                                     _In_ size_t Length) {
+  if (Length < 3u || !IsValidDriveLetter(Path[0]) || Path[1] != L':' ||
+      Path[2] != L'\\') {
+    return FALSE;
+  }
+  for (size_t i = 3u; i < Length; ++i) {
+    if (Path[i] == L'/') {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+// Builds a heap-allocated, NUL-terminated copy of Path[0..Length) (caller frees
+// with free()).
+static PWSTR BuildMountPointPath(_In_reads_(Length) LPCWSTR Path,
+                                 _In_ size_t Length, _In_ BOOL PrependExtended,
+                                 _In_ BOOL AppendTrailingSlash) {
+  const BOOL useExtended =
+      PrependExtended && CanPrependExtendedPrefix(Path, Length);
+  const size_t prefixLen = useExtended ? 4u : 0u;
+  const size_t suffixLen = AppendTrailingSlash ? 1u : 0u;
+  if (Length > (SIZE_MAX / sizeof(WCHAR)) - prefixLen - suffixLen - 1u) {
+    SetLastError(ERROR_FILENAME_EXCED_RANGE);
+    return NULL;
+  }
+  PWSTR buf =
+      (PWSTR)malloc((prefixLen + Length + suffixLen + 1u) * sizeof(WCHAR));
+  if (buf == NULL) {
+    SetLastError(ERROR_OUTOFMEMORY);
+    return NULL;
+  }
+  if (useExtended) {
+    memcpy(buf, L"\\\\?\\", 4u * sizeof(WCHAR));
+  }
+  if (Length > 0u) {
+    memcpy(buf + prefixLen, Path, Length * sizeof(WCHAR));
+  }
+  if (AppendTrailingSlash) {
+    buf[prefixLen + Length] = L'\\';
+  }
+  buf[prefixLen + Length + suffixLen] = L'\0';
+  return buf;
+}
+
 BOOL CreateMountPoint(LPCWSTR MountPoint, LPCWSTR DeviceName) {
   HANDLE handle;
   PREPARSE_DATA_BUFFER reparseData;
@@ -550,18 +603,44 @@ BOOL CreateMountPoint(LPCWSTR MountPoint, LPCWSTR DeviceName) {
   ULONG resultLength;
   WCHAR targetDeviceName[MAX_PATH];
 
-  ZeroMemory(targetDeviceName, sizeof(targetDeviceName));
-  wcscat_s(targetDeviceName, MAX_PATH, L"\\??");
-  wcscat_s(targetDeviceName, MAX_PATH, DeviceName);
-  wcscat_s(targetDeviceName, MAX_PATH, L"\\");
+  if (MountPoint == NULL || MountPoint[0] == L'\0' || DeviceName == NULL ||
+      DeviceName[0] == L'\0') {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  if (FAILED(StringCchPrintfW(targetDeviceName, ARRAYSIZE(targetDeviceName),
+                              L"\\??%s\\", DeviceName))) {
+    SetLastError(ERROR_FILENAME_EXCED_RANGE);
+    return FALSE;
+  }
 
-  handle = CreateFile(MountPoint, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
-                      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-                      NULL);
+  const DWORD openFlags =
+      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+  const size_t mountPointLen = wcslen(MountPoint);
+  DWORD openError = ERROR_SUCCESS;
+  if (mountPointLen >= MAX_PATH) {
+    PWSTR extendedMountPoint =
+        BuildMountPointPath(MountPoint, mountPointLen,
+                            /*PrependExtended=*/TRUE,
+                            /*AppendTrailingSlash=*/FALSE);
+    if (extendedMountPoint == NULL) {
+      return FALSE;
+    }
+    handle = CreateFile(extendedMountPoint, GENERIC_WRITE, 0, NULL,
+                        OPEN_EXISTING, openFlags, NULL);
+    openError =
+        (handle == INVALID_HANDLE_VALUE) ? GetLastError() : ERROR_SUCCESS;
+    free(extendedMountPoint);
+  } else {
+    handle = CreateFile(MountPoint, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                        openFlags, NULL);
+    openError =
+        (handle == INVALID_HANDLE_VALUE) ? GetLastError() : ERROR_SUCCESS;
+  }
 
   if (handle == INVALID_HANDLE_VALUE) {
-    DWORD lastError = GetLastError();
-    LogMountPointError(L"Use mount point", MountPoint, NULL, lastError);
+    LogMountPointError(L"Use mount point", MountPoint, NULL, openError);
+    SetLastError(openError);
     return FALSE;
   }
 
@@ -608,15 +687,56 @@ BOOL CreateMountPoint(LPCWSTR MountPoint, LPCWSTR DeviceName) {
   return result;
 }
 
-BOOL DeleteMountPoint(LPCWSTR MountPoint) {
+static BOOL MatchesExpectedReparseTarget(_In_ HANDLE Handle,
+                                         _In_z_ LPCWSTR ExpectedTarget) {
+  PUCHAR reparseBuf = (PUCHAR)calloc(1u, MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
+  if (reparseBuf == NULL) {
+    return FALSE;
+  }
+  ULONG returnedBytes = 0u;
+  const BOOL queried =
+      DeviceIoControl(Handle, FSCTL_GET_REPARSE_POINT, NULL, 0, reparseBuf,
+                      MAXIMUM_REPARSE_DATA_BUFFER_SIZE, &returnedBytes, NULL);
+  BOOL matched = FALSE;
+  if (queried && returnedBytes <= MAXIMUM_REPARSE_DATA_BUFFER_SIZE) {
+    uint32_t substOffset = 0u;
+    uint32_t substBytes = 0u;
+    const size_t expectedChars = wcslen(ExpectedTarget);
+    if (DokanCoreParseMountPointReparseTarget(
+            reparseBuf, (uint32_t)returnedBytes,
+            (uint32_t)FIELD_OFFSET(REPARSE_DATA_BUFFER,
+                                   MountPointReparseBuffer.PathBuffer),
+            (uint32_t)REPARSE_DATA_BUFFER_HEADER_SIZE,
+            IO_REPARSE_TAG_MOUNT_POINT, &substOffset, &substBytes) &&
+        expectedChars <= (size_t)INT_MAX &&
+        (size_t)(substBytes / sizeof(WCHAR)) == expectedChars) {
+      matched = CompareStringOrdinal((LPCWSTR)(reparseBuf + substOffset),
+                                     (int)expectedChars, ExpectedTarget,
+                                     (int)expectedChars,
+                                     /*bIgnoreCase=*/TRUE) == CSTR_EQUAL;
+    }
+  }
+  free(reparseBuf);
+  return matched;
+}
+
+static BOOL DeleteMountPoint(_In_z_ LPCWSTR MountPoint,
+                             _In_opt_z_ LPCWSTR ExpectedDeviceName) {
+  WCHAR expectedTarget[MAX_PATH];
   HANDLE handle;
   BOOL result;
-  ULONG resultLength;
+  ULONG resultLength = 0u;
   REPARSE_GUID_DATA_BUFFER reparseData = {0};
 
-  handle = CreateFile(MountPoint, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
-                      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-                      NULL);
+  if (ExpectedDeviceName == NULL || ExpectedDeviceName[0] == L'\0' ||
+      FAILED(StringCchPrintfW(expectedTarget, ARRAYSIZE(expectedTarget),
+                              L"\\??%s\\", ExpectedDeviceName))) {
+    return FALSE;
+  }
+
+  handle = CreateFile(
+      MountPoint, FILE_READ_ATTRIBUTES | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
 
   if (handle == INVALID_HANDLE_VALUE) {
     DWORD lastError = GetLastError();
@@ -624,6 +744,16 @@ BOOL DeleteMountPoint(LPCWSTR MountPoint) {
     FormatSystemErrorMessage(lastError, errorMsg, ARRAYSIZE(errorMsg));
     DbgPrintW(L"DeleteMountPoint CreateFile %s failed: (%lu) %s\n", MountPoint,
               lastError, errorMsg);
+    return FALSE;
+  }
+
+  // Verify SubstituteName on the same exclusive handle before deleting so an
+  // unrelated junction is never removed (mirrors sys/fscontrol.c).
+  if (!MatchesExpectedReparseTarget(handle, expectedTarget)) {
+    CloseHandle(handle);
+    DbgPrintW(
+        L"DeleteMountPoint %s skipped: reparse target does not match %s\n",
+        MountPoint, expectedTarget);
     return FALSE;
   }
 
@@ -739,6 +869,10 @@ VOID DokanBroadcastLink(PDOKAN_INSTANCE DokanInstance, BOOL bRemoved) {
   DWORD recipients = BSM_APPLICATIONS;
   WCHAR drive[4] = L"C:\\";
   LONG wEventId;
+  if (DokanInstance->MountPoint == NULL) {
+    DbgPrint("DokanBroadcastLink: invalid parameter\n");
+    return;
+  }
   WCHAR cLetter = DokanInstance->MountPoint[0];
 
   if (!IsValidDriveLetter(cLetter)) {
@@ -815,49 +949,122 @@ BOOL DokanMount(PDOKAN_INSTANCE DokanInstance, PDOKAN_OPTIONS DokanOptions) {
   return TRUE;
 }
 
-void GenerateUnmountPoint(LPCWSTR MountPoint, WCHAR *Result,
-                          size_t ResultMaxChars) {
+static VOID RemoveDirectoryMountPoint(_In_z_ LPCWSTR MountPoint,
+                                      _In_opt_z_ LPCWSTR ExpectedDeviceName) {
   size_t length = wcslen(MountPoint);
-  if (IsMountPointDriveLetter(MountPoint)) {
-    wcscpy_s(Result, ResultMaxChars, L"C:");
-    Result[0] = MountPoint[0];
-  } else {
-    wcscpy_s(Result, ResultMaxChars, MountPoint);
-    if (Result[length - 1] == L'\\') {
-      Result[length - 1] = L'\0';
-    }
+  while (length > 0u && MountPoint[length - 1u] == L'\\') {
+    --length;
   }
+  if (length < 4u) {
+    return;
+  }
+  if (length + 1u < MAX_PATH) {
+    WCHAR unmountPoint[MAX_PATH];
+    memcpy(unmountPoint, MountPoint, length * sizeof(WCHAR));
+    unmountPoint[length] = L'\\';
+    unmountPoint[length + 1u] = L'\0';
+    // Required to remove reparse point (could also be done through
+    // FSCTL_DELETE_REPARSE_POINT with DeleteMountPoint function).
+    DeleteVolumeMountPointW(unmountPoint);
+    return;
+  }
+  PWSTR heapPoint = BuildMountPointPath(MountPoint, length,
+                                        /*PrependExtended=*/TRUE,
+                                        /*AppendTrailingSlash=*/TRUE);
+  if (heapPoint == NULL) {
+    DokanDbgPrintW(
+        L"Dokan Error: Failed to allocate unmount path for \"%s\".\n",
+        MountPoint);
+    return;
+  }
+  if (!DeleteVolumeMountPointW(heapPoint)) {
+    // Fall back to FSCTL_DELETE_REPARSE_POINT if DeleteVolumeMountPointW
+    // rejects an extended-length non-Mount-Manager junction path.
+    const size_t heapLen = wcslen(heapPoint);
+    if (heapLen > 0u && heapPoint[heapLen - 1u] == L'\\') {
+      heapPoint[heapLen - 1u] = L'\0';
+    }
+    (void)DeleteMountPoint(heapPoint, ExpectedDeviceName);
+  }
+  free(heapPoint);
+}
+
+// Returns min(wcslen(Str), Limit) while stopping at the first NUL so callers
+// with shorter NUL-terminated buffers do not pass an oversized wcsnlen bound.
+static size_t BoundedWideLength(_In_z_ LPCWSTR Str, _In_ size_t Limit) {
+  size_t length = 0u;
+  while (length < Limit && Str[length] != L'\0') {
+    ++length;
+  }
+  return length;
 }
 
 BOOL DOKANAPI DokanRemoveMountPoint(LPCWSTR MountPoint) {
-  if (MountPoint != NULL) {
-    size_t length = wcslen(MountPoint);
-    if (length > 0) {
-      WCHAR unmountPoint[MAX_PATH];
-      GenerateUnmountPoint(MountPoint, unmountPoint, ARRAYSIZE(unmountPoint));
-      return SendGlobalReleaseIRP(unmountPoint) ? TRUE : FALSE;
-    }
+  if (MountPoint == NULL || MountPoint[0] == L'\0') {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
   }
-  return FALSE;
+  if (IsMountPointDriveLetter(MountPoint)) {
+    WCHAR drivePoint[3] = {MountPoint[0], L':', L'\0'};
+    return SendGlobalReleaseIRP(drivePoint);
+  }
+  // Allow one trailing backslash beyond DOKAN_CORE_MAX_RAW_MOUNT_POINT_CHARS
+  // because trailing backslashes are stripped before forwarding to
+  // SendGlobalReleaseIRP.
+  const size_t maxRaw = (size_t)DOKAN_CORE_MAX_RAW_MOUNT_POINT_CHARS;
+  size_t length = BoundedWideLength(MountPoint, maxRaw + 2u);
+  if (length > maxRaw + 1u) {
+    SetLastError(ERROR_FILENAME_EXCED_RANGE);
+    return FALSE;
+  }
+  while (length > 0u && MountPoint[length - 1u] == L'\\') {
+    --length;
+  }
+  if (length < 4u) {
+    // Prevent malformed inputs such as "\" or "C:\\" from collapsing into an
+    // empty string or a drive-letter mount point after trimming.
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  if (length > maxRaw) {
+    SetLastError(ERROR_FILENAME_EXCED_RANGE);
+    return FALSE;
+  }
+  if (length < MAX_PATH) {
+    WCHAR unmountPoint[MAX_PATH];
+    if (FAILED(StringCchCopyNW(unmountPoint, ARRAYSIZE(unmountPoint),
+                               MountPoint, length))) {
+      SetLastError(ERROR_FILENAME_EXCED_RANGE);
+      return FALSE;
+    }
+    return SendGlobalReleaseIRP(unmountPoint);
+  }
+  PWSTR heapPoint = BuildMountPointPath(MountPoint, length,
+                                        /*PrependExtended=*/FALSE,
+                                        /*AppendTrailingSlash=*/FALSE);
+  if (heapPoint == NULL) {
+    return FALSE;
+  }
+  const BOOL ok = SendGlobalReleaseIRP(heapPoint);
+  const DWORD lastError = ok ? ERROR_SUCCESS : GetLastError();
+  free(heapPoint);
+  if (!ok) {
+    SetLastError(lastError);
+  }
+  return ok;
 }
 
 VOID DokanNotifyUnmounted(PDOKAN_INSTANCE DokanInstance) {
-  WCHAR unmountPoint[MAX_PATH];
-  GenerateUnmountPoint(DokanInstance->MountPoint, unmountPoint,
-                       ARRAYSIZE(unmountPoint));
-  if (!IsMountPointDriveLetter(DokanInstance->MountPoint)) {
-    size_t length = wcslen(unmountPoint);
-    if (!(DokanInstance->DokanOptions->Options & DOKAN_OPTION_MOUNT_MANAGER) &&
-        length + 1 < MAX_PATH) {
-      unmountPoint[length] = L'\\';
-      unmountPoint[length + 1] = L'\0';
-      // Required to remove reparse point (could also be done through
-      // FSCTL_DELETE_REPARSE_POINT with DeleteMountPoint function)
-      DeleteVolumeMountPoint(unmountPoint);
+  if (DokanInstance->MountPoint != NULL &&
+      DokanInstance->MountPoint[0] != L'\0') {
+    if (IsMountPointDriveLetter(DokanInstance->MountPoint)) {
+      // Notify applications / explorer
+      DokanBroadcastLink(DokanInstance, TRUE);
+    } else if ((DokanInstance->DokanOptions->Options &
+                DOKAN_OPTION_MOUNT_MANAGER) == 0ULL) {
+      RemoveDirectoryMountPoint(DokanInstance->MountPoint,
+                                DokanInstance->DeviceName);
     }
-  } else {
-    // Notify applications / explorer
-    DokanBroadcastLink(DokanInstance, TRUE);
   }
 
   if (DokanInstance->DokanOperations->Unmounted) {

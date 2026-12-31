@@ -24,6 +24,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fileinfo.h"
 #include "list.h"
 #include "dokan_pool.h"
+#include "core/path_rules.h"
 #include "core/wire_validate.h"
 
 #include <conio.h>
@@ -102,6 +103,30 @@ C_ASSERT(offsetof(DOKAN_OPERATIONS, Reserved0) == 4u);
 C_ASSERT(offsetof(DOKAN_OPERATIONS, ZwCreateFile) == 8u);
 C_ASSERT(offsetof(DOKAN_OPERATIONS, FindStreams) + sizeof(void *) ==
          sizeof(DOKAN_OPERATIONS));
+
+C_ASSERT(DOKAN_DISK_FILE_SYSTEM == 0u);
+C_ASSERT(DOKAN_NETWORK_FILE_SYSTEM == 1u);
+C_ASSERT(sizeof(DOKAN_MOUNT_POINT_INFO) == DOKAN_MOUNT_POINT_INFO_V3_0_SIZE);
+C_ASSERT(sizeof(DOKAN_MOUNT_POINT_INFO) == 24u + 4u * sizeof(PVOID));
+C_ASSERT((sizeof(DOKAN_MOUNT_POINT_INFO) & 7u) == 0u);
+_Static_assert(_Alignof(DOKAN_MOUNT_POINT_INFO) == 8u,
+               "DOKAN_MOUNT_POINT_INFO must be 8-byte aligned");
+C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, StructSize) == 0u);
+C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, NextEntryOffset) == 4u);
+C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, Type) == 8u);
+C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, SessionId) == 12u);
+C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, MountOptions) == 16u);
+C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, MountPoint) == 24u);
+C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, UNCName) == 24u + sizeof(PVOID));
+C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, DeviceName) ==
+         24u + 2u * sizeof(PVOID));
+C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, ReservedPtr) ==
+         24u + 3u * sizeof(PVOID));
+C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, ReservedPtr) + sizeof(PVOID) ==
+         sizeof(DOKAN_MOUNT_POINT_INFO));
+// EVENT_DRIVER_INFO.DeviceName (up to 63 WCHARs + NUL) always fits with
+// "\\." (GetRawDeviceName) or "\??" + "\" (CreateMountPoint) in MAX_PATH.
+C_ASSERT(ARRAYSIZE(((PEVENT_DRIVER_INFO)0)->DeviceName) + 4u <= MAX_PATH);
 
 // Keep the shared PRIVATE control-export function-pointer typedefs in
 // dokan/dokanc.h locked to the exported prototypes across all architectures.
@@ -479,6 +504,9 @@ VOID DeleteDokanInstance(PDOKAN_INSTANCE DokanInstance) {
   { RemoveEntryList(&DokanInstance->ListEntry); }
   LeaveCriticalSection(&g_InstanceCriticalSection);
   CloseHandle(DokanInstance->DeviceClosedWaitHandle);
+  free(DokanInstance->DeviceName);
+  free(DokanInstance->MountPoint);
+  free(DokanInstance->UNCName);
   free(DokanInstance->OwnedMountPoint);
   free(DokanInstance->OwnedUNCName);
   free(DokanInstance->OwnedVolumeSecurityDescriptor);
@@ -491,7 +519,7 @@ BOOL IsMountPointDriveLetter(LPCWSTR mountPoint) {
       mountPoint[0] == L'/') {
     return FALSE;
   }
-  mountPointLength = wcslen(mountPoint);
+  mountPointLength = wcsnlen(mountPoint, 4u);
   if (mountPointLength == 1 ||
       (mountPointLength == 2 && mountPoint[1] == L':') ||
       (mountPointLength == 3 && mountPoint[1] == L':' &&
@@ -685,9 +713,11 @@ VOID DispatchEvent(PDOKAN_IO_EVENT IoEvent) {
 
 VOID OnDeviceIoCtlFailed(PDOKAN_INSTANCE DokanInstance, DWORD Result) {
   if (!DokanInstance->FileSystemStopped) {
-    DokanDbgPrintW(L"Dokan Fatal: Closing IO processing for dokan instance %s "
-                   L"with error code 0x%x and unmounting volume.\n",
-                   DokanInstance->DeviceName, Result);
+    DokanDbgPrintW(
+        L"Dokan Fatal: Closing IO processing for dokan instance %s "
+        L"with error code 0x%x and unmounting volume.\n",
+        DokanInstance->DeviceName != NULL ? DokanInstance->DeviceName : L"",
+        Result);
   }
 
   if (InterlockedAdd(&DokanInstance->UnmountedCalled, 1) == 1) {
@@ -1327,6 +1357,22 @@ static DOKAN_LOG_CONFIG BuildInstanceLogConfig(
   return cfg;
 }
 
+static PWSTR DuplicateWideString(_In_reads_(Length) LPCWSTR Source,
+                                 _In_ size_t Length) {
+  if (Length > (SIZE_MAX / sizeof(WCHAR)) - 1u) {
+    return NULL;
+  }
+  PWSTR copy = (PWSTR)malloc((Length + 1u) * sizeof(WCHAR));
+  if (copy == NULL) {
+    return NULL;
+  }
+  if (Length > 0u) {
+    memcpy(copy, Source, Length * sizeof(WCHAR));
+  }
+  copy[Length] = L'\0';
+  return copy;
+}
+
 static int DuplicateBoundedWideString(
     _In_opt_ LPCWSTR Source, _In_ size_t MaxCharsIncludingNul,
     _In_z_ LPCWSTR FieldName, _Outptr_result_maybenull_ PWSTR *OutCopy) {
@@ -1342,13 +1388,11 @@ static int DuplicateBoundedWideString(
     SetLastError(ERROR_FILENAME_EXCED_RANGE);
     return DOKAN_MOUNT_POINT_ERROR;
   }
-  PWSTR copy = (PWSTR)malloc((len + 1u) * sizeof(WCHAR));
+  PWSTR copy = DuplicateWideString(Source, len);
   if (copy == NULL) {
     SetLastError(ERROR_OUTOFMEMORY);
     return DOKAN_RESOURCE_ERROR;
   }
-  memcpy(copy, Source, len * sizeof(WCHAR));
-  copy[len] = L'\0';
   *OutCopy = copy;
   return DOKAN_SUCCESS;
 }
@@ -1423,9 +1467,9 @@ static int PrepareMountSnapshotBuffers(
     _Inout_ PDOKAN_OPTIONS Options,
     _Out_ DOKAN_OWNED_OPTIONS_BUFFERS *Buffers) {
   const size_t kMaxMountPointChars =
-      sizeof(((PDOKAN_INSTANCE)0)->MountPoint) / sizeof(WCHAR);
+      (size_t)DOKAN_CORE_MAX_RAW_MOUNT_POINT_CHARS + 1u;
   const size_t kMaxUncNameChars =
-      sizeof(((PDOKAN_INSTANCE)0)->UNCName) / sizeof(WCHAR);
+      (size_t)DOKAN_CORE_MAX_NUL_TERM_UTF16_CHARS + 1u;
   ZeroMemory(Buffers, sizeof(*Buffers));
 
   int status = CopyAndValidateVolumeSecurityDescriptor(
@@ -1482,10 +1526,35 @@ static int PrepareMountSnapshotBuffers(
 static int InitInstanceMountStrings(_Inout_ PDOKAN_INSTANCE DokanInstance) {
   const DOKAN_OPTIONS *options = &DokanInstance->DokanOptionsSnapshot;
   assert(options->MountPoint != NULL);
-  wcscpy_s(DokanInstance->MountPoint, ARRAYSIZE(DokanInstance->MountPoint),
-           options->MountPoint);
-  const size_t mountPointLen = wcslen(DokanInstance->MountPoint);
-  if (IsMountPointDriveLetter(DokanInstance->MountPoint)) {
+  const BOOL isDriveLetter = IsMountPointDriveLetter(options->MountPoint);
+  size_t mountPointLen = wcslen(options->MountPoint);
+  if (!isDriveLetter) {
+    // Strip trailing backslashes on the working directory mount point (keeping
+    // DokanOptionsSnapshot.MountPoint intact) so the kernel's exact-match
+    // MOUNT_ENTRY key matches DokanRemoveMountPoint and DokanCloseHandle.
+    while (mountPointLen > 0u &&
+           options->MountPoint[mountPointLen - 1u] == L'\\') {
+      --mountPointLen;
+    }
+    if (mountPointLen < 4u) {
+      // The kernel treats any non-empty MountPoint shorter than 4 chars as a
+      // drive letter (sys/init.c), whereas no valid directory mount point is
+      // shorter than "C:\a" (and "C:\\" must not collapse into drive "C:").
+      DokanDbgPrintW(
+          L"Dokan Error: Invalid mount point \"%s\" (must be an A-Z drive "
+          L"letter or a directory path).\n",
+          options->MountPoint);
+      SetLastError(ERROR_INVALID_PARAMETER);
+      return DOKAN_MOUNT_POINT_ERROR;
+    }
+  }
+  DokanInstance->MountPoint =
+      DuplicateWideString(options->MountPoint, mountPointLen);
+  if (DokanInstance->MountPoint == NULL) {
+    SetLastError(ERROR_OUTOFMEMORY);
+    return DOKAN_RESOURCE_ERROR;
+  }
+  if (isDriveLetter) {
     if (!IsValidDriveLetter(DokanInstance->MountPoint[0])) {
       DokanDbgPrintW(
           L"Dokan Error: Invalid drive letter mount point \"%s\" (must be "
@@ -1502,21 +1571,14 @@ static int InitInstanceMountStrings(_Inout_ PDOKAN_INSTANCE DokanInstance) {
                      ToUpperAsciiDriveLetter(DokanInstance->MountPoint[0]));
       return DOKAN_MOUNT_ERROR;
     }
-  } else if (mountPointLen > 0 && mountPointLen < 4) {
-    // The kernel treats any non-empty MountPoint shorter than 4 chars as a
-    // drive letter (sys/init.c), whereas no valid directory mount point is
-    // shorter than "C:\a". Reject malformed short strings here so userland
-    // and kernel never disagree on mount-point type.
-    DokanDbgPrintW(
-        L"Dokan Error: Invalid mount point \"%s\" (must be an A-Z drive "
-        L"letter or a directory path).\n",
-        DokanInstance->MountPoint);
-    SetLastError(ERROR_INVALID_PARAMETER);
-    return DOKAN_MOUNT_POINT_ERROR;
   }
   if (options->UNCName != NULL) {
-    wcscpy_s(DokanInstance->UNCName, ARRAYSIZE(DokanInstance->UNCName),
-             options->UNCName);
+    DokanInstance->UNCName =
+        DuplicateWideString(options->UNCName, wcslen(options->UNCName));
+    if (DokanInstance->UNCName == NULL) {
+      SetLastError(ERROR_OUTOFMEMORY);
+      return DOKAN_RESOURCE_ERROR;
+    }
   }
   return DOKAN_SUCCESS;
 }
@@ -1686,7 +1748,16 @@ static int DokanCreateFileSystemScoped(
     return result;
   }
 
-  GetRawDeviceName(dokanInstance->DeviceName, rawDeviceName, MAX_PATH);
+  if (!GetRawDeviceName(dokanInstance->DeviceName, rawDeviceName,
+                        ARRAYSIZE(rawDeviceName))) {
+    const DWORD lastError = GetLastError();
+    // Release by mount point (normalized like DokanCloseHandle) because
+    // SendReleaseIRP also calls GetRawDeviceName.
+    (void)DokanRemoveMountPoint(dokanInstance->MountPoint);
+    DeleteDokanInstance(dokanInstance);
+    SetLastError(lastError);
+    return DOKAN_START_ERROR;
+  }
   dokanInstance->Device =
       CreateFile(rawDeviceName,                      // lpFileName
                  0,                                  // dwDesiredAccess
@@ -1795,12 +1866,28 @@ int DOKANAPI DokanCreateFileSystem(_In_ const DOKAN_OPTIONS *DokanOptions,
   return status;
 }
 
-VOID GetRawDeviceName(LPCWSTR DeviceName, LPWSTR DestinationBuffer,
-                      rsize_t DestinationBufferSizeInElements) {
-  if (DeviceName && DestinationBuffer && DestinationBufferSizeInElements > 0) {
-    wcscpy_s(DestinationBuffer, DestinationBufferSizeInElements, L"\\\\.");
-    wcscat_s(DestinationBuffer, DestinationBufferSizeInElements, DeviceName);
+_Success_(return != FALSE) BOOL
+    GetRawDeviceName(_In_opt_z_ LPCWSTR DeviceName,
+                     _Out_writes_z_(DestinationBufferSizeInElements)
+                         LPWSTR DestinationBuffer,
+                     _In_ rsize_t DestinationBufferSizeInElements) {
+  if (DestinationBuffer == NULL || DestinationBufferSizeInElements == 0u) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
   }
+  DestinationBuffer[0] = L'\0';
+  if (DeviceName == NULL || DeviceName[0] == L'\0') {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  if (FAILED(StringCchPrintfW(DestinationBuffer,
+                              DestinationBufferSizeInElements, L"\\\\.%s",
+                              DeviceName))) {
+    DestinationBuffer[0] = L'\0';
+    SetLastError(ERROR_FILENAME_EXCED_RANGE);
+    return FALSE;
+  }
+  return TRUE;
 }
 
 VOID EventCompletion(PDOKAN_IO_EVENT IoEvent) {
@@ -1863,13 +1950,17 @@ BOOL SendReleaseIRP(LPCWSTR DeviceName) {
   ULONG returnedLength;
   WCHAR rawDeviceName[MAX_PATH];
 
+  if (!GetRawDeviceName(DeviceName, rawDeviceName, ARRAYSIZE(rawDeviceName))) {
+    return FALSE;
+  }
+
   DbgPrintW(L"send release to %s\n", DeviceName);
 
-  GetRawDeviceName(DeviceName, rawDeviceName, MAX_PATH);
   if (!SendToDevice(rawDeviceName, FSCTL_EVENT_RELEASE, NULL, 0, NULL, 0,
                     &returnedLength)) {
-
+    const DWORD lastError = GetLastError();
     DbgPrintW(L"Failed to unmount device: %s\n", DeviceName);
+    SetLastError(lastError);
     return FALSE;
   }
 
@@ -1878,31 +1969,44 @@ BOOL SendReleaseIRP(LPCWSTR DeviceName) {
 
 BOOL SendGlobalReleaseIRP(LPCWSTR MountPoint) {
   if (MountPoint == NULL) {
+    SetLastError(ERROR_INVALID_PARAMETER);
     return FALSE;
   }
-  size_t length = wcslen(MountPoint);
-  if (length == 0 || length > MAX_PATH) {
+  const size_t maxChars = (size_t)DOKAN_CORE_MAX_RAW_MOUNT_POINT_CHARS;
+  const size_t length = wcsnlen(MountPoint, maxChars + 1u);
+  if (length == 0u) {
+    SetLastError(ERROR_INVALID_PARAMETER);
     return FALSE;
   }
-  ULONG returnedLength = 0;
-  ULONG inputLength =
-      sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE) + (MAX_PATH * sizeof(WCHAR));
-  PDOKAN_UNICODE_STRING_INTERMEDIATE szMountPoint = malloc(inputLength);
+  if (length > maxChars) {
+    SetLastError(ERROR_FILENAME_EXCED_RANGE);
+    return FALSE;
+  }
+  const USHORT byteLength = (USHORT)(length * sizeof(WCHAR));
+  const USHORT maxByteLength = (USHORT)((length + 1u) * sizeof(WCHAR));
+  const ULONG bufferOffset =
+      (ULONG)offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer);
+  const ULONG inputLength = bufferOffset + (ULONG)maxByteLength;
+  PDOKAN_UNICODE_STRING_INTERMEDIATE szMountPoint =
+      (PDOKAN_UNICODE_STRING_INTERMEDIATE)calloc(1u, inputLength);
   if (szMountPoint == NULL) {
+    SetLastError(ERROR_OUTOFMEMORY);
     return FALSE;
   }
 
-  ZeroMemory(szMountPoint, inputLength);
-  szMountPoint->MaximumLength = MAX_PATH * sizeof(WCHAR);
-  szMountPoint->Length = (USHORT)(length * sizeof(WCHAR));
-  CopyMemory(szMountPoint->Buffer, MountPoint, szMountPoint->Length);
+  szMountPoint->MaximumLength = maxByteLength;
+  szMountPoint->Length = byteLength;
+  CopyMemory((PUCHAR)szMountPoint + bufferOffset, MountPoint, byteLength);
 
   DbgPrintW(L"Send global Release for %s\n", MountPoint);
 
+  ULONG returnedLength = 0;
   if (!SendToDevice(DOKAN_GLOBAL_DEVICE_NAME, FSCTL_EVENT_RELEASE, szMountPoint,
                     inputLength, NULL, 0, &returnedLength)) {
+    const DWORD lastError = GetLastError();
     DbgPrintW(L"Failed to unmount: %s\n", MountPoint);
     free(szMountPoint);
+    SetLastError(lastError);
     return FALSE;
   }
 
@@ -1951,7 +2055,8 @@ static int HandleDokanStartFailure(_In_ const DOKAN_INSTANCE *DokanInstance,
     DokanDbgPrintW(
         L"Dokan Error: Driver failed to register UNC provider \"%s\" "
         L"(detail 0x%08lX).\n",
-        DokanInstance->UNCName, (ULONG)DriverInfo->DetailStatus);
+        DokanInstance->UNCName != NULL ? DokanInstance->UNCName : L"",
+        (ULONG)DriverInfo->DetailStatus);
   }
   if (DriverInfo->Flags & DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED) {
     if (DriverInfo->Flags & DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED) {
@@ -1985,10 +2090,6 @@ static int ApplyDokanStartResponse(_Inout_ PDOKAN_INSTANCE DokanInstance,
                                    _In_ BOOL UpdateDriveLetter,
                                    _Out_ DWORD *LastErrorOut,
                                    _Out_ BOOL *HasLastErrorOut) {
-  _Static_assert(
-      sizeof(DokanInstance->DeviceName) >= sizeof(DriverInfo->DeviceName),
-      "DOKAN_INSTANCE.DeviceName must hold "
-      "EVENT_DRIVER_INFO.DeviceName");
   *LastErrorOut = ERROR_SUCCESS;
   *HasLastErrorOut = FALSE;
 
@@ -2031,12 +2132,21 @@ static int ApplyDokanStartResponse(_Inout_ PDOKAN_INSTANCE DokanInstance,
     *HasLastErrorOut = TRUE;
     return DOKAN_START_ERROR;
   }
+  PWSTR deviceNameCopy = DuplicateWideString(DriverInfo->DeviceName, devLen);
+  if (deviceNameCopy == NULL) {
+    DokanDbgPrint("Dokan Error: failed to allocate DeviceName\n");
+    // Release the already-mounted kernel volume (no keepalive handle yet).
+    // DriverInfo->DeviceName is verified NUL-terminated above.
+    SendReleaseIRP(DriverInfo->DeviceName);
+    *LastErrorOut = ERROR_OUTOFMEMORY;
+    *HasLastErrorOut = TRUE;
+    return DOKAN_RESOURCE_ERROR;
+  }
+  free(DokanInstance->DeviceName);
+  DokanInstance->DeviceName = deviceNameCopy;
   DokanInstance->MountId = DriverInfo->MountId;
   DokanInstance->DeviceNumber = DriverInfo->DeviceNumber;
   DokanInstance->ActiveFeatures = DriverInfo->ActiveFeatures;
-  memcpy(DokanInstance->DeviceName, DriverInfo->DeviceName,
-         devLen * sizeof(WCHAR));
-  DokanInstance->DeviceName[devLen] = L'\0';
   if (UpdateDriveLetter) {
     if (!IsValidDriveLetter(DriverInfo->ActualDriveLetter)) {
       DokanDbgPrint(
@@ -2059,6 +2169,10 @@ int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance) {
   PEVENT_DRIVER_INFO driverInfo;
   ULONG returnedLength = 0;
   BOOL mountManager = FALSE;
+  if (DokanInstance->MountPoint == NULL) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return DOKAN_MOUNT_POINT_ERROR;
+  }
   BOOL driverLetter = IsMountPointDriveLetter(DokanInstance->MountPoint);
   int status = DOKAN_SUCCESS;
 
@@ -2093,12 +2207,17 @@ int DokanStart(_In_ PDOKAN_INSTANCE DokanInstance) {
     return DOKAN_INVALID_PARAMETER_ERROR;
   }
 
-  size_t mpBytes = wcsnlen(DokanInstance->MountPoint,
-                           sizeof(DokanInstance->MountPoint) / sizeof(WCHAR)) *
-                   sizeof(WCHAR);
-  size_t uncBytes = wcsnlen(DokanInstance->UNCName,
-                            sizeof(DokanInstance->UNCName) / sizeof(WCHAR)) *
-                    sizeof(WCHAR);
+  const size_t mpChars = wcslen(DokanInstance->MountPoint);
+  const size_t uncChars =
+      (DokanInstance->UNCName != NULL) ? wcslen(DokanInstance->UNCName) : 0u;
+  if (mpChars > (size_t)DOKAN_CORE_MAX_RAW_MOUNT_POINT_CHARS ||
+      uncChars > (size_t)DOKAN_CORE_MAX_NUL_TERM_UTF16_CHARS) {
+    free(driverInfo);
+    SetLastError(ERROR_FILENAME_EXCED_RANGE);
+    return DOKAN_MOUNT_POINT_ERROR;
+  }
+  const size_t mpBytes = mpChars * sizeof(WCHAR);
+  const size_t uncBytes = uncChars * sizeof(WCHAR);
   size_t totalSize = sizeof(EVENT_START);
   size_t mpOffset = 0;
   size_t uncOffset = 0;
@@ -2250,203 +2369,61 @@ BOOL SendToDevice(LPCWSTR DeviceName, DWORD IoControlCode, PVOID InputBuffer,
   return TRUE;
 }
 
-static BOOL ValidateMountPointSlice(_In_ const UCHAR *EntryBytes,
-                                    ULONG HeaderSize, ULONG EntryLimit,
-                                    ULONG Offset, ULONG Length,
-                                    _Out_writes_opt_(DestChars) PWCHAR Dest,
-                                    size_t DestChars) {
-  if (Length == 0) {
-    return Offset == 0;
-  }
-  if ((Length % sizeof(WCHAR)) != 0 || Offset < HeaderSize ||
-      Offset > EntryLimit || Length > EntryLimit - Offset) {
-    return FALSE;
-  }
-  if ((size_t)(Length / sizeof(WCHAR)) >= DestChars) {
-    return FALSE;
-  }
-  if (Dest != NULL) {
-    memcpy(Dest, EntryBytes + Offset, Length);
-    Dest[Length / sizeof(WCHAR)] = L'\0';
-  }
-  return TRUE;
-}
-
-static BOOL DecodeSingleMountPointEntry(_In_reads_bytes_(Remaining)
-                                            const UCHAR *EntryBytes,
-                                        ULONG Remaining, BOOL UncOnly,
-                                        _Out_opt_ PDOKAN_MOUNT_POINT_INFO Dest,
-                                        _Out_ PBOOL Kept,
-                                        _Out_ PULONG NextEntryOffset) {
-  const size_t kMountPointChars =
-      sizeof(((PDOKAN_MOUNT_POINT_INFO)0)->MountPoint) / sizeof(WCHAR);
-  const size_t kUncNameChars =
-      sizeof(((PDOKAN_MOUNT_POINT_INFO)0)->UNCName) / sizeof(WCHAR);
-  const size_t kDeviceNameChars =
-      sizeof(((PDOKAN_MOUNT_POINT_INFO)0)->DeviceName) / sizeof(WCHAR);
-  *Kept = FALSE;
-  *NextEntryOffset = 0;
-  if (Remaining < DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE) {
-    return FALSE;
-  }
-  ULONG wireStructSize = 0;
-  ULONG wireNextOffset = 0;
-  memcpy(&wireStructSize,
-         EntryBytes + offsetof(EVENT_MOUNT_POINT_INFO, StructSize),
-         sizeof(wireStructSize));
-  memcpy(&wireNextOffset,
-         EntryBytes + offsetof(EVENT_MOUNT_POINT_INFO, NextEntryOffset),
-         sizeof(wireNextOffset));
-  ULONG entryLimit = Remaining;
-  if (wireNextOffset != 0) {
-    if ((wireNextOffset & 7u) != 0 || wireNextOffset > Remaining ||
-        wireNextOffset < DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE) {
-      return FALSE;
-    }
-    entryLimit = wireNextOffset;
-  }
-  if (wireStructSize < DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE ||
-      wireStructSize > entryLimit) {
-    return FALSE;
-  }
-  EVENT_MOUNT_POINT_INFO hdr = {0};
-  const size_t copyLen =
-      wireStructSize > sizeof(hdr) ? sizeof(hdr) : (size_t)wireStructSize;
-  memcpy(&hdr, EntryBytes, copyLen);
-  BOOL keep = !UncOnly || hdr.UNCNameLength > 0;
-  PDOKAN_MOUNT_POINT_INFO dst = keep ? Dest : NULL;
-  if (dst != NULL) {
-    dst->Type = hdr.Type;
-    dst->SessionId = hdr.SessionId;
-    dst->MountOptions = hdr.MountOptions;
-  }
-  if (!ValidateMountPointSlice(EntryBytes, hdr.StructSize, entryLimit,
-                               hdr.MountPointOffset, hdr.MountPointLength,
-                               dst ? dst->MountPoint : NULL,
-                               kMountPointChars) ||
-      !ValidateMountPointSlice(EntryBytes, hdr.StructSize, entryLimit,
-                               hdr.UNCNameOffset, hdr.UNCNameLength,
-                               dst ? dst->UNCName : NULL, kUncNameChars) ||
-      !ValidateMountPointSlice(EntryBytes, hdr.StructSize, entryLimit,
-                               hdr.DeviceNameOffset, hdr.DeviceNameLength,
-                               dst ? dst->DeviceName : NULL,
-                               kDeviceNameChars)) {
-    return FALSE;
-  }
-  *Kept = keep;
-  *NextEntryOffset = hdr.NextEntryOffset;
-  return TRUE;
-}
-
-static BOOL DecodeMountPointEntries(_In_reads_bytes_(ReturnedLength)
-                                        const UCHAR *Raw,
-                                    ULONG ReturnedLength, BOOL UncOnly,
-                                    _Out_writes_opt_(OutCapacity)
-                                        PDOKAN_MOUNT_POINT_INFO OutArray,
-                                    ULONG OutCapacity, _Out_ PULONG OutCount) {
-  *OutCount = 0;
-  if (ReturnedLength == 0) {
-    return TRUE;
-  }
-  ULONG pos = 0;
-  for (;;) {
-    PDOKAN_MOUNT_POINT_INFO slot = (OutArray != NULL && *OutCount < OutCapacity)
-                                       ? &OutArray[*OutCount]
-                                       : NULL;
-    BOOL kept = FALSE;
-    ULONG nextOffset = 0;
-    if (!DecodeSingleMountPointEntry(Raw + pos, ReturnedLength - pos, UncOnly,
-                                     slot, &kept, &nextOffset)) {
-      return FALSE;
-    }
-    if (kept) {
-      if (OutArray != NULL && *OutCount >= OutCapacity) {
-        return FALSE;
-      }
-      ++(*OutCount);
-    }
-    if (nextOffset == 0) {
-      break;
-    }
-    pos += nextOffset;
-  }
-  return TRUE;
-}
-
-PDOKAN_MOUNT_POINT_INFO DOKANAPI DokanGetMountPointList(BOOL uncOnly,
-                                                        PULONG nbRead) {
-  ULONG returnedLength = 0;
+PCDOKAN_MOUNT_POINT_INFO DOKANAPI DokanGetMountPointList(_In_ BOOL uncOnly,
+                                                         _Out_ PULONG nbRead) {
+  ULONG returnedLength = 0u;
   PUCHAR raw = NULL;
-  ULONG bufferLength = 32 * (ULONG)sizeof(DOKAN_MOUNT_POINT_INFO);
-  BOOL success;
+  ULONG bufferLength = 16u * 1024u;
+  BOOL success = FALSE;
 
   if (nbRead == NULL) {
+    SetLastError(ERROR_INVALID_PARAMETER);
     return NULL;
   }
-  *nbRead = 0;
+  *nbRead = 0u;
 
   do {
     free(raw);
-    raw = (PUCHAR)malloc(bufferLength);
+    raw = (PUCHAR)calloc(1u, bufferLength);
     if (raw == NULL) {
+      SetLastError(ERROR_OUTOFMEMORY);
       return NULL;
     }
-    ZeroMemory(raw, bufferLength);
 
     success =
         SendToDevice(DOKAN_GLOBAL_DEVICE_NAME, FSCTL_EVENT_MOUNTPOINT_LIST,
                      NULL, 0, raw, bufferLength, &returnedLength);
 
     if (!success) {
-      if (GetLastError() != ERROR_MORE_DATA || bufferLength > ULONG_MAX / 2) {
+      const DWORD lastError = GetLastError();
+      if (lastError != ERROR_MORE_DATA || bufferLength > ULONG_MAX / 2u) {
         free(raw);
+        SetLastError(lastError);
         return NULL;
       }
-      bufferLength *= 2;
+      bufferLength *= 2u;
     }
   } while (!success);
 
-  ULONG matchCount = 0;
-  if (returnedLength > bufferLength ||
-      !DecodeMountPointEntries(raw, returnedLength, uncOnly, NULL, 0,
-                               &matchCount)) {
+  if (returnedLength > bufferLength) {
     free(raw);
     SetLastError(ERROR_INVALID_DATA);
     return NULL;
   }
 
-  ULONG allocCount = matchCount > 0 ? matchCount : 1;
-  if ((size_t)allocCount > SIZE_MAX / sizeof(DOKAN_MOUNT_POINT_INFO)) {
-    free(raw);
-    SetLastError(ERROR_OUTOFMEMORY);
-    return NULL;
-  }
-  PDOKAN_MOUNT_POINT_INFO result = (PDOKAN_MOUNT_POINT_INFO)calloc(
-      allocCount, sizeof(DOKAN_MOUNT_POINT_INFO));
-  if (result == NULL) {
-    free(raw);
-    return NULL;
-  }
-
-  if (matchCount > 0) {
-    ULONG writtenCount = 0;
-    if (!DecodeMountPointEntries(raw, returnedLength, uncOnly, result,
-                                 allocCount, &writtenCount) ||
-        writtenCount != matchCount) {
-      free(result);
-      free(raw);
-      SetLastError(ERROR_INVALID_DATA);
-      return NULL;
-    }
-  }
-
+  PCDOKAN_MOUNT_POINT_INFO result =
+      DokanDecodeMountPointList(raw, returnedLength, uncOnly, nbRead);
+  const DWORD decodeError = (result == NULL) ? GetLastError() : ERROR_SUCCESS;
   free(raw);
-  *nbRead = matchCount;
+  if (result == NULL) {
+    SetLastError(decodeError);
+  }
   return result;
 }
 
-VOID DOKANAPI DokanReleaseMountPointList(PDOKAN_MOUNT_POINT_INFO list) {
-  free(list);
+VOID DOKANAPI
+DokanReleaseMountPointList(_In_opt_ const DOKAN_MOUNT_POINT_INFO *list) {
+  free((void *)list);
 }
 
 BOOL WINAPI DllMain(HINSTANCE Instance, DWORD Reason, LPVOID Reserved) {
@@ -2702,18 +2679,74 @@ static LPCWSTR StripNormalizedPrefix(LPCWSTR FilePath, size_t FilePathLen,
   return NULL;
 }
 
-static size_t StripTrailingBackslashes(LPWSTR Path, size_t Length) {
-  while (Length > 0 && Path[Length - 1] == L'\\') {
+static size_t TrimTrailingBackslashes(LPCWSTR Path, size_t Length) {
+  while (Length > 0u && Path[Length - 1u] == L'\\') {
     --Length;
   }
-  Path[Length] = L'\0';
   return Length;
+}
+
+static LPCWSTR MatchNotifyMountPoint(_In_opt_z_ LPCWSTR MountPoint,
+                                     _In_z_ LPCWSTR FilePath,
+                                     _In_ size_t FilePathLen,
+                                     _In_ BOOL IsExtendedPath) {
+  if (MountPoint == NULL || MountPoint[0] == L'\0') {
+    return NULL;
+  }
+  LPCWSTR candidate = IsExtendedPath ? (FilePath + 4) : FilePath;
+  size_t candidateLen = IsExtendedPath ? (FilePathLen - 4u) : FilePathLen;
+  if (IsMountPointDriveLetter(MountPoint)) {
+    WCHAR drivePrefix[3] = {MountPoint[0], L':', L'\0'};
+    return StripNormalizedPrefix(candidate, candidateLen, drivePrefix, 2u);
+  }
+  size_t prefixLen = TrimTrailingBackslashes(MountPoint, wcslen(MountPoint));
+  return StripNormalizedPrefix(candidate, candidateLen, MountPoint, prefixLen);
+}
+
+static LPCWSTR MatchNotifyUncName(_In_opt_z_ LPCWSTR UncName,
+                                  _In_z_ LPCWSTR FilePath,
+                                  _In_ size_t FilePathLen,
+                                  _In_ BOOL IsExtendedUnc) {
+  if (UncName == NULL || UncName[0] == L'\0') {
+    return NULL;
+  }
+  // Normalize 0, 1, or 2 leading backslashes to the bare "server\share" body;
+  // reject 3+ leading backslashes or an empty body so a malformed UNCName
+  // cannot match arbitrary UNC paths.
+  LPCWSTR body = UncName;
+  if (body[0] == L'\\') {
+    ++body;
+    if (body[0] == L'\\') {
+      ++body;
+    }
+  }
+  if (body[0] == L'\\') {
+    return NULL;
+  }
+  size_t bodyLen = TrimTrailingBackslashes(body, wcslen(body));
+  if (bodyLen == 0u) {
+    return NULL;
+  }
+  LPCWSTR candidate = NULL;
+  size_t candidateLen = 0u;
+  if (IsExtendedUnc) {
+    candidate = FilePath + 8;
+    candidateLen = FilePathLen - 8u;
+  } else if (FilePathLen >= 2u && FilePath[0] == L'\\' &&
+             FilePath[1] == L'\\') {
+    candidate = FilePath + 2;
+    candidateLen = FilePathLen - 2u;
+  } else {
+    return NULL;
+  }
+  return StripNormalizedPrefix(candidate, candidateLen, body, bodyLen);
 }
 
 // Resolves FilePath to a volume-relative path starting with L"\\". Handles
 // drive-letter, NTFS directory mount, UNC, and Win32 extended-length
-// ("\\?\" and "\\?\UNC\") paths. Checks MountPoint before UNCName so both
-// drive-letter and UNC paths work on network mounts.
+// ("\\?\" and "\\?\UNC\") paths without fixed-size path buffers. Checks
+// MountPoint before UNCName so both drive-letter and UNC paths work on network
+// mounts.
 static LPCWSTR ResolveNotifyRelativePath(const DOKAN_INSTANCE *Instance,
                                          LPCWSTR FilePath) {
   size_t filePathLen = wcslen(FilePath);
@@ -2725,61 +2758,17 @@ static LPCWSTR ResolveNotifyRelativePath(const DOKAN_INSTANCE *Instance,
       CompareStringOrdinal(FilePath, 4, L"\\\\?\\", 4,
                            /*bIgnoreCase=*/FALSE) == CSTR_EQUAL;
 
-  if (!isExtendedUnc && Instance->MountPoint[0] != L'\0') {
-    LPCWSTR mountFilePath = isExtendedPath ? (FilePath + 4) : FilePath;
-    size_t mountFilePathLen = isExtendedPath ? (filePathLen - 4) : filePathLen;
-    WCHAR mountPrefix[ARRAYSIZE(Instance->MountPoint) + 2];
-    mountPrefix[0] = L'\0';
-    size_t prefixLen = 0;
-    if (IsMountPointDriveLetter(Instance->MountPoint)) {
-      mountPrefix[0] = Instance->MountPoint[0];
-      mountPrefix[1] = L':';
-      mountPrefix[2] = L'\0';
-      prefixLen = 2;
-    } else if (SUCCEEDED(StringCchCopyW(mountPrefix, ARRAYSIZE(mountPrefix),
-                                        Instance->MountPoint))) {
-      prefixLen = StripTrailingBackslashes(mountPrefix, wcslen(mountPrefix));
-    }
-    if (prefixLen > 0) {
-      LPCWSTR relativePath = StripNormalizedPrefix(
-          mountFilePath, mountFilePathLen, mountPrefix, prefixLen);
-      if (relativePath != NULL) {
-        return relativePath;
-      }
+  if (!isExtendedUnc) {
+    LPCWSTR relativePath = MatchNotifyMountPoint(Instance->MountPoint, FilePath,
+                                                 filePathLen, isExtendedPath);
+    if (relativePath != NULL) {
+      return relativePath;
     }
   }
-
-  if (!isExtendedPath && Instance->UNCName[0] != L'\0') {
-    WCHAR uncPrefix[ARRAYSIZE(Instance->UNCName) + 3];
-    uncPrefix[0] = L'\0';
-    HRESULT hr;
-    if (Instance->UNCName[0] == L'\\' && Instance->UNCName[1] == L'\\') {
-      hr = StringCchCopyW(uncPrefix, ARRAYSIZE(uncPrefix), Instance->UNCName);
-    } else if (Instance->UNCName[0] == L'\\') {
-      hr = StringCchPrintfW(uncPrefix, ARRAYSIZE(uncPrefix), L"\\%s",
-                            Instance->UNCName);
-    } else {
-      hr = StringCchPrintfW(uncPrefix, ARRAYSIZE(uncPrefix), L"\\\\%s",
-                            Instance->UNCName);
-    }
-    if (SUCCEEDED(hr)) {
-      size_t prefixLen = StripTrailingBackslashes(uncPrefix, wcslen(uncPrefix));
-      // Require more than the leading "\\" so a malformed UNCName cannot match
-      // arbitrary UNC paths.
-      if (prefixLen > 2 && uncPrefix[2] != L'\\') {
-        LPCWSTR uncFilePath = isExtendedUnc ? (FilePath + 8) : FilePath;
-        size_t uncFilePathLen = isExtendedUnc ? (filePathLen - 8) : filePathLen;
-        LPCWSTR matchPrefix = isExtendedUnc ? (uncPrefix + 2) : uncPrefix;
-        size_t matchPrefixLen = isExtendedUnc ? (prefixLen - 2) : prefixLen;
-        LPCWSTR relativePath = StripNormalizedPrefix(
-            uncFilePath, uncFilePathLen, matchPrefix, matchPrefixLen);
-        if (relativePath != NULL) {
-          return relativePath;
-        }
-      }
-    }
+  if (!isExtendedPath) {
+    return MatchNotifyUncName(Instance->UNCName, FilePath, filePathLen,
+                              isExtendedUnc);
   }
-
   return NULL;
 }
 

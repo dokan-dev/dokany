@@ -27,11 +27,13 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/scoped_mount.h"
 #include "harness/subprocess_helpers.h"
 #include "harness/test_config.h"
+#include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/ntdll.h"
 #include "fstest/core/path.h"
 #include "fstest/core/security.h"
 #include "fstest/core/status.h"
+#include "sys/core/path_rules.h"
 #include "sys/public.h"
 
 #include "dokan/dokanc.h"
@@ -1583,18 +1585,52 @@ void CheckRejectedOperationsAndStrings(const std::wstring &mp, DWORD timeout_ms,
       &empty_mp, ext_ops, DOKAN_MOUNT_POINT_ERROR, ERROR_INVALID_PARAMETER,
       "complete trailing ops pointer accepted", timeout_ms, unexpected_mount);
 
-  // Oversized MountPoint (>= MAX_PATH) and UNCName (>= 64) fail cleanly without
-  // triggering a CRT invalid-parameter abort in wcscpy_s.
+  // Oversized MountPoint (> 32754 WCHARs) and UNCName (> 32766 WCHARs) fail
+  // cleanly with ERROR_FILENAME_EXCED_RANGE, while 32754-WCHAR MountPoint
+  // passes the length guard and reaches option-combination validation.
   DOKAN_OPERATIONS valid_ops{};
   valid_ops.StructSize = static_cast<ULONG>(sizeof(valid_ops));
-  const std::wstring long_mp = L"C:\\" + std::wstring(MAX_PATH - 3u, L'a');
+  const std::wstring max_mp =
+      L"C:\\" +
+      std::wstring(size_t{DOKAN_CORE_MAX_RAW_MOUNT_POINT_CHARS} - 3u, L'a');
+  DOKAN_OPTIONS max_mp_opts = MakeValidTestOptions(max_mp.c_str());
+  max_mp_opts.Options =
+      DOKAN_OPTION_CURRENT_SESSION | DOKAN_OPTION_MOUNT_MANAGER;
+  ExpectCreateFsRejected(&max_mp_opts, &valid_ops, DOKAN_MOUNT_POINT_ERROR,
+                         ERROR_INVALID_PARAMETER, "max-length MountPoint",
+                         timeout_ms, unexpected_mount);
+
+  const std::wstring long_mp = max_mp + L'a';
   DOKAN_OPTIONS long_mp_opts = MakeValidTestOptions(long_mp.c_str());
   long_mp_opts.Options = 0ULL;
   ExpectCreateFsRejected(&long_mp_opts, &valid_ops, DOKAN_MOUNT_POINT_ERROR,
                          ERROR_FILENAME_EXCED_RANGE, "oversized MountPoint",
                          timeout_ms, unexpected_mount);
 
-  const std::wstring long_unc = L"\\" + std::wstring(63u, L'u');
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_EQ(GetDokanApi().RemoveMountPoint(long_mp.c_str()), FALSE);
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_FILENAME_EXCED_RANGE));
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_EQ(GetDokanApi().RemoveMountPoint(nullptr), FALSE);
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_EQ(GetDokanApi().RemoveMountPoint(L""), FALSE);
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_EQ(GetDokanApi().RemoveMountPoint(L"\\"), FALSE);
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+  ::SetLastError(ERROR_SUCCESS);
+  EXPECT_EQ(GetDokanApi().RemoveMountPoint(L"C:\\\\"), FALSE);
+  EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+  DOKAN_OPTIONS double_slash_opts = MakeValidTestOptions(L"C:\\\\");
+  double_slash_opts.Options = 0ULL;
+  ExpectCreateFsRejected(&double_slash_opts, &valid_ops,
+                         DOKAN_MOUNT_POINT_ERROR, ERROR_INVALID_PARAMETER,
+                         "double-slash drive root MountPoint", timeout_ms,
+                         unexpected_mount);
+
+  const std::wstring long_unc =
+      L"\\" + std::wstring(size_t{DOKAN_CORE_MAX_NUL_TERM_UTF16_CHARS}, L'u');
   DOKAN_OPTIONS long_unc_net = MakeValidTestOptions(mp.c_str());
   long_unc_net.Options = DOKAN_OPTION_NETWORK | DOKAN_OPTION_CURRENT_SESSION;
   long_unc_net.UNCName = long_unc.c_str();
@@ -1866,14 +1902,16 @@ void ExpectMountListMasksPrivateBits(const std::wstring &mount_point) {
   std::string error;
   ASSERT_TRUE(FindActiveMountPoint(mount_point, &device_name, &error)) << error;
   ULONG count = 0;
-  PDOKAN_MOUNT_POINT_INFO list =
+  const DOKAN_MOUNT_POINT_INFO *list =
       GetDokanApi().GetMountPointList(/*uncOnly=*/FALSE, &count);
   ASSERT_NE(list, nullptr);
   bool found = false;
-  for (ULONG i = 0; i < count; ++i) {
-    if (device_name == list[i].DeviceName) {
+  const DOKAN_MOUNT_POINT_INFO *entry = list;
+  for (ULONG i = 0; i < count && entry != nullptr;
+       ++i, entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry)) {
+    if (device_name == entry->DeviceName) {
       found = true;
-      EXPECT_EQ(list[i].MountOptions & DOKAN_EVENT_PRIVATE_MASK, 0ULL);
+      EXPECT_EQ(entry->MountOptions & DOKAN_OPTION_PRIVATE_MASK, 0ULL);
     }
   }
   GetDokanApi().ReleaseMountPointList(list);
@@ -2274,6 +2312,226 @@ TEST(HarnessSmokeTest, PerInstanceLoggingStdErrDecouplingAndIsolation) {
     EXPECT_EQ(cap_a->active_calls.load(), 0);
     EXPECT_EQ(cap_b->active_calls.load(), 0);
   }
+}
+
+VOID DOKAN_CALLBACK DiscardLogMessage(ULONG, LPCWSTR, PVOID) {}
+
+struct ArenaEntryCopy {
+  ULONG type = 0;
+  ULONG session_id = 0;
+  ULONG64 mount_options = 0;
+  std::wstring mount_point;
+  std::wstring unc_name;
+  std::wstring device_name;
+};
+
+bool CollectAndVerifyMountArena(bool unc_only,
+                                std::vector<ArenaEntryCopy> *out) {
+  out->clear();
+  const auto &api = GetDokanApi();
+  ULONG count = 0xDEADBEEFu;
+  const DOKAN_MOUNT_POINT_INFO *list =
+      api.GetMountPointList(static_cast<BOOL>(unc_only), &count);
+  if (list == nullptr) {
+    ADD_FAILURE() << "DokanGetMountPointList failed: "
+                  << fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  const DOKAN_MOUNT_POINT_INFO *entry = list;
+  ULONG walked = 0;
+  for (; walked < count && entry != nullptr;
+       ++walked, entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry)) {
+    const auto addr = reinterpret_cast<uintptr_t>(entry);
+    EXPECT_EQ(addr % 8u, 0u);
+    EXPECT_EQ(entry->StructSize,
+              static_cast<ULONG>(sizeof(DOKAN_MOUNT_POINT_INFO)));
+    EXPECT_EQ(entry->ReservedPtr, nullptr);
+    if (walked + 1u < count) {
+      EXPECT_GT(entry->NextEntryOffset,
+                static_cast<ULONG>(sizeof(DOKAN_MOUNT_POINT_INFO)));
+      EXPECT_EQ(entry->NextEntryOffset % 8u, 0u);
+    } else {
+      EXPECT_EQ(entry->NextEntryOffset, 0u);
+    }
+    EXPECT_NE(entry->MountPoint, nullptr);
+    EXPECT_NE(entry->UNCName, nullptr);
+    EXPECT_NE(entry->DeviceName, nullptr);
+    if (entry->MountPoint != nullptr && entry->UNCName != nullptr &&
+        entry->DeviceName != nullptr) {
+      EXPECT_EQ(reinterpret_cast<uintptr_t>(entry->MountPoint) % sizeof(WCHAR),
+                0u);
+      EXPECT_EQ(reinterpret_cast<uintptr_t>(entry->UNCName) % sizeof(WCHAR),
+                0u);
+      EXPECT_EQ(reinterpret_cast<uintptr_t>(entry->DeviceName) % sizeof(WCHAR),
+                0u);
+      EXPECT_EQ(std::wstring_view(entry->MountPoint).find(L"\\DosDevices\\"),
+                std::wstring_view::npos);
+      out->push_back({entry->Type, entry->SessionId, entry->MountOptions,
+                      entry->MountPoint, entry->UNCName, entry->DeviceName});
+    }
+  }
+  EXPECT_EQ(walked, count);
+  if (count > 0u) {
+    EXPECT_EQ(entry, nullptr);
+  }
+  api.ReleaseMountPointList(list);
+  return walked == count;
+}
+
+const ArenaEntryCopy *FindArenaEntryByMountPoint(
+    const std::vector<ArenaEntryCopy> &entries, std::wstring_view mp) {
+  for (const auto &entry : entries) {
+    if (fstest::core::EqualsIgnoreCase(entry.mount_point, mp)) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+TEST(HarnessSmokeTest, MountPointListArenaContractAndMultiMountWalk) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const auto &api = GetDokanApi();
+
+  // NULL nbRead fails with ERROR_INVALID_PARAMETER; Release(NULL) is a no-op.
+  for (const bool unc_only : {false, true}) {
+    ::SetLastError(ERROR_SUCCESS);
+    EXPECT_EQ(api.GetMountPointList(static_cast<BOOL>(unc_only), nullptr),
+              nullptr);
+    EXPECT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_INVALID_PARAMETER));
+  }
+  api.ReleaseMountPointList(nullptr);
+
+  // Empty list returns a non-NULL sentinel with *nbRead == 0.
+  std::vector<ArenaEntryCopy> initial_all;
+  ASSERT_TRUE(CollectAndVerifyMountArena(/*unc_only=*/false, &initial_all));
+  EXPECT_TRUE(initial_all.empty());
+
+  std::string error;
+  auto disk_fs = ControllableFs::Create(L"ArenaDisk");
+  MountConfig disk_cfg;
+  disk_cfg.kind = MountKind::kDriveLetter;
+  disk_cfg.single_thread = true;
+  disk_cfg.log_callback = &DiscardLogMessage;
+  disk_cfg.extra_options = DOKAN_OPTION_CURRENT_SESSION |
+                           DOKAN_OPTION_WRITE_PROTECT |
+                           DOKAN_OPTION_POSIX_UNLINK_RENAME |
+                           DOKAN_OPTION_DEBUG | DOKAN_OPTION_STDERR;
+  ScopedMount disk_mount;
+  ASSERT_TRUE(disk_mount.Mount(disk_fs, disk_cfg, &error)) << error;
+
+  // With only a disk mount active, uncOnly=TRUE still returns a non-NULL
+  // sentinel with *nbRead == 0.
+  std::vector<ArenaEntryCopy> empty_unc;
+  ASSERT_TRUE(CollectAndVerifyMountArena(/*unc_only=*/true, &empty_unc));
+  EXPECT_TRUE(empty_unc.empty());
+
+  auto dir_fs = ControllableFs::Create(L"ArenaDir");
+  MountConfig dir_cfg;
+  dir_cfg.kind = MountKind::kJunction;
+  dir_cfg.single_thread = true;
+  dir_cfg.extra_options = DOKAN_OPTION_ALT_STREAM | DOKAN_OPTION_CASE_SENSITIVE;
+  ScopedMount dir_mount;
+  ASSERT_TRUE(dir_mount.Mount(dir_fs, dir_cfg, &error)) << error;
+
+  const std::wstring unc_name =
+      L"\\dk4p" + std::to_wstring(::GetCurrentProcessId()) + L"t" +
+      std::to_wstring(::GetTickCount64()) + L"\\share";
+  auto net_fs = ControllableFs::Create(L"ArenaNet");
+  MountConfig net_cfg;
+  net_cfg.kind = MountKind::kDriveLetter;
+  net_cfg.single_thread = true;
+  net_cfg.unc_name = unc_name;
+  net_cfg.extra_options = DOKAN_OPTION_NETWORK | DOKAN_OPTION_CURRENT_SESSION |
+                          DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE;
+  ScopedMount net_mount;
+  ASSERT_TRUE(net_mount.Mount(net_fs, net_cfg, &error)) << error;
+
+  std::vector<ArenaEntryCopy> all_entries;
+  ASSERT_TRUE(CollectAndVerifyMountArena(/*unc_only=*/false, &all_entries));
+  EXPECT_GE(all_entries.size(), 3u);
+
+  const ArenaEntryCopy *disk_entry =
+      FindArenaEntryByMountPoint(all_entries, disk_mount.mount_point());
+  ASSERT_NE(disk_entry, nullptr);
+  EXPECT_EQ(disk_entry->type, static_cast<ULONG>(DOKAN_DISK_FILE_SYSTEM));
+  EXPECT_EQ(disk_entry->mount_point, disk_mount.mount_point());
+  EXPECT_TRUE(disk_entry->unc_name.empty());
+  EXPECT_FALSE(disk_entry->device_name.empty());
+  // DOKAN_EVENT_WRITE_PROTECT (1<<1) must not leak into DOKAN_OPTION_STDERR
+  // (1<<1), and userland-only DEBUG/STDERR are never reported.
+  EXPECT_EQ(disk_entry->mount_options, DOKAN_OPTION_CURRENT_SESSION |
+                                           DOKAN_OPTION_WRITE_PROTECT |
+                                           DOKAN_OPTION_POSIX_UNLINK_RENAME);
+  EXPECT_EQ(disk_entry->mount_options & DOKAN_OPTION_STDERR, 0ULL);
+  EXPECT_EQ(disk_entry->mount_options & DOKAN_OPTION_DEBUG, 0ULL);
+
+  const ArenaEntryCopy *dir_entry =
+      FindArenaEntryByMountPoint(all_entries, dir_mount.mount_point());
+  ASSERT_NE(dir_entry, nullptr);
+  EXPECT_EQ(dir_entry->type, static_cast<ULONG>(DOKAN_DISK_FILE_SYSTEM));
+  EXPECT_EQ(dir_entry->mount_point, dir_mount.mount_point());
+  EXPECT_TRUE(dir_entry->unc_name.empty());
+  EXPECT_EQ(dir_entry->mount_options,
+            DOKAN_OPTION_ALT_STREAM | DOKAN_OPTION_CASE_SENSITIVE);
+
+  const ArenaEntryCopy *net_entry =
+      FindArenaEntryByMountPoint(all_entries, net_mount.mount_point());
+  ASSERT_NE(net_entry, nullptr);
+  EXPECT_EQ(net_entry->type, static_cast<ULONG>(DOKAN_NETWORK_FILE_SYSTEM));
+  EXPECT_EQ(net_entry->mount_point, net_mount.mount_point());
+  EXPECT_EQ(net_entry->unc_name, unc_name);
+  EXPECT_EQ(net_entry->mount_options,
+            DOKAN_OPTION_NETWORK | DOKAN_OPTION_CURRENT_SESSION |
+                DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE);
+
+  std::vector<ArenaEntryCopy> unc_entries;
+  ASSERT_TRUE(CollectAndVerifyMountArena(/*unc_only=*/true, &unc_entries));
+  EXPECT_EQ(FindArenaEntryByMountPoint(unc_entries, disk_mount.mount_point()),
+            nullptr);
+  EXPECT_EQ(FindArenaEntryByMountPoint(unc_entries, dir_mount.mount_point()),
+            nullptr);
+  EXPECT_NE(FindArenaEntryByMountPoint(unc_entries, net_mount.mount_point()),
+            nullptr);
+
+  // Exercise dokanctl /l a across multiple live arena entries.
+  const std::wstring &dll_path = api.loaded_path;
+  const size_t slash = dll_path.find_last_of(L"\\/");
+  ASSERT_NE(slash, std::wstring::npos) << fstest::core::WideToUtf8(dll_path);
+  const std::wstring dokanctl =
+      fstest::core::JoinPath(dll_path.substr(0, slash), L"dokanctl.exe");
+  ASSERT_NE(::GetFileAttributesW(dokanctl.c_str()), INVALID_FILE_ATTRIBUTES)
+      << "Expected dokanctl.exe beside dokan3.dll at "
+      << fstest::core::WideToUtf8(dokanctl);
+  DWORD exit_code = 1;
+  std::string output;
+  ASSERT_TRUE(RunConsoleCommand(dokanctl, QuoteWindowsArg(dokanctl) + L" /l a",
+                                timeout_ms, &exit_code, &output, &error))
+      << error;
+  EXPECT_EQ(exit_code, 0u) << output;
+  EXPECT_EQ(output.find("\\DosDevices\\"), std::string::npos) << output;
+  EXPECT_NE(output.find(fstest::core::WideToUtf8(disk_mount.mount_point())),
+            std::string::npos)
+      << output;
+  // dokanctl prints via fwprintf in the default "C" locale (dokanctl.c), so
+  // compare raw pipe bytes for the %TEMP%-based junction path only when it is
+  // printable ASCII; the exact wide-string SDK path is already asserted above.
+  const std::wstring &dir_mp = dir_mount.mount_point();
+  const bool dir_is_ascii =
+      std::all_of(dir_mp.begin(), dir_mp.end(),
+                  [](wchar_t ch) { return ch >= 0x20 && ch <= 0x7E; });
+  if (dir_is_ascii) {
+    EXPECT_NE(output.find(fstest::core::WideToUtf8(dir_mp)), std::string::npos)
+        << output;
+  }
+  EXPECT_NE(output.find(fstest::core::WideToUtf8(net_mount.mount_point())),
+            std::string::npos)
+      << output;
+  EXPECT_NE(output.find(fstest::core::WideToUtf8(unc_name)), std::string::npos)
+      << output;
+
+  EXPECT_TRUE(net_mount.Unmount(timeout_ms, &error)) << error;
+  EXPECT_TRUE(dir_mount.Unmount(timeout_ms, &error)) << error;
+  EXPECT_TRUE(disk_mount.Unmount(timeout_ms, &error)) << error;
 }
 
 }  // namespace

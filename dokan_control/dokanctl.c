@@ -259,7 +259,7 @@ static int HandleUnloadOption(int argc) {
 
 static int HandleListOption(VOID) {
   ULONG nbRead = 0;
-  PDOKAN_MOUNT_POINT_INFO dokanMountPointInfo =
+  const DOKAN_MOUNT_POINT_INFO *dokanMountPointInfo =
       DokanGetMountPointList(FALSE, &nbRead);
   if (dokanMountPointInfo == NULL) {
     fwprintf(stderr, L"  Cannot retrieve mount point list.\n");
@@ -267,10 +267,11 @@ static int HandleListOption(VOID) {
   }
 
   fwprintf(stdout, L"  Mount points: %lu\n", nbRead);
-  for (ULONG p = 0; p < nbRead; ++p) {
+  const DOKAN_MOUNT_POINT_INFO *entry = dokanMountPointInfo;
+  for (ULONG p = 0; p < nbRead && entry != NULL;
+       ++p, entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry)) {
     fwprintf(stdout, L"  %lu# MountPoint: %ls - UNC: %ls - DeviceName: %ls\n",
-             p, dokanMountPointInfo[p].MountPoint,
-             dokanMountPointInfo[p].UNCName, dokanMountPointInfo[p].DeviceName);
+             p, entry->MountPoint, entry->UNCName, entry->DeviceName);
   }
   DokanReleaseMountPointList(dokanMountPointInfo);
   return EXIT_SUCCESS;

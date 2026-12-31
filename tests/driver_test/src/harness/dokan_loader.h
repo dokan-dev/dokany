@@ -24,6 +24,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/dokan_headers.h"
 
 #include <string>
+#include <type_traits>
 
 namespace dokan_driver_test {
 
@@ -39,8 +40,14 @@ struct DokanApi {
   using FnWaitForFileSystemClosed = DWORD(DOKANAPI *)(DOKAN_HANDLE, DWORD);
   using FnCloseHandle = VOID(DOKANAPI *)(DOKAN_HANDLE);
   using FnRemoveMountPoint = BOOL(DOKANAPI *)(LPCWSTR);
-  using FnGetMountPointList = PDOKAN_MOUNT_POINT_INFO(DOKANAPI *)(BOOL, PULONG);
-  using FnReleaseMountPointList = VOID(DOKANAPI *)(PDOKAN_MOUNT_POINT_INFO);
+  using FnGetMountPointList =
+      const DOKAN_MOUNT_POINT_INFO *(DOKANAPI *)(BOOL, PULONG);
+  using FnReleaseMountPointList =
+      VOID(DOKANAPI *)(const DOKAN_MOUNT_POINT_INFO *);
+  static_assert(
+      std::is_same_v<FnGetMountPointList, decltype(&DokanGetMountPointList)>);
+  static_assert(std::is_same_v<FnReleaseMountPointList,
+                               decltype(&DokanReleaseMountPointList)>);
   using FnResetTimeout = BOOL(DOKANAPI *)(ULONG, const DOKAN_FILE_INFO *);
   using FnOpenRequestorToken = HANDLE(DOKANAPI *)(const DOKAN_FILE_INFO *);
   using FnNotifyCreate = BOOL(DOKANAPI *)(DOKAN_HANDLE, LPCWSTR, BOOL);

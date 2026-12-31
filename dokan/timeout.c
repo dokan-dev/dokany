@@ -43,6 +43,11 @@ BOOL DOKANAPI DokanResetTimeout(ULONG Timeout,
     return FALSE;
   }
 
+  if (!GetRawDeviceName(ioEvent->DokanInstance->DeviceName, rawDeviceName,
+                        ARRAYSIZE(rawDeviceName))) {
+    return FALSE;
+  }
+
   eventInfo = (PEVENT_INFORMATION)malloc(eventInfoSize);
   if (eventInfo == NULL) {
     SetLastError(ERROR_OUTOFMEMORY);
@@ -53,7 +58,6 @@ BOOL DOKANAPI DokanResetTimeout(ULONG Timeout,
   eventInfo->Length = sizeof(EVENT_INFORMATION);
   eventInfo->SerialNumber = ioEvent->EventContext->SerialNumber;
   eventInfo->Operation.ResetTimeout.Timeout = Timeout;
-  GetRawDeviceName(ioEvent->DokanInstance->DeviceName, rawDeviceName, MAX_PATH);
   const DOKAN_LOG_CONFIG *prevLogConfig =
       DokanSetThreadLogConfig(&ioEvent->DokanInstance->LogConfig);
   status = SendToDevice(rawDeviceName, FSCTL_RESET_TIMEOUT, eventInfo,

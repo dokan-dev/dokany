@@ -746,6 +746,24 @@ extern "C" {
 
 /** @} */
 
+/**
+ * \defgroup DOKAN_FILE_SYSTEM_TYPE DOKAN_FILE_SYSTEM_TYPE
+ * \brief File system device types reported in
+ *        \ref DOKAN_MOUNT_POINT_INFO.Type.
+ */
+/** @{ */
+
+#ifndef DOKAN_DISK_FILE_SYSTEM
+/** Local disk file system mount (default). */
+#define DOKAN_DISK_FILE_SYSTEM 0u
+#endif
+#ifndef DOKAN_NETWORK_FILE_SYSTEM
+/** Network redirector file system mount (\ref DOKAN_OPTION_NETWORK). */
+#define DOKAN_NETWORK_FILE_SYSTEM 1u
+#endif
+
+/** @} */
+
 /*
  * Pin all public structs and unions to 8-byte packing (/Zp8) so their layouts
  * do not depend on a caller's ambient /Zp or #pragma pack setting.
@@ -816,22 +834,117 @@ typedef struct _DOKAN_IO_SECURITY_CONTEXT {
 
 /**
  * \struct DOKAN_MOUNT_POINT_INFO
- * \brief Active Dokan mount point entry returned by \ref DokanGetMountPointList.
+ * \brief Extensible active Dokan mount point entry returned by
+ *        \ref DokanGetMountPointList.
+ *
+ * Entries are stored inside a single library-owned arena allocation, each
+ * 8-byte aligned, with variable-length NUL-terminated UTF-16 strings stored in
+ * the same arena. Array indexing (\c list[i]) is forbidden because entries are
+ * separated by variable strides (and future 3.x releases may grow
+ * \ref DOKAN_MOUNT_POINT_INFO.StructSize); always walk entries using
+ * \ref DOKAN_NEXT_MOUNT_POINT_INFO bounded by \c *nbRead, and do not
+ * dereference the returned sentinel when \c *nbRead is \c 0. All entries and
+ * their \c LPCWSTR fields remain valid only until
+ * \ref DokanReleaseMountPointList is called.
  */
 typedef struct _DOKAN_MOUNT_POINT_INFO {
-  /** File system device type (disk or network). */
+  /**
+   * Byte size of this entry's fixed header (at least
+   * \ref DOKAN_MOUNT_POINT_INFO_V3_0_SIZE; set to
+   * \c sizeof(DOKAN_MOUNT_POINT_INFO) by the loaded library). Callers compiled
+   * against a newer 3.x header must check
+   * \ref DOKAN_MOUNT_POINT_INFO.StructSize before reading any 3.x tail field.
+   */
+  ULONG StructSize;
+  /**
+   * 8-byte-aligned byte offset from the start of this entry to the next entry
+   * in the arena, or \c 0 on the final entry.
+   */
+  ULONG NextEntryOffset;
+  /**
+   * File system device type: \ref DOKAN_DISK_FILE_SYSTEM (\c 0u) or
+   * \ref DOKAN_NETWORK_FILE_SYSTEM (\c 1u).
+   */
   ULONG Type;
-  /** Mount point, such as \c "M:\\" (drive letter) or an NTFS directory path. */
-  WCHAR MountPoint[MAX_PATH];
-  /** UNC name used for a network volume, or an empty string. */
-  WCHAR UNCName[64];
-  /** Kernel disk device name. */
-  WCHAR DeviceName[64];
   /** Session ID of the mounting process, or \c (ULONG)-1 for all sessions. */
   ULONG SessionId;
-  /** Bitmask of mount options active on this mount point. */
+  /**
+   * Bitmask of \ref DOKAN_OPTION flags active on this mount point, translated
+   * from the driver's wire flags (never raw \c DOKAN_EVENT_* bits).
+   *
+   * \ref DOKAN_OPTION_NETWORK is set when \ref DOKAN_MOUNT_POINT_INFO.Type is
+   * \ref DOKAN_NETWORK_FILE_SYSTEM. \ref DOKAN_OPTION_ALLOW_IPC_BATCHING
+   * reflects the effective IPC batching mode sent to the driver. Bits 13..55
+   * (excluding SDK-only bit 18, which is reserved-zero on the wire) are mapped
+   * 1:1, and \ref DOKAN_OPTION_PRIVATE_MASK (bits 56..63) is preserved
+   * unchanged from the wire entry (the standard upstream driver masks private
+   * bits off at mount time). Userland-only logging flags
+   * (\ref DOKAN_OPTION_DEBUG and \ref DOKAN_OPTION_STDERR) are never set, and
+   * wire-only flags (\c DOKAN_EVENT_DRIVE_LETTER_IN_USE,
+   * \c DOKAN_EVENT_DEBUG_LOCK, and \c DOKAN_EVENT_DEBUG_OPLOCKS) are not mapped
+   * into \ref DOKAN_OPTION.
+   */
   ULONG64 MountOptions;
+  /**
+   * Non-\c NULL, NUL-terminated mount point stored in the same arena
+   * (\c L"" when empty). Any leading \c \\DosDevices\\ wire prefix (matched
+   * ASCII case-insensitively) is stripped, and a stripped bare drive letter
+   * such as \c \\DosDevices\\M: is normalized to \c "M:\\"; directory mount
+   * points such as \c \\DosDevices\\C:\\mount\\dokan become
+   * \c "C:\\mount\\dokan".
+   */
+  LPCWSTR MountPoint;
+  /**
+   * Non-\c NULL, NUL-terminated UNC name used for a network volume stored in
+   * the same arena, or \c L"" when empty.
+   */
+  LPCWSTR UNCName;
+  /**
+   * Non-\c NULL, NUL-terminated kernel device name stored in the same arena, or
+   * \c L"" when empty.
+   */
+  LPCWSTR DeviceName;
+  /**
+   * Reserved pointer for future 3.x use (keeps an even pointer count). Always
+   * \c NULL in Dokan 3.0.0.
+   */
+  PVOID ReservedPtr;
+  /* Future 3.x tail fields (for example VolumeId, #136, and VisibilityFlags,
+   * #1328) append here in multiples of 8 bytes. */
 } DOKAN_MOUNT_POINT_INFO, *PDOKAN_MOUNT_POINT_INFO;
+
+/** Pointer to a constant \ref DOKAN_MOUNT_POINT_INFO. */
+typedef const DOKAN_MOUNT_POINT_INFO *PCDOKAN_MOUNT_POINT_INFO;
+
+#if defined(_WIN64) || defined(__LP64__)
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_MOUNT_POINT_INFO layout
+ * (40 bytes on 32-bit targets, 56 bytes on 64-bit targets).
+ */
+#define DOKAN_MOUNT_POINT_INFO_V3_0_SIZE 56u
+#else
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_MOUNT_POINT_INFO layout
+ * (40 bytes on 32-bit targets, 56 bytes on 64-bit targets).
+ */
+#define DOKAN_MOUNT_POINT_INFO_V3_0_SIZE 40u
+#endif
+
+/**
+ * \brief Advance to the next \ref DOKAN_MOUNT_POINT_INFO entry in an arena
+ *        returned by \ref DokanGetMountPointList.
+ *
+ * \param entry Non-\c NULL pointer to a valid entry in a non-empty list
+ *        (\c *nbRead > 0). Evaluated more than once; do not pass an expression
+ *        with side effects.
+ * \return Pointer to the next 8-byte-aligned entry, or \c NULL when \a entry is
+ *         the final entry (\c NextEntryOffset == 0).
+ */
+#define DOKAN_NEXT_MOUNT_POINT_INFO(entry)                         \
+  ((entry)->NextEntryOffset == 0u                                  \
+       ? NULL                                                      \
+       : (const DOKAN_MOUNT_POINT_INFO *)((const UCHAR *)(entry) + \
+                                          (entry)->NextEntryOffset))
 
 /**
  * \struct DOKAN_BASIC_INFORMATION
@@ -1091,22 +1204,36 @@ typedef struct _DOKAN_OPTIONS {
   /** Reserved for future 3.x use. All three bytes must be \c 0. */
   UCHAR Reserved0[3];
   /**
-   * Non-empty NUL-terminated mount point (up to `MAX_PATH - 1` wide characters;
+   * Non-empty NUL-terminated mount point (up to 32754 wide characters excluding
+   * the trailing NUL, leaving room for the kernel's 12-character
+   * \c \\DosDevices\\ prefix and NUL terminator in a 16-bit \c UNICODE_STRING;
    * deep-copied during mount). May be a drive letter such as \c "M:\\" (or
    * \c "M:" / \c "M") or an existing empty folder path matching
    * \c "X:\\subpath" (such as \c "C:\\mount\\dokan") on an NTFS partition
-   * without \c ".." segments. Empty or \c NULL values are rejected with
-   * \ref DOKAN_MOUNT_POINT_ERROR.
+   * without \c ".." segments. Trailing backslashes on directory mount points
+   * are stripped from the active mount-point name registered with the driver
+   * (and passed to \ref DOKAN_OPERATIONS.Mounted) while keeping the
+   * \ref DOKAN_OPTIONS.MountPoint snapshot unchanged; values that shrink below
+   * 4 characters (such as \c "C:\\\\") are rejected with
+   * \ref DOKAN_MOUNT_POINT_ERROR and \c ERROR_INVALID_PARAMETER. Empty or
+   * \c NULL values are rejected with \ref DOKAN_MOUNT_POINT_ERROR; values
+   * exceeding 32754 wide characters are rejected with \ref
+   * DOKAN_MOUNT_POINT_ERROR and
+   * \c ERROR_FILENAME_EXCED_RANGE.
    */
   LPCWSTR MountPoint;
   /**
-   * Optional NUL-terminated UNC name for the Network Redirector (up to 63 wide
-   * characters; deep-copied during mount). Must be non-\c NULL for
-   * \ref DOKAN_OPTION_NETWORK drive-letter mounts (pass `L""` to omit MUP UNC
-   * registration), and must be \c NULL or `L""` when \ref DOKAN_OPTION_NETWORK
-   * is not set. A non-empty value on a network mount registers a machine-global
-   * MUP provider and requires a privileged caller even when
-   * \ref DOKAN_OPTION_CURRENT_SESSION is set; see \ref DOKAN_OPTION_NETWORK.
+   * Optional NUL-terminated UNC name for the Network Redirector (up to 32766
+   * wide characters excluding the trailing NUL so it fits with its NUL
+   * terminator in a 16-bit \c UNICODE_STRING; deep-copied during mount). Must
+   * be non-\c NULL for \ref DOKAN_OPTION_NETWORK drive-letter mounts (pass
+   * `L""` to omit MUP UNC registration), and must be \c NULL or `L""` when
+   * \ref DOKAN_OPTION_NETWORK is not set. Values exceeding 32766 wide
+   * characters on a network mount are rejected with
+   * \ref DOKAN_MOUNT_POINT_ERROR and \c ERROR_FILENAME_EXCED_RANGE. A non-empty
+   * value on a network mount registers a machine-global MUP provider and
+   * requires a privileged caller even when \ref DOKAN_OPTION_CURRENT_SESSION is
+   * set; see \ref DOKAN_OPTION_NETWORK.
    * \see <a
    * href="https://msdn.microsoft.com/en-us/library/windows/hardware/ff556761(v=vs.85).aspx">Support
    * for UNC Naming</a>
@@ -2481,10 +2608,16 @@ BOOL DOKANAPI DokanUnmount(WCHAR DriveLetter);
 /**
  * \brief Unmount a Dokan device from a mount point
  *
- * \param MountPoint Mount point to unmount (\c "Z", \c "Z:", \c "Z:\\",
- *        \c "Z:\\MyMountPoint").
+ * \param MountPoint Mount point to unmount (\c "Z", \c "Z:", \c "Z:\\", or a
+ *        directory path such as \c "Z:\\MyMountPoint" up to 32754 wide
+ *        characters excluding the trailing NUL). Trailing backslashes on
+ *        directory paths are stripped before lookup (allowing one extra
+ *        trailing backslash, up to 32755 wide characters total).
  * \return \c TRUE if device was unmounted or \c FALSE in case of failure or
- * device not found.
+ *         device not found (with \c GetLastError() set, including
+ *         \c ERROR_INVALID_PARAMETER for \c NULL, empty, or malformed short
+ *         non-drive-letter paths, and \c ERROR_FILENAME_EXCED_RANGE when the
+ *         length limit is exceeded).
  */
 BOOL DOKANAPI DokanRemoveMountPoint(LPCWSTR MountPoint);
 
@@ -2652,10 +2785,23 @@ HANDLE DOKANAPI DokanOpenRequestorToken(const DOKAN_FILE_INFO *DokanFileInfo);
 /**
  * \brief Get active Dokan mount points.
  *
- * Returned array needs to be released by calling
- * \ref DokanReleaseMountPointList. When no matching mount points exist, this
- * function returns a valid non-NULL allocation with \c *nbRead set to 0, which
- * must still be released with \ref DokanReleaseMountPointList.
+ * Returns a single dynamically allocated arena containing \c *nbRead
+ * 8-byte-aligned \ref DOKAN_MOUNT_POINT_INFO entries and their NUL-terminated
+ * strings, which must be released by calling \ref DokanReleaseMountPointList.
+ * Array indexing (\c list[i]) is forbidden; walk the entries with
+ * \ref DOKAN_NEXT_MOUNT_POINT_INFO bounded by \c *nbRead.
+ *
+ * When no matching mount points exist, this function returns a valid
+ * non-\c NULL sentinel allocation with \c *nbRead set to \c 0. Do not
+ * dereference entry fields when \c *nbRead is \c 0; still release the sentinel
+ * with \ref DokanReleaseMountPointList.
+ *
+ * On failure, this function returns \c NULL with \c GetLastError() set (for
+ * example, \c ERROR_INVALID_PARAMETER when \a nbRead is \c NULL,
+ * \c ERROR_OUTOFMEMORY on allocation failure or size overflow,
+ * \c ERROR_INVALID_DATA on a malformed driver response, or
+ * \c ERROR_ACCESS_DENIED when unauthorized) and sets \c *nbRead to \c 0 when
+ * \a nbRead is non-\c NULL.
  *
  * Sandboxed (restricted, AppContainer, or below-Medium integrity) and
  * sub-SecurityImpersonation callers are rejected with \c ERROR_ACCESS_DENIED
@@ -2663,24 +2809,35 @@ HANDLE DOKANAPI DokanOpenRequestorToken(const DOKAN_FILE_INFO *DokanFileInfo);
  * mounts in their own session; elevated administrators or callers holding
  * \c SeLoadDriverPrivilege see mounts across all sessions.
  *
- * \param uncOnly Get only instances that have UNC Name.
- * \param nbRead Number of instances successfully retrieved.
- * \return Allocated array of DOKAN_MOUNT_POINT_INFO (possibly with
- *         \c *nbRead == 0 when empty), or \c NULL on error.
+ * \note The return type uses \ref PCDOKAN_MOUNT_POINT_INFO (an exact alias for
+ *       `const DOKAN_MOUNT_POINT_INFO *`) so \c DOKANAPI's
+ *       `__declspec(dllimport)` remains in the declaration specifiers rather
+ *       than after a `*` declarator.
+ *
+ * \param uncOnly Get only instances that have a non-empty UNC name.
+ * \param nbRead Receives the number of mount point entries returned (must be
+ *        non-\c NULL).
+ * \return Pointer to the first \ref DOKAN_MOUNT_POINT_INFO entry in the
+ *         allocated arena (or a non-\c NULL sentinel with \c *nbRead == 0 when
+ *         empty), or \c NULL on error with \c GetLastError() set.
  */
-PDOKAN_MOUNT_POINT_INFO DOKANAPI DokanGetMountPointList(BOOL uncOnly, PULONG nbRead);
+PCDOKAN_MOUNT_POINT_INFO DOKANAPI DokanGetMountPointList(_In_ BOOL uncOnly,
+                                                         _Out_ PULONG nbRead);
 
 /**
- * \brief Release Mount point list resources from \ref DokanGetMountPointList.
+ * \brief Release mount point list resources from \ref DokanGetMountPointList.
  *
- * After \ref DokanGetMountPointList call you will receive a dynamically
- * allocated array of DOKAN_MOUNT_POINT_INFO. This array needs to be released
- * when no longer needed by calling this function.
+ * Releases the single-allocation \ref DOKAN_MOUNT_POINT_INFO arena returned by
+ * \ref DokanGetMountPointList (including the empty-list sentinel when
+ * \c *nbRead == 0). All entry pointers and their \c MountPoint, \c UNCName, and
+ * \c DeviceName strings become invalid once this function is called. Passing
+ * \c NULL is a safe no-op.
  *
- * \param list Allocated array of DOKAN_MOUNT_POINT_INFO from \ref
- * DokanGetMountPointList.
+ * \param list Allocated \ref DOKAN_MOUNT_POINT_INFO arena returned by
+ *        \ref DokanGetMountPointList, or \c NULL.
  */
-VOID DOKANAPI DokanReleaseMountPointList(PDOKAN_MOUNT_POINT_INFO list);
+VOID DOKANAPI
+DokanReleaseMountPointList(_In_opt_ const DOKAN_MOUNT_POINT_INFO *list);
 
 /**
  * \brief Convert \ref DOKAN_OPERATIONS.ZwCreateFile parameters to <a

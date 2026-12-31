@@ -9673,6 +9673,40 @@ TEST(IoctlSecurityAndBoundsSuite,
   slot_guard.Disarm();
 }
 
+void ExpectPrivateBitsMaskedInMountList(wchar_t drive_letter) {
+  const auto &api = GetDokanApi();
+  if (!api.loaded() || api.GetMountPointList == nullptr ||
+      api.ReleaseMountPointList == nullptr) {
+    return;
+  }
+  ULONG mp_count = 0;
+  const DOKAN_MOUNT_POINT_INFO *mp_list =
+      api.GetMountPointList(/*uncOnly=*/FALSE, &mp_count);
+  EXPECT_NE(mp_list, nullptr);
+  if (mp_list == nullptr) {
+    return;
+  }
+  const std::wstring expected_mp =
+      std::wstring(1u, static_cast<wchar_t>(::towupper(drive_letter))) + L":\\";
+  bool found_mount = false;
+  const DOKAN_MOUNT_POINT_INFO *entry = mp_list;
+  for (ULONG i = 0; i < mp_count && entry != nullptr;
+       ++i, entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry)) {
+    if (::_wcsicmp(entry->MountPoint, expected_mp.c_str()) != 0) {
+      continue;
+    }
+    found_mount = true;
+    EXPECT_EQ(entry->StructSize,
+              static_cast<ULONG>(sizeof(DOKAN_MOUNT_POINT_INFO)));
+    EXPECT_EQ(entry->ReservedPtr, nullptr);
+    EXPECT_EQ(entry->Type, static_cast<ULONG>(DOKAN_DISK_FILE_SYSTEM));
+    EXPECT_EQ(entry->MountOptions & DOKAN_OPTION_PRIVATE_MASK, 0ULL);
+    break;
+  }
+  EXPECT_TRUE(found_mount);
+  api.ReleaseMountPointList(mp_list);
+}
+
 TEST(IoctlSecurityAndBoundsSuite,
      EventStartValidatesFramingAndMasksPrivateBits) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
@@ -9877,31 +9911,7 @@ TEST(IoctlSecurityAndBoundsSuite,
   EXPECT_EQ(info.SupportedFeatures & DOKAN_FEATURE_PRIVATE_MASK, 0ULL);
   EXPECT_EQ(info.ActiveFeatures, 0ULL);
   EXPECT_EQ(info.DetailStatus, STATUS_SUCCESS);
-  const auto &api = GetDokanApi();
-  if (api.loaded() && api.GetMountPointList != nullptr &&
-      api.ReleaseMountPointList != nullptr) {
-    ULONG mp_count = 0;
-    PDOKAN_MOUNT_POINT_INFO mp_list =
-        api.GetMountPointList(/*uncOnly=*/FALSE, &mp_count);
-    EXPECT_NE(mp_list, nullptr);
-    if (mp_list != nullptr) {
-      const std::wstring expected_mp =
-          std::wstring(L"\\DosDevices\\") +
-          static_cast<wchar_t>(::towupper(slot.mount_point()[0])) + L":";
-      bool found_mount = false;
-      for (ULONG i = 0; i < mp_count; ++i) {
-        if (::_wcsicmp(mp_list[i].MountPoint, expected_mp.c_str()) == 0) {
-          found_mount = true;
-          EXPECT_EQ(mp_list[i].Type,
-                    static_cast<ULONG>(DOKAN_DISK_FILE_SYSTEM));
-          EXPECT_EQ(mp_list[i].MountOptions & DOKAN_EVENT_PRIVATE_MASK, 0ULL);
-          break;
-        }
-      }
-      EXPECT_TRUE(found_mount);
-      api.ReleaseMountPointList(mp_list);
-    }
-  }
+  ExpectPrivateBitsMaskedInMountList(slot.mount_point()[0]);
   ReleaseDeviceByDriverInfo(info, timeout_ms);
   ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
   slot_guard.Disarm();
@@ -10588,6 +10598,37 @@ struct ExtendedNestedDirsGuard {
   }
 };
 
+void ExpectSdkMountPointMatches(const std::wstring &expected_mount_point,
+                                const std::wstring &expected_device_nt,
+                                ULONG expected_type, ULONG64 expected_options) {
+  const auto &api = GetDokanApi();
+  ULONG count = 0;
+  const DOKAN_MOUNT_POINT_INFO *list =
+      api.GetMountPointList(/*uncOnly=*/FALSE, &count);
+  ASSERT_NE(list, nullptr) << fstest::core::FormatWin32Error(::GetLastError());
+  bool found = false;
+  const DOKAN_MOUNT_POINT_INFO *entry = list;
+  for (ULONG i = 0; i < count && entry != nullptr;
+       ++i, entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry)) {
+    if (expected_mount_point == entry->MountPoint) {
+      found = true;
+      EXPECT_EQ(entry->StructSize,
+                static_cast<ULONG>(sizeof(DOKAN_MOUNT_POINT_INFO)));
+      EXPECT_EQ(entry->ReservedPtr, nullptr);
+      EXPECT_EQ(entry->Type, expected_type);
+      EXPECT_EQ(entry->MountOptions, expected_options);
+      EXPECT_STREQ(entry->UNCName, L"");
+      if (!expected_device_nt.empty()) {
+        EXPECT_EQ(std::wstring(entry->DeviceName), expected_device_nt);
+      }
+      break;
+    }
+  }
+  api.ReleaseMountPointList(list);
+  EXPECT_TRUE(found) << "missing stripped mount point of length "
+                     << expected_mount_point.size();
+}
+
 TEST(IoctlSecurityAndBoundsSuite,
      LongDirectoryMountPointRoundTripsAndReleases) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
@@ -10664,6 +10705,9 @@ TEST(IoctlSecurityAndBoundsSuite,
     EXPECT_TRUE(decoded.unc_name.empty());
     EXPECT_EQ(decoded.device_name,
               KernelDeviceToNtPath(ExtractDriverDeviceName(info)));
+    ExpectSdkMountPointMatches(
+        long_dir, KernelDeviceToNtPath(ExtractDriverDeviceName(info)),
+        static_cast<ULONG>(DOKAN_DISK_FILE_SYSTEM), DOKAN_OPTION_MOUNT_MANAGER);
 
     RawEventStartParams dup_params;
     dup_params.mount_point = long_dir;
@@ -10742,6 +10786,12 @@ TEST(IoctlSecurityAndBoundsSuite,
     EXPECT_TRUE(decoded.unc_name.empty());
     EXPECT_EQ(decoded.device_name,
               KernelDeviceToNtPath(ExtractDriverDeviceName(info)));
+    // Exercises DokanGetMountPointList's 16 KiB -> 128 KiB ERROR_MORE_DATA
+    // growth loop on a 65532-byte normalized wire MountPoint.
+    ExpectSdkMountPointMatches(
+        max_dir, KernelDeviceToNtPath(ExtractDriverDeviceName(info)),
+        static_cast<ULONG>(DOKAN_DISK_FILE_SYSTEM),
+        DOKAN_OPTION_CURRENT_SESSION);
 
     ExpectEventStartFailedInfo("duplicate_max_dir_mount", global.value->get(),
                                PackEventStart(params),
@@ -10757,6 +10807,124 @@ TEST(IoctlSecurityAndBoundsSuite,
     mount_guard.armed = false;
     ASSERT_TRUE(WaitUntilMountAbsent(max_dir, timeout_ms));
   }
+}
+
+// Verifies DokanCreateFileSystem, DokanGetMountPointList, DokanNotifyUpdate,
+// and DokanRemoveMountPoint handle a real NTFS directory mount point exceeding
+// MAX_PATH (260 WCHARs) both with and without DOKAN_OPTION_MOUNT_MANAGER.
+TEST(IoctlSecurityAndBoundsSuite,
+     SdkLongDirectoryMountPointRoundTripsAndUnmounts) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const auto &api = GetDokanApi();
+
+  MountSlot dir_slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveJunctionDir(&dir_slot, &error)) << error;
+  SlotAbandonGuard dir_guard(&dir_slot);
+
+  std::wstring long_dir = dir_slot.mount_point();
+  while (long_dir.size() > 3u && long_dir.back() == L'\\') {
+    long_dir.pop_back();
+  }
+  bool still_mounted = false;
+  ExtendedNestedDirsGuard nested_guard;
+  nested_guard.keep = &still_mounted;
+  nested_guard.host_slot = &dir_slot;
+  for (int seg = 0; long_dir.size() < 320u; ++seg) {
+    long_dir.push_back(L'\\');
+    long_dir += L"u" + std::to_wstring(seg) + L"_" +
+                std::wstring(77u, static_cast<wchar_t>(L'a' + (seg % 26)));
+    const std::wstring ext = ToExtendedWin32Path(long_dir);
+    ASSERT_NE(::CreateDirectoryW(ext.c_str(), nullptr), FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+    nested_guard.dirs.push_back(long_dir);
+  }
+  ASSERT_GT(long_dir.size(), size_t{MAX_PATH});
+  const std::wstring ext_long_dir = ToExtendedWin32Path(long_dir);
+
+  struct Case {
+    const char *name;
+    bool use_mount_manager;
+    bool mount_trailing_slash;
+    bool remove_with_slash;
+  };
+  const Case kCases[] = {
+      {"mount_manager", true, false, false},
+      {"legacy_junction", false, false, true},
+      {"mount_manager_trailing_slash", true, true, true},
+      {"legacy_junction_trailing_slash", false, true, true},
+  };
+  for (const Case &tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    auto fs = ControllableFs::Create(L"SdkLongDir");
+    const std::vector<uint8_t> payload = {'l', 'o', 'n', 'g', '!'};
+    fs->SeedFile(L"\\hello.txt", payload);
+
+    const std::wstring with_slash = long_dir + L"\\";
+    MountConfig cfg;
+    cfg.kind = MountKind::kJunction;
+    cfg.explicit_mount_point = tc.mount_trailing_slash ? with_slash : long_dir;
+    cfg.single_thread = true;
+    cfg.extra_options =
+        tc.use_mount_manager ? DOKAN_OPTION_MOUNT_MANAGER : 0ULL;
+
+    ScopedMount mount;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    still_mounted = true;
+    // Active mount-point name reported to Mounted is canonicalized without
+    // trailing backslashes so it matches the kernel release lookup key.
+    EXPECT_EQ(mount.mount_point(), long_dir);
+
+    const DWORD mounted_attrs = ::GetFileAttributesW(ext_long_dir.c_str());
+    EXPECT_NE(mounted_attrs, INVALID_FILE_ATTRIBUTES);
+    if (mounted_attrs != INVALID_FILE_ATTRIBUTES) {
+      EXPECT_NE(mounted_attrs & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+    }
+
+    ExpectSdkMountPointMatches(long_dir, /*expected_device_nt=*/L"",
+                               static_cast<ULONG>(DOKAN_DISK_FILE_SYSTEM),
+                               cfg.extra_options);
+
+    const std::wstring ext_file = ext_long_dir + L"\\hello.txt";
+    fstest::core::UniqueHandle file_h(
+        ::CreateFileW(ext_file.c_str(), GENERIC_READ, kShareAll, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    EXPECT_TRUE(file_h.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    if (file_h.valid()) {
+      std::array<char, 16> buf{};
+      DWORD bytes_read = 0;
+      EXPECT_NE(
+          ::ReadFile(file_h.get(), buf.data(), static_cast<DWORD>(buf.size()),
+                     &bytes_read, nullptr),
+          FALSE);
+      EXPECT_EQ(std::string_view(buf.data(), bytes_read), "long!");
+      file_h.reset();
+    }
+
+    const std::wstring plain_file = long_dir + L"\\hello.txt";
+    const std::wstring other_file = long_dir + L"2\\hello.txt";
+    EXPECT_NE(api.NotifyUpdate(mount.dokan_handle(), plain_file.c_str()),
+              FALSE);
+    EXPECT_NE(api.NotifyUpdate(mount.dokan_handle(), ext_file.c_str()), FALSE);
+    EXPECT_EQ(api.NotifyUpdate(mount.dokan_handle(), other_file.c_str()),
+              FALSE);
+
+    if (tc.remove_with_slash) {
+      EXPECT_NE(api.RemoveMountPoint(with_slash.c_str()), FALSE)
+          << fstest::core::FormatWin32Error(::GetLastError());
+    }
+    const bool unmounted = mount.Unmount(timeout_ms, &error);
+    ASSERT_TRUE(unmounted) << error;
+    ASSERT_TRUE(WaitUntilMountAbsent(long_dir, timeout_ms));
+    still_mounted = false;
+
+    const DWORD after_attrs = ::GetFileAttributesW(ext_long_dir.c_str());
+    ASSERT_NE(after_attrs, INVALID_FILE_ATTRIBUTES)
+        << fstest::core::FormatWin32Error(::GetLastError());
+    EXPECT_EQ(after_attrs & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+  }
+  dir_guard.Disarm();
 }
 
 TEST(IoctlSecurityAndBoundsSuite, PackedReplyBatchFramingAndValidation) {
@@ -16076,7 +16244,7 @@ bool SnapshotMountEntries(bool unc_only,
   entries_out->clear();
   const auto &api = GetDokanApi();
   ULONG count = 0;
-  PDOKAN_MOUNT_POINT_INFO list =
+  const DOKAN_MOUNT_POINT_INFO *list =
       api.GetMountPointList(static_cast<BOOL>(unc_only), &count);
   if (list == nullptr) {
     *error_out = "DokanGetMountPointList failed: " +
@@ -16084,11 +16252,20 @@ bool SnapshotMountEntries(bool unc_only,
     return false;
   }
   entries_out->reserve(count);
-  for (ULONG i = 0; i < count; ++i) {
-    entries_out->push_back({list[i].DeviceName, list[i].UNCName, list[i].Type,
-                            list[i].SessionId, list[i].MountOptions});
+  const DOKAN_MOUNT_POINT_INFO *entry = list;
+  ULONG walked = 0;
+  for (; walked < count && entry != nullptr;
+       ++walked, entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry)) {
+    entries_out->push_back({entry->DeviceName, entry->UNCName, entry->Type,
+                            entry->SessionId, entry->MountOptions});
   }
+  const bool chain_ok = (walked == count) && (count == 0 || entry == nullptr);
   api.ReleaseMountPointList(list);
+  if (!chain_ok) {
+    entries_out->clear();
+    *error_out = "DokanGetMountPointList NextEntryOffset chain mismatch";
+    return false;
+  }
   std::sort(entries_out->begin(), entries_out->end(),
             [](const MountEntrySnapshot &a, const MountEntrySnapshot &b) {
               return a.device_name < b.device_name;
@@ -16996,7 +17173,7 @@ TEST(IoctlSecurityAndBoundsSuite, DispatchDriverLogsRequiresPrivilegedCaller) {
   }
 
   // Elevated positive control: DOKAN_EVENT_DISPATCH_DRIVER_LOGS succeeds and
-  // stays set in the active mount entry's MountOptions.
+  // is reported as DOKAN_OPTION_DISPATCH_DRIVER_LOGS in the SDK mount entry.
   for (const ULONG64 flags :
        {DOKAN_EVENT_DISPATCH_DRIVER_LOGS,
         DOKAN_EVENT_CURRENT_SESSION | DOKAN_EVENT_DISPATCH_DRIVER_LOGS}) {
@@ -17011,7 +17188,14 @@ TEST(IoctlSecurityAndBoundsSuite, DispatchDriverLogsRequiresPrivilegedCaller) {
     ASSERT_TRUE(SnapshotActiveMountEntries(&active, &error)) << error;
     const MountEntrySnapshot *entry = FindMountEntryByDevice(active, dev_nt);
     ASSERT_NE(entry, nullptr) << fstest::core::WideToUtf8(dev_nt);
-    EXPECT_NE(entry->mount_options & DOKAN_EVENT_DISPATCH_DRIVER_LOGS, 0ULL);
+    EXPECT_NE(entry->mount_options & DOKAN_OPTION_DISPATCH_DRIVER_LOGS, 0ULL);
+    EXPECT_EQ(entry->mount_options & DOKAN_OPTION_FILELOCK_USER_MODE, 0ULL);
+    const ULONG64 expected_session =
+        (flags & DOKAN_EVENT_CURRENT_SESSION) != 0ULL
+            ? DOKAN_OPTION_CURRENT_SESSION
+            : 0ULL;
+    EXPECT_EQ(entry->mount_options & DOKAN_OPTION_CURRENT_SESSION,
+              expected_session);
     EXPECT_TRUE(session.Release(timeout_ms));
     ASSERT_TRUE(WaitUntilMountAbsent(mp, timeout_ms));
     EXPECT_TRUE(WaitUntilMountDeviceAbsent(dev_nt, timeout_ms));
@@ -17184,7 +17368,8 @@ bool VerifyActiveEmptyUncNetworkMount(const std::wstring &dev_nt,
   }
   if (entry->type != DOKAN_NETWORK_FILE_SYSTEM || !entry->unc_name.empty() ||
       entry->session_id != expected_session_id ||
-      (entry->mount_options & DOKAN_EVENT_CURRENT_SESSION) == 0ULL) {
+      (entry->mount_options & DOKAN_OPTION_NETWORK) == 0ULL ||
+      (entry->mount_options & DOKAN_OPTION_CURRENT_SESSION) == 0ULL) {
     *detail_out =
         "unexpected mount entry: type=" + std::to_string(entry->type) +
         " unc=" + fstest::core::WideToUtf8(entry->unc_name) +
@@ -17659,7 +17844,8 @@ TEST(IoctlSecurityAndBoundsSuite,
   EXPECT_EQ(entry->type, static_cast<ULONG>(DOKAN_NETWORK_FILE_SYSTEM));
   EXPECT_EQ(entry->unc_name, cfg.unc_name);
   EXPECT_EQ(entry->session_id, cur_session_id);
-  EXPECT_NE(entry->mount_options & DOKAN_EVENT_CURRENT_SESSION, 0ULL);
+  EXPECT_NE(entry->mount_options & DOKAN_OPTION_NETWORK, 0ULL);
+  EXPECT_NE(entry->mount_options & DOKAN_OPTION_CURRENT_SESSION, 0ULL);
 
   std::vector<MountEntrySnapshot> active_unc;
   ASSERT_TRUE(SnapshotActiveUncMountEntries(&active_unc, &error)) << error;
@@ -19179,7 +19365,7 @@ TEST(IoctlSecurityAndBoundsSuite,
   std::vector<MountEntrySnapshot> before_mounts;
   ASSERT_TRUE(SnapshotActiveMountEntries(&before_mounts, &error)) << error;
   for (const auto &entry : before_mounts) {
-    ASSERT_EQ(entry.mount_options & DOKAN_EVENT_DISPATCH_DRIVER_LOGS, 0ULL)
+    ASSERT_EQ(entry.mount_options & DOKAN_OPTION_DISPATCH_DRIVER_LOGS, 0ULL)
         << "Pre-existing logging mount prevents testing 1 -> 0 drain: "
         << fstest::core::WideToUtf8(entry.device_name);
   }

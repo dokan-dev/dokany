@@ -170,22 +170,44 @@ auto OpenDirectoryForRelative(std::wstring_view path) {
                          OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
 }
 
+struct MountPointInfoSnapshot {
+  ULONG struct_size = 0;
+  ULONG type = 0;
+  ULONG session_id = 0;
+  ULONG64 mount_options = 0;
+  std::wstring mount_point;
+  std::wstring unc_name;
+  std::wstring device_name;
+  PVOID reserved_ptr = nullptr;
+};
+
 bool FindMountPointInfoByDevice(std::wstring_view device_name,
-                                DOKAN_MOUNT_POINT_INFO *info_out) {
+                                MountPointInfoSnapshot *info_out,
+                                bool unc_only = false) {
   const auto &api = GetDokanApi();
   if (!api.loaded()) {
     return false;
   }
   ULONG count = 0;
-  PDOKAN_MOUNT_POINT_INFO list =
-      api.GetMountPointList(/*uncOnly=*/FALSE, &count);
+  const DOKAN_MOUNT_POINT_INFO *list =
+      api.GetMountPointList(static_cast<BOOL>(unc_only), &count);
   if (list == nullptr) {
     return false;
   }
   bool found = false;
-  for (ULONG i = 0; i < count; ++i) {
-    if (EqualsIgnoreCase(list[i].DeviceName, device_name)) {
-      *info_out = list[i];
+  const DOKAN_MOUNT_POINT_INFO *entry = list;
+  for (ULONG i = 0; i < count && entry != nullptr;
+       ++i, entry = DOKAN_NEXT_MOUNT_POINT_INFO(entry)) {
+    if (EqualsIgnoreCase(entry->DeviceName, device_name)) {
+      // Copy strings before releasing the single-allocation arena.
+      info_out->struct_size = entry->StructSize;
+      info_out->type = entry->Type;
+      info_out->session_id = entry->SessionId;
+      info_out->mount_options = entry->MountOptions;
+      info_out->mount_point = entry->MountPoint;
+      info_out->unc_name = entry->UNCName;
+      info_out->device_name = entry->DeviceName;
+      info_out->reserved_ptr = entry->ReservedPtr;
       found = true;
       break;
     }
@@ -807,12 +829,15 @@ TEST(UncRoutingSuite, LocalAndDirectoryMountRejectsUncNameAndDoesNotStrip) {
     std::wstring device_name;
     ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &device_name, &error))
         << error;
-    DOKAN_MOUNT_POINT_INFO info{};
+    MountPointInfoSnapshot info{};
     ASSERT_TRUE(FindMountPointInfoByDevice(device_name, &info))
         << "device=" << WideToUtf8(device_name);
-    EXPECT_EQ(info.Type, static_cast<ULONG>(DOKAN_DISK_FILE_SYSTEM));
-    EXPECT_EQ(info.UNCName[0], L'\0')
-        << "stored_unc=" << WideToUtf8(info.UNCName);
+    EXPECT_EQ(info.struct_size,
+              static_cast<ULONG>(sizeof(DOKAN_MOUNT_POINT_INFO)));
+    EXPECT_EQ(info.reserved_ptr, nullptr);
+    EXPECT_EQ(info.type, static_cast<ULONG>(DOKAN_DISK_FILE_SYSTEM));
+    EXPECT_TRUE(info.unc_name.empty())
+        << "stored_unc=" << WideToUtf8(info.unc_name);
 
     auto rec = std::make_shared<PathRecorder>();
     AttachCreateRecorder(fs, rec);
@@ -1330,6 +1355,27 @@ TEST(UncRoutingSuite, RawLongUncNameRoundTripsAndRoutesThroughMup) {
     EXPECT_EQ(decoded.unc_name, max_unc);
     EXPECT_EQ(decoded.device_name, device_nt);
 
+    // Also verify DokanGetMountPointList grows past 16 KiB / 64 KiB on
+    // ERROR_MORE_DATA and returns the full 32766-WCHAR UNCName and stripped
+    // drive-letter MountPoint for both uncOnly=FALSE and uncOnly=TRUE.
+    const std::wstring expected_sdk_mp =
+        std::wstring(
+            1u, static_cast<wchar_t>(std::towupper(slot.mount_point()[0]))) +
+        L":\\";
+    for (const bool unc_only : {false, true}) {
+      SCOPED_TRACE(unc_only ? "sdk_unc_only" : "sdk_all");
+      MountPointInfoSnapshot sdk_info{};
+      ASSERT_TRUE(FindMountPointInfoByDevice(device_nt, &sdk_info, unc_only));
+      EXPECT_EQ(sdk_info.struct_size,
+                static_cast<ULONG>(sizeof(DOKAN_MOUNT_POINT_INFO)));
+      EXPECT_EQ(sdk_info.reserved_ptr, nullptr);
+      EXPECT_EQ(sdk_info.type, static_cast<ULONG>(DOKAN_NETWORK_FILE_SYSTEM));
+      EXPECT_EQ(sdk_info.mount_point, expected_sdk_mp);
+      EXPECT_EQ(sdk_info.unc_name, max_unc);
+      EXPECT_EQ(sdk_info.mount_options,
+                DOKAN_OPTION_NETWORK | DOKAN_OPTION_CURRENT_SESSION);
+    }
+
     mount_guard.ReleaseNow();
     ASSERT_TRUE(
         WaitUntilRawDeviceAbsent(global.value->get(), device_nt, timeout_ms));
@@ -1380,6 +1426,75 @@ TEST(UncRoutingSuite, RawLongUncNameRoundTripsAndRoutesThroughMup) {
     ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
     slot_guard.Disarm();
   }
+}
+
+// Verifies DokanCreateFileSystem, DokanGetMountPointList, and DokanNotifyUpdate
+// support a > 64-WCHAR UNCName end to end without truncation or fixed-buffer
+// limits on DOKAN_INSTANCE.UNCName.
+TEST(UncRoutingSuite, SdkLongUncNameMountsListsAndNotifies) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const std::wstring srv_base = MakeUniqueUncServer(L"u");
+  ASSERT_LT(srv_base.size(), 40u);
+  const std::wstring srv = srv_base + std::wstring(50u - srv_base.size(), L'v');
+  const std::wstring long_unc =
+      srv + L"\\" + std::wstring(120u - srv.size() - 4u, L's') + L"END";
+  ASSERT_EQ(long_unc.size(), 120u);
+
+  auto fs = ControllableFs::Create(L"SdkLongUnc");
+  fs->SeedFile(L"\\hello.txt", ToBytes("long-unc-ok"));
+
+  MountConfig cfg;
+  cfg.kind = MountKind::kDriveLetter;
+  cfg.unc_name = long_unc;
+  cfg.single_thread = true;
+  cfg.extra_options = DOKAN_OPTION_NETWORK | DOKAN_OPTION_CURRENT_SESSION |
+                      DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE;
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring device_name;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &device_name, &error))
+      << error;
+  const std::wstring expected_mp =
+      std::wstring(
+          1u, static_cast<wchar_t>(std::towupper(mount.mount_point()[0]))) +
+      L":\\";
+  for (const bool unc_only : {false, true}) {
+    SCOPED_TRACE(unc_only ? "unc_only" : "all");
+    MountPointInfoSnapshot info{};
+    ASSERT_TRUE(FindMountPointInfoByDevice(device_name, &info, unc_only));
+    EXPECT_EQ(info.struct_size,
+              static_cast<ULONG>(sizeof(DOKAN_MOUNT_POINT_INFO)));
+    EXPECT_EQ(info.reserved_ptr, nullptr);
+    EXPECT_EQ(info.type, static_cast<ULONG>(DOKAN_NETWORK_FILE_SYSTEM));
+    EXPECT_EQ(info.mount_point, expected_mp);
+    EXPECT_EQ(info.unc_name, long_unc);
+    EXPECT_EQ(info.mount_options,
+              DOKAN_OPTION_NETWORK | DOKAN_OPTION_CURRENT_SESSION |
+                  DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE);
+  }
+
+  const std::wstring unc_file = L"\\" + long_unc + L"\\hello.txt";
+  auto read_res = ReadFileContents(unc_file);
+  ASSERT_TRUE(read_res.ok()) << FormatWin32Error(read_res.error);
+  EXPECT_EQ(*read_res.value, "long-unc-ok");
+
+  const auto &api = GetDokanApi();
+  const std::wstring ext_unc_file = L"\\\\?\\UNC" + long_unc + L"\\hello.txt";
+  const std::wstring other_unc_file = L"\\" + long_unc + L"2\\hello.txt";
+  EXPECT_NE(api.NotifyUpdate(mount.dokan_handle(), unc_file.c_str()), FALSE);
+  EXPECT_NE(api.NotifyUpdate(mount.dokan_handle(), ext_unc_file.c_str()),
+            FALSE);
+  EXPECT_NE(
+      api.NotifyUpdate(mount.dokan_handle(), mount.Path(L"hello.txt").c_str()),
+      FALSE);
+  EXPECT_EQ(api.NotifyUpdate(mount.dokan_handle(), other_unc_file.c_str()),
+            FALSE);
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 }  // namespace
