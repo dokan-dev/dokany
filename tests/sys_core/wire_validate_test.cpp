@@ -664,29 +664,68 @@ TEST(WireValidateTest, StepReplyBatchPolicyFramingAndSerialOrder) {
 
 TEST(WireValidateTest, ValidateEventInfoReservedFlagsAndZeroFields) {
   static_assert(DOKAN_CORE_EVENT_INFO_RESERVED_COUNT == 6u);
+  static_assert(DOKAN_CORE_EVENT_INFO_NONBLOCKING == 1u);
+  static_assert(DOKAN_CORE_EVENT_INFO_CREATE_REPLY == 2u);
+  static_assert(DOKAN_CORE_EVENT_INFO_NO_PULL == 4u);
+  static_assert(DOKAN_CORE_EVENT_INFO_VALID_FLAGS == 7u);
   constexpr uint64_t kZeroReserved[DOKAN_CORE_EVENT_INFO_RESERVED_COUNT] = {};
   constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  constexpr uint32_t kNb = DOKAN_CORE_EVENT_INFO_NONBLOCKING;
+  constexpr uint32_t kCreate = DOKAN_CORE_EVENT_INFO_CREATE_REPLY;
+  constexpr uint32_t kNoPull = DOKAN_CORE_EVENT_INFO_NO_PULL;
+  constexpr uint32_t kAll = DOKAN_CORE_EVENT_INFO_VALID_FLAGS;
 
   EXPECT_FALSE(DokanCoreValidateEventInfoReserved(0u, 0u, 0u, 0u, 0u, nullptr));
   EXPECT_TRUE(
       DokanCoreValidateEventInfoReserved(0u, 0u, 0u, 0u, 0u, kZeroReserved));
   EXPECT_TRUE(
-      DokanCoreValidateEventInfoReserved(0u, 1u, 0u, 0u, 0u, kZeroReserved));
+      DokanCoreValidateEventInfoReserved(0u, kNb, 0u, 0u, 0u, kZeroReserved));
   EXPECT_TRUE(
-      DokanCoreValidateEventInfoReserved(1u, 1u, 0u, 0u, 0u, kZeroReserved));
-  EXPECT_TRUE(DokanCoreValidateEventInfoReserved(0x5u, 0x7u, 0u, 0u, 0u,
-                                                 kZeroReserved));
+      DokanCoreValidateEventInfoReserved(kNb, kNb, 0u, 0u, 0u, kZeroReserved));
 
-  // Unknown or disallowed flag bits fail (including bit 0 when valid_flags==0).
-  EXPECT_FALSE(
-      DokanCoreValidateEventInfoReserved(1u, 0u, 0u, 0u, 0u, kZeroReserved));
-  EXPECT_FALSE(
-      DokanCoreValidateEventInfoReserved(2u, 1u, 0u, 0u, 0u, kZeroReserved));
-  EXPECT_FALSE(
-      DokanCoreValidateEventInfoReserved(3u, 1u, 0u, 0u, 0u, kZeroReserved));
-  EXPECT_FALSE(DokanCoreValidateEventInfoReserved(0x80000000u, 1u, 0u, 0u, 0u,
+  // Frame 0 (valid_flags == VALID_FLAGS): allow each individual flag and
+  // CREATE_REPLY paired with either NONBLOCKING or NO_PULL, but reject
+  // NONBLOCKING | NO_PULL (with or without CREATE_REPLY) and unknown bits.
+  for (const uint32_t ok :
+       {0u, kNb, kCreate, kNoPull, kNb | kCreate, kNoPull | kCreate}) {
+    SCOPED_TRACE(ok);
+    EXPECT_TRUE(DokanCoreValidateEventInfoReserved(ok, kAll, 0u, 0u, 0u,
+                                                   kZeroReserved));
+  }
+  for (const uint32_t bad :
+       {kNb | kNoPull, kNb | kCreate | kNoPull, 8u, 0x80000000u, kMaxU32}) {
+    SCOPED_TRACE(bad);
+    EXPECT_FALSE(DokanCoreValidateEventInfoReserved(bad, kAll, 0u, 0u, 0u,
+                                                    kZeroReserved));
+  }
+
+  // Trailing frames >= 1 (valid_flags == CREATE_REPLY): allow 0 and
+  // CREATE_REPLY only; reject NONBLOCKING and NO_PULL.
+  EXPECT_TRUE(DokanCoreValidateEventInfoReserved(0u, kCreate, 0u, 0u, 0u,
+                                                 kZeroReserved));
+  EXPECT_TRUE(DokanCoreValidateEventInfoReserved(kCreate, kCreate, 0u, 0u, 0u,
+                                                 kZeroReserved));
+  for (const uint32_t bad :
+       {kNb, kNoPull, kNb | kCreate, kNoPull | kCreate, kNb | kNoPull, 8u}) {
+    SCOPED_TRACE(bad);
+    EXPECT_FALSE(DokanCoreValidateEventInfoReserved(bad, kCreate, 0u, 0u, 0u,
+                                                    kZeroReserved));
+  }
+
+  // Single-frame control FSCTLs 0x806/0x80B/0x80C (valid_flags == 0) and
+  // unknown/disallowed flag bits.
+  for (const uint32_t bad : {kNb, kCreate, kNoPull, kAll, 8u}) {
+    SCOPED_TRACE(bad);
+    EXPECT_FALSE(
+        DokanCoreValidateEventInfoReserved(bad, 0u, 0u, 0u, 0u, kZeroReserved));
+  }
+  EXPECT_FALSE(DokanCoreValidateEventInfoReserved(kCreate, kNb, 0u, 0u, 0u,
                                                   kZeroReserved));
-  EXPECT_FALSE(DokanCoreValidateEventInfoReserved(kMaxU32, 1u, 0u, 0u, 0u,
+  EXPECT_FALSE(DokanCoreValidateEventInfoReserved(kNb | kCreate, kNb, 0u, 0u,
+                                                  0u, kZeroReserved));
+  EXPECT_FALSE(DokanCoreValidateEventInfoReserved(0x80000000u, kNb, 0u, 0u, 0u,
+                                                  kZeroReserved));
+  EXPECT_FALSE(DokanCoreValidateEventInfoReserved(kMaxU32, kNb, 0u, 0u, 0u,
                                                   kZeroReserved));
 
   // Non-zero Reserved0, MetadataOffset, and MetadataBytes fail.

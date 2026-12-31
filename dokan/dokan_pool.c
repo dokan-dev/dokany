@@ -613,6 +613,8 @@ PDOKAN_OPEN_INFO PopFileOpenInfo() {
     fileInfo->BaseIndex = 0;
     fileInfo->UserContext = 0;
     fileInfo->EventId = 0;
+    fileInfo->CreateProcessId = 0;
+    fileInfo->CleanedUp = 0;
     fileInfo->IsDirectory = FALSE;
     fileInfo->NameSlot = NULL;
     DokanOpenEntryInit(&fileInfo->TableEntry);
@@ -639,6 +641,8 @@ VOID CleanupFileOpenInfo(PDOKAN_OPEN_INFO FileInfo) {
       FileInfo->DirList = NULL;
     }
     DokanOpenEntryInit(&FileInfo->TableEntry);
+    FileInfo->CreateProcessId = 0;
+    FileInfo->CleanedUp = 0;
     FileInfo->MoreItems = FALSE;
     FileInfo->BaseIndex = 0;
   }

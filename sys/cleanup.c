@@ -213,7 +213,14 @@ Return Value:
   // DokanDispatchLock calls cannot register notify waiters or kernel byte-range
   // locks after cleanup has drained this handle, and overlapped writes cannot
   // clobber FileObject->Flags.
-  InterlockedOr((LONG volatile *)&fileObject->Flags, FO_CLEANUP_COMPLETE);
+  const LONG prevFlags =
+      InterlockedOr((LONG volatile *)&fileObject->Flags, FO_CLEANUP_COMPLETE);
+  // Report-only: snapshot FO_FILE_OPEN_CANCELLED if already set at cleanup
+  // dispatch without suppressing FILE_DELETE_ON_CLOSE or close-time
+  // notifications, matching observed NTFS and FastFAT behavior (verified on
+  // Windows 11 build 26300).
+  const BOOLEAN openCancelled =
+      BooleanFlagOn((ULONG)prevFlags, FO_FILE_OPEN_CANCELLED);
   if (DokanFCBFlagsIsSet(fcb, DOKAN_FILE_CHANGE_LAST_WRITE)) {
     DokanNotifyReportChange(RequestContext, fcb, FILE_NOTIFY_CHANGE_LAST_WRITE,
                             FILE_ACTION_MODIFIED);
@@ -293,6 +300,9 @@ Return Value:
 
   eventContext->Context = ccb->UserContext;
   eventContext->FileFlags = deletePending ? DOKAN_DELETE_ON_CLOSE : 0u;
+  if (openCancelled) {
+    eventContext->Operation.Cleanup.Flags |= DOKAN_CLEANUP_FLAG_OPEN_CANCELLED;
+  }
 
   // Register this IRP to the pending IRP list. If synchronous registration
   // fails (e.g. unmount, cancellation, or OOM), tear down local handle state

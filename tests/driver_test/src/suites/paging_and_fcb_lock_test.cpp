@@ -1827,12 +1827,13 @@ void RunRawCleanupPump(const std::shared_ptr<RawCleanupPumpState> &st) {
     reply = EVENT_INFORMATION{};
     reply.Length = sizeof(reply);
     reply.SerialNumber = ev->SerialNumber;
-    reply.Context = ev->Context;
-    if (ev->MajorFunction == kIrpMjClose) {
-      // IRP_MJ_CLOSE does not register a pending IRP entry to complete.
+    if (ev->SerialNumber == 0u || ev->MajorFunction == kIrpMjClose ||
+        ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
+      // No-reply events do not register a pending IRP entry to complete.
       continue;
     }
     if (ev->MajorFunction == kIrpMjCreate) {
+      reply.Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
       ::SetEvent(st->dispatch_ready.get());
       constexpr ACCESS_MASK kRwAccess = FILE_READ_DATA | FILE_WRITE_DATA;
       const bool is_self_rw =
@@ -1877,9 +1878,15 @@ void RunRawCleanupPump(const std::shared_ptr<RawCleanupPumpState> &st) {
     in_size = sizeof(reply);
   }
   if (in_ptr != nullptr) {
-    const FsctlOutcome trailing =
-        SendFsctlBounded(st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, in_ptr,
-                         in_size, nullptr, 0, st->timeout_ms);
+    reply.Flags |= DOKAN_EVENT_INFO_NO_PULL;
+    EVENT_CONTEXT orphan_out{};
+    const bool needs_orphan_buf =
+        (reply.Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u &&
+        fstest::nt::NtSuccess(reply.Status);
+    const FsctlOutcome trailing = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, in_ptr, in_size,
+        needs_orphan_buf ? &orphan_out : nullptr,
+        needs_orphan_buf ? DOKAN_EVENT_CONTEXT_V3_0_SIZE : 0u, st->timeout_ms);
     st->trailing_status.store(trailing.status, std::memory_order_release);
     st->trailing_timed_out.store(trailing.timed_out, std::memory_order_release);
   }
@@ -5565,8 +5572,26 @@ struct RawFcbReplyBuffer {
            offsetof(EVENT_INFORMATION, Buffer);
   }
 
+  EVENT_INFORMATION *header() noexcept {
+    return reinterpret_cast<EVENT_INFORMATION *>(words.data());
+  }
+
   const void *data() const noexcept { return words.data(); }
 };
+
+FsctlOutcome SendRawFcbReplyNoPull(HANDLE disk, RawFcbReplyBuffer *reply_buf,
+                                   DWORD timeout_ms) {
+  EVENT_INFORMATION *hdr = reply_buf->header();
+  hdr->Flags |= DOKAN_EVENT_INFO_NO_PULL;
+  EVENT_CONTEXT orphan_out{};
+  const bool needs_orphan_buf =
+      (hdr->Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u &&
+      fstest::nt::NtSuccess(hdr->Status);
+  return SendFsctlBounded(
+      disk, FSCTL_EVENT_PROCESS_N_PULL, reply_buf->data(), reply_buf->byte_size,
+      needs_orphan_buf ? &orphan_out : nullptr,
+      needs_orphan_buf ? DOKAN_EVENT_CONTEXT_V3_0_SIZE : 0u, timeout_ms);
+}
 
 struct HeldRawEvent {
   bool valid = false;
@@ -5677,12 +5702,12 @@ bool InitRawFcbPumpState(RawFcbPumpState *st, fstest::core::UniqueHandle disk,
 void FillRawFixedQueryReply(const EVENT_CONTEXT *ev, const void *payload,
                             ULONG payload_bytes, RawFcbReplyBuffer *reply_buf) {
   if (ev->Operation.File.BufferLength < payload_bytes) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status =
         STATUS_INFO_LENGTH_MISMATCH;
     return;
   }
   EVENT_INFORMATION *reply =
-      reply_buf->Reset(ev->SerialNumber, ev->Context, payload_bytes);
+      reply_buf->Reset(ev->SerialNumber, 0u, payload_bytes);
   std::memcpy(reply_buf->payload(), payload, payload_bytes);
   reply->Status = STATUS_SUCCESS;
 }
@@ -5759,11 +5784,13 @@ bool HandleRawFcbCreate(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
     return false;
   }
   if (reject_external) {
-    reply_buf->Reset(ev->SerialNumber, kRawFcbDefaultCtx)->Status =
-        STATUS_ACCESS_DENIED;
+    EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u);
+    reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+    reply->Status = STATUS_ACCESS_DENIED;
     return true;
   }
   EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, ctx);
+  reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
   reply->Status = STATUS_SUCCESS;
   reply->Operation.Create.Information =
       static_cast<ULONG>(fstest::nt::kFileOpened);
@@ -5807,8 +5834,7 @@ bool HandleRawFcbQueryInfo(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
         }
       }
       if (suppress) {
-        reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-            STATUS_NOT_IMPLEMENTED;
+        reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_NOT_IMPLEMENTED;
         return true;
       }
       if (held) {
@@ -5832,8 +5858,7 @@ bool HandleRawFcbQueryInfo(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
                            reply_buf);
     return true;
   }
-  reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-      STATUS_NOT_IMPLEMENTED;
+  reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_NOT_IMPLEMENTED;
   return true;
 }
 
@@ -5841,8 +5866,7 @@ void HandleRawFcbQueryVolumeInfo(const RawFcbPumpState *st,
                                  const EVENT_CONTEXT *ev,
                                  RawFcbReplyBuffer *reply_buf) {
   if (ev->Operation.Volume.FsInformationClass != kFileFsAttributeInfoClass) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_NOT_IMPLEMENTED;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_NOT_IMPLEMENTED;
     return;
   }
   constexpr wchar_t kFsName[] = L"NTFS";
@@ -5852,12 +5876,10 @@ void HandleRawFcbQueryVolumeInfo(const RawFcbPumpState *st,
       offsetof(fstest::nt::FileFsAttributeInfo, file_system_name);
   constexpr ULONG kRequired = static_cast<ULONG>(kNameOffset + kFsNameBytes);
   if (ev->Operation.Volume.BufferLength < kRequired) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_BUFFER_TOO_SMALL;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_BUFFER_TOO_SMALL;
     return;
   }
-  EVENT_INFORMATION *reply =
-      reply_buf->Reset(ev->SerialNumber, ev->Context, kRequired);
+  EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u, kRequired);
   fstest::nt::FileFsAttributeInfo header{};
   header.file_system_attributes =
       FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
@@ -5877,8 +5899,7 @@ bool HandleRawFcbRename(RawFcbPumpState *st, const uint8_t *buf,
   constexpr size_t kMinRenameBytes =
       offsetof(DOKAN_RENAME_INFORMATION, FileName);
   if (offset > bytes_received || bytes_received - offset < kMinRenameBytes) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_INVALID_PARAMETER;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_INVALID_PARAMETER;
     return true;
   }
   DOKAN_RENAME_INFORMATION wire{};
@@ -5887,8 +5908,7 @@ bool HandleRawFcbRename(RawFcbPumpState *st, const uint8_t *buf,
   if (wire.FileNameLength == 0u || wire.FileNameLength > remaining ||
       wire.FileNameLength > UINT16_MAX - sizeof(WCHAR) ||
       (wire.FileNameLength % sizeof(WCHAR)) != 0u) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_INVALID_PARAMETER;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_INVALID_PARAMETER;
     return true;
   }
   const uint8_t *name_ptr = buf + offset + kMinRenameBytes;
@@ -5909,7 +5929,7 @@ bool HandleRawFcbRename(RawFcbPumpState *st, const uint8_t *buf,
     return false;
   }
   EVENT_INFORMATION *reply =
-      reply_buf->Reset(ev->SerialNumber, ev->Context, wire.FileNameLength);
+      reply_buf->Reset(ev->SerialNumber, 0u, wire.FileNameLength);
   std::memcpy(reply_buf->payload(), name_ptr, wire.FileNameLength);
   reply->Status = STATUS_SUCCESS;
   return true;
@@ -5918,8 +5938,7 @@ bool HandleRawFcbRename(RawFcbPumpState *st, const uint8_t *buf,
 void HandleRawFcbRead(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
                       RawFcbReplyBuffer *reply_buf) {
   if (ev->Context != kRawFcbMapCtx) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_NOT_IMPLEMENTED;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_NOT_IMPLEMENTED;
     return;
   }
   const bool is_paging = (ev->FileFlags & DOKAN_PAGING_IO) != 0u;
@@ -5949,7 +5968,7 @@ void HandleRawFcbRead(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
   }
   if (use_plan) {
     EVENT_INFORMATION *reply =
-        reply_buf->Reset(ev->SerialNumber, ev->Context, plan.buffer_length);
+        reply_buf->Reset(ev->SerialNumber, 0u, plan.buffer_length);
     if (plan.buffer_length > 0u) {
       std::memset(reply_buf->payload(), plan.fill_byte, plan.buffer_length);
     }
@@ -5959,13 +5978,11 @@ void HandleRawFcbRead(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
     return;
   }
   if (!enabled) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_NOT_IMPLEMENTED;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_NOT_IMPLEMENTED;
     return;
   }
   if (offset < 0 || offset >= eof) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_END_OF_FILE;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_END_OF_FILE;
     return;
   }
   constexpr ULONG kMaxRawReadBytes = 65536u;
@@ -5978,8 +5995,7 @@ void HandleRawFcbRead(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
     std::lock_guard<std::mutex> lock(st->mu);
     ++st->map_short_paging_reads_seen;
   }
-  EVENT_INFORMATION *reply =
-      reply_buf->Reset(ev->SerialNumber, ev->Context, to_read);
+  EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u, to_read);
   if (to_read > 0u) {
     std::memset(reply_buf->payload(), fill, to_read);
   }
@@ -6065,7 +6081,7 @@ bool HandleRawFcbWrite(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
     return false;
   }
 
-  EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, ev->Context);
+  EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u);
   reply->Status = status;
   reply->BufferLength = 0u;
   reply->Operation.Write.BytesWritten = written;
@@ -6097,7 +6113,7 @@ bool HandleRawFcbSetSize(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
       }
     }
   }
-  reply_buf->Reset(ev->SerialNumber, ev->Context)->Status = STATUS_SUCCESS;
+  reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_SUCCESS;
   return true;
 }
 
@@ -6114,11 +6130,14 @@ bool DispatchRawFcbEvent(RawFcbPumpState *st, const uint8_t *buf,
     }
     return false;
   }
+  if (ev->SerialNumber == 0u || ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
+    return false;
+  }
   if (ev->MajorFunction == kIrpMjCreate) {
     return HandleRawFcbCreate(st, ev, bytes_received, reply_buf);
   }
   if (ev->MajorFunction == kIrpMjCleanup) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status = STATUS_SUCCESS;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_SUCCESS;
     return true;
   }
   if (ev->MajorFunction == kIrpMjRead) {
@@ -6149,8 +6168,7 @@ bool DispatchRawFcbEvent(RawFcbPumpState *st, const uint8_t *buf,
       return HandleRawFcbRename(st, buf, bytes_received, ev, reply_buf);
     }
   }
-  reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-      STATUS_NOT_IMPLEMENTED;
+  reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_NOT_IMPLEMENTED;
   return true;
 }
 
@@ -6191,9 +6209,8 @@ bool ProcessRawFcbPullBuffer(RawFcbPumpState *st, const uint8_t *buf,
       frame_ptr = reinterpret_cast<const uint8_t *>(aligned_words.data());
     }
     if (*has_reply) {
-      const FsctlOutcome flush = SendFsctlBounded(
-          st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, reply_buf->data(),
-          reply_buf->byte_size, nullptr, 0, st->timeout_ms);
+      const FsctlOutcome flush =
+          SendRawFcbReplyNoPull(st->disk.get(), reply_buf, st->timeout_ms);
       *has_reply = false;
       if (!flush.ok()) {
         RecordRawFcbPumpFailure(st, flush);
@@ -6236,8 +6253,7 @@ void RunRawFcbPump(const std::shared_ptr<RawFcbPumpState> &st) {
   }
   if (in_ptr != nullptr) {
     const FsctlOutcome trailing =
-        SendFsctlBounded(st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, in_ptr,
-                         in_size, nullptr, 0, st->timeout_ms);
+        SendRawFcbReplyNoPull(st->disk.get(), &reply_buf, st->timeout_ms);
     st->trailing_status.store(trailing.status, std::memory_order_release);
     st->trailing_timed_out.store(trailing.timed_out, std::memory_order_release);
   }
@@ -6672,7 +6688,7 @@ FsctlOutcome SendHeldStdInfoReply(HANDLE disk, const HeldRawEvent &held,
   info.allocation_size.QuadPart = end_of_file;
   info.end_of_file.QuadPart = end_of_file;
   info.number_of_links = 1;
-  EVENT_INFORMATION *reply = reply_buf.Reset(held.serial, held.context,
+  EVENT_INFORMATION *reply = reply_buf.Reset(held.serial, /*context=*/0u,
                                              static_cast<ULONG>(sizeof(info)));
   std::memcpy(reply_buf.payload(), &info, sizeof(info));
   reply->Status = STATUS_SUCCESS;
@@ -6683,14 +6699,16 @@ FsctlOutcome SendHeldStdInfoReply(HANDLE disk, const HeldRawEvent &held,
 FsctlOutcome SendHeldCreateReply(HANDLE disk, const HeldRawEvent &held,
                                  NTSTATUS status, DWORD timeout_ms) {
   RawFcbReplyBuffer reply_buf;
-  EVENT_INFORMATION *reply = reply_buf.Reset(held.serial, held.context);
+  const bool ok = fstest::nt::NtSuccess(status);
+  EVENT_INFORMATION *reply =
+      reply_buf.Reset(held.serial, ok ? held.context : 0u);
+  reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
   reply->Status = status;
-  if (fstest::nt::NtSuccess(status)) {
+  if (ok) {
     reply->Operation.Create.Information =
         static_cast<ULONG>(fstest::nt::kFileOpened);
   }
-  return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, reply_buf.data(),
-                          reply_buf.byte_size, nullptr, 0, timeout_ms);
+  return SendRawFcbReplyNoPull(disk, &reply_buf, timeout_ms);
 }
 
 FsctlOutcome SendHeldRenameReply(HANDLE disk, const HeldRawEvent &held,
@@ -6702,7 +6720,7 @@ FsctlOutcome SendHeldRenameReply(HANDLE disk, const HeldRawEvent &held,
     payload_bytes = static_cast<ULONG>(held.payload.size());
   }
   EVENT_INFORMATION *reply =
-      reply_buf.Reset(held.serial, held.context, payload_bytes);
+      reply_buf.Reset(held.serial, /*context=*/0u, payload_bytes);
   if (payload_bytes > 0u) {
     std::memcpy(reply_buf.payload(), held.payload.data(), payload_bytes);
   }
@@ -6718,7 +6736,7 @@ FsctlOutcome SendHeldWriteReply(HANDLE disk, const HeldRawEvent &held,
                                 LONGLONG end_of_file = 0,
                                 LONGLONG allocation_size = 0) {
   RawFcbReplyBuffer reply_buf;
-  EVENT_INFORMATION *reply = reply_buf.Reset(held.serial, held.context);
+  EVENT_INFORMATION *reply = reply_buf.Reset(held.serial, /*context=*/0u);
   reply->Status = status;
   reply->BufferLength = 0u;
   reply->Operation.Write.BytesWritten = bytes_written;
@@ -8150,7 +8168,7 @@ FsctlOutcome SendBatchedRenameAndStdInfoReply(HANDLE disk,
   RawFcbReplyBuffer r1;
   const auto rename_bytes = static_cast<ULONG>(rename_ev.payload.size());
   EVENT_INFORMATION *rep1 =
-      r1.Reset(rename_ev.serial, rename_ev.context, rename_bytes);
+      r1.Reset(rename_ev.serial, /*context=*/0u, rename_bytes);
   if (rename_bytes > 0u) {
     std::memcpy(r1.payload(), rename_ev.payload.data(), rename_bytes);
   }
@@ -8161,7 +8179,7 @@ FsctlOutcome SendBatchedRenameAndStdInfoReply(HANDLE disk,
   info.allocation_size.QuadPart = end_of_file;
   info.end_of_file.QuadPart = end_of_file;
   info.number_of_links = 1;
-  EVENT_INFORMATION *rep2 = r2.Reset(std_info_ev.serial, std_info_ev.context,
+  EVENT_INFORMATION *rep2 = r2.Reset(std_info_ev.serial, /*context=*/0u,
                                      static_cast<ULONG>(sizeof(info)));
   std::memcpy(r2.payload(), &info, sizeof(info));
   rep2->Status = STATUS_SUCCESS;

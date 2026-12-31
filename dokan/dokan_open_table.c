@@ -103,9 +103,11 @@ VOID DokanOpenEntryInit(PDOKAN_OPEN_ENTRY Entry) {
   }
   InitializeListHead(&Entry->BucketEntry);
   Entry->OpenId = 0;
+  Entry->CreateSerialNumber = 0;
   Entry->RefCount = 0;
   Entry->CloseProcessId = 0;
   Entry->ClosePending = FALSE;
+  Entry->OrphanCleanupPending = FALSE;
 }
 
 BOOL DokanOpenTableInit(PDOKAN_OPEN_TABLE Table) {
@@ -163,6 +165,7 @@ ULONG64 DokanOpenTableInsert(PDOKAN_OPEN_TABLE Table, PDOKAN_OPEN_ENTRY Entry) {
   Entry->RefCount = 1;
   Entry->CloseProcessId = 0;
   Entry->ClosePending = FALSE;
+  Entry->OrphanCleanupPending = FALSE;
   InsertHeadList(&shard->Buckets[BucketIndexForOpenId(openId)],
                  &Entry->BucketEntry);
   ReleaseSRWLockExclusive(&shard->Lock);
@@ -178,8 +181,8 @@ PDOKAN_OPEN_ENTRY DokanOpenTableAcquire(PDOKAN_OPEN_TABLE Table,
   AcquireSRWLockShared(&shard->Lock);
   PDOKAN_OPEN_ENTRY entry = FindEntryLocked(shard, OpenId);
   if (entry != NULL) {
-    // The table retains 1 reference until TakeForClose unlinks entry under the
-    // exclusive shard lock, so RefCount cannot be 0 here.
+    // The table retains 1 reference until TakeForClose or TakeForOrphan unlinks
+    // entry under the exclusive shard lock, so RefCount cannot be 0 here.
     LONG refs = InterlockedIncrement(&entry->RefCount);
     assert(refs >= 2);
     (void)refs;
@@ -202,6 +205,32 @@ PDOKAN_OPEN_ENTRY DokanOpenTableTakeForClose(PDOKAN_OPEN_TABLE Table,
     InitializeListHead(&entry->BucketEntry);
     entry->CloseProcessId = CloseProcessId;
     entry->ClosePending = TRUE;
+    entry->OrphanCleanupPending = FALSE;
+  }
+  ReleaseSRWLockExclusive(&shard->Lock);
+  return entry;
+}
+
+PDOKAN_OPEN_ENTRY DokanOpenTableTakeForOrphan(PDOKAN_OPEN_TABLE Table,
+                                              ULONG64 OpenId,
+                                              ULONG64 ExpectedCreateSerial) {
+  if (ExpectedCreateSerial == 0) {
+    return NULL;
+  }
+  PDOKAN_OPEN_TABLE_SHARD shard = ShardForOpenId(Table, OpenId);
+  if (shard == NULL) {
+    return NULL;
+  }
+  AcquireSRWLockExclusive(&shard->Lock);
+  PDOKAN_OPEN_ENTRY entry = FindEntryLocked(shard, OpenId);
+  if (entry != NULL && entry->CreateSerialNumber == ExpectedCreateSerial) {
+    RemoveEntryList(&entry->BucketEntry);
+    InitializeListHead(&entry->BucketEntry);
+    entry->CloseProcessId = 0;
+    entry->ClosePending = TRUE;
+    entry->OrphanCleanupPending = TRUE;
+  } else {
+    entry = NULL;
   }
   ReleaseSRWLockExclusive(&shard->Lock);
   return entry;

@@ -31,7 +31,9 @@ Retired identifiers are not reused: `GAP-01` (oplock-parked `IRP_MJ_CREATE` and
 `IRP_MJ_SET_INFORMATION` cancellation hang on unpatched build `26100`, `#1496`),
 `GAP-02` (`IRP_MJ_CREATE` and `IRP_MJ_SET_INFORMATION` cancellation stalls until
 timeout on unpatched build `26100`, `#1497`), `GAP-03` (synchronous
-`SetEndOfFile` cancellation stall on builds `<= 26100`, `#1498`), `GAP-10`
+`SetEndOfFile` cancellation stall on builds `<= 26100`, `#1498`), `GAP-06`
+(timed-out or canceled `IRP_MJ_CREATE` skipping orphan `Cleanup` and
+`CloseFile`, `#1461`), `GAP-10`
 (volume-root `FILE_DELETE_ON_CLOSE` poisoning the root FCB, `#1459`), `GAP-12`
 (the `DokanEventWrite` cancel-routine race under Verifier, `#1403`, removed in
 commit `f89cc0d9`), `GAP-17` (open-descendant directory rename succeeding
@@ -52,7 +54,6 @@ have been fixed and removed.
 
 | Cluster | Title | Tracking Issue | Severity |
 | :--- | :--- | :--- | :--- |
-| [GAP-06](#gap-06-timed-out-or-canceled-create-skips-orphan-cleanup-and-closefile) | Timed-Out or Canceled Create Skips Orphan Cleanup and CloseFile | [#1461](https://github.com/dokan-dev/dokany/issues/1461) | High |
 | [GAP-09](#gap-09-volume-lock-unlock-and-dismount-fsctls-lack-vcb-contract) | Volume Lock, Unlock, and Dismount FSCTLs Lack VCB Contract | [#1412](https://github.com/dokan-dev/dokany/issues/1412) | Medium |
 | [GAP-11](#gap-11-zero-allocationsize-placeholders-skip-read-oplock-breaks) | Zero AllocationSize Placeholders Skip Read Oplock Breaks | [#1411](https://github.com/dokan-dev/dokany/issues/1411) | Medium |
 | [GAP-13](#gap-13-dokannotifyxattrupdate-emits-attributes-instead-of-ea-filter) | DokanNotifyXAttrUpdate Emits Attributes Instead of EA Filter | Unfiled | Low |
@@ -66,29 +67,6 @@ have been fixed and removed.
 | [GAP-38](#gap-38-concurrent-create-seteof-and-file-mapping-hang) | Concurrent Create, SetEOF, and File Mapping Hang | [#759](https://github.com/dokan-dev/dokany/issues/759) | High |
 | [GAP-39](#gap-39-unwaited-network-unmount-broadcast-races-process-exit) | Unwaited Network Unmount Broadcast Races Process Exit | [#1326](https://github.com/dokan-dev/dokany/issues/1326) | Medium |
 | [GAP-40](#gap-40-sec_image-section-creation-deadlocks-with-contended-create-completions) | SEC_IMAGE Section Creation Deadlocks With Contended Create Completions | [#1119](https://github.com/dokan-dev/dokany/issues/1119) | High |
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-06: Timed-Out or Canceled Create Skips Orphan Cleanup and CloseFile
-
-**Tracking Issue:** [#1461](https://github.com/dokan-dev/dokany/issues/1461)
-
-When a pending `IRP_MJ_CREATE` times out or is canceled via
-`CancelSynchronousIo` in `dokan3.sys` after user mode has already entered
-`ZwCreateFile`, `sys/event.c` (`DokanCompleteIrp`) discards the late
-`STATUS_SUCCESS` reply carrying a non-zero `Context` without delivering
-synthetic `Cleanup` (`DeletePending == FALSE`) followed by `CloseFile`
-callbacks. Executes live and fails with exit `3` (`XPASS`) once orphaned create
-replies trigger clean teardown.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `CancelSuite.CanceledCreateDeliversOrphanCleanupAndClose` (`dokan_driver`)
-- `CancelSuite.TimedOutCreateDeliversOrphanCleanupAndClose` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 

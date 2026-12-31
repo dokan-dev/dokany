@@ -949,18 +949,28 @@ void SendMalformedEventReply(const std::shared_ptr<MalformedReplyState> &st,
   EVENT_INFORMATION reply{};
   reply.Length = sizeof(reply);
   reply.SerialNumber = ev->SerialNumber;
-  reply.Context = 1;
   reply.Status = st->reply_status;
   reply.BufferLength = st->bad_buffer_length;
-  if (want_mj == kIrpMjCreate && st->extra_trailing_bytes > 0) {
-    reply.Operation.Create.Information = kFileOpened;
+  EVENT_CONTEXT orphan_out{};
+  void *out_ptr = nullptr;
+  ULONG out_len = 0u;
+  if (want_mj == kIrpMjCreate) {
+    reply.Flags = DOKAN_EVENT_INFO_CREATE_REPLY | DOKAN_EVENT_INFO_NO_PULL;
+    if (st->reply_status >= 0) {
+      reply.Context = 1;
+      out_ptr = &orphan_out;
+      out_len = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+    }
+    if (st->extra_trailing_bytes > 0) {
+      reply.Operation.Create.Information = kFileOpened;
+    }
   }
   std::vector<uint8_t> payload(
       sizeof(EVENT_INFORMATION) + st->extra_trailing_bytes, 0u);
   std::memcpy(payload.data(), &reply, sizeof(reply));
   const FsctlOutcome bad_res = SendFsctlBounded(
       st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, payload.data(),
-      static_cast<ULONG>(payload.size()), nullptr, 0, st->timeout_ms);
+      static_cast<ULONG>(payload.size()), out_ptr, out_len, st->timeout_ms);
   st->reply_timed_out.store(bad_res.timed_out, std::memory_order_release);
   st->reply_nt.store(bad_res.status, std::memory_order_release);
   st->reply_info.store(bad_res.information, std::memory_order_release);
@@ -972,9 +982,10 @@ EVENT_INFORMATION BuildPassThroughReply(const EVENT_CONTEXT *ev,
   EVENT_INFORMATION reply{};
   reply.Length = sizeof(reply);
   reply.SerialNumber = ev->SerialNumber;
-  reply.Context = 1;
   reply.Status = STATUS_SUCCESS;
   if (ev->MajorFunction == kIrpMjCreate) {
+    reply.Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+    reply.Context = 1;
     reply.Operation.Create.Information = kFileOpened;
     if (target_kind == MalformedReplyTarget::kDirectoryControl) {
       reply.Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
@@ -1002,19 +1013,28 @@ bool ProcessPulledEventBatch(const std::shared_ptr<MalformedReplyState> &st,
       SendMalformedEventReply(st, ev, want_mj);
       return true;
     }
-    if (ev->MajorFunction != kIrpMjClose) {
+    if (ev->SerialNumber != 0u && ev->MajorFunction != kIrpMjClose &&
+        ev->MajorFunction != DOKAN_IRP_ORPHAN_CREATE) {
       passthrough_replies.push_back(BuildPassThroughReply(ev, st->target_kind));
     }
     off += ev->Length;
   }
   // When IPC batching packs multiple non-target IRPs into one pull, flush
-  // earlier replies with no output buffer and piggyback the last on the next
-  // pull.
+  // earlier replies with NO_PULL (and a 128 B orphan buffer for successful
+  // creates) and piggyback the last on the next pull.
   for (size_t i = 0; i + 1 < passthrough_replies.size(); ++i) {
+    EVENT_INFORMATION &r = passthrough_replies[i];
+    EVENT_CONTEXT orphan_out{};
+    const bool is_ok_create =
+        (r.Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u && r.Status >= 0;
+    if (is_ok_create) {
+      r.Flags |= DOKAN_EVENT_INFO_NO_PULL;
+    }
     static_cast<void>(SendFsctlBounded(
-        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &passthrough_replies[i],
-        static_cast<ULONG>(sizeof(EVENT_INFORMATION)), nullptr, 0,
-        st->timeout_ms));
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &r,
+        static_cast<ULONG>(sizeof(EVENT_INFORMATION)),
+        is_ok_create ? &orphan_out : nullptr,
+        is_ok_create ? DOKAN_EVENT_CONTEXT_V3_0_SIZE : 0u, st->timeout_ms));
   }
   if (!passthrough_replies.empty()) {
     *next_reply = passthrough_replies.back();
@@ -5540,15 +5560,17 @@ void RunDuplicateEventWritePump(
       continue;
     }
     const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data());
-    if (ev->MajorFunction == kIrpMjClose) {
+    if (ev->SerialNumber == 0u || ev->MajorFunction == kIrpMjClose ||
+        ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
       continue;
     }
     reply = EVENT_INFORMATION{};
     reply.Length = sizeof(reply);
     reply.SerialNumber = ev->SerialNumber;
-    reply.Context = 1;
     reply.Status = STATUS_SUCCESS;
     if (ev->MajorFunction == kIrpMjCreate) {
+      reply.Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+      reply.Context = 1;
       if (st->mode == EventWriteProbeMode::kNonWriteCreate &&
           !st->tested.load(std::memory_order_relaxed) &&
           CreateEventMatchesSuffix(ev, res.information, st->target_suffix)) {
@@ -6016,15 +6038,17 @@ void RunGetAccessTokenOnReadPump(
       continue;
     }
     const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data());
-    if (ev->MajorFunction == kIrpMjClose) {
+    if (ev->SerialNumber == 0u || ev->MajorFunction == kIrpMjClose ||
+        ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
       continue;
     }
     reply = EVENT_INFORMATION{};
     reply.Length = sizeof(reply);
     reply.SerialNumber = ev->SerialNumber;
-    reply.Context = 1;
     reply.Status = STATUS_SUCCESS;
     if (ev->MajorFunction == kIrpMjCreate) {
+      reply.Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+      reply.Context = 1;
       reply.Operation.Create.Information = kFileOpened;
     } else if (ev->MajorFunction == kIrpMjRead &&
                !probe->observed.load(std::memory_order_relaxed)) {
@@ -8623,14 +8647,29 @@ void ExpectEventStartFailedInfo(const char *label, HANDLE global,
 }
 
 EVENT_INFORMATION MakeSimpleReply(ULONG64 serial, NTSTATUS status,
-                                  ULONG64 context = 1, ULONG create_info = 0) {
+                                  ULONG64 context = 0, ULONG create_info = 0,
+                                  ULONG flags = 0) {
   EVENT_INFORMATION reply{};
   reply.Length = sizeof(reply);
+  reply.Flags = flags;
   reply.SerialNumber = serial;
   reply.Status = status;
   reply.Context = context;
   reply.Operation.Create.Information = create_info;
   return reply;
+}
+
+FsctlOutcome SendCreateReplyNoPull(HANDLE disk, EVENT_INFORMATION reply,
+                                   DWORD timeout_ms,
+                                   EVENT_CONTEXT *orphan_out = nullptr) {
+  reply.Flags |= DOKAN_EVENT_INFO_CREATE_REPLY | DOKAN_EVENT_INFO_NO_PULL;
+  EVENT_CONTEXT local_orphan{};
+  const bool need_out = reply.Status >= 0;
+  EVENT_CONTEXT *dst = (orphan_out != nullptr) ? orphan_out : &local_orphan;
+  return SendFsctlBounded(
+      disk, FSCTL_EVENT_PROCESS_N_PULL, &reply,
+      static_cast<ULONG>(sizeof(reply)), need_out ? dst : nullptr,
+      need_out ? DOKAN_EVENT_CONTEXT_V3_0_SIZE : 0u, timeout_ms);
 }
 
 EVENT_INFORMATION MakeNonBlockingProbe() {
@@ -8649,19 +8688,22 @@ FsctlOutcome ArmRawSession(HANDLE disk, DWORD timeout_ms) {
 
 void ReplyToIncidentalEvent(HANDLE disk, const EVENT_CONTEXT *ev,
                             DWORD timeout_ms) {
-  if (ev->MajorFunction == kIrpMjClose) {
+  if (ev->SerialNumber == 0u || ev->MajorFunction == kIrpMjClose ||
+      ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
     return;
   }
-  NTSTATUS status = STATUS_NOT_IMPLEMENTED;
-  ULONG create_info = 0;
   if (ev->MajorFunction == kIrpMjCreate) {
-    status = STATUS_SUCCESS;
-    create_info = kFileOpened;
-  } else if (ev->MajorFunction == kIrpMjCleanup) {
-    status = STATUS_SUCCESS;
+    static_cast<void>(SendCreateReplyNoPull(
+        disk,
+        MakeSimpleReply(ev->SerialNumber, STATUS_SUCCESS, 0u, kFileOpened),
+        timeout_ms));
+    return;
   }
+  const NTSTATUS status = (ev->MajorFunction == kIrpMjCleanup)
+                              ? STATUS_SUCCESS
+                              : STATUS_NOT_IMPLEMENTED;
   const EVENT_INFORMATION reply =
-      MakeSimpleReply(ev->SerialNumber, status, ev->Context, create_info);
+      MakeSimpleReply(ev->SerialNumber, status, /*context=*/0u);
   static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &reply,
                                      sizeof(reply), nullptr, 0, timeout_ms));
 }
@@ -8942,12 +8984,21 @@ struct EventInfoMutation {
 };
 
 std::vector<EventInfoMutation> BuildInvalidEventInfoMutations(
-    bool include_frame0_only_fields) {
+    bool include_frame0_only_fields, bool include_create_reply = false) {
   std::vector<EventInfoMutation> mutations = {
-      {"flags_bit1", [](EVENT_INFORMATION *e) { e->Flags = 2u; }},
-      {"flags_nonblocking_and_bit1",
+      {"flags_bit3", [](EVENT_INFORMATION *e) { e->Flags = 8u; }},
+      {"flags_nonblocking_and_bit3",
        [](EVENT_INFORMATION *e) {
-         e->Flags = DOKAN_EVENT_INFO_NONBLOCKING | 2u;
+         e->Flags = DOKAN_EVENT_INFO_NONBLOCKING | 8u;
+       }},
+      {"flags_nonblocking_and_no_pull",
+       [](EVENT_INFORMATION *e) {
+         e->Flags = DOKAN_EVENT_INFO_NONBLOCKING | DOKAN_EVENT_INFO_NO_PULL;
+       }},
+      {"flags_all_three",
+       [](EVENT_INFORMATION *e) {
+         e->Flags = DOKAN_EVENT_INFO_NONBLOCKING |
+                    DOKAN_EVENT_INFO_CREATE_REPLY | DOKAN_EVENT_INFO_NO_PULL;
        }},
       {"flags_high_bit", [](EVENT_INFORMATION *e) { e->Flags = 0x80000000u; }},
       {"reserved0", [](EVENT_INFORMATION *e) { e->Reserved0 = 1u; }},
@@ -8969,12 +9020,29 @@ std::vector<EventInfoMutation> BuildInvalidEventInfoMutations(
     mutations.push_back({"flags_nonblocking", [](EVENT_INFORMATION *e) {
                            e->Flags = DOKAN_EVENT_INFO_NONBLOCKING;
                          }});
+    mutations.push_back({"flags_no_pull", [](EVENT_INFORMATION *e) {
+                           e->Flags = DOKAN_EVENT_INFO_NO_PULL;
+                         }});
+    mutations.push_back(
+        {"flags_no_pull_and_create_reply", [](EVENT_INFORMATION *e) {
+           e->Flags = DOKAN_EVENT_INFO_NO_PULL | DOKAN_EVENT_INFO_CREATE_REPLY;
+         }});
     mutations.push_back({"pull_timeout_1", [](EVENT_INFORMATION *e) {
                            e->PullEventTimeoutMs = 1u;
                          }});
     mutations.push_back({"pull_timeout_max", [](EVENT_INFORMATION *e) {
                            e->PullEventTimeoutMs = 0xFFFFFFFFu;
                          }});
+  }
+  if (include_create_reply) {
+    mutations.push_back({"flags_create_reply", [](EVENT_INFORMATION *e) {
+                           e->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+                         }});
+    mutations.push_back(
+        {"flags_nonblocking_and_create_reply", [](EVENT_INFORMATION *e) {
+           e->Flags =
+               DOKAN_EVENT_INFO_NONBLOCKING | DOKAN_EVENT_INFO_CREATE_REPLY;
+         }});
   }
   return mutations;
 }
@@ -9139,8 +9207,8 @@ void ExpectControlFsctlHeaderRejections(HANDLE disk, ULONG64 live_serial,
     CloseRawTokenHandleIfValid(alias_tok_out.Operation.AccessToken.Handle);
   }
 
-  const auto mutations =
-      BuildInvalidEventInfoMutations(/*include_frame0_only_fields=*/true);
+  const auto mutations = BuildInvalidEventInfoMutations(
+      /*include_frame0_only_fields=*/true, /*include_create_reply=*/true);
   for (const auto &m : mutations) {
     SCOPED_TRACE(m.name);
     EVENT_INFORMATION req{};
@@ -9222,8 +9290,9 @@ void ExpectPullFrame0HeaderRejections(HANDLE disk, ULONG64 live_serial,
   for (const ULONG64 serial : kSerials) {
     for (const auto &m : mutations) {
       SCOPED_TRACE(std::string(m.name) + " serial=" + std::to_string(serial));
-      EVENT_INFORMATION req =
-          MakeSimpleReply(serial, STATUS_ACCESS_DENIED, /*context=*/0u);
+      EVENT_INFORMATION req = MakeSimpleReply(
+          serial, STATUS_ACCESS_DENIED, /*context=*/0u, /*create_info=*/0u,
+          serial != 0u ? DOKAN_EVENT_INFO_CREATE_REPLY : 0u);
       m.apply(&req);
       const FsctlOutcome res = SendFsctlBounded(
           disk, FSCTL_EVENT_PROCESS_N_PULL, &req,
@@ -9255,6 +9324,53 @@ void ExpectPullFrame0HeaderRejections(HANDLE disk, ULONG64 live_serial,
           << fstest::core::FormatNtStatus(res.status);
       EXPECT_EQ(res.information, 0u);
     }
+  }
+  // Standalone SerialNumber == 0 control frames also reject CREATE_REPLY and
+  // non-zero Context without unmounting, and accept NO_PULL below the 32 KiB
+  // pull floor with Information == 0.
+  for (const ULONG bad_flags :
+       {ULONG{DOKAN_EVENT_INFO_CREATE_REPLY},
+        ULONG{DOKAN_EVENT_INFO_NONBLOCKING | DOKAN_EVENT_INFO_CREATE_REPLY},
+        ULONG{DOKAN_EVENT_INFO_NO_PULL | DOKAN_EVENT_INFO_CREATE_REPLY}}) {
+    SCOPED_TRACE("ctrl_bad_flags=" + std::to_string(bad_flags));
+    EVENT_INFORMATION req{};
+    req.Length = kHdr;
+    req.Flags = bad_flags;
+    const FsctlOutcome res = SendFsctlBounded(
+        disk, FSCTL_EVENT_PROCESS_N_PULL, &req, kHdr, nullptr, 0, timeout_ms);
+    EXPECT_FALSE(res.timed_out);
+    EXPECT_EQ(res.status, STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(res.status);
+    EXPECT_EQ(res.information, 0u);
+  }
+  for (const ULONG ctrl_flags :
+       {ULONG{DOKAN_EVENT_INFO_NONBLOCKING}, ULONG{DOKAN_EVENT_INFO_NO_PULL}}) {
+    EVENT_INFORMATION req{};
+    req.Length = kHdr;
+    req.Flags = ctrl_flags;
+    req.Context = 1u;
+    const FsctlOutcome res = SendFsctlBounded(
+        disk, FSCTL_EVENT_PROCESS_N_PULL, &req, kHdr, nullptr, 0, timeout_ms);
+    EXPECT_FALSE(res.timed_out);
+    EXPECT_EQ(res.status, STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(res.status);
+    EXPECT_EQ(res.information, 0u);
+  }
+  {
+    EVENT_INFORMATION no_pull_ctrl{};
+    no_pull_ctrl.Length = kHdr;
+    no_pull_ctrl.Flags = DOKAN_EVENT_INFO_NO_PULL;
+    std::array<uint8_t, 64> small_out{};
+    small_out.fill(kRejectPoisonByte);
+    const FsctlOutcome res = SendFsctlBounded(
+        disk, FSCTL_EVENT_PROCESS_N_PULL, &no_pull_ctrl, kHdr, small_out.data(),
+        static_cast<ULONG>(small_out.size()), timeout_ms);
+    EXPECT_FALSE(res.timed_out);
+    EXPECT_EQ(res.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(res.status);
+    EXPECT_EQ(res.information, 0u);
+    EXPECT_TRUE(AllBytesEqual(small_out.data(), 0, small_out.size(),
+                              kRejectPoisonByte));
   }
   const FsctlOutcome still_alive =
       SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &valid_probe, kHdr,
@@ -10395,9 +10511,7 @@ TEST(IoctlSecurityAndBoundsSuite, PackedReplyBatchFramingAndValidation) {
     const EVENT_INFORMATION r1 =
         MakeSimpleReply(ev1.serial, STATUS_SUCCESS, 1, kFileOpened);
     ASSERT_EQ(
-        SendFsctlBounded(session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL, &r1,
-                         sizeof(r1), nullptr, 0, timeout_ms)
-            .status,
+        SendCreateReplyNoPull(session.disk_handle(), r1, timeout_ms).status,
         STATUS_SUCCESS);
     ASSERT_TRUE(JoinWhilePumping(session.disk_handle(), &w1, timeout_ms));
     ASSERT_TRUE(h1.valid());
@@ -10436,17 +10550,20 @@ TEST(IoctlSecurityAndBoundsSuite, PackedReplyBatchFramingAndValidation) {
     std::vector<uint8_t> batch_a(kAlignedStride + sizeof(EVENT_INFORMATION), 0);
     auto *stale = reinterpret_cast<PEVENT_INFORMATION>(batch_a.data());
     stale->Length = static_cast<ULONG>(kUnalignedSize);
+    stale->Flags = DOKAN_EVENT_INFO_NO_PULL;
     stale->SerialNumber = ev1.serial;
     stale->Status = STATUS_SUCCESS;
     const EVENT_INFORMATION r2 =
-        MakeSimpleReply(ev2.serial, STATUS_SUCCESS, 2, kFileOpened);
+        MakeSimpleReply(ev2.serial, STATUS_SUCCESS, 2, kFileOpened,
+                        DOKAN_EVENT_INFO_CREATE_REPLY);
     std::memcpy(batch_a.data() + kAlignedStride, &r2, sizeof(r2));
-    ASSERT_EQ(
+    EVENT_CONTEXT orphan_a{};
+    const FsctlOutcome batch_a_res =
         SendFsctlBounded(session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL,
                          batch_a.data(), static_cast<ULONG>(batch_a.size()),
-                         nullptr, 0, timeout_ms)
-            .status,
-        STATUS_SUCCESS);
+                         &orphan_a, DOKAN_EVENT_CONTEXT_V3_0_SIZE, timeout_ms);
+    ASSERT_EQ(batch_a_res.status, STATUS_SUCCESS);
+    EXPECT_EQ(batch_a_res.information, 0u);
     ASSERT_TRUE(JoinWhilePumping(session.disk_handle(), &w2, timeout_ms));
     ASSERT_TRUE(h2.valid());
 
@@ -10500,16 +10617,19 @@ TEST(IoctlSecurityAndBoundsSuite, PackedReplyBatchFramingAndValidation) {
           << fstest::core::FormatNtStatus(miss_res.status);
     }
     std::array<EVENT_INFORMATION, 2> batch_b = {{
-        MakeSimpleReply(ev_sec.serial, STATUS_BUFFER_OVERFLOW, 2),
-        MakeSimpleReply(ev3.serial, STATUS_SUCCESS, 3, kFileOpened),
+        MakeSimpleReply(ev_sec.serial, STATUS_BUFFER_OVERFLOW, /*context=*/0u,
+                        /*create_info=*/0u, DOKAN_EVENT_INFO_NO_PULL),
+        MakeSimpleReply(ev3.serial, STATUS_SUCCESS, 3, kFileOpened,
+                        DOKAN_EVENT_INFO_CREATE_REPLY),
     }};
     batch_b[0].Operation.Security.LengthNeeded = 256u;
-    ASSERT_EQ(
+    EVENT_CONTEXT orphan_b{};
+    const FsctlOutcome batch_b_res =
         SendFsctlBounded(session.disk_handle(), FSCTL_EVENT_PROCESS_N_PULL,
                          batch_b.data(), static_cast<ULONG>(sizeof(batch_b)),
-                         nullptr, 0, timeout_ms)
-            .status,
-        STATUS_SUCCESS);
+                         &orphan_b, DOKAN_EVENT_CONTEXT_V3_0_SIZE, timeout_ms);
+    ASSERT_EQ(batch_b_res.status, STATUS_SUCCESS);
+    EXPECT_EQ(batch_b_res.information, 0u);
     ASSERT_TRUE(JoinWhilePumping(session.disk_handle(), &w_sec, timeout_ms));
     ASSERT_TRUE(JoinWhilePumping(session.disk_handle(), &w3, timeout_ms));
     EXPECT_EQ(sec_status, STATUS_BUFFER_TOO_SMALL)
@@ -10545,8 +10665,10 @@ TEST(IoctlSecurityAndBoundsSuite,
       "duplicate_live_serial",
       [](ULONG64 live_serial) {
         return std::vector<EVENT_INFORMATION>{
-            MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED, /*context=*/0u),
-            MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED, /*context=*/0u),
+            MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED, /*context=*/0u,
+                            /*create_info=*/0u, DOKAN_EVENT_INFO_CREATE_REPLY),
+            MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED, /*context=*/0u,
+                            /*create_info=*/0u, DOKAN_EVENT_INFO_CREATE_REPLY),
         };
       },
       timeout_ms));
@@ -10556,7 +10678,8 @@ TEST(IoctlSecurityAndBoundsSuite,
       [](ULONG64 live_serial) {
         constexpr ULONG64 kHigh = 0x100000005ULL;
         return std::vector<EVENT_INFORMATION>{
-            MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED, /*context=*/0u),
+            MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED, /*context=*/0u,
+                            /*create_info=*/0u, DOKAN_EVENT_INFO_CREATE_REPLY),
             MakeSimpleReply(kHigh, STATUS_SUCCESS, /*context=*/0u),
             MakeSimpleReply(kHigh, STATUS_SUCCESS, /*context=*/0u),
         };
@@ -10567,7 +10690,8 @@ TEST(IoctlSecurityAndBoundsSuite,
       "decreasing_u64_high_word_serial",
       [](ULONG64 live_serial) {
         return std::vector<EVENT_INFORMATION>{
-            MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED, /*context=*/0u),
+            MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED, /*context=*/0u,
+                            /*create_info=*/0u, DOKAN_EVENT_INFO_CREATE_REPLY),
             MakeSimpleReply((2ULL << 32) + 1ULL, STATUS_SUCCESS,
                             /*context=*/0u),
             MakeSimpleReply((1ULL << 32) + 9ULL, STATUS_SUCCESS,
@@ -10587,7 +10711,8 @@ TEST(IoctlSecurityAndBoundsSuite,
           m.apply(&frame1);
           return std::vector<EVENT_INFORMATION>{
               MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED,
-                              /*context=*/0u),
+                              /*context=*/0u, /*create_info=*/0u,
+                              DOKAN_EVENT_INFO_CREATE_REPLY),
               frame1,
           };
         },
@@ -10616,7 +10741,8 @@ TEST(IoctlSecurityAndBoundsSuite,
           frame1.BufferLength = tc.buf_len;
           return std::vector<EVENT_INFORMATION>{
               MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED,
-                              /*context=*/0u),
+                              /*context=*/0u, /*create_info=*/0u,
+                              DOKAN_EVENT_INFO_CREATE_REPLY),
               frame1,
           };
         },
@@ -10723,9 +10849,10 @@ TEST(IoctlSecurityAndBoundsSuite,
     // completed with STATUS_ACCESS_DENIED here, h_drain below would be
     // invalid).
     {
-      EVENT_INFORMATION bad_nb_reply =
-          MakeSimpleReply(drained.serial, STATUS_ACCESS_DENIED, 1);
-      bad_nb_reply.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
+      EVENT_INFORMATION bad_nb_reply = MakeSimpleReply(
+          drained.serial, STATUS_ACCESS_DENIED, /*context=*/0u,
+          /*create_info=*/0u,
+          DOKAN_EVENT_INFO_NONBLOCKING | DOKAN_EVENT_INFO_CREATE_REPLY);
       uint8_t tiny_out = 0;
       const FsctlOutcome bad_nb =
           SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &bad_nb_reply,
@@ -10738,9 +10865,7 @@ TEST(IoctlSecurityAndBoundsSuite,
     }
     const EVENT_INFORMATION reply =
         MakeSimpleReply(drained.serial, STATUS_SUCCESS, 1, kFileOpened);
-    ASSERT_EQ(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &reply,
-                               sizeof(reply), nullptr, 0, timeout_ms)
-                  .status,
+    ASSERT_EQ(SendCreateReplyNoPull(disk, reply, timeout_ms).status,
               STATUS_SUCCESS);
     std::string drain_trace;
     ASSERT_TRUE(JoinWhilePumping(disk, &w_drain, timeout_ms, &drain_trace))
@@ -10994,9 +11119,9 @@ void ReplyBatchRejectingCreate(HANDLE disk, const uint8_t *data, ULONG_PTR len,
     if (ev->MajorFunction == kIrpMjCreate) {
       // Fail CREATE so the probe opens no handle and emits no trailing
       // IRP_MJ_CLEANUP/IRP_MJ_CLOSE into subsequent subcases.
-      const EVENT_INFORMATION reply =
-          MakeSimpleReply(ev->SerialNumber, STATUS_OBJECT_NAME_NOT_FOUND,
-                          ev->Context, /*create_info=*/0);
+      const EVENT_INFORMATION reply = MakeSimpleReply(
+          ev->SerialNumber, STATUS_OBJECT_NAME_NOT_FOUND, /*context=*/0u,
+          /*create_info=*/0u, DOKAN_EVENT_INFO_CREATE_REPLY);
       static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL,
                                          &reply, sizeof(reply), nullptr, 0,
                                          timeout_ms));
@@ -13949,18 +14074,16 @@ bool BuildPendingReply(const std::shared_ptr<PendingReplyProbeState> &st,
   *reply = EVENT_INFORMATION{};
   reply->Length = sizeof(*reply);
   reply->SerialNumber = ev->SerialNumber;
-  reply->Context =
-      (ev->Context != 0) ? ev->Context : kPendingReplyIncidentalContext;
   reply->Status = STATUS_SUCCESS;
   if (ev->MajorFunction == kIrpMjCreate) {
+    reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+    reply->Context = kPendingReplyIncidentalContext;
     reply->Operation.Create.Information = kFileOpened;
     if (CreateEventMatchesSuffix(ev, ev_bytes, L"\\pending_create.bin")) {
       reply->Status = STATUS_PENDING;
       st->create_pending_sent.fetch_add(1, std::memory_order_acq_rel);
     } else if (CreateEventMatchesSuffix(ev, ev_bytes, L"\\pending_reply.bin")) {
       reply->Context = kPendingReplyTargetContext;
-    } else {
-      reply->Context = kPendingReplyIncidentalContext;
     }
     return true;
   }
@@ -14021,7 +14144,8 @@ void RunPendingReplyPump(const std::shared_ptr<PendingReplyProbeState> &st,
       continue;
     }
     const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(out_buf.data());
-    if (ev->MajorFunction == kIrpMjClose) {
+    if (ev->SerialNumber == 0u || ev->MajorFunction == kIrpMjClose ||
+        ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
       continue;
     }
     if (BuildPendingReply(st, ev, static_cast<ULONG>(res.information),
@@ -14592,9 +14716,7 @@ bool OpenRawDirWhilePumping(RawDriverSession *session,
             EVENT_INFORMATION reply = MakeSimpleReply(
                 ev->SerialNumber, STATUS_SUCCESS, dir_ctx, kFileOpened);
             reply.Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
-            static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL,
-                                               &reply, sizeof(reply), nullptr,
-                                               0, timeout_ms));
+            static_cast<void>(SendCreateReplyNoPull(disk, reply, timeout_ms));
             return;
           }
           ReplyToIncidentalEvent(disk, ev, timeout_ms);
@@ -14680,15 +14802,16 @@ void ReplyDirPatternBatch(HANDLE disk, const std::vector<uint8_t> &buf,
   ForEachPulledEvent(buf, bytes, [&](const EVENT_CONTEXT *ev, ULONG) {
     if (ev->MajorFunction == kIrpMjDirectoryControl) {
       const EVENT_INFORMATION reply = MakeSimpleReply(
-          ev->SerialNumber, STATUS_NO_MORE_FILES, ev->Context, 0);
+          ev->SerialNumber, STATUS_NO_MORE_FILES, /*context=*/0u, 0);
       static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL,
                                          &reply, sizeof(reply), nullptr, 0,
                                          timeout_ms));
       return;
     }
     if (ev->MajorFunction == kIrpMjCreate) {
-      const EVENT_INFORMATION reply = MakeSimpleReply(
-          ev->SerialNumber, STATUS_OBJECT_NAME_NOT_FOUND, ev->Context, 0);
+      const EVENT_INFORMATION reply =
+          MakeSimpleReply(ev->SerialNumber, STATUS_OBJECT_NAME_NOT_FOUND,
+                          /*context=*/0u, 0, DOKAN_EVENT_INFO_CREATE_REPLY);
       static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL,
                                          &reply, sizeof(reply), nullptr, 0,
                                          timeout_ms));
@@ -17957,14 +18080,24 @@ bool DrainRawEventsNonBlocking(HANDLE disk_handle, size_t buffer_bytes,
 
 void ReplyToRawEventStatus(HANDLE disk_handle, const EVENT_CONTEXT &ev,
                            NTSTATUS status, DWORD timeout_ms) {
-  if (ev.MajorFunction == kIrpMjClose || ev.SerialNumber == 0u) {
+  if (ev.MajorFunction == kIrpMjClose ||
+      ev.MajorFunction == DOKAN_IRP_ORPHAN_CREATE || ev.SerialNumber == 0u) {
     return;
   }
-  const EVENT_INFORMATION reply =
-      MakeSimpleReply(ev.SerialNumber, status, ev.Context);
-  const FsctlOutcome ack = SendFsctlBounded(
-      disk_handle, FSCTL_EVENT_PROCESS_N_PULL, &reply,
-      static_cast<ULONG>(sizeof(reply)), nullptr, 0u, timeout_ms);
+  FsctlOutcome ack{};
+  if (ev.MajorFunction == kIrpMjCreate) {
+    ack = SendCreateReplyNoPull(
+        disk_handle,
+        MakeSimpleReply(ev.SerialNumber, status, /*context=*/0u,
+                        status >= 0 ? kFileOpened : 0u),
+        timeout_ms);
+  } else {
+    const EVENT_INFORMATION reply =
+        MakeSimpleReply(ev.SerialNumber, status, /*context=*/0u);
+    ack = SendFsctlBounded(disk_handle, FSCTL_EVENT_PROCESS_N_PULL, &reply,
+                           static_cast<ULONG>(sizeof(reply)), nullptr, 0u,
+                           timeout_ms);
+  }
   if (!ack.succeeded_strict() && ack.status != STATUS_NO_SUCH_DEVICE) {
     ADD_FAILURE() << "Reply to raw event serial=" << ev.SerialNumber
                   << " mj=" << static_cast<unsigned>(ev.MajorFunction)
@@ -19406,6 +19539,8 @@ struct EvCtxWirePumpState {
   std::vector<EvCtxLockRecord> locks;
   std::vector<ULONG> file_cleanup_flags;
   std::vector<ULONG> del_cleanup_flags;
+  std::vector<ULONG> cleanup_ctx_flags;
+  std::vector<ULONG> cleanup_ctx_reserved0;
 };
 
 void SendEvCtxPayloadReply(HANDLE disk, ULONG64 serial, NTSTATUS status,
@@ -19560,9 +19695,8 @@ void HandleEvCtxCreateEvent(EvCtxWirePumpState *st, const EVENT_CONTEXT *ev,
   EVENT_INFORMATION reply =
       MakeSimpleReply(ev->SerialNumber, STATUS_SUCCESS, ctx, info);
   reply.Operation.Create.Flags = flags;
-  static_cast<void>(SendFsctlBounded(st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL,
-                                     &reply, sizeof(reply), nullptr, 0u,
-                                     st->timeout_ms));
+  static_cast<void>(
+      SendCreateReplyNoPull(st->disk.get(), reply, st->timeout_ms));
 }
 
 void HandleEvCtxWireEvent(EvCtxWirePumpState *st, const EVENT_CONTEXT *ev,
@@ -19652,6 +19786,8 @@ void HandleEvCtxWireEvent(EvCtxWirePumpState *st, const EVENT_CONTEXT *ev,
       auto &dst = (ev->Context == kEvCtxFileCtx) ? st->file_cleanup_flags
                                                  : st->del_cleanup_flags;
       dst.push_back(ev->FileFlags);
+      st->cleanup_ctx_flags.push_back(ev->Operation.Cleanup.Flags);
+      st->cleanup_ctx_reserved0.push_back(ev->Operation.Cleanup.Reserved0);
     }
     SendEvCtxPayloadReply(st->disk.get(), ev->SerialNumber, STATUS_SUCCESS,
                           nullptr, 0u, st->timeout_ms);
@@ -19992,6 +20128,14 @@ TEST(IoctlSecurityAndBoundsSuite,
   }
   ASSERT_EQ(st->del_cleanup_flags.size(), 1u);
   EXPECT_EQ(st->del_cleanup_flags[0], DOKAN_DELETE_ON_CLOSE);
+  ASSERT_EQ(st->cleanup_ctx_flags.size(),
+            st->file_cleanup_flags.size() + st->del_cleanup_flags.size());
+  for (ULONG f : st->cleanup_ctx_flags) {
+    EXPECT_EQ(f & DOKAN_CLEANUP_FLAG_OPEN_CANCELLED, 0u);
+  }
+  for (ULONG r : st->cleanup_ctx_reserved0) {
+    EXPECT_EQ(r, 0u);
+  }
 }
 
 struct WriteAlignProbe {
@@ -20143,10 +20287,7 @@ void OpenRawHandleForArmTest(HANDLE disk, RawSessionStopGuard *stop_guard,
   if (is_dir) {
     reply.Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
   }
-  ASSERT_EQ(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &reply,
-                             static_cast<ULONG>(sizeof(reply)), nullptr, 0,
-                             timeout_ms)
-                .status,
+  ASSERT_EQ(SendCreateReplyNoPull(disk, reply, timeout_ms).status,
             STATUS_SUCCESS);
   ASSERT_TRUE(JoinWhilePumping(disk, &worker, timeout_ms));
   abort_guard.armed = false;
@@ -20524,7 +20665,8 @@ void RunOobReplyBufferLengthCase(bool is_write, DWORD timeout_ms) {
     // IRP_MJ_QUERY_SECURITY (STATUS_BUFFER_OVERFLOW); ValidateReplyBatch must
     // reject the whole batch pre-lock before detaching frame 0 or frame 1.
     std::array<EVENT_INFORMATION, 2> batch = {{
-        MakeSimpleReply(ev0.serial, STATUS_ACCESS_DENIED, /*context=*/0u),
+        MakeSimpleReply(ev0.serial, STATUS_ACCESS_DENIED, /*context=*/0u,
+                        /*create_info=*/0u, DOKAN_EVENT_INFO_CREATE_REPLY),
         MakeSimpleReply(ev1.serial,
                         is_write ? STATUS_SUCCESS : STATUS_BUFFER_OVERFLOW,
                         /*context=*/0u),
@@ -20562,6 +20704,945 @@ TEST(IoctlSecurityAndBoundsSuite,
       RunOobReplyBufferLengthCase(/*is_write=*/true, timeout_ms));
   ASSERT_NO_FATAL_FAILURE(
       RunOobReplyBufferLengthCase(/*is_write=*/false, timeout_ms));
+}
+
+void ExpectOrphanCreateFrame(const uint8_t *raw, ULONG expected_mount_id,
+                             ULONG64 expected_orig_serial, ULONG64 expected_ctx,
+                             NTSTATUS expected_reason) {
+  EVENT_CONTEXT actual{};
+  std::memcpy(&actual, raw, DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  EXPECT_EQ(actual.Length, DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  EXPECT_EQ(actual.HeaderSize,
+            static_cast<USHORT>(DOKAN_EVENT_CONTEXT_V3_0_SIZE));
+  EXPECT_EQ(actual.MountId, expected_mount_id);
+  EXPECT_EQ(actual.SerialNumber, 0u);
+  EXPECT_EQ(actual.MajorFunction, static_cast<UCHAR>(DOKAN_IRP_ORPHAN_CREATE));
+  EXPECT_EQ(actual.Context, expected_ctx);
+  EXPECT_EQ(actual.Operation.OrphanCreate.OriginalSerialNumber,
+            expected_orig_serial);
+  EXPECT_EQ(actual.Operation.OrphanCreate.Reason, expected_reason)
+      << fstest::core::FormatNtStatus(actual.Operation.OrphanCreate.Reason);
+  EXPECT_EQ(actual.Operation.OrphanCreate.Reserved0, 0u);
+
+  EVENT_CONTEXT expected{};
+  expected.Length = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+  expected.MountId = expected_mount_id;
+  expected.MajorFunction = DOKAN_IRP_ORPHAN_CREATE;
+  expected.HeaderSize = static_cast<USHORT>(DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  expected.Context = expected_ctx;
+  expected.Operation.OrphanCreate.OriginalSerialNumber = expected_orig_serial;
+  expected.Operation.OrphanCreate.Reason = expected_reason;
+  EXPECT_EQ(std::memcmp(raw, &expected, DOKAN_EVENT_CONTEXT_V3_0_SIZE), 0)
+      << "Unexpected non-zero byte in 128-byte DOKAN_IRP_ORPHAN_CREATE frame";
+}
+
+bool MatchesRawCreateEvent(const EVENT_CONTEXT *c, ULONG len, ULONG self_pid,
+                           std::wstring_view suffix, ACCESS_MASK access,
+                           ULONG create_options, ULONG required_opt_mask) {
+  if (c->MajorFunction != kIrpMjCreate || c->ProcessId != self_pid) {
+    return false;
+  }
+  // Skip synchronous same-PID PreCreate minifilter metadata probes (such as
+  // fileinfo.sys / WdFilter carrying FILE_COMPLETE_IF_OPLOCKED or
+  // FILE_OPEN_FOR_BACKUP_INTENT) unless the caller requested those flags.
+  constexpr ULONG kFilterProbeOpts = fstest::nt::kFileCompleteIfOplocked |
+                                     fstest::nt::kFileOpenForBackupIntent;
+  const ULONG excluded_opts = kFilterProbeOpts & ~create_options;
+  const ULONG got_opts = c->Operation.Create.CreateOptions;
+  const ACCESS_MASK got_access =
+      c->Operation.Create.SecurityContext.DesiredAccess;
+  return (got_access & access) == access &&
+         (got_opts & required_opt_mask) == required_opt_mask &&
+         (got_opts & excluded_opts) == 0u &&
+         CreateEventMatchesSuffix(c, len, suffix);
+}
+
+void OpenRawHandleWithOptions(HANDLE disk, RawSessionStopGuard *stop_guard,
+                              const std::wstring &nt_path,
+                              std::wstring_view suffix, ACCESS_MASK access,
+                              ULONG create_options, ULONG required_opt_mask,
+                              ULONG64 ctx, DWORD timeout_ms,
+                              fstest::core::UniqueHandle *out) {
+  const ULONG self_pid = ::GetCurrentProcessId();
+  auto opened = std::make_shared<fstest::core::UniqueHandle>();
+  auto status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_UNSUCCESSFUL);
+  ScopedWorker worker(timeout_ms);
+  ArmTestAbortGuard abort_guard{stop_guard};
+  ASSERT_TRUE(worker.Start([nt_path, access, create_options, opened, status] {
+    auto r = OpenNtObject(nt_path, access, kShareAll, create_options);
+    status->store(r.status, std::memory_order_release);
+    if (r.ok()) {
+      *opened = std::move(*r.value);
+    }
+  }));
+  CapturedEvent ev{};
+  std::string trace;
+  ASSERT_TRUE(PullUntilMatchingEvent(
+      disk, timeout_ms,
+      [suffix, self_pid, access, create_options, required_opt_mask](
+          const EVENT_CONTEXT *c, ULONG len) {
+        return MatchesRawCreateEvent(c, len, self_pid, suffix, access,
+                                     create_options, required_opt_mask);
+      },
+      &ev, &trace))
+      << trace;
+  const EVENT_INFORMATION reply =
+      MakeSimpleReply(ev.serial, STATUS_SUCCESS, ctx, kFileOpened);
+  const FsctlOutcome ack = SendCreateReplyNoPull(disk, reply, timeout_ms);
+  ASSERT_EQ(ack.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(ack.status);
+  EXPECT_EQ(ack.information, 0u);
+  ASSERT_TRUE(JoinWhilePumping(disk, &worker, timeout_ms));
+  abort_guard.armed = false;
+  ASSERT_EQ(status->load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(status->load(std::memory_order_acquire));
+  ASSERT_TRUE(opened->valid());
+  *out = std::move(*opened);
+}
+
+void VerifyUnmatchedAndSpoofedOrphanReplies(HANDLE disk, ULONG mount_id,
+                                            DWORD timeout_ms) {
+  constexpr ULONG kFrame = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+  constexpr ULONG kHdr = DOKAN_EVENT_INFO_HEADER_SIZE;
+
+  // Batched NO_PULL (C = 3, exact 3 * 128 B out): Context == 0, non-zero
+  // Context, and STATUS_PENDING (Reason == STATUS_INVALID_PARAMETER).
+  constexpr ULONG64 kS0 = 0x200000001ULL;
+  constexpr ULONG64 kS1 = 0x200000002ULL;
+  constexpr ULONG64 kS2 = 0x200000003ULL;
+  constexpr ULONG64 kCtx1 = 0xCAFEBABE12345678ULL;
+  constexpr ULONG64 kCtx2 = 0x55ULL;
+  std::array<EVENT_INFORMATION, 3> batch = {{
+      MakeSimpleReply(kS0, STATUS_SUCCESS, /*context=*/0u, kFileOpened,
+                      DOKAN_EVENT_INFO_CREATE_REPLY | DOKAN_EVENT_INFO_NO_PULL),
+      MakeSimpleReply(kS1, STATUS_SUCCESS, kCtx1, kFileOpened,
+                      DOKAN_EVENT_INFO_CREATE_REPLY),
+      MakeSimpleReply(kS2, STATUS_PENDING, kCtx2, kFileOpened,
+                      DOKAN_EVENT_INFO_CREATE_REPLY),
+  }};
+  std::vector<uint8_t> out(3u * kFrame, kRejectPoisonByte);
+  const FsctlOutcome res =
+      SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, batch.data(),
+                       static_cast<ULONG>(sizeof(batch)), out.data(),
+                       static_cast<ULONG>(out.size()), timeout_ms);
+  ASSERT_FALSE(res.timed_out);
+  ASSERT_EQ(res.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(res.status);
+  ASSERT_EQ(res.information, 3u * kFrame);
+  ExpectOrphanCreateFrame(out.data(), mount_id, kS0, 0u, STATUS_CANCELLED);
+  ExpectOrphanCreateFrame(out.data() + kFrame, mount_id, kS1, kCtx1,
+                          STATUS_CANCELLED);
+  ExpectOrphanCreateFrame(out.data() + 2u * kFrame, mount_id, kS2, kCtx2,
+                          STATUS_INVALID_PARAMETER);
+
+  // Failed CREATE_REPLY with Context == 0 succeeds with outLen == 0 and no
+  // 0x21.
+  const EVENT_INFORMATION failed = MakeSimpleReply(
+      0x200000010ULL, STATUS_OBJECT_NAME_NOT_FOUND, /*context=*/0u,
+      /*create_info=*/0u, DOKAN_EVENT_INFO_CREATE_REPLY);
+  const FsctlOutcome fail_res = SendFsctlBounded(
+      disk, FSCTL_EVENT_PROCESS_N_PULL, &failed,
+      static_cast<ULONG>(sizeof(failed)), nullptr, 0u, timeout_ms);
+  EXPECT_FALSE(fail_res.timed_out);
+  EXPECT_EQ(fail_res.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(fail_res.status);
+  EXPECT_EQ(fail_res.information, 0u);
+
+  // Unaligned 131 B orphan frame 0 (padded to 136 B) + exact 128 B orphan frame
+  // 1 rewrites both 0x21 frames in place without misaligning.
+  constexpr ULONG kUnaligned = kHdr + 3u;
+  constexpr ULONG kStride = (kUnaligned + 7u) & ~7u;
+  std::vector<uint8_t> unaligned(kStride + kHdr, 0u);
+  EVENT_INFORMATION f0 = MakeSimpleReply(
+      0x200000020ULL, STATUS_SUCCESS, /*context=*/0u, kFileOpened,
+      DOKAN_EVENT_INFO_CREATE_REPLY | DOKAN_EVENT_INFO_NO_PULL);
+  f0.Length = kUnaligned;
+  f0.BufferLength = 3u;
+  std::memcpy(unaligned.data(), &f0, kHdr);
+  unaligned[kHdr] = 0xAAu;
+  unaligned[kHdr + 1u] = 0xBBu;
+  unaligned[kHdr + 2u] = 0xCCu;
+  EVENT_INFORMATION f1 =
+      MakeSimpleReply(0x200000021ULL, STATUS_SUCCESS, 0x77ULL, kFileOpened,
+                      DOKAN_EVENT_INFO_CREATE_REPLY);
+  f1.Length = kHdr;
+  std::memcpy(unaligned.data() + kStride, &f1, kHdr);
+  std::vector<uint8_t> out2(2u * kFrame, kRejectPoisonByte);
+  const FsctlOutcome u_res =
+      SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, unaligned.data(),
+                       static_cast<ULONG>(unaligned.size()), out2.data(),
+                       static_cast<ULONG>(out2.size()), timeout_ms);
+  ASSERT_FALSE(u_res.timed_out);
+  ASSERT_EQ(u_res.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(u_res.status);
+  ASSERT_EQ(u_res.information, 2u * kFrame);
+  ExpectOrphanCreateFrame(out2.data(), mount_id, 0x200000020ULL, 0u,
+                          STATUS_CANCELLED);
+  ExpectOrphanCreateFrame(out2.data() + kFrame, mount_id, 0x200000021ULL,
+                          0x77ULL, STATUS_CANCELLED);
+
+  // Spoofed in-place orphan markers (Reserved0 / Reserved[0]) on CREATE_REPLY
+  // are rejected on frame 0 without modifying output or unmounting.
+  for (const bool spoof_reserved0 : {true, false}) {
+    EVENT_INFORMATION spoof = MakeSimpleReply(
+        0x200000030ULL, STATUS_SUCCESS, 0x88ULL, kFileOpened,
+        DOKAN_EVENT_INFO_CREATE_REPLY | DOKAN_EVENT_INFO_NO_PULL);
+    if (spoof_reserved0) {
+      spoof.Reserved0 = 1u;
+    } else {
+      spoof.Reserved[0] = static_cast<ULONG>(STATUS_CANCELLED);
+    }
+    std::vector<uint8_t> spoof_out(kFrame, kRejectPoisonByte);
+    const FsctlOutcome s_res =
+        SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &spoof,
+                         static_cast<ULONG>(sizeof(spoof)), spoof_out.data(),
+                         kFrame, timeout_ms);
+    EXPECT_FALSE(s_res.timed_out);
+    EXPECT_EQ(s_res.status, STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(s_res.status);
+    EXPECT_EQ(s_res.information, 0u);
+    EXPECT_TRUE(AllBytesEqual(spoof_out.data(), 0, spoof_out.size(),
+                              kRejectPoisonByte));
+  }
+}
+
+void VerifyNoPullSkipNotifyAndUnalignedRead(HANDLE disk, ULONG mount_id,
+                                            HANDLE async_read_h,
+                                            ULONG64 read_ctx,
+                                            DWORD timeout_ms) {
+  constexpr ULONG kFrame = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+  constexpr ULONG kHdr = DOKAN_EVENT_INFO_HEADER_SIZE;
+
+  // Issue an overlapped ReadFile: DokanDispatchRead queues IRP_MJ_READ onto
+  // NotifyEvent synchronously before returning ERROR_IO_PENDING.
+  AsyncRequestGuard read_guard;
+  read_guard.handle = async_read_h;
+  read_guard.req = std::make_unique<AsyncRequest>(64u, 0u);
+  ASSERT_TRUE(read_guard.req->valid());
+  std::memset(read_guard.req->buf.ptr, kRejectPoisonByte, 16u);
+  ASSERT_EQ(::ReadFile(async_read_h, read_guard.req->buf.ptr, 16u, nullptr,
+                       &read_guard.req->ov),
+            FALSE);
+  ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING))
+      << fstest::core::FormatWin32Error(::GetLastError());
+  read_guard.req->pending = true;
+
+  // NO_PULL with K == 0 and a 32 KiB output buffer never drains NotifyEvent or
+  // parks (even with PullEventTimeoutMs = 30000).
+  std::vector<uint8_t> big_out(EVENT_CONTEXT_MAX_SIZE, kRejectPoisonByte);
+  for (const ULONG64 serial : {0ULL, 0x300000010ULL}) {
+    EVENT_INFORMATION no_pull =
+        MakeSimpleReply(serial, STATUS_SUCCESS, /*context=*/0u,
+                        /*create_info=*/0u, DOKAN_EVENT_INFO_NO_PULL);
+    no_pull.PullEventTimeoutMs = 30000u;
+    const FsctlOutcome np =
+        SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &no_pull,
+                         static_cast<ULONG>(sizeof(no_pull)), big_out.data(),
+                         static_cast<ULONG>(big_out.size()), timeout_ms);
+    EXPECT_FALSE(np.timed_out);
+    EXPECT_EQ(np.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(np.status);
+    EXPECT_EQ(np.information, 0u);
+    EXPECT_TRUE(
+        AllBytesEqual(big_out.data(), 0, big_out.size(), kRejectPoisonByte));
+  }
+
+  // K > 0 with normal 32 KiB output buffer (both blocking and NONBLOCKING)
+  // skips NotifyEvent and returns only the K * 128 B orphan frame(s).
+  for (const bool nonblocking : {false, true}) {
+    const ULONG64 serial = nonblocking ? 0x300000012ULL : 0x300000011ULL;
+    const ULONG64 ctx = nonblocking ? 0u : 0x1234ULL;
+    const ULONG flags = DOKAN_EVENT_INFO_CREATE_REPLY |
+                        (nonblocking ? DOKAN_EVENT_INFO_NONBLOCKING : 0u);
+    const EVENT_INFORMATION orphan_rep =
+        MakeSimpleReply(serial, STATUS_SUCCESS, ctx, kFileOpened, flags);
+    std::fill(big_out.begin(), big_out.end(), kRejectPoisonByte);
+    const FsctlOutcome o_res =
+        SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &orphan_rep,
+                         static_cast<ULONG>(sizeof(orphan_rep)), big_out.data(),
+                         static_cast<ULONG>(big_out.size()), timeout_ms);
+    ASSERT_FALSE(o_res.timed_out);
+    ASSERT_EQ(o_res.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(o_res.status);
+    ASSERT_EQ(o_res.information, kFrame);
+    ExpectOrphanCreateFrame(big_out.data(), mount_id, serial, ctx,
+                            STATUS_CANCELLED);
+    EXPECT_TRUE(AllBytesEqual(big_out.data(), kFrame, big_out.size(),
+                              kRejectPoisonByte));
+  }
+
+  // The queued IRP_MJ_READ is still intact in NotifyEvent; pull it and complete
+  // it with an unaligned 131 B reply followed by a 128 B orphaned CREATE_REPLY.
+  CapturedEvent ev_read{};
+  std::string trace;
+  ASSERT_TRUE(PullUntilMatchingEvent(
+      disk, timeout_ms,
+      [read_ctx](const EVENT_CONTEXT *c, ULONG) {
+        return c->MajorFunction == kIrpMjRead && c->Context == read_ctx;
+      },
+      &ev_read, &trace))
+      << trace;
+
+  constexpr ULONG kReadLen = kHdr + 3u;
+  constexpr ULONG kReadStride = (kReadLen + 7u) & ~7u;
+  constexpr uint8_t kPayload[3] = {'X', 'Y', 'Z'};
+  const ULONG64 orphan_serial = ev_read.serial + 0x10000ULL;
+  constexpr ULONG64 kOrphanCtx = 0x99887766ULL;
+  std::vector<uint8_t> mixed(kReadStride + kHdr, 0u);
+  EVENT_INFORMATION read_hdr =
+      MakeSimpleReply(ev_read.serial, STATUS_SUCCESS, /*context=*/0u,
+                      /*create_info=*/0u, DOKAN_EVENT_INFO_NO_PULL);
+  read_hdr.Length = kReadLen;
+  read_hdr.BufferLength = 3u;
+  std::memcpy(mixed.data(), &read_hdr, kHdr);
+  std::memcpy(mixed.data() + kHdr, kPayload, sizeof(kPayload));
+  EVENT_INFORMATION orphan_hdr =
+      MakeSimpleReply(orphan_serial, STATUS_SUCCESS, kOrphanCtx, kFileOpened,
+                      DOKAN_EVENT_INFO_CREATE_REPLY);
+  orphan_hdr.Length = kHdr;
+  std::memcpy(mixed.data() + kReadStride, &orphan_hdr, kHdr);
+
+  std::vector<uint8_t> orphan_out(kFrame, kRejectPoisonByte);
+  const FsctlOutcome m_res = SendFsctlBounded(
+      disk, FSCTL_EVENT_PROCESS_N_PULL, mixed.data(),
+      static_cast<ULONG>(mixed.size()), orphan_out.data(), kFrame, timeout_ms);
+  ASSERT_FALSE(m_res.timed_out);
+  ASSERT_EQ(m_res.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(m_res.status);
+  ASSERT_EQ(m_res.information, kFrame);
+  ExpectOrphanCreateFrame(orphan_out.data(), mount_id, orphan_serial,
+                          kOrphanCtx, STATUS_CANCELLED);
+
+  DWORD read_err = ERROR_SUCCESS;
+  DWORD read_bytes = 0u;
+  ASSERT_TRUE(WaitOverlappedError(async_read_h, read_guard.req.get(),
+                                  timeout_ms, &read_err, &read_bytes));
+  EXPECT_EQ(read_err, static_cast<DWORD>(ERROR_SUCCESS))
+      << fstest::core::FormatWin32Error(read_err);
+  ASSERT_EQ(read_bytes, 3u);
+  EXPECT_EQ(std::memcmp(read_guard.req->bytes(), kPayload, sizeof(kPayload)),
+            0);
+}
+
+void VerifyRejectedCreateCompletionEmitsOrphan(HANDLE disk, ULONG mount_id,
+                                               RawSessionStopGuard *stop_guard,
+                                               const std::wstring &prefix,
+                                               std::wstring_view name,
+                                               NTSTATUS reply_status,
+                                               ULONG64 ctx, DWORD timeout_ms) {
+  const std::wstring nt_path = prefix + std::wstring(name);
+  const std::wstring suffix = L"\\" + std::wstring(name);
+  const ULONG self_pid = ::GetCurrentProcessId();
+  auto client_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_SUCCESS);
+  auto opened = std::make_shared<fstest::core::UniqueHandle>();
+  ScopedWorker worker(timeout_ms);
+  ArmTestAbortGuard abort_guard{stop_guard};
+  constexpr ACCESS_MASK kRejectAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  constexpr ULONG kRejectOpts =
+      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+  ASSERT_TRUE(worker.Start([nt_path, client_status, opened] {
+    auto r = OpenNtObject(nt_path, kRejectAccess, kShareAll, kRejectOpts);
+    client_status->store(r.status, std::memory_order_release);
+    if (r.ok()) {
+      *opened = std::move(*r.value);
+    }
+  }));
+  CapturedEvent ev{};
+  std::string trace;
+  ASSERT_TRUE(PullUntilMatchingEvent(
+      disk, timeout_ms,
+      [&suffix, self_pid](const EVENT_CONTEXT *c, ULONG len) {
+        return MatchesRawCreateEvent(c, len, self_pid, suffix, kRejectAccess,
+                                     kRejectOpts, /*required_opt_mask=*/0u);
+      },
+      &ev, &trace))
+      << trace;
+
+  EVENT_CONTEXT orphan_out{};
+  std::memset(&orphan_out, kRejectPoisonByte, sizeof(orphan_out));
+  const FsctlOutcome ack = SendCreateReplyNoPull(
+      disk, MakeSimpleReply(ev.serial, reply_status, ctx, kFileOpened),
+      timeout_ms, &orphan_out);
+  ASSERT_FALSE(ack.timed_out);
+  ASSERT_EQ(ack.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(ack.status);
+  ASSERT_EQ(ack.information, DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  ExpectOrphanCreateFrame(reinterpret_cast<const uint8_t *>(&orphan_out),
+                          mount_id, ev.serial, ctx, STATUS_INVALID_PARAMETER);
+
+  ASSERT_TRUE(JoinWhilePumping(disk, &worker, timeout_ms));
+  abort_guard.armed = false;
+  EXPECT_FALSE(opened->valid());
+  EXPECT_EQ(client_status->load(std::memory_order_acquire),
+            STATUS_INVALID_PARAMETER)
+      << fstest::core::FormatNtStatus(
+             client_status->load(std::memory_order_acquire));
+}
+
+void VerifyOplockBreakInProgressCreateEmitsNoOrphan(
+    HANDLE disk, RawSessionStopGuard *stop_guard, const std::wstring &prefix,
+    DWORD timeout_ms, fstest::core::UniqueHandle *holder_out,
+    fstest::core::UniqueHandle *peer_out) {
+  const std::wstring nt_path = prefix + L"oplock_orphan.bin";
+  ASSERT_NO_FATAL_FAILURE(OpenRawHandleWithOptions(
+      disk, stop_guard, nt_path, L"\\oplock_orphan.bin",
+      FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, FILE_NON_DIRECTORY_FILE,
+      /*required_opt_mask=*/0u, /*ctx=*/0x331u, timeout_ms, holder_out));
+
+  constexpr DWORD kOplockRwh = OPLOCK_LEVEL_CACHE_READ |
+                               OPLOCK_LEVEL_CACHE_WRITE |
+                               OPLOCK_LEVEL_CACHE_HANDLE;
+  AsyncRequestGuard break_guard;
+  ASSERT_TRUE(
+      StartPendingOplockRequest(holder_out->get(), kOplockRwh, &break_guard));
+
+  const ULONG self_pid = ::GetCurrentProcessId();
+  auto peer_status =
+      std::make_shared<std::atomic<NTSTATUS>>(STATUS_UNSUCCESSFUL);
+  auto peer_opened = std::make_shared<fstest::core::UniqueHandle>();
+  ScopedWorker worker(timeout_ms);
+  ArmTestAbortGuard abort_guard{stop_guard};
+  constexpr ACCESS_MASK kPeerAccess = FILE_READ_DATA | SYNCHRONIZE;
+  constexpr ULONG kPeerOpts = FILE_NON_DIRECTORY_FILE |
+                              FILE_SYNCHRONOUS_IO_NONALERT |
+                              fstest::nt::kFileCompleteIfOplocked;
+  ASSERT_TRUE(worker.Start([nt_path, peer_status, peer_opened] {
+    auto r = OpenNtObject(nt_path, kPeerAccess, kShareAll, kPeerOpts);
+    peer_status->store(r.status, std::memory_order_release);
+    if (r.ok()) {
+      *peer_opened = std::move(*r.value);
+    }
+  }));
+  CapturedEvent ev{};
+  std::string trace;
+  ASSERT_TRUE(PullUntilMatchingEvent(
+      disk, timeout_ms,
+      [self_pid](const EVENT_CONTEXT *c, ULONG len) {
+        return MatchesRawCreateEvent(c, len, self_pid, L"\\oplock_orphan.bin",
+                                     kPeerAccess, kPeerOpts,
+                                     fstest::nt::kFileCompleteIfOplocked);
+      },
+      &ev, &trace))
+      << trace;
+
+  EVENT_CONTEXT orphan_out{};
+  std::memset(&orphan_out, kRejectPoisonByte, sizeof(orphan_out));
+  const FsctlOutcome ack = SendCreateReplyNoPull(
+      disk, MakeSimpleReply(ev.serial, STATUS_SUCCESS, 0x332u, kFileOpened),
+      timeout_ms, &orphan_out);
+  ASSERT_FALSE(ack.timed_out);
+  ASSERT_EQ(ack.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(ack.status);
+  EXPECT_EQ(ack.information, 0u);
+  EXPECT_TRUE(AllBytesEqual(reinterpret_cast<const uint8_t *>(&orphan_out), 0,
+                            DOKAN_EVENT_CONTEXT_V3_0_SIZE, kRejectPoisonByte));
+
+  ASSERT_TRUE(JoinWhilePumping(disk, &worker, timeout_ms));
+  abort_guard.armed = false;
+  break_guard.CancelAndDrain();
+  EXPECT_EQ(peer_status->load(std::memory_order_acquire),
+            fstest::nt::kStatusOplockBreakInProgress)
+      << fstest::core::FormatNtStatus(
+             peer_status->load(std::memory_order_acquire));
+  ASSERT_TRUE(peer_opened->valid());
+  *peer_out = std::move(*peer_opened);
+}
+
+TEST(IoctlSecurityAndBoundsSuite, OrphanCreateInlineEmissionAndNoPullContract) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), DOKAN_EVENT_ALLOW_IPC_BATCHING,
+                            /*gc_interval_ms=*/0u, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  const HANDLE disk = session.disk_handle();
+  const ULONG mount_id = session.info().mount_id;
+  ASSERT_EQ(ArmRawSession(disk, timeout_ms).status, STATUS_SUCCESS);
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\";
+  fstest::core::UniqueHandle async_read_h;
+  fstest::core::UniqueHandle oplock_holder;
+  fstest::core::UniqueHandle oplock_peer;
+  {
+    RawSessionStopGuard stop_guard(&session, nullptr, timeout_ms);
+    ASSERT_NO_FATAL_FAILURE(
+        VerifyUnmatchedAndSpoofedOrphanReplies(disk, mount_id, timeout_ms));
+
+    constexpr ULONG64 kReadCtx = 0x310u;
+    ASSERT_NO_FATAL_FAILURE(OpenRawHandleWithOptions(
+        disk, &stop_guard, prefix + L"unaligned_read.bin",
+        L"\\unaligned_read.bin", FILE_READ_DATA | SYNCHRONIZE,
+        FILE_NON_DIRECTORY_FILE, /*required_opt_mask=*/0u, kReadCtx, timeout_ms,
+        &async_read_h));
+    ASSERT_NO_FATAL_FAILURE(VerifyNoPullSkipNotifyAndUnalignedRead(
+        disk, mount_id, async_read_h.get(), kReadCtx, timeout_ms));
+
+    ASSERT_NO_FATAL_FAILURE(VerifyRejectedCreateCompletionEmitsOrphan(
+        disk, mount_id, &stop_guard, prefix, L"reject_reparse.bin",
+        STATUS_REPARSE, 0x111ULL, timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(VerifyRejectedCreateCompletionEmitsOrphan(
+        disk, mount_id, &stop_guard, prefix, L"reject_pending.bin",
+        STATUS_PENDING, 0x222ULL, timeout_ms));
+
+    ASSERT_NO_FATAL_FAILURE(VerifyOplockBreakInProgressCreateEmitsNoOrphan(
+        disk, &stop_guard, prefix, timeout_ms, &oplock_holder, &oplock_peer));
+    stop_guard.ReleaseNow();
+  }
+  oplock_peer.reset();
+  oplock_holder.reset();
+  async_read_h.reset();
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     OrphanCreateOutputBufferSizingRejectsBeforeApplying) {
+  constexpr ULONG kFrame = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+  constexpr ULONG kHdr = DOKAN_EVENT_INFO_HEADER_SIZE;
+  constexpr size_t kLargeC = (EVENT_CONTEXT_MAX_SIZE / kFrame) + 1u;
+  static_assert(kLargeC == 257u);
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), DOKAN_EVENT_ALLOW_IPC_BATCHING,
+                            /*gc_interval_ms=*/0u, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  const HANDLE disk = session.disk_handle();
+  const ULONG mount_id = session.info().mount_id;
+  ASSERT_EQ(ArmRawSession(disk, timeout_ms).status, STATUS_SUCCESS);
+
+  const std::wstring target =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\size_gate.bin";
+  const ULONG self_pid = ::GetCurrentProcessId();
+  auto opened = std::make_shared<fstest::core::UniqueHandle>();
+  auto open_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  {
+    RawSessionStopGuard stop_guard(&session, nullptr, timeout_ms);
+    ScopedWorker worker(timeout_ms);
+    ArmTestAbortGuard abort_guard{&stop_guard};
+    constexpr ACCESS_MASK kGateAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    constexpr ULONG kGateOpts =
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+    ASSERT_TRUE(worker.Start([target, opened, open_status] {
+      auto r = OpenNtObject(target, kGateAccess, kShareAll, kGateOpts);
+      open_status->store(r.status, std::memory_order_release);
+      if (r.ok()) {
+        *opened = std::move(*r.value);
+      }
+    }));
+    CapturedEvent ev0{};
+    std::string trace;
+    ASSERT_TRUE(PullUntilMatchingEvent(
+        disk, timeout_ms,
+        [self_pid](const EVENT_CONTEXT *c, ULONG len) {
+          return MatchesRawCreateEvent(c, len, self_pid, L"\\size_gate.bin",
+                                       kGateAccess, kGateOpts,
+                                       /*required_opt_mask=*/0u);
+        },
+        &ev0, &trace))
+        << trace;
+
+    // C = 1 with outLen == 0 (blocking, NONBLOCKING, NO_PULL, and
+    // STATUS_PENDING with Context == 0) must all fail STATUS_BUFFER_TOO_SMALL.
+    for (const ULONG extra : {ULONG{0u}, ULONG{DOKAN_EVENT_INFO_NONBLOCKING},
+                              ULONG{DOKAN_EVENT_INFO_NO_PULL}}) {
+      const EVENT_INFORMATION rep =
+          MakeSimpleReply(ev0.serial, STATUS_SUCCESS, /*context=*/0u,
+                          kFileOpened, DOKAN_EVENT_INFO_CREATE_REPLY | extra);
+      const FsctlOutcome r = SendFsctlBounded(
+          disk, FSCTL_EVENT_PROCESS_N_PULL, &rep,
+          static_cast<ULONG>(sizeof(rep)), nullptr, 0u, timeout_ms);
+      EXPECT_FALSE(r.timed_out);
+      EXPECT_EQ(r.status, STATUS_BUFFER_TOO_SMALL)
+          << fstest::core::FormatNtStatus(r.status);
+      EXPECT_EQ(r.information, 0u);
+    }
+    {
+      const EVENT_INFORMATION pending_rep = MakeSimpleReply(
+          ev0.serial, STATUS_PENDING, /*context=*/0u, kFileOpened,
+          DOKAN_EVENT_INFO_CREATE_REPLY | DOKAN_EVENT_INFO_NO_PULL);
+      const FsctlOutcome r = SendFsctlBounded(
+          disk, FSCTL_EVENT_PROCESS_N_PULL, &pending_rep,
+          static_cast<ULONG>(sizeof(pending_rep)), nullptr, 0u, timeout_ms);
+      EXPECT_EQ(r.status, STATUS_BUFFER_TOO_SMALL)
+          << fstest::core::FormatNtStatus(r.status);
+      EXPECT_EQ(r.information, 0u);
+    }
+
+    // C = 1 (outLen = 127) and C = 2 (outLen = 255) with NO_PULL.
+    for (const size_t c : {size_t{1u}, size_t{2u}}) {
+      std::vector<EVENT_INFORMATION> reps;
+      reps.push_back(MakeSimpleReply(
+          ev0.serial, STATUS_SUCCESS, 1u, kFileOpened,
+          DOKAN_EVENT_INFO_CREATE_REPLY | DOKAN_EVENT_INFO_NO_PULL));
+      if (c == 2u) {
+        reps.push_back(MakeSimpleReply(ev0.serial + 0x10000ULL, STATUS_SUCCESS,
+                                       0u, kFileOpened,
+                                       DOKAN_EVENT_INFO_CREATE_REPLY));
+      }
+      std::vector<uint8_t> short_out(c * kFrame - 1u, kRejectPoisonByte);
+      const FsctlOutcome r = SendFsctlBounded(
+          disk, FSCTL_EVENT_PROCESS_N_PULL, reps.data(),
+          static_cast<ULONG>(reps.size() * sizeof(EVENT_INFORMATION)),
+          short_out.data(), static_cast<ULONG>(short_out.size()), timeout_ms);
+      EXPECT_EQ(r.status, STATUS_BUFFER_TOO_SMALL)
+          << fstest::core::FormatNtStatus(r.status);
+      EXPECT_EQ(r.information, 0u);
+      EXPECT_TRUE(AllBytesEqual(short_out.data(), 0, short_out.size(),
+                                kRejectPoisonByte));
+    }
+
+    // C = 257 with outLen == EVENT_CONTEXT_MAX_SIZE (32 KiB) without NO_PULL
+    // fails STATUS_BUFFER_TOO_SMALL (both blocking and NONBLOCKING).
+    const ULONG64 miss_base = ev0.serial + 0x20000ULL;
+    std::vector<uint8_t> big_batch(kLargeC * kHdr, 0u);
+    auto write_frame = [&](size_t idx, ULONG64 serial, ULONG64 ctx,
+                           ULONG flags) {
+      EVENT_INFORMATION hdr =
+          MakeSimpleReply(serial, STATUS_SUCCESS, ctx, kFileOpened, flags);
+      hdr.Length = kHdr;
+      std::memcpy(big_batch.data() + idx * kHdr, &hdr, kHdr);
+    };
+    for (size_t i = 1u; i < kLargeC; ++i) {
+      const ULONG64 ctx = (i % 2u == 0u) ? 0u : (0x1000ULL + i);
+      write_frame(i, miss_base + i, ctx, DOKAN_EVENT_INFO_CREATE_REPLY);
+    }
+    std::vector<uint8_t> out_32k(EVENT_CONTEXT_MAX_SIZE, kRejectPoisonByte);
+    for (const ULONG extra : {ULONG{0u}, ULONG{DOKAN_EVENT_INFO_NONBLOCKING}}) {
+      write_frame(0u, ev0.serial, 0x42u, DOKAN_EVENT_INFO_CREATE_REPLY | extra);
+      const FsctlOutcome r =
+          SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, big_batch.data(),
+                           static_cast<ULONG>(big_batch.size()), out_32k.data(),
+                           static_cast<ULONG>(out_32k.size()), timeout_ms);
+      EXPECT_FALSE(r.timed_out);
+      EXPECT_EQ(r.status, STATUS_BUFFER_TOO_SMALL)
+          << fstest::core::FormatNtStatus(r.status);
+      EXPECT_EQ(r.information, 0u);
+      EXPECT_TRUE(
+          AllBytesEqual(out_32k.data(), 0, out_32k.size(), kRejectPoisonByte));
+    }
+
+    // Frame 0 is still pending and the mount is active: retry C = 257 with
+    // NO_PULL and outLen == 257 * 128 B -> completes ev0 and emits 256 0x21s.
+    write_frame(0u, ev0.serial, 0x42u,
+                DOKAN_EVENT_INFO_CREATE_REPLY | DOKAN_EVENT_INFO_NO_PULL);
+    std::vector<uint8_t> out_ok(kLargeC * kFrame, kRejectPoisonByte);
+    const FsctlOutcome ok_res =
+        SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, big_batch.data(),
+                         static_cast<ULONG>(big_batch.size()), out_ok.data(),
+                         static_cast<ULONG>(out_ok.size()), timeout_ms);
+    ASSERT_FALSE(ok_res.timed_out);
+    ASSERT_EQ(ok_res.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(ok_res.status);
+    ASSERT_EQ(ok_res.information, (kLargeC - 1u) * kFrame);
+    for (size_t i = 1u; i < kLargeC; ++i) {
+      const ULONG64 ctx = (i % 2u == 0u) ? 0u : (0x1000ULL + i);
+      ExpectOrphanCreateFrame(out_ok.data() + (i - 1u) * kFrame, mount_id,
+                              miss_base + i, ctx, STATUS_CANCELLED);
+    }
+
+    ASSERT_TRUE(JoinWhilePumping(disk, &worker, timeout_ms));
+    abort_guard.armed = false;
+    EXPECT_EQ(open_status->load(std::memory_order_acquire), STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(
+               open_status->load(std::memory_order_acquire));
+    EXPECT_TRUE(opened->valid());
+    stop_guard.ReleaseNow();
+  }
+  opened->reset();
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
+void RunCreateReplyParityMismatchCase(bool create_first, bool single_frame,
+                                      DWORD timeout_ms) {
+  SCOPED_TRACE(create_first ? "create_reply_on_read"
+                            : "missing_create_reply_on_create");
+  SCOPED_TRACE(single_frame ? "single_frame" : "two_frame_batch");
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtReadFile, nullptr);
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), DOKAN_EVENT_ALLOW_IPC_BATCHING,
+                            /*gc_interval_ms=*/0u, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  const HANDLE disk = session.disk_handle();
+  ASSERT_EQ(ArmRawSession(disk, timeout_ms).status, STATUS_SUCCESS);
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\";
+  constexpr ULONG64 kReadCtx = 0x601u;
+  const ULONG self_pid = ::GetCurrentProcessId();
+  fstest::core::UniqueHandle read_h;
+  auto create_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto read_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  auto create_handle = std::make_shared<fstest::core::UniqueHandle>();
+  {
+    RawSessionStopGuard stop_guard(&session, nullptr, timeout_ms);
+    ASSERT_NO_FATAL_FAILURE(OpenRawHandleWithOptions(
+        disk, &stop_guard, prefix + L"parity_target.bin",
+        L"\\parity_target.bin", FILE_READ_DATA | SYNCHRONIZE,
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        /*required_opt_mask=*/0u, kReadCtx, timeout_ms, &read_h));
+
+    ScopedWorker w_create(timeout_ms);
+    ScopedWorker w_read(timeout_ms);
+    ArmTestAbortGuard abort_guard{&stop_guard};
+    CapturedEvent ev_create{};
+    CapturedEvent ev_read{};
+
+    auto start_create = [&]() {
+      const std::wstring path = prefix + L"parity_create.bin";
+      constexpr ACCESS_MASK kCreateAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+      constexpr ULONG kCreateOpts = FILE_SYNCHRONOUS_IO_NONALERT;
+      ASSERT_TRUE(w_create.Start([path, create_status, create_handle] {
+        auto r = OpenNtObject(path, kCreateAccess, kShareAll, kCreateOpts);
+        create_status->store(r.status, std::memory_order_release);
+        if (r.ok()) {
+          *create_handle = std::move(*r.value);
+        }
+      }));
+      ASSERT_TRUE(PullUntilMatchingEvent(
+          disk, timeout_ms,
+          [self_pid](const EVENT_CONTEXT *c, ULONG len) {
+            return MatchesRawCreateEvent(c, len, self_pid,
+                                         L"\\parity_create.bin", kCreateAccess,
+                                         kCreateOpts,
+                                         /*required_opt_mask=*/0u);
+          },
+          &ev_create));
+    };
+    auto start_read = [&]() {
+      const HANDLE raw_h = read_h.get();
+      const auto read_fn = ntdll.NtReadFile;
+      ASSERT_TRUE(w_read.Start([raw_h, read_fn, read_status] {
+        std::array<uint8_t, 16> buf{};
+        fstest::nt::IoStatusBlock iosb{};
+        LARGE_INTEGER off{};
+        read_status->store(
+            read_fn(raw_h, nullptr, nullptr, nullptr, &iosb, buf.data(),
+                    static_cast<ULONG>(buf.size()), &off, nullptr),
+            std::memory_order_release);
+      }));
+      ASSERT_TRUE(PullUntilMatchingEvent(
+          disk, timeout_ms,
+          [](const EVENT_CONTEXT *c, ULONG) {
+            return c->MajorFunction == kIrpMjRead && c->Context == kReadCtx;
+          },
+          &ev_read));
+    };
+
+    std::array<EVENT_INFORMATION, 2> batch{};
+    std::vector<uint8_t> out_buf(DOKAN_EVENT_CONTEXT_V3_0_SIZE,
+                                 kRejectPoisonByte);
+    ULONG out_len = 0u;
+    if (create_first) {
+      ASSERT_NO_FATAL_FAILURE(start_create());
+      ASSERT_NO_FATAL_FAILURE(start_read());
+      ASSERT_LT(ev_create.serial, ev_read.serial);
+      batch[0] = MakeSimpleReply(
+          ev_create.serial, STATUS_ACCESS_DENIED, /*context=*/0u,
+          /*create_info=*/0u,
+          DOKAN_EVENT_INFO_CREATE_REPLY | DOKAN_EVENT_INFO_NO_PULL);
+      batch[1] = MakeSimpleReply(ev_read.serial, STATUS_SUCCESS, /*context=*/7u,
+                                 kFileOpened, DOKAN_EVENT_INFO_CREATE_REPLY);
+      out_len = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+    } else {
+      ASSERT_NO_FATAL_FAILURE(start_read());
+      ASSERT_NO_FATAL_FAILURE(start_create());
+      ASSERT_LT(ev_read.serial, ev_create.serial);
+      batch[0] = MakeSimpleReply(ev_read.serial, STATUS_ACCESS_DENIED,
+                                 /*context=*/0u, /*create_info=*/0u,
+                                 DOKAN_EVENT_INFO_NO_PULL);
+      batch[1] = MakeSimpleReply(ev_create.serial, STATUS_ACCESS_DENIED,
+                                 /*context=*/0u);
+    }
+
+    const void *in_ptr = batch.data();
+    ULONG in_len = static_cast<ULONG>(sizeof(batch));
+    if (single_frame) {
+      batch[1].Flags |= DOKAN_EVENT_INFO_NO_PULL;
+      in_ptr = &batch[1];
+      in_len = static_cast<ULONG>(sizeof(batch[1]));
+    }
+    const FsctlOutcome res = SendFsctlBounded(
+        disk, FSCTL_EVENT_PROCESS_N_PULL, in_ptr, in_len,
+        out_len > 0u ? out_buf.data() : nullptr, out_len, timeout_ms);
+    EXPECT_FALSE(res.timed_out);
+    EXPECT_EQ(res.status, STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(res.status);
+    EXPECT_EQ(res.information, 0u);
+    EXPECT_TRUE(
+        AllBytesEqual(out_buf.data(), 0, out_buf.size(), kRejectPoisonByte));
+
+    stop_guard.ReleaseNow();
+    abort_guard.armed = false;
+    ASSERT_TRUE(w_create.Join(timeout_ms));
+    ASSERT_TRUE(w_read.Join(timeout_ms));
+  }
+  create_handle->reset();
+  read_h.reset();
+  EXPECT_EQ(create_status->load(std::memory_order_acquire), STATUS_CANCELLED)
+      << fstest::core::FormatNtStatus(
+             create_status->load(std::memory_order_acquire));
+  EXPECT_EQ(read_status->load(std::memory_order_acquire), STATUS_CANCELLED)
+      << fstest::core::FormatNtStatus(
+             read_status->load(std::memory_order_acquire));
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     CreateReplyParityAndContextRejectBeforeDetaching) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  ASSERT_NO_FATAL_FAILURE(RunRejectedReplyBatchLeavesFrame0Pending(
+      "failed_create_nonzero_context_frame0",
+      [](ULONG64 live_serial) {
+        return std::vector<EVENT_INFORMATION>{
+            MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED, /*context=*/1u,
+                            /*create_info=*/0u, DOKAN_EVENT_INFO_CREATE_REPLY),
+            MakeSimpleReply(live_serial + 1ULL, STATUS_SUCCESS, /*context=*/0u),
+        };
+      },
+      timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunRejectedReplyBatchLeavesFrame0Pending(
+      "failed_create_nonzero_context_frame1",
+      [](ULONG64 live_serial) {
+        return std::vector<EVENT_INFORMATION>{
+            MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED, /*context=*/0u,
+                            /*create_info=*/0u, DOKAN_EVENT_INFO_CREATE_REPLY),
+            MakeSimpleReply(live_serial + 1ULL, STATUS_ACCESS_DENIED,
+                            /*context=*/1u, /*create_info=*/0u,
+                            DOKAN_EVENT_INFO_CREATE_REPLY),
+        };
+      },
+      timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunRejectedReplyBatchLeavesFrame0Pending(
+      "noncreate_nonzero_context_frame1",
+      [](ULONG64 live_serial) {
+        return std::vector<EVENT_INFORMATION>{
+            MakeSimpleReply(live_serial, STATUS_ACCESS_DENIED, /*context=*/0u,
+                            /*create_info=*/0u, DOKAN_EVENT_INFO_CREATE_REPLY),
+            MakeSimpleReply(live_serial + 1ULL, STATUS_SUCCESS, /*context=*/1u),
+        };
+      },
+      timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunCreateReplyParityMismatchCase(
+      /*create_first=*/true, /*single_frame=*/false, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunCreateReplyParityMismatchCase(
+      /*create_first=*/false, /*single_frame=*/false, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunCreateReplyParityMismatchCase(
+      /*create_first=*/true, /*single_frame=*/true, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunCreateReplyParityMismatchCase(
+      /*create_first=*/false, /*single_frame=*/true, timeout_ms));
+}
+
+void CloseRawHandleAndExpectCleanupFlags(HANDLE disk,
+                                         RawSessionStopGuard *stop_guard,
+                                         fstest::core::UniqueHandle *handle,
+                                         ULONG64 ctx, ULONG expected_file_flags,
+                                         DWORD timeout_ms) {
+  auto owned = std::make_shared<fstest::core::UniqueHandle>(std::move(*handle));
+  ScopedWorker closer(timeout_ms);
+  ArmTestAbortGuard abort_guard{stop_guard};
+  ASSERT_TRUE(closer.Start([owned] { owned->reset(); }));
+
+  ULONG observed_file_flags = 0xFFFFFFFFu;
+  ULONG observed_cleanup_flags = 0xFFFFFFFFu;
+  ULONG observed_reserved0 = 0xFFFFFFFFu;
+  CapturedEvent ev{};
+  std::string trace;
+  ASSERT_TRUE(PullUntilMatchingEvent(
+      disk, timeout_ms,
+      [&](const EVENT_CONTEXT *c, ULONG) {
+        if (c->MajorFunction == kIrpMjCleanup && c->Context == ctx) {
+          observed_file_flags = c->FileFlags;
+          observed_cleanup_flags = c->Operation.Cleanup.Flags;
+          observed_reserved0 = c->Operation.Cleanup.Reserved0;
+          return true;
+        }
+        return false;
+      },
+      &ev, &trace))
+      << trace;
+  const EVENT_INFORMATION ack =
+      MakeSimpleReply(ev.serial, STATUS_SUCCESS, /*context=*/0u);
+  ASSERT_EQ(
+      SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &ack,
+                       static_cast<ULONG>(sizeof(ack)), nullptr, 0u, timeout_ms)
+          .status,
+      STATUS_SUCCESS);
+  ASSERT_TRUE(JoinWhilePumping(disk, &closer, timeout_ms));
+  abort_guard.armed = false;
+  EXPECT_EQ(observed_file_flags, expected_file_flags);
+  EXPECT_EQ(observed_cleanup_flags & DOKAN_CLEANUP_FLAG_OPEN_CANCELLED, 0u);
+  EXPECT_EQ(observed_reserved0, 0u);
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     CleanupOpenCancelledFlagDefaultClearPreservesDeletePending) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), DOKAN_EVENT_ALLOW_IPC_BATCHING,
+                            /*gc_interval_ms=*/0u, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  const HANDLE disk = session.disk_handle();
+  ASSERT_EQ(ArmRawSession(disk, timeout_ms).status, STATUS_SUCCESS);
+
+  const std::wstring nt_path = L"\\??\\" +
+                               std::wstring(1, slot.drive_letter()) +
+                               L":\\cleanup_flags.bin";
+  fstest::core::UniqueHandle h1;
+  fstest::core::UniqueHandle h2;
+  {
+    RawSessionStopGuard stop_guard(&session, nullptr, timeout_ms);
+    ASSERT_NO_FATAL_FAILURE(OpenRawHandleWithOptions(
+        disk, &stop_guard, nt_path, L"\\cleanup_flags.bin",
+        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT |
+            FILE_DELETE_ON_CLOSE,
+        FILE_DELETE_ON_CLOSE, /*ctx=*/0x501u, timeout_ms, &h1));
+    ASSERT_NO_FATAL_FAILURE(OpenRawHandleWithOptions(
+        disk, &stop_guard, nt_path, L"\\cleanup_flags.bin",
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        /*required_opt_mask=*/0u, /*ctx=*/0x502u, timeout_ms, &h2));
+
+    ASSERT_NO_FATAL_FAILURE(CloseRawHandleAndExpectCleanupFlags(
+        disk, &stop_guard, &h1, 0x501u, /*expected_file_flags=*/0u,
+        timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(CloseRawHandleAndExpectCleanupFlags(
+        disk, &stop_guard, &h2, 0x502u, DOKAN_DELETE_ON_CLOSE, timeout_ms));
+    stop_guard.ReleaseNow();
+  }
+  h2.reset();
+  h1.reset();
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
 }
 
 }  // namespace

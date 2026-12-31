@@ -153,11 +153,14 @@ NewDokanInstance(BOOL CaseSensitive, BOOL UseAltStream) {
   return dokanInstance;
 }
 
-// Reclaim DOKAN_OPEN_INFO entries left without an IRP_MJ_CLOSE (for example on
-// forced unmount, kernel close-event allocation failure, or a canceled or
-// timed-out IRP_MJ_CREATE tracked by #1461). Do not invoke CloseFile here:
-// Unmounted may already have run and DokanCloseHandle holds
-// g_InstanceCriticalSection.
+// Reclaim DOKAN_OPEN_INFO entries left without an IRP_MJ_CLOSE or delivered
+// DOKAN_IRP_ORPHAN_CREATE (0x21) (for example on forced unmount, kernel
+// close-event allocation failure, or an orphaned IRP_MJ_CREATE whose 0x21 was
+// not delivered before DcbDeletePending or Unmounted). Do not invoke Cleanup or
+// CloseFile here: Unmounted may already have run, DokanCloseHandle and
+// DokanShutdown hold g_InstanceCriticalSection, and OpenTable also holds
+// accepted handles kept open across forced unmount, so only library state is
+// reclaimed.
 static VOID DrainOrphanOpenInfos(PDOKAN_INSTANCE DokanInstance) {
   LIST_ENTRY orphans;
   DokanOpenTableDestroy(&DokanInstance->OpenTable, &orphans);
@@ -406,6 +409,9 @@ VOID DispatchEvent(PDOKAN_IO_EVENT IoEvent) {
   case DOKAN_IRP_LOG_MESSAGE:
     DispatchDriverLogs(IoEvent);
     break;
+  case DOKAN_IRP_ORPHAN_CREATE:
+    ReleaseDokanOpenInfo(IoEvent);
+    break;
   default:
     HandleUnknownEvent(IoEvent);
     break;
@@ -646,7 +652,7 @@ VOID CALLBACK DispatchBatchIoCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Para
     while (eventContextBatchCount) {
       ioEvent = PopIoEventBuffer();
       if (!ioEvent) {
-        DokanHandleMissingIoEvent(dokanInstance, ioBatch,
+        DokanHandleMissingIoEvent(dokanInstance, ioBatch, context,
                                   eventContextBatchCount);
         return;
       }
@@ -1184,16 +1190,6 @@ BOOL DokanIsVolumeRootPath(_In_opt_ LPCWSTR FileName) {
                               /*bIgnoreCase=*/TRUE) == CSTR_EQUAL;
 }
 
-static PDOKAN_SHARED_FILENAME DokanOpenInfoAcquireFileName(
-    PDOKAN_OPEN_INFO OpenInfo) {
-  if (OpenInfo == NULL || OpenInfo->DokanInstance == NULL ||
-      OpenInfo->NameSlot == NULL) {
-    return NULL;
-  }
-  return DokanFilenameTableAcquire(&OpenInfo->DokanInstance->FileNameTable,
-                                   OpenInfo->NameSlot);
-}
-
 PDOKAN_SHARED_FILENAME
 DokanAcquireEventFileNameOrFail(PDOKAN_IO_EVENT IoEvent) {
   PDOKAN_SHARED_FILENAME fileName =
@@ -1205,50 +1201,7 @@ DokanAcquireEventFileNameOrFail(PDOKAN_IO_EVENT IoEvent) {
 }
 
 VOID ReleaseDokanOpenInfo(PDOKAN_IO_EVENT IoEvent) {
-  if (!IoEvent->DokanOpenInfo) {
-    return;
-  }
-  PDOKAN_OPEN_INFO openInfo = IoEvent->DokanOpenInfo;
-  if (!DokanOpenEntryRelease(&openInfo->TableEntry)) {
-    // Still waiting for IRP_MJ_CLOSE or another in-flight callback.
-    return;
-  }
-
-  // RefCount reached 0; InterlockedDecrement provides a full barrier, making
-  // TakeForClose's close state and all prior callbacks visible before recycle.
-  BOOL closePending = openInfo->TableEntry.ClosePending;
-  ULONG closeProcessId = openInfo->TableEntry.CloseProcessId;
-  ULONG64 userContext = openInfo->UserContext;
-  UCHAR isDirectory = (UCHAR)openInfo->IsDirectory;
-  PDOKAN_SHARED_FILENAME fileNameForClose = NULL;
-  if (closePending) {
-    fileNameForClose = DokanOpenInfoAcquireFileName(openInfo);
-  }
-  DokanFilenameTableDetach(&IoEvent->DokanInstance->FileNameTable,
-                           &openInfo->NameSlot);
-  PushFileOpenInfo(openInfo);
-  IoEvent->DokanOpenInfo = NULL;
-  if (IoEvent->EventResult) {
-    // Keep Context zeroed on any late reply frame; Context is create-only and
-    // must be 0 on non-create replies.
-    IoEvent->EventResult->Context = 0;
-  }
-  if (fileNameForClose) {
-    if (IoEvent->DokanInstance->DokanOperations->CloseFile) {
-      // Pass a fresh descriptor so a deferred CloseFile never inherits
-      // per-request flags, ProcessId, or DokanContext from the last in-flight
-      // operation (such as a canceled ReadFile).
-      DOKAN_FILE_INFO closeFileInfo;
-      RtlZeroMemory(&closeFileInfo, sizeof(closeFileInfo));
-      closeFileInfo.Context = userContext;
-      closeFileInfo.DokanOptions = IoEvent->DokanInstance->DokanOptions;
-      closeFileInfo.ProcessId = closeProcessId;
-      closeFileInfo.IsDirectory = isDirectory;
-      IoEvent->DokanInstance->DokanOperations->CloseFile(
-          fileNameForClose->Buffer, &closeFileInfo);
-    }
-    DokanFilenameStringRelease(fileNameForClose);
-  }
+  DokanReleaseOpenInfo(IoEvent);
 }
 
 // ask driver to release all pending IRP to prepare for Unmount.

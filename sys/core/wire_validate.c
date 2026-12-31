@@ -91,7 +91,10 @@ bool DokanCoreValidateEventInfoReserved(
     uint32_t flags, uint32_t valid_flags, uint32_t reserved0, uint32_t meta_off,
     uint32_t meta_bytes,
     const uint64_t reserved6[DOKAN_CORE_EVENT_INFO_RESERVED_COUNT]) {
-  if (reserved6 == NULL || (flags & ~valid_flags) != 0u || reserved0 != 0u ||
+  const uint32_t kPullModeMask =
+      DOKAN_CORE_EVENT_INFO_NONBLOCKING | DOKAN_CORE_EVENT_INFO_NO_PULL;
+  if (reserved6 == NULL || (flags & ~valid_flags) != 0u ||
+      (flags & kPullModeMask) == kPullModeMask || reserved0 != 0u ||
       meta_off != 0u || meta_bytes != 0u) {
     return false;
   }

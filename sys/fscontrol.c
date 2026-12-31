@@ -605,6 +605,7 @@ typedef struct _DOKAN_PULL_INPUT {
   ULONG Flags;
   ULONG64 SerialNumber;
   BOOLEAN HasReply;
+  BOOLEAN NoPull;
 } DOKAN_PULL_INPUT, *PDOKAN_PULL_INPUT;
 
 static NTSTATUS DokanParsePullInput(__in PREQUEST_CONTEXT RequestContext,
@@ -641,16 +642,21 @@ static NTSTATUS DokanParsePullInput(__in PREQUEST_CONTEXT RequestContext,
     return STATUS_INVALID_PARAMETER;
   }
   // Standalone SerialNumber == 0 control frames bypass DokanCompleteIrp and
-  // carry no inline payload; live replies (SerialNumber != 0) validate
-  // BufferLength in ValidateReplyBatch so bad-usage logging and deferred
-  // unmount run on out-of-bounds payloads.
-  if (eventInfo->SerialNumber == 0 && eventInfo->BufferLength != 0) {
+  // carry no reply, inline payload, or create context; live replies
+  // (SerialNumber != 0) validate BufferLength and Context in ValidateReplyBatch
+  // so bad-usage logging and deferred unmount run on malformed replies.
+  if (eventInfo->SerialNumber == 0 &&
+      (eventInfo->BufferLength != 0 ||
+       (eventInfo->Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u ||
+       eventInfo->Context != 0)) {
     return STATUS_INVALID_PARAMETER;
   }
   Parsed->WaitTimeoutMs = eventInfo->PullEventTimeoutMs;
   Parsed->Flags = eventInfo->Flags;
   Parsed->SerialNumber = eventInfo->SerialNumber;
   Parsed->HasReply = (Parsed->SerialNumber != 0);
+  Parsed->NoPull =
+      (BOOLEAN)((eventInfo->Flags & DOKAN_EVENT_INFO_NO_PULL) != 0u);
   return STATUS_SUCCESS;
 }
 
@@ -686,6 +692,7 @@ NTSTATUS DokanProcessAndPullEvents(__in PREQUEST_CONTEXT RequestContext) {
   // A 0-byte input buffer or SerialNumber == 0 with exact frame size skips
   // DokanCompleteIrp (used on the initial pull, non-blocking probes, or after
   // requests with no kernel reply such as Close()).
+  RequestContext->Irp->IoStatus.Information = 0;
   DOKAN_PULL_INPUT input;
   NTSTATUS status = DokanParsePullInput(RequestContext, &input);
   if (!NT_SUCCESS(status)) {
@@ -699,13 +706,15 @@ NTSTATUS DokanProcessAndPullEvents(__in PREQUEST_CONTEXT RequestContext) {
   // Reject non-zero undersized pull buffers before applying any reply or arming
   // event dispatch in both blocking and non-blocking modes so every pull (and
   // every IRP parked in PullIrpCsq) fits any inline EVENT_CONTEXT frame.
-  if (outputBufferLength != 0 && outputBufferLength < EVENT_CONTEXT_MAX_SIZE) {
-    RequestContext->Irp->IoStatus.Information = 0;
+  // DOKAN_EVENT_INFO_NO_PULL never pulls NotifyEvent or parks, so it bypasses
+  // this floor and only needs C * DOKAN_EVENT_CONTEXT_V3_0_SIZE bytes (checked
+  // in DokanCompleteIrp).
+  if (!input.NoPull && outputBufferLength != 0 &&
+      outputBufferLength < EVENT_CONTEXT_MAX_SIZE) {
     return STATUS_BUFFER_TOO_SMALL;
   }
   if (outputBufferLength != 0 &&
       RequestContext->Irp->AssociatedIrp.SystemBuffer == NULL) {
-    RequestContext->Irp->IoStatus.Information = 0;
     return STATUS_INVALID_PARAMETER;
   }
 
@@ -715,6 +724,17 @@ NTSTATUS DokanProcessAndPullEvents(__in PREQUEST_CONTEXT RequestContext) {
       DOKAN_LOG_FINE_IRP(RequestContext, "Failed to process IRP");
       return status;
     }
+    if (RequestContext->Irp->IoStatus.Information > 0) {
+      // Inline DOKAN_IRP_ORPHAN_CREATE frame(s) were written into SystemBuffer;
+      // return them immediately without pulling NotifyEvent, arming
+      // HasEventWait, or parking in PullIrpCsq (including when nonBlocking).
+      return STATUS_SUCCESS;
+    }
+  }
+
+  if (input.NoPull) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    return STATUS_SUCCESS;
   }
 
   PDokanDCB dcb = RequestContext->Dcb;

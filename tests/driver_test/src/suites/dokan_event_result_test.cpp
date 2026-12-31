@@ -67,6 +67,7 @@ enum class StubStep {
   kPushEvent,
   kIoctl,
   kFreeResult,
+  kReleaseOpenInfo,
   kSendRelease,
   kIoCtlFailed,
 };
@@ -76,9 +77,14 @@ struct DispatchStubState {
   bool fail_extra_pool = false;
   bool fail_aligned_alloc = false;
   bool release_open_info_clears_ptr = false;
+  bool record_release_step = false;
+  bool forward_release_open_info = false;
   bool poison_released_buffers = false;
   bool track_batch_refcount = false;
   bool overwrite_output_prefix = false;
+  bool has_ioctl_output_frame = false;
+  bool ioctl_populate_bytes_on_error = false;
+  EVENT_CONTEXT ioctl_output_frame{};
   BOOL send_release_return = TRUE;
   DWORD ioctl_return_error = ERROR_SUCCESS;
   DWORD ioctl_bytes_returned = 0;
@@ -120,6 +126,8 @@ struct DispatchStubState {
   int batch_refcount_underflows = 0;
   int batch_use_after_recycle = 0;
   std::vector<PDOKAN_IO_EVENT> pushed_events;
+  std::vector<PDOKAN_OPEN_INFO> pushed_open_infos;
+  PDOKAN_OPEN_INFO last_released_open_info = nullptr;
   std::vector<std::wstring> released_devices;
   std::vector<std::pair<PDOKAN_INSTANCE, DWORD>> failed_instances;
   std::vector<StubStep> steps;
@@ -357,10 +365,23 @@ VOID EventCompletion(PDOKAN_IO_EVENT EventInfo) {
 }
 
 VOID ReleaseDokanOpenInfo(PDOKAN_IO_EVENT IoEvent) {
+  if (g_stub.record_release_step) {
+    g_stub.steps.push_back(StubStep::kReleaseOpenInfo);
+  }
   ++g_stub.release_open_info_calls;
+  g_stub.last_released_open_info =
+      (IoEvent != nullptr) ? IoEvent->DokanOpenInfo : nullptr;
+  if (g_stub.forward_release_open_info) {
+    DokanReleaseOpenInfo(IoEvent);
+    return;
+  }
   if (g_stub.release_open_info_clears_ptr && IoEvent != nullptr) {
     IoEvent->DokanOpenInfo = nullptr;
   }
+}
+
+VOID PushFileOpenInfo(PDOKAN_OPEN_INFO OpenInfo) {
+  g_stub.pushed_open_infos.push_back(OpenInfo);
 }
 
 VOID FreeIoEventResult(PEVENT_INFORMATION EventResult, ULONG EventResultSize,
@@ -449,9 +470,16 @@ DWORD SendOverlappedDeviceIoControl(
       OutputLength >= sizeof(EVENT_CONTEXT)) {
     std::memset(OutputBuffer, 0xEE, sizeof(EVENT_CONTEXT));
   }
+  if (g_stub.has_ioctl_output_frame && OutputBuffer != nullptr &&
+      OutputLength > 0u) {
+    const size_t copy_len = (std::min)(static_cast<size_t>(OutputLength),
+                                       sizeof(g_stub.ioctl_output_frame));
+    std::memcpy(OutputBuffer, &g_stub.ioctl_output_frame, copy_len);
+  }
   if (BytesReturned != nullptr) {
     *BytesReturned =
-        (g_stub.ioctl_return_error == static_cast<DWORD>(ERROR_SUCCESS))
+        (g_stub.ioctl_return_error == static_cast<DWORD>(ERROR_SUCCESS) ||
+         g_stub.ioctl_populate_bytes_on_error)
             ? g_stub.ioctl_bytes_returned
             : 0u;
   }
@@ -564,6 +592,7 @@ TEST(DokanEventResultSuite, PrepareDispatchResultOomAndExtraPoolFallback) {
   {
     ScopedStubState stub_guard;
     EVENT_CONTEXT context{};
+    context.MajorFunction = IRP_MJ_READ;
     context.SerialNumber = 0x100000007ULL;
     context.Context = 99u;
     DOKAN_IO_EVENT io_event{};
@@ -1110,6 +1139,8 @@ void ExpectRejectedOpenId(PDOKAN_INSTANCE instance, UCHAR major,
       EXPECT_EQ(g_stub.completed_buffer_length, 0u);
       EXPECT_EQ(g_stub.completed_context, 0u);
       EXPECT_EQ(io_event.EventResult->Context, 0u);
+      EXPECT_EQ(io_event.EventResult->Flags,
+                major == IRP_MJ_CREATE ? DOKAN_EVENT_INFO_CREATE_REPLY : 0u);
       EXPECT_EQ(io_event.HasFallbackStatus, FALSE);
       FreeResult(&io_event);
     } else {
@@ -1323,8 +1354,8 @@ TEST(DokanEventResultSuite, UnknownAndZeroSerialEventsEmitNoReply) {
                                      IRP_MJ_READ,
                                      IRP_MJ_QUERY_VOLUME_INFORMATION,
                                      IRP_MJ_QUERY_EA,
-                                     0x21u,
                                      0x22u,
+                                     0x23u,
                                      0xFEu};
   const ULONG64 kContexts[] = {0u, unknown_id, live_id};
   for (const UCHAR major : kSerialZeroMajors) {
@@ -2327,8 +2358,8 @@ TEST(DokanEventResultSuite, SendAndPullReplyOnlyWithoutOutputBatch) {
     EXPECT_EQ(g_stub.captured_reply.SerialNumber, 55u);
     EXPECT_EQ(g_stub.captured_reply.Status, STATUS_INVALID_PARAMETER);
     EXPECT_EQ(g_stub.captured_reply.Context, 0u);
-    EXPECT_EQ(g_stub.captured_reply.PullEventTimeoutMs,
-              static_cast<ULONG>(DOKAN_PULL_EVENT_TIMEOUT_MS));
+    EXPECT_EQ(g_stub.captured_reply.Flags, DOKAN_EVENT_INFO_NO_PULL);
+    EXPECT_EQ(g_stub.captured_reply.PullEventTimeoutMs, 0u);
   }
 
   // Allocated non-pool EventResult when IoBatch == nullptr is still freed after
@@ -2583,7 +2614,8 @@ TEST(DokanEventResultSuite, HandleMissingIoEventRetiresBatchBeforeRelease) {
     batch.DokanInstance = &instance;
     batch.EventContextBatchCount = tc.live_refs;
 
-    DokanHandleMissingIoEvent(&instance, &batch, tc.remaining_frames);
+    DokanHandleMissingIoEvent(&instance, &batch, /*NextContext=*/nullptr,
+                              tc.remaining_frames);
 
     std::vector<StubStep> expected_steps(
         static_cast<size_t>(tc.remaining_frames), StubStep::kPushBatch);
@@ -2713,6 +2745,8 @@ TEST(DokanEventResultSuite, HandleMissingIoBatchOrdersReplyReleaseAndFailure) {
     EXPECT_EQ(g_stub.last_freed_result, expected_result);
     ASSERT_TRUE(g_stub.has_captured_reply);
     EXPECT_EQ(g_stub.captured_reply.SerialNumber, 88u);
+    EXPECT_EQ(g_stub.captured_reply.Flags, DOKAN_EVENT_INFO_NO_PULL);
+    EXPECT_EQ(g_stub.captured_reply.PullEventTimeoutMs, 0u);
     ASSERT_EQ(g_stub.released_devices.size(), 1u);
     EXPECT_EQ(g_stub.released_devices[0], kDeviceName);
     ASSERT_EQ(g_stub.failed_instances.size(), 1u);
@@ -2750,6 +2784,8 @@ TEST(DokanEventResultSuite, HandleMissingIoBatchOrdersReplyReleaseAndFailure) {
     EXPECT_EQ(g_stub.free_event_result_calls, 0);
     ASSERT_TRUE(g_stub.has_captured_reply);
     EXPECT_EQ(g_stub.captured_reply.SerialNumber, 89u);
+    EXPECT_EQ(g_stub.captured_reply.Flags, DOKAN_EVENT_INFO_NO_PULL);
+    EXPECT_EQ(g_stub.captured_reply.PullEventTimeoutMs, 0u);
     EXPECT_EQ(g_stub.captured_reply.Status, STATUS_INSUFFICIENT_RESOURCES);
     ASSERT_EQ(g_stub.released_devices.size(), 1u);
     EXPECT_EQ(g_stub.released_devices[0], kDeviceName);
@@ -2757,6 +2793,738 @@ TEST(DokanEventResultSuite, HandleMissingIoBatchOrdersReplyReleaseAndFailure) {
     EXPECT_EQ(g_stub.failed_instances[0].first, &instance);
     EXPECT_EQ(g_stub.failed_instances[0].second,
               static_cast<DWORD>(ERROR_OUTOFMEMORY));
+  }
+}
+
+EVENT_CONTEXT MakeOrphanCreateFrame(ULONG64 open_id, ULONG64 orig_serial,
+                                    NTSTATUS reason = STATUS_CANCELLED) {
+  EVENT_CONTEXT frame{};
+  frame.Length = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+  frame.MountId = 1u;
+  frame.SerialNumber = 0u;
+  frame.MajorFunction = DOKAN_IRP_ORPHAN_CREATE;
+  frame.HeaderSize = static_cast<USHORT>(DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  frame.Context = open_id;
+  frame.Operation.OrphanCreate.OriginalSerialNumber = orig_serial;
+  frame.Operation.OrphanCreate.Reason = reason;
+  return frame;
+}
+
+struct OrphanCallbackRecord {
+  bool is_cleanup = false;
+  std::wstring path;
+  ULONG64 context = 0u;
+  ULONG64 dokan_context = UINT64_MAX;
+  ULONG process_id = 0u;
+  UCHAR is_directory = 0u;
+  UCHAR delete_pending = 0xFFu;
+  PDOKAN_OPTIONS options = nullptr;
+  bool name_slot_detached = false;
+  bool open_info_pushed = false;
+};
+
+struct OrphanCallbackSpy {
+  PDOKAN_OPEN_INFO watched_open_info = nullptr;
+  PDOKAN_INSTANCE flip_unmounted_instance = nullptr;
+  std::vector<OrphanCallbackRecord> calls;
+
+  void Record(bool is_cleanup, LPCWSTR file_name, const DOKAN_FILE_INFO *info) {
+    OrphanCallbackRecord rec{};
+    rec.is_cleanup = is_cleanup;
+    rec.path = (file_name != nullptr) ? file_name : L"";
+    if (info != nullptr) {
+      rec.context = info->Context;
+      rec.dokan_context = info->DokanContext;
+      rec.process_id = info->ProcessId;
+      rec.is_directory = info->IsDirectory;
+      rec.delete_pending = info->DeletePending;
+      rec.options = info->DokanOptions;
+    }
+    rec.name_slot_detached = (watched_open_info != nullptr &&
+                              watched_open_info->NameSlot == nullptr);
+    rec.open_info_pushed =
+        std::find(g_stub.pushed_open_infos.begin(),
+                  g_stub.pushed_open_infos.end(),
+                  watched_open_info) != g_stub.pushed_open_infos.end();
+    calls.push_back(std::move(rec));
+  }
+};
+
+OrphanCallbackSpy *g_orphan_spy = nullptr;
+
+void DOKAN_CALLBACK SpyOrphanCleanup(LPCWSTR file_name,
+                                     const DOKAN_FILE_INFO *info) {
+  if (g_orphan_spy == nullptr) {
+    return;
+  }
+  g_orphan_spy->Record(/*is_cleanup=*/true, file_name, info);
+  if (g_orphan_spy->flip_unmounted_instance != nullptr) {
+    InterlockedExchange(&g_orphan_spy->flip_unmounted_instance->UnmountedCalled,
+                        1);
+  }
+}
+
+void DOKAN_CALLBACK SpyOrphanClose(LPCWSTR file_name,
+                                   const DOKAN_FILE_INFO *info) {
+  if (g_orphan_spy != nullptr) {
+    g_orphan_spy->Record(/*is_cleanup=*/false, file_name, info);
+  }
+}
+
+class ScopedOrphanReleaseHarness {
+ public:
+  ScopedOrphanReleaseHarness(LPCWSTR path, ULONG64 user_context,
+                             ULONG64 create_serial, ULONG create_pid,
+                             BOOLEAN is_dir) {
+    DokanFilenameTableInit(&instance_.FileNameTable, /*CaseSensitive=*/FALSE,
+                           /*UseAltStream=*/FALSE, nullptr);
+    table_ok_ = DokanOpenTableInit(&instance_.OpenTable) != FALSE;
+    ops_.Cleanup = SpyOrphanCleanup;
+    ops_.CloseFile = SpyOrphanClose;
+    instance_.DokanOperations = &ops_;
+    instance_.DokanOptions = &options_;
+    instance_.Device =
+        reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0xCAFEu));
+
+    DokanOpenEntryInit(&open_info_.TableEntry);
+    open_info_.DokanInstance = &instance_;
+    open_info_.UserContext = user_context;
+    open_info_.IsDirectory = is_dir;
+    open_info_.CreateProcessId = create_pid;
+    open_info_.CleanedUp = 0;
+    open_info_.TableEntry.CreateSerialNumber = create_serial;
+    PDOKAN_FILENAME_SLOT prepared =
+        DokanFilenameTablePrepare(&instance_.FileNameTable, path);
+    open_info_.NameSlot =
+        DokanFilenameTableCommit(&instance_.FileNameTable, prepared);
+    if (table_ok_) {
+      open_id_ =
+          DokanOpenTableInsert(&instance_.OpenTable, &open_info_.TableEntry);
+    }
+    spy_.watched_open_info = &open_info_;
+    g_orphan_spy = &spy_;
+  }
+
+  ~ScopedOrphanReleaseHarness() {
+    g_orphan_spy = nullptr;
+    if (table_ok_) {
+      DokanOpenTableDestroy(&instance_.OpenTable, nullptr);
+    }
+    if (open_info_.NameSlot != nullptr) {
+      DokanFilenameTableDetach(&instance_.FileNameTable, &open_info_.NameSlot);
+    }
+    DokanFilenameTableDestroy(&instance_.FileNameTable);
+  }
+
+  ScopedOrphanReleaseHarness(const ScopedOrphanReleaseHarness &) = delete;
+  ScopedOrphanReleaseHarness &operator=(const ScopedOrphanReleaseHarness &) =
+      delete;
+
+  bool valid() const noexcept {
+    return table_ok_ && open_id_ != 0u && open_info_.NameSlot != nullptr;
+  }
+  DOKAN_INSTANCE &instance() noexcept { return instance_; }
+  DOKAN_OPTIONS &options() noexcept { return options_; }
+  DOKAN_OPEN_INFO &open_info() noexcept { return open_info_; }
+  OrphanCallbackSpy &spy() noexcept { return spy_; }
+  ULONG64 open_id() const noexcept { return open_id_; }
+
+ private:
+  DOKAN_OPTIONS options_{};
+  DOKAN_OPERATIONS ops_{};
+  DOKAN_INSTANCE instance_{};
+  DOKAN_OPEN_INFO open_info_{};
+  OrphanCallbackSpy spy_{};
+  ULONG64 open_id_ = 0u;
+  bool table_ok_ = false;
+};
+
+void RunCreateReplyFlagCase(UCHAR major, bool fail_pool, bool with_batch) {
+  const HANDLE kFakeDevice =
+      reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0xBEEFu));
+  SCOPED_TRACE(std::string(major == IRP_MJ_CREATE ? "create" : "read") +
+               (fail_pool ? "_oom" : "_pool") +
+               (with_batch ? "_batch" : "_nopull"));
+  ScopedStubState stub_guard;
+  g_stub.fail_default_pool = fail_pool;
+  DOKAN_INSTANCE instance{};
+  instance.Device = kFakeDevice;
+  EVENT_CONTEXT context{};
+  context.MajorFunction = major;
+  context.SerialNumber = 101u;
+  context.Context = 0x777u;
+  DOKAN_IO_EVENT io_event{};
+  io_event.DokanInstance = &instance;
+  io_event.EventContext = &context;
+  if (major == IRP_MJ_CREATE) {
+    // Non-zero Context on IRP_MJ_CREATE goes through
+    // DokanRejectInvalidOpenId -> DokanCompleteDispatchError.
+    ASSERT_EQ(DokanSetupIoEventForProcessing(&io_event), FALSE);
+    DokanRejectInvalidOpenId(&io_event);
+  } else {
+    DokanCompleteDispatchError(&io_event, STATUS_INVALID_PARAMETER);
+  }
+  DOKAN_IO_BATCH out_batch{};
+  out_batch.DokanInstance = &instance;
+  ASSERT_EQ(
+      SendAndPullEventInformation(&io_event, with_batch ? &out_batch : nullptr,
+                                  /*ReleaseBatchBuffers=*/FALSE),
+      static_cast<DWORD>(ERROR_SUCCESS));
+  ASSERT_TRUE(g_stub.has_captured_reply);
+  ULONG expected_flags =
+      (major == IRP_MJ_CREATE) ? DOKAN_EVENT_INFO_CREATE_REPLY : 0u;
+  if (!with_batch) {
+    expected_flags |= DOKAN_EVENT_INFO_NO_PULL;
+    // Failed create and non-create replies have C == 0, so no 128 B orphan
+    // output buffer is supplied.
+    EXPECT_EQ(g_stub.last_ioctl_output, nullptr);
+    EXPECT_EQ(g_stub.last_ioctl_output_length, 0u);
+    EXPECT_EQ(g_stub.captured_reply.PullEventTimeoutMs, 0u);
+  }
+  EXPECT_EQ(g_stub.captured_reply.Flags, expected_flags);
+  EXPECT_EQ(g_stub.captured_reply.Context, 0u);
+  EXPECT_EQ(g_stub.captured_reply.Status, STATUS_INVALID_PARAMETER);
+}
+
+TEST(DokanEventResultSuite, CreateReplyFlagSetOnErrorAndFallbackReplies) {
+  for (const UCHAR major :
+       {static_cast<UCHAR>(IRP_MJ_CREATE), static_cast<UCHAR>(IRP_MJ_READ)}) {
+    for (const bool fail_pool : {false, true}) {
+      for (const bool with_batch : {false, true}) {
+        ASSERT_NO_FATAL_FAILURE(
+            RunCreateReplyFlagCase(major, fail_pool, with_batch));
+      }
+    }
+  }
+}
+
+TEST(DokanEventResultSuite, OrphanCreateAdmissionAndNoReplyRejection) {
+  constexpr ULONG64 kSerial = 0x200000009ULL;
+  DOKAN_INSTANCE instance{};
+  ASSERT_NE(DokanOpenTableInit(&instance.OpenTable), FALSE);
+  ScopedInstanceOpenTable table_guard(&instance.OpenTable);
+
+  DOKAN_OPEN_INFO open_info{};
+  DokanOpenEntryInit(&open_info.TableEntry);
+  open_info.DokanInstance = &instance;
+  open_info.TableEntry.CreateSerialNumber = kSerial;
+  const ULONG64 live_id =
+      DokanOpenTableInsert(&instance.OpenTable, &open_info.TableEntry);
+  ASSERT_NE(live_id, 0u);
+  const ULONG64 unknown_id = (999ULL << DOKAN_OPEN_TABLE_SHARD_BITS) | 2ULL;
+
+  struct RejectCase {
+    const char *name;
+    ULONG64 frame_serial;
+    ULONG64 open_id;
+    ULONG64 orig_serial;
+  };
+  const RejectCase kRejects[] = {
+      {"zero_context", 0u, 0u, kSerial},
+      {"unknown_open_id", 0u, unknown_id, kSerial},
+      {"zero_orig_serial", 0u, live_id, 0u},
+      {"mismatched_orig_serial", 0u, live_id, kSerial + 1u},
+      {"nonzero_frame_serial", 55u, live_id, kSerial},
+  };
+  for (const auto &tc : kRejects) {
+    SCOPED_TRACE(tc.name);
+    ScopedStubState stub_guard;
+    EVENT_CONTEXT ctx = MakeOrphanCreateFrame(tc.open_id, tc.orig_serial);
+    ctx.SerialNumber = tc.frame_serial;
+    DOKAN_IO_EVENT ev{};
+    ev.DokanInstance = &instance;
+    ev.EventContext = &ctx;
+    EXPECT_EQ(DokanSetupIoEventForProcessing(&ev), FALSE);
+    EXPECT_EQ(ev.DokanOpenInfo, nullptr);
+    DokanRejectInvalidOpenId(&ev);
+    EXPECT_FALSE(DokanHasPendingEventReply(&ev));
+    EXPECT_EQ(g_stub.default_pool_calls, 0);
+    EXPECT_EQ(g_stub.event_completion_calls, 0);
+    EXPECT_EQ(g_stub.release_open_info_calls, 0);
+    EXPECT_EQ(open_info.TableEntry.RefCount, 1);
+    EXPECT_EQ(open_info.TableEntry.ClosePending, FALSE);
+    EXPECT_EQ(open_info.TableEntry.OrphanCleanupPending, FALSE);
+  }
+
+  // Valid matching 0x21 detaches the entry with OrphanCleanupPending == TRUE.
+  {
+    ScopedStubState stub_guard;
+    EVENT_CONTEXT ctx = MakeOrphanCreateFrame(live_id, kSerial);
+    DOKAN_IO_EVENT ev{};
+    ev.DokanInstance = &instance;
+    ev.EventContext = &ctx;
+    ASSERT_EQ(DokanSetupIoEventForProcessing(&ev), TRUE);
+    ASSERT_EQ(ev.DokanOpenInfo, &open_info);
+    EXPECT_EQ(open_info.TableEntry.ClosePending, TRUE);
+    EXPECT_EQ(open_info.TableEntry.OrphanCleanupPending, TRUE);
+    EXPECT_EQ(open_info.TableEntry.CloseProcessId, 0u);
+    EXPECT_EQ(DokanOpenEntryRelease(&open_info.TableEntry), TRUE);
+  }
+
+  // Duplicate 0x21 is ignored without replying.
+  {
+    ScopedStubState stub_guard;
+    EVENT_CONTEXT ctx = MakeOrphanCreateFrame(live_id, kSerial);
+    DOKAN_IO_EVENT ev{};
+    ev.DokanInstance = &instance;
+    ev.EventContext = &ctx;
+    EXPECT_EQ(DokanSetupIoEventForProcessing(&ev), FALSE);
+    DokanRejectInvalidOpenId(&ev);
+    EXPECT_FALSE(DokanHasPendingEventReply(&ev));
+    EXPECT_EQ(g_stub.default_pool_calls, 0);
+    EXPECT_EQ(g_stub.event_completion_calls, 0);
+  }
+}
+
+TEST(DokanEventResultSuite,
+     SendAndPullNoPullAndMissingIoBatchDispatchInlineOrphanCreate) {
+  constexpr ULONG64 kSerial = 303u;
+  constexpr ULONG kCreatePid = 4242u;
+  constexpr wchar_t kDeviceName[] = L"\\Device\\Volume{orphan-test}";
+
+  // 1. Buffer-sizing matrix for IoBatch == nullptr: 128 B stack buffer is
+  // supplied iff CREATE_REPLY && NT_SUCCESS(Status) (including STATUS_PENDING).
+  struct SizingCase {
+    const char *name;
+    UCHAR major;
+    NTSTATUS status;
+    bool expect_out_buf;
+  };
+  const SizingCase kSizing[] = {
+      {"create_success", IRP_MJ_CREATE, STATUS_SUCCESS, true},
+      {"create_pending", IRP_MJ_CREATE, STATUS_PENDING, true},
+      {"create_failed", IRP_MJ_CREATE, STATUS_ACCESS_DENIED, false},
+      {"read_success", IRP_MJ_READ, STATUS_SUCCESS, false},
+  };
+  for (const auto &tc : kSizing) {
+    SCOPED_TRACE(tc.name);
+    ScopedStubState stub_guard;
+    DOKAN_INSTANCE instance{};
+    instance.Device = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0x123u));
+    EVENT_CONTEXT ctx{};
+    ctx.MajorFunction = tc.major;
+    ctx.SerialNumber = kSerial;
+    DOKAN_IO_EVENT ev{};
+    ev.DokanInstance = &instance;
+    ev.EventContext = &ctx;
+    ASSERT_TRUE(DokanPrepareDispatchResult(&ev, 0u, FALSE, TRUE, nullptr));
+    ev.EventResult->Status = tc.status;
+    ASSERT_EQ(SendAndPullEventInformation(&ev, nullptr, FALSE),
+              static_cast<DWORD>(ERROR_SUCCESS));
+    ASSERT_TRUE(g_stub.has_captured_reply);
+    const ULONG want_flags =
+        DOKAN_EVENT_INFO_NO_PULL |
+        (tc.major == IRP_MJ_CREATE ? DOKAN_EVENT_INFO_CREATE_REPLY : 0u);
+    EXPECT_EQ(g_stub.captured_reply.Flags, want_flags);
+    EXPECT_EQ(g_stub.captured_reply.PullEventTimeoutMs, 0u);
+    if (tc.expect_out_buf) {
+      EXPECT_NE(g_stub.last_ioctl_output, nullptr);
+      EXPECT_EQ(g_stub.last_ioctl_output_length,
+                static_cast<DWORD>(DOKAN_EVENT_CONTEXT_V3_0_SIZE));
+      EXPECT_NE(g_stub.last_ioctl_bytes_returned_ptr, nullptr);
+    } else {
+      EXPECT_EQ(g_stub.last_ioctl_output, nullptr);
+      EXPECT_EQ(g_stub.last_ioctl_output_length, 0u);
+      EXPECT_EQ(g_stub.last_ioctl_bytes_returned_ptr, nullptr);
+    }
+    EXPECT_EQ(g_stub.release_open_info_calls, 0);
+  }
+
+  // 2. DokanHandleMissingIoBatch dispatches a returned 0x21 via
+  // ReleaseDokanOpenInfo AFTER FreeIoEventResult and BEFORE SendReleaseIRP.
+  {
+    ScopedStubState stub_guard;
+    ScopedOrphanReleaseHarness h(L"\\oom_orphan.bin", 0xABCDu, kSerial,
+                                 kCreatePid, /*is_dir=*/FALSE);
+    ASSERT_TRUE(h.valid());
+    std::memcpy(h.instance().DeviceName, kDeviceName, sizeof(kDeviceName));
+    g_stub.poison_released_buffers = true;
+    g_stub.record_release_step = true;
+    g_stub.forward_release_open_info = true;
+    g_stub.has_ioctl_output_frame = true;
+    g_stub.ioctl_output_frame = MakeOrphanCreateFrame(h.open_id(), kSerial);
+    g_stub.ioctl_bytes_returned = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+
+    DOKAN_IO_BATCH prev_batch{};
+    prev_batch.EventContext[0].MajorFunction = IRP_MJ_CREATE;
+    prev_batch.EventContext[0].SerialNumber = kSerial;
+    DOKAN_IO_EVENT ev{};
+    ev.DokanInstance = &h.instance();
+    ev.EventContext = &prev_batch.EventContext[0];
+    ev.IoBatch = &prev_batch;
+    ASSERT_TRUE(DokanPrepareDispatchResult(&ev, 0u, FALSE, TRUE, nullptr));
+    ev.EventResult->Status = STATUS_SUCCESS;
+    ev.EventResult->Context = h.open_id();
+
+    DokanHandleMissingIoBatch(&h.instance(), &ev);
+
+    const std::vector<StubStep> kExpectedSteps = {
+        StubStep::kPushBatch,       StubStep::kPushEvent,
+        StubStep::kIoctl,           StubStep::kFreeResult,
+        StubStep::kReleaseOpenInfo, StubStep::kSendRelease,
+        StubStep::kIoCtlFailed};
+    EXPECT_EQ(g_stub.steps, kExpectedSteps);
+    EXPECT_EQ(g_stub.captured_reply.Flags,
+              DOKAN_EVENT_INFO_CREATE_REPLY | DOKAN_EVENT_INFO_NO_PULL);
+    EXPECT_EQ(g_stub.captured_reply.PullEventTimeoutMs, 0u);
+    ASSERT_EQ(h.spy().calls.size(), 2u);
+    EXPECT_TRUE(h.spy().calls[0].is_cleanup);
+    EXPECT_FALSE(h.spy().calls[1].is_cleanup);
+    EXPECT_EQ(h.spy().calls[0].context, 0xABCDu);
+    EXPECT_EQ(h.spy().calls[0].process_id, kCreatePid);
+    EXPECT_EQ(h.spy().calls[0].dokan_context, 0u);
+    EXPECT_EQ(h.spy().calls[1].dokan_context, 0u);
+  }
+
+  // 3. Malformed inline 0x21 frames and IOCTL errors never retire a live open
+  // or emit a reply.
+  struct BadInlineCase {
+    const char *name;
+    DWORD ioctl_err;
+    DWORD bytes;
+    void (*mutate)(EVENT_CONTEXT *);
+  };
+  const BadInlineCase kBad[] = {
+      {"short_bytes", ERROR_SUCCESS, DOKAN_EVENT_CONTEXT_V3_0_SIZE - 1u,
+       nullptr},
+      {"long_bytes", ERROR_SUCCESS, DOKAN_EVENT_CONTEXT_V3_0_SIZE + 1u,
+       nullptr},
+      {"bad_length", ERROR_SUCCESS, DOKAN_EVENT_CONTEXT_V3_0_SIZE,
+       [](EVENT_CONTEXT *c) { c->Length = DOKAN_EVENT_CONTEXT_V3_0_SIZE + 8; }},
+      {"bad_header_size", ERROR_SUCCESS, DOKAN_EVENT_CONTEXT_V3_0_SIZE,
+       [](EVENT_CONTEXT *c) {
+         c->HeaderSize = static_cast<USHORT>(DOKAN_EVENT_CONTEXT_V3_0_SIZE - 8);
+       }},
+      {"wrong_major", ERROR_SUCCESS, DOKAN_EVENT_CONTEXT_V3_0_SIZE,
+       [](EVENT_CONTEXT *c) { c->MajorFunction = IRP_MJ_CLOSE; }},
+      {"nonzero_serial", ERROR_SUCCESS, DOKAN_EVENT_CONTEXT_V3_0_SIZE,
+       [](EVENT_CONTEXT *c) { c->SerialNumber = 1u; }},
+      {"mismatched_orig_serial", ERROR_SUCCESS, DOKAN_EVENT_CONTEXT_V3_0_SIZE,
+       [](EVENT_CONTEXT *c) {
+         c->Operation.OrphanCreate.OriginalSerialNumber += 1u;
+       }},
+      {"ioctl_dev_not_exist", ERROR_DEV_NOT_EXIST,
+       DOKAN_EVENT_CONTEXT_V3_0_SIZE, nullptr},
+      {"ioctl_aborted", ERROR_OPERATION_ABORTED, DOKAN_EVENT_CONTEXT_V3_0_SIZE,
+       nullptr},
+  };
+  for (const auto &tc : kBad) {
+    SCOPED_TRACE(tc.name);
+    ScopedStubState stub_guard;
+    ScopedOrphanReleaseHarness h(L"\\keep_live.bin", 0x99u, kSerial, kCreatePid,
+                                 /*is_dir=*/FALSE);
+    ASSERT_TRUE(h.valid());
+    h.instance().FileSystemStopped = TRUE;
+    g_stub.ioctl_return_error = tc.ioctl_err;
+    g_stub.ioctl_populate_bytes_on_error = true;
+    g_stub.has_ioctl_output_frame = true;
+    g_stub.ioctl_output_frame = MakeOrphanCreateFrame(h.open_id(), kSerial);
+    if (tc.mutate != nullptr) {
+      tc.mutate(&g_stub.ioctl_output_frame);
+    }
+    g_stub.ioctl_bytes_returned = tc.bytes;
+
+    EVENT_CONTEXT ctx{};
+    ctx.MajorFunction = IRP_MJ_CREATE;
+    ctx.SerialNumber = kSerial;
+    DOKAN_IO_EVENT ev{};
+    ev.DokanInstance = &h.instance();
+    ev.EventContext = &ctx;
+    ASSERT_TRUE(DokanPrepareDispatchResult(&ev, 0u, FALSE, TRUE, nullptr));
+    ev.EventResult->Status = STATUS_SUCCESS;
+    ev.EventResult->Context = h.open_id();
+
+    EXPECT_EQ(SendAndPullEventInformation(&ev, nullptr, FALSE), tc.ioctl_err);
+    EXPECT_EQ(g_stub.ioctl_calls, 1);
+    EXPECT_EQ(g_stub.release_open_info_calls, 0);
+    EXPECT_EQ(g_stub.event_completion_calls, 0);
+    EXPECT_EQ(h.open_info().TableEntry.RefCount, 1);
+    EXPECT_EQ(h.open_info().TableEntry.ClosePending, FALSE);
+    EXPECT_TRUE(h.spy().calls.empty());
+  }
+}
+
+TEST(DokanEventResultSuite,
+     HandleMissingIoEventDispatchesOrphanCreateBeforeRetire) {
+  constexpr ULONG64 kSerial = 404u;
+  constexpr ULONG kCreatePid = 5150u;
+  constexpr wchar_t kDeviceName[] = L"\\Device\\Volume{missing-event-orphan}";
+  static_assert(sizeof(kDeviceName) <= sizeof(DOKAN_INSTANCE::DeviceName));
+
+  // 1. Sole validated 0x21 frame when PopIoEventBuffer() returns NULL:
+  // dispatches one Cleanup/CloseFile pair on a stack DOKAN_IO_EVENT before
+  // releasing the batch once and initiating kernel release.
+  {
+    ScopedStubState stub_guard;
+    ScopedOrphanReleaseHarness h(L"\\missing_ev_orphan.bin", 0xBEEFu, kSerial,
+                                 kCreatePid, /*is_dir=*/FALSE);
+    ASSERT_TRUE(h.valid());
+    std::memcpy(h.instance().DeviceName, kDeviceName, sizeof(kDeviceName));
+    g_stub.track_batch_refcount = true;
+    g_stub.poison_released_buffers = true;
+    g_stub.record_release_step = true;
+    g_stub.forward_release_open_info = true;
+
+    DOKAN_IO_BATCH batch{};
+    batch.DokanInstance = &h.instance();
+    batch.EventContextBatchCount = 1;
+    batch.NumberOfBytesTransferred = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+    batch.EventContext[0] = MakeOrphanCreateFrame(h.open_id(), kSerial);
+
+    DokanHandleMissingIoEvent(&h.instance(), &batch, &batch.EventContext[0], 1);
+
+    const std::vector<StubStep> kExpectedSteps = {
+        StubStep::kReleaseOpenInfo, StubStep::kPushBatch,
+        StubStep::kSendRelease, StubStep::kIoCtlFailed};
+    EXPECT_EQ(g_stub.steps, kExpectedSteps);
+    EXPECT_TRUE(g_stub.pushed_events.empty());
+    ASSERT_EQ(g_stub.recycled_batches.size(), 1u);
+    EXPECT_EQ(g_stub.recycled_batches[0], &batch);
+    EXPECT_EQ(g_stub.batch_refcount_underflows, 0);
+    EXPECT_EQ(g_stub.batch_use_after_recycle, 0);
+    ASSERT_EQ(g_stub.released_devices.size(), 1u);
+    EXPECT_EQ(g_stub.released_devices[0], kDeviceName);
+    ASSERT_EQ(g_stub.failed_instances.size(), 1u);
+    EXPECT_EQ(g_stub.failed_instances[0].second,
+              static_cast<DWORD>(ERROR_OUTOFMEMORY));
+    ASSERT_EQ(h.spy().calls.size(), 2u);
+    EXPECT_TRUE(h.spy().calls[0].is_cleanup);
+    EXPECT_FALSE(h.spy().calls[1].is_cleanup);
+    EXPECT_EQ(h.spy().calls[0].context, 0xBEEFu);
+    EXPECT_EQ(h.spy().calls[0].delete_pending, FALSE);
+    EXPECT_EQ(h.spy().calls[0].process_id, kCreatePid);
+    EXPECT_EQ(h.spy().calls[0].dokan_context, 0u);
+    EXPECT_EQ(h.spy().calls[1].context, 0xBEEFu);
+    EXPECT_EQ(h.spy().calls[1].process_id, kCreatePid);
+    EXPECT_EQ(h.spy().calls[1].dokan_context, 0u);
+  }
+
+  // 2. Trailing 0x21 frame after an earlier frame is already in flight:
+  // dispatches only from NextContext and keeps the batch alive until the
+  // in-flight worker drops its reference.
+  {
+    ScopedStubState stub_guard;
+    ScopedOrphanReleaseHarness h(L"\\missing_ev_tail.bin", 0xCAFEu, kSerial,
+                                 kCreatePid, /*is_dir=*/FALSE);
+    ASSERT_TRUE(h.valid());
+    std::memcpy(h.instance().DeviceName, kDeviceName, sizeof(kDeviceName));
+    g_stub.track_batch_refcount = true;
+    g_stub.poison_released_buffers = true;
+    g_stub.record_release_step = true;
+    g_stub.forward_release_open_info = true;
+
+    constexpr size_t kTwoFrameBytes = offsetof(DOKAN_IO_BATCH, EventContext) +
+                                      2u * DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+    static_assert(kTwoFrameBytes >= sizeof(DOKAN_IO_BATCH));
+    std::vector<uint64_t> raw((kTwoFrameBytes + 7u) / 8u, 0u);
+    auto *batch = reinterpret_cast<PDOKAN_IO_BATCH>(raw.data());
+    batch->DokanInstance = &h.instance();
+    batch->EventContextBatchCount = 2;
+    batch->NumberOfBytesTransferred = 2u * DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+    batch->EventContext[0].Length = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+    batch->EventContext[0].HeaderSize =
+        static_cast<USHORT>(DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+    batch->EventContext[0].MajorFunction = IRP_MJ_READ;
+    auto *frame1 = reinterpret_cast<PEVENT_CONTEXT>(
+        reinterpret_cast<uint8_t *>(&batch->EventContext[0]) +
+        DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+    *frame1 = MakeOrphanCreateFrame(h.open_id(), kSerial);
+
+    DokanHandleMissingIoEvent(&h.instance(), batch, frame1, 1);
+
+    const std::vector<StubStep> kExpectedSteps = {
+        StubStep::kReleaseOpenInfo, StubStep::kPushBatch,
+        StubStep::kSendRelease, StubStep::kIoCtlFailed};
+    EXPECT_EQ(g_stub.steps, kExpectedSteps);
+    EXPECT_TRUE(g_stub.recycled_batches.empty());
+    EXPECT_EQ(batch->EventContextBatchCount, 1);
+    ASSERT_EQ(h.spy().calls.size(), 2u);
+    EXPECT_TRUE(h.spy().calls[0].is_cleanup);
+    EXPECT_FALSE(h.spy().calls[1].is_cleanup);
+    PushIoBatchBuffer(batch);
+    ASSERT_EQ(g_stub.recycled_batches.size(), 1u);
+    EXPECT_EQ(g_stub.batch_refcount_underflows, 0);
+    EXPECT_EQ(g_stub.batch_use_after_recycle, 0);
+  }
+
+  // 3. Non-orphan and mismatched-serial 0x21 frames leave live opens intact
+  // while still retiring the batch once and initiating release.
+  for (const bool is_mismatched_orphan : {false, true}) {
+    SCOPED_TRACE(is_mismatched_orphan ? "mismatched_orphan" : "non_orphan");
+    ScopedStubState stub_guard;
+    ScopedOrphanReleaseHarness h(L"\\missing_ev_live.bin", 0x77u, kSerial,
+                                 kCreatePid, /*is_dir=*/FALSE);
+    ASSERT_TRUE(h.valid());
+    std::memcpy(h.instance().DeviceName, kDeviceName, sizeof(kDeviceName));
+    g_stub.track_batch_refcount = true;
+    g_stub.poison_released_buffers = true;
+    g_stub.record_release_step = true;
+    g_stub.forward_release_open_info = true;
+
+    DOKAN_IO_BATCH batch{};
+    batch.DokanInstance = &h.instance();
+    batch.EventContextBatchCount = 1;
+    batch.NumberOfBytesTransferred = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+    batch.EventContext[0] = MakeOrphanCreateFrame(h.open_id(), kSerial + 1u);
+    if (!is_mismatched_orphan) {
+      batch.EventContext[0].MajorFunction = IRP_MJ_READ;
+      batch.EventContext[0].SerialNumber = kSerial + 2u;
+    }
+
+    DokanHandleMissingIoEvent(&h.instance(), &batch, &batch.EventContext[0], 1);
+
+    const std::vector<StubStep> kExpectedSteps = {
+        StubStep::kPushBatch, StubStep::kSendRelease, StubStep::kIoCtlFailed};
+    EXPECT_EQ(g_stub.steps, kExpectedSteps);
+    EXPECT_EQ(g_stub.release_open_info_calls, 0);
+    EXPECT_EQ(g_stub.event_completion_calls, 0);
+    EXPECT_EQ(g_stub.recycled_batches.size(), 1u);
+    EXPECT_EQ(h.open_info().TableEntry.RefCount, 1);
+    EXPECT_EQ(h.open_info().TableEntry.ClosePending, FALSE);
+    EXPECT_TRUE(h.spy().calls.empty());
+  }
+}
+
+TEST(DokanEventResultSuite, DokanReleaseOpenInfoOrphanCallbacksAndLifecycle) {
+  constexpr ULONG64 kSerial = 707u;
+  constexpr ULONG kCreatePid = 5150u;
+
+  // (a) Immediate orphan release (including UserContext == 0 and IsDirectory):
+  // NameSlot is detached and PushFileOpenInfo has already run before Cleanup.
+  for (const ULONG64 user_ctx : {ULONG64{0x12345678ULL}, ULONG64{0u}}) {
+    SCOPED_TRACE(user_ctx);
+    ScopedStubState stub_guard;
+    ScopedOrphanReleaseHarness h(L"\\orphan_dir", user_ctx, kSerial, kCreatePid,
+                                 /*is_dir=*/TRUE);
+    ASSERT_TRUE(h.valid());
+    ASSERT_EQ(DokanOpenTableTakeForOrphan(&h.instance().OpenTable, h.open_id(),
+                                          kSerial),
+              &h.open_info().TableEntry);
+    DOKAN_IO_EVENT ev{};
+    ev.DokanInstance = &h.instance();
+    ev.DokanOpenInfo = &h.open_info();
+    DokanReleaseOpenInfo(&ev);
+
+    EXPECT_EQ(ev.DokanOpenInfo, nullptr);
+    ASSERT_EQ(h.spy().calls.size(), 2u);
+    for (size_t i = 0; i < 2u; ++i) {
+      const auto &rec = h.spy().calls[i];
+      EXPECT_EQ(rec.is_cleanup, i == 0u);
+      EXPECT_EQ(rec.path, L"\\orphan_dir");
+      EXPECT_EQ(rec.context, user_ctx);
+      EXPECT_EQ(rec.dokan_context, 0u);
+      EXPECT_EQ(rec.process_id, kCreatePid);
+      EXPECT_EQ(rec.is_directory, TRUE);
+      EXPECT_EQ(rec.delete_pending, FALSE);
+      EXPECT_EQ(rec.options, &h.options());
+      EXPECT_TRUE(rec.name_slot_detached);
+      EXPECT_TRUE(rec.open_info_pushed);
+    }
+  }
+
+  // (b) Deferred behind an already-admitted Acquire until RefCount reaches 0;
+  // fresh DOKAN_FILE_INFO ignores the last in-flight request's fields and
+  // zeroes any attached EventResult->Context.
+  {
+    ScopedStubState stub_guard;
+    ScopedOrphanReleaseHarness h(L"\\deferred.bin", 0x44u, kSerial, kCreatePid,
+                                 /*is_dir=*/FALSE);
+    ASSERT_TRUE(h.valid());
+    ASSERT_EQ(DokanOpenTableAcquire(&h.instance().OpenTable, h.open_id()),
+              &h.open_info().TableEntry);
+    ASSERT_EQ(DokanOpenTableTakeForOrphan(&h.instance().OpenTable, h.open_id(),
+                                          kSerial),
+              &h.open_info().TableEntry);
+
+    DOKAN_IO_EVENT orphan_ev{};
+    orphan_ev.DokanInstance = &h.instance();
+    orphan_ev.DokanOpenInfo = &h.open_info();
+    DokanReleaseOpenInfo(&orphan_ev);
+    EXPECT_TRUE(h.spy().calls.empty());
+    EXPECT_TRUE(g_stub.pushed_open_infos.empty());
+    EXPECT_NE(h.open_info().NameSlot, nullptr);
+
+    EVENT_INFORMATION late_reply{};
+    late_reply.Context = 0xDEADu;
+    DOKAN_IO_EVENT inflight_ev{};
+    inflight_ev.DokanInstance = &h.instance();
+    inflight_ev.DokanOpenInfo = &h.open_info();
+    inflight_ev.DokanFileInfo.ProcessId = 9999u;
+    inflight_ev.DokanFileInfo.DeletePending = TRUE;
+    inflight_ev.DokanFileInfo.DokanContext = 0xBADu;
+    inflight_ev.EventResult = &late_reply;
+    DokanReleaseOpenInfo(&inflight_ev);
+
+    EXPECT_EQ(inflight_ev.DokanOpenInfo, nullptr);
+    EXPECT_EQ(late_reply.Context, 0u);
+    ASSERT_EQ(h.spy().calls.size(), 2u);
+    EXPECT_TRUE(h.spy().calls[0].is_cleanup);
+    EXPECT_EQ(h.spy().calls[0].delete_pending, FALSE);
+    EXPECT_EQ(h.spy().calls[0].process_id, kCreatePid);
+    EXPECT_EQ(h.spy().calls[0].dokan_context, 0u);
+    EXPECT_FALSE(h.spy().calls[1].is_cleanup);
+    EXPECT_EQ(h.spy().calls[1].process_id, kCreatePid);
+    EXPECT_EQ(h.spy().calls[1].dokan_context, 0u);
+  }
+
+  // (c) CleanedUp == 1 skips Cleanup and still calls CloseFile.
+  {
+    ScopedStubState stub_guard;
+    ScopedOrphanReleaseHarness h(L"\\already_clean.bin", 0x55u, kSerial,
+                                 kCreatePid, /*is_dir=*/FALSE);
+    ASSERT_TRUE(h.valid());
+    h.open_info().CleanedUp = 1;
+    ASSERT_EQ(DokanOpenTableTakeForOrphan(&h.instance().OpenTable, h.open_id(),
+                                          kSerial),
+              &h.open_info().TableEntry);
+    DOKAN_IO_EVENT ev{};
+    ev.DokanInstance = &h.instance();
+    ev.DokanOpenInfo = &h.open_info();
+    DokanReleaseOpenInfo(&ev);
+    ASSERT_EQ(h.spy().calls.size(), 1u);
+    EXPECT_FALSE(h.spy().calls[0].is_cleanup);
+    EXPECT_EQ(h.spy().calls[0].process_id, kCreatePid);
+  }
+
+  // (d) UnmountedCalled != 0 skips both orphan callbacks while still reclaiming
+  // NameSlot and DOKAN_OPEN_INFO.
+  {
+    ScopedStubState stub_guard;
+    ScopedOrphanReleaseHarness h(L"\\after_unmount.bin", 0x66u, kSerial,
+                                 kCreatePid, /*is_dir=*/FALSE);
+    ASSERT_TRUE(h.valid());
+    h.instance().UnmountedCalled = 1;
+    ASSERT_EQ(DokanOpenTableTakeForOrphan(&h.instance().OpenTable, h.open_id(),
+                                          kSerial),
+              &h.open_info().TableEntry);
+    DOKAN_IO_EVENT ev{};
+    ev.DokanInstance = &h.instance();
+    ev.DokanOpenInfo = &h.open_info();
+    DokanReleaseOpenInfo(&ev);
+    EXPECT_TRUE(h.spy().calls.empty());
+    EXPECT_EQ(h.open_info().NameSlot, nullptr);
+    ASSERT_EQ(g_stub.pushed_open_infos.size(), 1u);
+    EXPECT_EQ(g_stub.pushed_open_infos[0], &h.open_info());
+  }
+
+  // (e) UnmountedCalled flipping 0 -> 1 inside Cleanup does not split the
+  // Cleanup + CloseFile pair.
+  {
+    ScopedStubState stub_guard;
+    ScopedOrphanReleaseHarness h(L"\\mid_unmount.bin", 0x77u, kSerial,
+                                 kCreatePid, /*is_dir=*/FALSE);
+    ASSERT_TRUE(h.valid());
+    h.spy().flip_unmounted_instance = &h.instance();
+    ASSERT_EQ(DokanOpenTableTakeForOrphan(&h.instance().OpenTable, h.open_id(),
+                                          kSerial),
+              &h.open_info().TableEntry);
+    DOKAN_IO_EVENT ev{};
+    ev.DokanInstance = &h.instance();
+    ev.DokanOpenInfo = &h.open_info();
+    DokanReleaseOpenInfo(&ev);
+    ASSERT_EQ(h.spy().calls.size(), 2u);
+    EXPECT_TRUE(h.spy().calls[0].is_cleanup);
+    EXPECT_FALSE(h.spy().calls[1].is_cleanup);
   }
 }
 
@@ -2837,8 +3605,9 @@ void AppendReplyBatchFrame(std::vector<uint8_t> *out,
 }
 
 std::vector<uint8_t> MakeStatusReplyFrame(ULONG64 serial, ULONG64 context,
-                                          NTSTATUS status) {
+                                          NTSTATUS status, ULONG flags = 0u) {
   EVENT_INFORMATION hdr{};
+  hdr.Flags = flags;
   hdr.SerialNumber = serial;
   hdr.Context = context;
   hdr.Status = status;
@@ -2851,12 +3620,11 @@ std::vector<uint8_t> MakeFixedQueryReplyFrame(const EVENT_CONTEXT &ev,
                                               const void *payload,
                                               ULONG payload_bytes) {
   if (ev.Operation.File.BufferLength < payload_bytes) {
-    return MakeStatusReplyFrame(ev.SerialNumber, ev.Context,
+    return MakeStatusReplyFrame(ev.SerialNumber, 0u,
                                 STATUS_INFO_LENGTH_MISMATCH);
   }
   EVENT_INFORMATION hdr{};
   hdr.SerialNumber = ev.SerialNumber;
-  hdr.Context = ev.Context;
   hdr.Status = STATUS_SUCCESS;
   hdr.BufferLength = payload_bytes;
   std::vector<uint8_t> frame;
@@ -2866,8 +3634,7 @@ std::vector<uint8_t> MakeFixedQueryReplyFrame(const EVENT_CONTEXT &ev,
 }
 
 void AppendStdInfoReplyFrame(std::vector<uint8_t> *out, ULONG64 serial,
-                             ULONG64 context, LONGLONG end_of_file,
-                             bool pad_to_8) {
+                             LONGLONG end_of_file, bool pad_to_8) {
   fstest::nt::FileStandardInfo info{};
   info.allocation_size.QuadPart = end_of_file;
   info.end_of_file.QuadPart = end_of_file;
@@ -2877,7 +3644,6 @@ void AppendStdInfoReplyFrame(std::vector<uint8_t> *out, ULONG64 serial,
 
   EVENT_INFORMATION hdr{};
   hdr.SerialNumber = serial;
-  hdr.Context = context;
   hdr.Status = STATUS_SUCCESS;
   hdr.BufferLength = static_cast<ULONG>(sizeof(info));
   AppendReplyBatchFrame(out, hdr, &info, static_cast<ULONG>(sizeof(info)),
@@ -2885,8 +3651,7 @@ void AppendStdInfoReplyFrame(std::vector<uint8_t> *out, ULONG64 serial,
 }
 
 void AppendNetworkOpenInfoReplyFrame(std::vector<uint8_t> *out, ULONG64 serial,
-                                     ULONG64 context, LONGLONG end_of_file,
-                                     bool pad_to_8) {
+                                     LONGLONG end_of_file, bool pad_to_8) {
   fstest::nt::FileNetworkOpenInfo info{};
   info.allocation_size.QuadPart = end_of_file;
   info.end_of_file.QuadPart = end_of_file;
@@ -2894,7 +3659,6 @@ void AppendNetworkOpenInfoReplyFrame(std::vector<uint8_t> *out, ULONG64 serial,
 
   EVENT_INFORMATION hdr{};
   hdr.SerialNumber = serial;
-  hdr.Context = context;
   hdr.Status = STATUS_SUCCESS;
   hdr.BufferLength = static_cast<ULONG>(sizeof(info));
   AppendReplyBatchFrame(out, hdr, &info, static_cast<ULONG>(sizeof(info)),
@@ -2902,8 +3666,7 @@ void AppendNetworkOpenInfoReplyFrame(std::vector<uint8_t> *out, ULONG64 serial,
 }
 
 void AppendFileAllSizeReplyFrame(std::vector<uint8_t> *out, ULONG64 serial,
-                                 ULONG64 context, LONGLONG end_of_file,
-                                 bool pad_to_8) {
+                                 LONGLONG end_of_file, bool pad_to_8) {
   fstest::nt::FileAllInfo info{};
   info.basic_information.file_attributes = FILE_ATTRIBUTE_NORMAL;
   info.standard_information.allocation_size.QuadPart = end_of_file;
@@ -2912,7 +3675,6 @@ void AppendFileAllSizeReplyFrame(std::vector<uint8_t> *out, ULONG64 serial,
 
   EVENT_INFORMATION hdr{};
   hdr.SerialNumber = serial;
-  hdr.Context = context;
   hdr.Status = STATUS_SUCCESS;
   hdr.BufferLength = static_cast<ULONG>(kBatchFileAllHeaderBytes);
   AppendReplyBatchFrame(out, hdr, &info,
@@ -2921,26 +3683,68 @@ void AppendFileAllSizeReplyFrame(std::vector<uint8_t> *out, ULONG64 serial,
 
 void AppendSizeQueryReplyFrame(std::vector<uint8_t> *out,
                                fstest::nt::FileInfoClass info_class,
-                               ULONG64 serial, ULONG64 context,
-                               LONGLONG end_of_file, bool pad_to_8) {
+                               ULONG64 serial, LONGLONG end_of_file,
+                               bool pad_to_8) {
   if (info_class == fstest::nt::FileInfoClass::FileNetworkOpenInformation) {
-    AppendNetworkOpenInfoReplyFrame(out, serial, context, end_of_file,
-                                    pad_to_8);
+    AppendNetworkOpenInfoReplyFrame(out, serial, end_of_file, pad_to_8);
     return;
   }
   if (info_class == fstest::nt::FileInfoClass::FileAllInformation) {
-    AppendFileAllSizeReplyFrame(out, serial, context, end_of_file, pad_to_8);
+    AppendFileAllSizeReplyFrame(out, serial, end_of_file, pad_to_8);
     return;
   }
-  AppendStdInfoReplyFrame(out, serial, context, end_of_file, pad_to_8);
+  AppendStdInfoReplyFrame(out, serial, end_of_file, pad_to_8);
+}
+
+size_t CountSuccessfulCreateReplies(const std::vector<uint8_t> &bytes) {
+  constexpr uint32_t kMinHdr = DOKAN_EVENT_INFO_HEADER_SIZE;
+  size_t off = 0u;
+  size_t count = 0u;
+  while (off < bytes.size()) {
+    const size_t rem = bytes.size() - off;
+    if (rem < kMinHdr) {
+      return 0u;
+    }
+    EVENT_INFORMATION hdr{};
+    std::memcpy(&hdr, bytes.data() + off, kMinHdr);
+    uint32_t advance = 0u;
+    if (!DokanCoreValidateReplyFrame(hdr.Length, kMinHdr,
+                                     static_cast<uint32_t>(rem), &advance)) {
+      return 0u;
+    }
+    if ((hdr.Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u && hdr.Status >= 0) {
+      ++count;
+    }
+    off += advance;
+  }
+  return count;
 }
 
 FsctlOutcome SendReplyBatchBuffer(HANDLE disk,
                                   const std::vector<uint8_t> &bytes,
                                   DWORD timeout_ms) {
-  return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, bytes.data(),
-                          static_cast<ULONG>(bytes.size()), nullptr, 0u,
-                          timeout_ms);
+  const size_t create_success = CountSuccessfulCreateReplies(bytes);
+  if (create_success == 0u) {
+    return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, bytes.data(),
+                            static_cast<ULONG>(bytes.size()), nullptr, 0u,
+                            timeout_ms);
+  }
+  std::vector<uint8_t> copy = bytes;
+  ULONG flags0 = 0u;
+  std::memcpy(&flags0, copy.data() + offsetof(EVENT_INFORMATION, Flags),
+              sizeof(flags0));
+  size_t out_len = create_success * DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+  if ((flags0 & DOKAN_EVENT_INFO_NONBLOCKING) == 0u) {
+    flags0 |= DOKAN_EVENT_INFO_NO_PULL;
+    std::memcpy(copy.data() + offsetof(EVENT_INFORMATION, Flags), &flags0,
+                sizeof(flags0));
+  } else {
+    out_len = (std::max)(out_len, static_cast<size_t>(EVENT_CONTEXT_MAX_SIZE));
+  }
+  std::vector<uint8_t> orphan_out(out_len, 0u);
+  return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, copy.data(),
+                          static_cast<ULONG>(copy.size()), orphan_out.data(),
+                          static_cast<ULONG>(orphan_out.size()), timeout_ms);
 }
 
 FsctlOutcome ArmReplyBatchSession(HANDLE disk, DWORD timeout_ms) {
@@ -2988,6 +3792,7 @@ bool ExtractBatchCreatePath(const uint8_t *frame, size_t frame_len,
 struct HeldBatchEvent {
   ULONG64 serial = 0u;
   ULONG64 context = 0u;
+  bool is_create = false;
 };
 
 enum class HoldFirstKind {
@@ -3081,7 +3886,8 @@ bool TryHoldFirstEvent(ReplyBatchPumpState *st, HoldFirstKind expected,
       return false;
     }
     st->hold_first = HoldFirstKind::kNone;
-    st->held_first_ev = HeldBatchEvent{serial, context};
+    st->held_first_ev = HeldBatchEvent{
+        serial, context, expected == HoldFirstKind::kTargetCreate};
   }
   ::SetEvent(st->first_held.get());
   return true;
@@ -3119,8 +3925,9 @@ bool HandleReplyBatchCreate(ReplyBatchPumpState *st, const uint8_t *frame,
   ::SetEvent(st->dispatch_ready.get());
   std::wstring name;
   if (!ExtractBatchCreatePath(frame, frame_len, ev, &name)) {
-    *reply_out = MakeStatusReplyFrame(ev.SerialNumber, kBatchOtherCtx,
-                                      STATUS_INVALID_PARAMETER);
+    *reply_out =
+        MakeStatusReplyFrame(ev.SerialNumber, 0u, STATUS_INVALID_PARAMETER,
+                             DOKAN_EVENT_INFO_CREATE_REPLY);
     return true;
   }
   const bool is_root = name.empty() || name == L"\\";
@@ -3131,16 +3938,17 @@ bool HandleReplyBatchCreate(ReplyBatchPumpState *st, const uint8_t *frame,
   size_t multi_idx = 0u;
   const bool is_multi = TryParseBatchMultiIndex(name, &multi_idx);
   if (!is_root && !is_probe && !is_target && !is_peer && !is_multi) {
-    *reply_out = MakeStatusReplyFrame(ev.SerialNumber, kBatchOtherCtx,
-                                      STATUS_OBJECT_NAME_NOT_FOUND);
+    *reply_out =
+        MakeStatusReplyFrame(ev.SerialNumber, 0u, STATUS_OBJECT_NAME_NOT_FOUND,
+                             DOKAN_EVENT_INFO_CREATE_REPLY);
     return true;
   }
   if ((is_target || is_peer || is_multi) && ev.ProcessId != st->self_pid) {
     // Reject external-PID opens of tracked files so a background
     // IRP_MJ_CLEANUP cannot block the single-threaded pump on
     // Fcb->MainResource RW or leave a cached DataSectionObject behind.
-    *reply_out = MakeStatusReplyFrame(ev.SerialNumber, kBatchOtherCtx,
-                                      STATUS_ACCESS_DENIED);
+    *reply_out = MakeStatusReplyFrame(ev.SerialNumber, 0u, STATUS_ACCESS_DENIED,
+                                      DOKAN_EVENT_INFO_CREATE_REPLY);
     return true;
   }
   if (is_target && TryHoldFirstEvent(st, HoldFirstKind::kTargetCreate,
@@ -3165,6 +3973,7 @@ bool HandleReplyBatchCreate(ReplyBatchPumpState *st, const uint8_t *frame,
   }
 
   EVENT_INFORMATION hdr{};
+  hdr.Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
   hdr.SerialNumber = ev.SerialNumber;
   hdr.Context = ctx;
   hdr.Status = STATUS_SUCCESS;
@@ -3257,8 +4066,8 @@ bool HandleReplyBatchQueryInfo(ReplyBatchPumpState *st, const EVENT_CONTEXT &ev,
     }
     if (!is_dir && ev.Context != kBatchOtherCtx &&
         st->suppress_target_std_info.load(std::memory_order_acquire)) {
-      *reply_out = MakeStatusReplyFrame(ev.SerialNumber, ev.Context,
-                                        STATUS_NOT_IMPLEMENTED);
+      *reply_out =
+          MakeStatusReplyFrame(ev.SerialNumber, 0u, STATUS_NOT_IMPLEMENTED);
       return true;
     }
     if (ev.Context == kBatchTargetCtx || ev.Context == kBatchQueryCtx) {
@@ -3300,14 +4109,13 @@ bool HandleReplyBatchQueryInfo(ReplyBatchPumpState *st, const EVENT_CONTEXT &ev,
     return true;
   }
   *reply_out =
-      MakeStatusReplyFrame(ev.SerialNumber, ev.Context, STATUS_NOT_IMPLEMENTED);
+      MakeStatusReplyFrame(ev.SerialNumber, 0u, STATUS_NOT_IMPLEMENTED);
   return true;
 }
 
 std::vector<uint8_t> MakeReplyBatchVolumeInfo(const EVENT_CONTEXT &ev) {
   if (ev.Operation.Volume.FsInformationClass != kBatchFsAttrClass) {
-    return MakeStatusReplyFrame(ev.SerialNumber, ev.Context,
-                                STATUS_NOT_IMPLEMENTED);
+    return MakeStatusReplyFrame(ev.SerialNumber, 0u, STATUS_NOT_IMPLEMENTED);
   }
   constexpr wchar_t kFsName[] = L"NTFS";
   constexpr ULONG kFsNameBytes =
@@ -3316,8 +4124,7 @@ std::vector<uint8_t> MakeReplyBatchVolumeInfo(const EVENT_CONTEXT &ev) {
       offsetof(fstest::nt::FileFsAttributeInfo, file_system_name);
   constexpr ULONG kRequired = static_cast<ULONG>(kNameOffset + kFsNameBytes);
   if (ev.Operation.Volume.BufferLength < kRequired) {
-    return MakeStatusReplyFrame(ev.SerialNumber, ev.Context,
-                                STATUS_BUFFER_TOO_SMALL);
+    return MakeStatusReplyFrame(ev.SerialNumber, 0u, STATUS_BUFFER_TOO_SMALL);
   }
   fstest::nt::FileFsAttributeInfo attr{};
   attr.file_system_attributes =
@@ -3330,7 +4137,6 @@ std::vector<uint8_t> MakeReplyBatchVolumeInfo(const EVENT_CONTEXT &ev) {
 
   EVENT_INFORMATION hdr{};
   hdr.SerialNumber = ev.SerialNumber;
-  hdr.Context = ev.Context;
   hdr.Status = STATUS_SUCCESS;
   hdr.BufferLength = kRequired;
   std::vector<uint8_t> frame;
@@ -3342,15 +4148,13 @@ std::vector<uint8_t> MakeReplyBatchVolumeInfo(const EVENT_CONTEXT &ev) {
 std::vector<uint8_t> MakeReplyBatchRead(const EVENT_CONTEXT &ev) {
   const LONGLONG offset = ev.Operation.Read.ByteOffset.QuadPart;
   if (offset < 0 || offset >= kBatchInitialFileSize) {
-    return MakeStatusReplyFrame(ev.SerialNumber, ev.Context,
-                                STATUS_END_OF_FILE);
+    return MakeStatusReplyFrame(ev.SerialNumber, 0u, STATUS_END_OF_FILE);
   }
   const ULONG avail = static_cast<ULONG>(kBatchInitialFileSize - offset);
   const ULONG to_read = (std::min)(ev.Operation.Read.BufferLength, avail);
   std::vector<uint8_t> zeros(to_read, 0u);
   EVENT_INFORMATION hdr{};
   hdr.SerialNumber = ev.SerialNumber;
-  hdr.Context = ev.Context;
   hdr.Status = STATUS_SUCCESS;
   hdr.BufferLength = to_read;
   std::vector<uint8_t> frame;
@@ -3415,7 +4219,6 @@ bool HandleReplyBatchWrite(ReplyBatchPumpState *st, const EVENT_CONTEXT &ev,
   if (is_self_nonpaging && auto_ack && offset >= 0) {
     EVENT_INFORMATION hdr{};
     hdr.SerialNumber = ev.SerialNumber;
-    hdr.Context = ev.Context;
     hdr.Status = STATUS_SUCCESS;
     hdr.BufferLength = 0u;
     hdr.Operation.Write.BytesWritten = length;
@@ -3427,22 +4230,25 @@ bool HandleReplyBatchWrite(ReplyBatchPumpState *st, const EVENT_CONTEXT &ev,
     return true;
   }
   *reply_out =
-      MakeStatusReplyFrame(ev.SerialNumber, ev.Context, STATUS_NOT_IMPLEMENTED);
+      MakeStatusReplyFrame(ev.SerialNumber, 0u, STATUS_NOT_IMPLEMENTED);
   return true;
 }
 
 bool DispatchReplyBatchEvent(ReplyBatchPumpState *st, const uint8_t *frame,
                              size_t frame_len, const EVENT_CONTEXT &ev,
                              std::vector<uint8_t> *reply_out) {
+  if (ev.SerialNumber == 0u) {
+    return false;
+  }
   switch (ev.MajorFunction) {
     case IRP_MJ_CLOSE:
     case DOKAN_IRP_LOG_MESSAGE:
+    case DOKAN_IRP_ORPHAN_CREATE:
       return false;
     case IRP_MJ_CREATE:
       return HandleReplyBatchCreate(st, frame, frame_len, ev, reply_out);
     case IRP_MJ_CLEANUP:
-      *reply_out =
-          MakeStatusReplyFrame(ev.SerialNumber, ev.Context, STATUS_SUCCESS);
+      *reply_out = MakeStatusReplyFrame(ev.SerialNumber, 0u, STATUS_SUCCESS);
       return true;
     case IRP_MJ_QUERY_INFORMATION:
       return HandleReplyBatchQueryInfo(st, ev, reply_out);
@@ -3464,12 +4270,12 @@ bool DispatchReplyBatchEvent(ReplyBatchPumpState *st, const uint8_t *frame,
                           st->set_eof_held.get(), ev)) {
         return false;
       }
-      *reply_out = MakeStatusReplyFrame(ev.SerialNumber, ev.Context,
-                                        STATUS_NOT_IMPLEMENTED);
+      *reply_out =
+          MakeStatusReplyFrame(ev.SerialNumber, 0u, STATUS_NOT_IMPLEMENTED);
       return true;
     default:
-      *reply_out = MakeStatusReplyFrame(ev.SerialNumber, ev.Context,
-                                        STATUS_NOT_IMPLEMENTED);
+      *reply_out =
+          MakeStatusReplyFrame(ev.SerialNumber, 0u, STATUS_NOT_IMPLEMENTED);
       return true;
   }
 }
@@ -3653,7 +4459,7 @@ void SendZeroStdInfoIfHeld(HANDLE disk, const std::optional<HeldBatchEvent> &ev,
     return;
   }
   std::vector<uint8_t> frame;
-  AppendStdInfoReplyFrame(&frame, ev->serial, ev->context, /*end_of_file=*/0,
+  AppendStdInfoReplyFrame(&frame, ev->serial, /*end_of_file=*/0,
                           /*pad_to_8=*/false);
   static_cast<void>(SendReplyBatchBuffer(disk, frame, timeout_ms));
 }
@@ -3663,8 +4469,9 @@ void SendCancelReplyIfHeld(HANDLE disk, const std::optional<HeldBatchEvent> &ev,
   if (!ev.has_value()) {
     return;
   }
+  const ULONG flags = ev->is_create ? DOKAN_EVENT_INFO_CREATE_REPLY : 0u;
   const std::vector<uint8_t> frame =
-      MakeStatusReplyFrame(ev->serial, ev->context, STATUS_CANCELLED);
+      MakeStatusReplyFrame(ev->serial, 0u, STATUS_CANCELLED, flags);
   static_cast<void>(SendReplyBatchBuffer(disk, frame, timeout_ms));
 }
 
@@ -3865,8 +4672,7 @@ bool WaitForLockedBatchStdInfo(
     }
     std::vector<uint8_t> frame;
     AppendStdInfoReplyFrame(&frame, guard->std_info_ev->serial,
-                            guard->std_info_ev->context, kBatchInitialFileSize,
-                            /*pad_to_8=*/false);
+                            kBatchInitialFileSize, /*pad_to_8=*/false);
     if (!SendReplyBatchBuffer(reply_disk->get(), frame, wait_ms)
              .succeeded_strict()) {
       return false;
@@ -3948,7 +4754,6 @@ void AppendExtendingWriteReplyFrame(
     LONGLONG end_offset = kBatchExtendedFileSize) {
   EVENT_INFORMATION write_hdr{};
   write_hdr.SerialNumber = ev.serial;
-  write_hdr.Context = ev.context;
   write_hdr.Status = STATUS_SUCCESS;
   write_hdr.BufferLength = 0u;
   write_hdr.Operation.Write.BytesWritten = kBatchWriteLength;
@@ -4137,8 +4942,7 @@ void RunPreflightBatchWhileSectionLocked(const ReplyBatchMountHarness &env,
                                          const PreflightBatchWait &ctx,
                                          HeldBatchRepliesGuard *guard) {
   AppendStdInfoReplyFrame(&batch, guard->query2_ev->serial,
-                          guard->query2_ev->context, kBatchInitialFileSize,
-                          /*pad_to_8=*/false);
+                          kBatchInitialFileSize, /*pad_to_8=*/false);
   std::shared_ptr<BatchSubmitResult> batch_res;
   ASSERT_NO_FATAL_FAILURE(StartReplyBatchWorker(
       env.batch_disk, std::move(batch), wait_ms, ctx.batch_worker, &batch_res));
@@ -4170,8 +4974,7 @@ void RunPreflightBatchWhileSectionLocked(const ReplyBatchMountHarness &env,
   }
   std::vector<uint8_t> unlock_frame;
   AppendStdInfoReplyFrame(&unlock_frame, guard->std_info_ev->serial,
-                          guard->std_info_ev->context, /*end_of_file=*/0,
-                          /*pad_to_8=*/false);
+                          /*end_of_file=*/0, /*pad_to_8=*/false);
   const FsctlOutcome unlock_ack =
       SendReplyBatchBuffer(env.reply_disk->get(), unlock_frame, wait_ms);
   if (unlock_ack.succeeded_strict()) {
@@ -4301,8 +5104,7 @@ void RunBatchedWriteAndStdInfoCase(bool preflight) {
           env, std::move(batch), wait_ms, ctx, &guard));
     } else {
       AppendStdInfoReplyFrame(&batch, guard.std_info_ev->serial,
-                              guard.std_info_ev->context, kBatchInitialFileSize,
-                              /*pad_to_8=*/false);
+                              kBatchInitialFileSize, /*pad_to_8=*/false);
       ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
           env.batch_disk, std::move(batch), wait_ms, &batch_worker, &guard));
     }
@@ -4470,8 +5272,7 @@ void RunBatchedWriteSizeNotifyCase(
     AppendExtendingWriteReplyFrame(&batch, *guard.first_ev, /*pad_to_8=*/true,
                                    write_flags, write_end_offset);
     AppendSizeQueryReplyFrame(&batch, info_class, guard.query2_ev->serial,
-                              guard.query2_ev->context, kBatchExtendedFileSize,
-                              /*pad_to_8=*/false);
+                              kBatchExtendedFileSize, /*pad_to_8=*/false);
     ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
         env.batch_disk, std::move(batch), wait_ms, &batch_worker, &guard));
 
@@ -4557,14 +5358,12 @@ void RunBatchedFileAllShrinkBeforeWriteCase() {
     // so FileAll_A lowers cached FileSize to 4096 and W_A emits
     // FILE_NOTIFY_CHANGE_SIZE.
     std::vector<uint8_t> batch;
-    AppendSizeQueryReplyFrame(&batch,
-                              fstest::nt::FileInfoClass::FileAllInformation,
-                              guard.query2_ev->serial, guard.query2_ev->context,
-                              kBatchInitialFileSize, /*pad_to_8=*/true);
+    AppendSizeQueryReplyFrame(
+        &batch, fstest::nt::FileInfoClass::FileAllInformation,
+        guard.query2_ev->serial, kBatchInitialFileSize, /*pad_to_8=*/true);
     AppendExtendingWriteReplyFrame(&batch, *guard.first_ev, /*pad_to_8=*/true);
     AppendStdInfoReplyFrame(&batch, guard.query3_ev->serial,
-                            guard.query3_ev->context, kBatchExtendedFileSize,
-                            /*pad_to_8=*/false);
+                            kBatchExtendedFileSize, /*pad_to_8=*/false);
     ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
         env.batch_disk, std::move(batch), wait_ms, &batch_worker, &guard));
 
@@ -4673,13 +5472,11 @@ void RunBatchedEarlierQueryBeforeInPlaceWriteCase(
     // write without emitting a spurious FILE_NOTIFY_CHANGE_SIZE.
     std::vector<uint8_t> batch;
     AppendSizeQueryReplyFrame(&batch, first_query_class,
-                              guard.query2_ev->serial, guard.query2_ev->context,
-                              kBatchLargeFileSize,
+                              guard.query2_ev->serial, kBatchLargeFileSize,
                               /*pad_to_8=*/true);
     AppendExtendingWriteReplyFrame(&batch, *guard.first_ev, /*pad_to_8=*/true);
     AppendStdInfoReplyFrame(&batch, guard.query3_ev->serial,
-                            guard.query3_ev->context, kBatchInitialFileSize,
-                            /*pad_to_8=*/false);
+                            kBatchInitialFileSize, /*pad_to_8=*/false);
     ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
         env.batch_disk, std::move(batch), wait_ms, &batch_worker, &guard));
 
@@ -4915,13 +5712,11 @@ void RunBatchedFailedResizeBeforeCoveredWriteCase() {
     std::vector<uint8_t> batch;
     EVENT_INFORMATION seteof_hdr{};
     seteof_hdr.SerialNumber = guard.set_eof_ev->serial;
-    seteof_hdr.Context = guard.set_eof_ev->context;
     seteof_hdr.Status = STATUS_ACCESS_DENIED;
     AppendReplyBatchFrame(&batch, seteof_hdr, nullptr, 0u, /*pad_to_8=*/true);
 
     EVENT_INFORMATION w1_hdr{};
     w1_hdr.SerialNumber = guard.covered_write_ev->serial;
-    w1_hdr.Context = guard.covered_write_ev->context;
     w1_hdr.Status = STATUS_SUCCESS;
     w1_hdr.BufferLength = 0u;
     w1_hdr.Operation.Write.BytesWritten = kBatchCoveredWriteLength;
@@ -4931,8 +5726,7 @@ void RunBatchedFailedResizeBeforeCoveredWriteCase() {
     AppendReplyBatchFrame(&batch, w1_hdr, nullptr, 0u, /*pad_to_8=*/true);
 
     AppendStdInfoReplyFrame(&batch, guard.query2_ev->serial,
-                            guard.query2_ev->context, kBatchLargeFileSize,
-                            /*pad_to_8=*/true);
+                            kBatchLargeFileSize, /*pad_to_8=*/true);
     AppendExtendingWriteReplyFrame(&batch, *guard.first_ev, /*pad_to_8=*/false);
     ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
         env.batch_disk, std::move(batch), wait_ms, &batch_worker, &guard));
@@ -5063,8 +5857,7 @@ void RunBatchedNonBarrierWriteCase(const NonBarrierWriteCase &tc) {
     AppendReplyBatchFrame(&batch, w1_hdr, tc.buf_len > 0u ? kDummy : nullptr,
                           tc.buf_len, /*pad_to_8=*/true);
     AppendStdInfoReplyFrame(&batch, guard.query2_ev->serial,
-                            guard.query2_ev->context, kBatchLargeFileSize,
-                            /*pad_to_8=*/true);
+                            kBatchLargeFileSize, /*pad_to_8=*/true);
     AppendExtendingWriteReplyFrame(&batch, *guard.first_ev, /*pad_to_8=*/false);
     env.st->suppress_target_std_info.store(true, std::memory_order_release);
     ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
@@ -5166,8 +5959,7 @@ void RunBatchedWriteBarrierCase(const BarrierWriteCase &tc) {
     w1_hdr.Operation.Write.AllocationSize.QuadPart = tc.alloc;
     AppendReplyBatchFrame(&batch, w1_hdr, nullptr, 0u, /*pad_to_8=*/true);
     AppendStdInfoReplyFrame(&batch, guard.query2_ev->serial,
-                            guard.query2_ev->context, kBatchLargeFileSize,
-                            /*pad_to_8=*/false);
+                            kBatchLargeFileSize, /*pad_to_8=*/false);
     env.st->suppress_target_std_info.store(true, std::memory_order_release);
     ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
         env.batch_disk, std::move(batch), wait_ms, &batch_worker, &guard));
@@ -5345,8 +6137,7 @@ TEST(DokanEventResultSuite, BatchedReplySizeBarrierTableGrowsPastStackMax) {
       AppendExtendingWriteReplyFrame(&batch, ev, /*pad_to_8=*/true);
     }
     for (size_t k = 0; k < q_evs.size(); ++k) {
-      AppendStdInfoReplyFrame(&batch, q_evs[k].serial, q_evs[k].context,
-                              kBatchLargeFileSize,
+      AppendStdInfoReplyFrame(&batch, q_evs[k].serial, kBatchLargeFileSize,
                               /*pad_to_8=*/(k + 1u < q_evs.size()));
     }
     env.st->suppress_target_std_info.store(true, std::memory_order_release);
@@ -5533,6 +6324,7 @@ void RunBatchedCreateSizeEffectCase(const CreateSizeEffectCase &tc) {
 
     std::vector<uint8_t> batch;
     EVENT_INFORMATION c_hdr{};
+    c_hdr.Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
     c_hdr.SerialNumber = guard.first_ev->serial;
     c_hdr.Context = kBatchTargetCtx;
     c_hdr.Status = STATUS_SUCCESS;
@@ -5542,8 +6334,7 @@ void RunBatchedCreateSizeEffectCase(const CreateSizeEffectCase &tc) {
     c_hdr.Operation.Create.AllocationSize.QuadPart = tc.alloc;
     AppendReplyBatchFrame(&batch, c_hdr, nullptr, 0u, /*pad_to_8=*/true);
     AppendStdInfoReplyFrame(&batch, guard.query2_ev->serial,
-                            guard.query2_ev->context, kBatchLargeFileSize,
-                            /*pad_to_8=*/false);
+                            kBatchLargeFileSize, /*pad_to_8=*/false);
     env.st->suppress_target_std_info.store(true, std::memory_order_release);
     ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
         env.batch_disk, std::move(batch), wait_ms, &batch_worker, &guard));
@@ -5737,7 +6528,6 @@ void RunBatchedAllInfoAndStdInfoCase(bool preflight) {
     std::vector<uint8_t> batch;
     EVENT_INFORMATION all_hdr{};
     all_hdr.SerialNumber = guard.first_ev->serial;
-    all_hdr.Context = guard.first_ev->context;
     all_hdr.Status = STATUS_SUCCESS;
     all_hdr.BufferLength = static_cast<ULONG>(kBatchFileAllHeaderBytes);
     // 128 + 100 = 228 bytes; pad_to_8 advances the second frame to offset 232.
@@ -5751,8 +6541,7 @@ void RunBatchedAllInfoAndStdInfoCase(bool preflight) {
           env, std::move(batch), wait_ms, ctx, &guard));
     } else {
       AppendStdInfoReplyFrame(&batch, guard.std_info_ev->serial,
-                              guard.std_info_ev->context, kBatchInitialFileSize,
-                              /*pad_to_8=*/false);
+                              kBatchInitialFileSize, /*pad_to_8=*/false);
       ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
           env.batch_disk, std::move(batch), wait_ms, &batch_worker, &guard));
     }
@@ -5994,6 +6783,7 @@ void RunOversizedMatchedPayloadLogCase(DWORD timeout_ms) {
     // unconditionally before acquiring PendingIrp.ListLock.
     EVENT_INFORMATION bad{};
     bad.Length = static_cast<ULONG>(sizeof(bad));
+    bad.Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
     bad.SerialNumber = guard.first_ev->serial;
     bad.Context = guard.first_ev->context;
     bad.Status = STATUS_SUCCESS;
@@ -6056,8 +6846,14 @@ TEST(DokanEventResultSuite,
   EVENT_INFORMATION trailing_nonblocking = valid2;
   trailing_nonblocking.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
 
+  EVENT_INFORMATION trailing_no_pull = valid2;
+  trailing_no_pull.Flags = DOKAN_EVENT_INFO_NO_PULL;
+
   EVENT_INFORMATION trailing_timeout = valid2;
   trailing_timeout.PullEventTimeoutMs = 1u;
+
+  EVENT_INFORMATION nonzero_noncreate_ctx = valid2;
+  nonzero_noncreate_ctx.Context = 1u;
 
   ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
       "truncated_trailing_entry", DOKAN_EVENT_ALLOW_IPC_BATCHING, truncated,
@@ -6086,9 +6882,19 @@ TEST(DokanEventResultSuite,
       PackTwoRawReplyHeaders(valid1, trailing_nonblocking),
       L"Invalid EVENT_INFORMATION flags or reserved fields.", timeout_ms));
   ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
+      "trailing_no_pull", DOKAN_EVENT_ALLOW_IPC_BATCHING,
+      PackTwoRawReplyHeaders(valid1, trailing_no_pull),
+      L"Invalid EVENT_INFORMATION flags or reserved fields.", timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
       "trailing_pull_timeout", DOKAN_EVENT_ALLOW_IPC_BATCHING,
       PackTwoRawReplyHeaders(valid1, trailing_timeout),
       L"Invalid EVENT_INFORMATION flags or reserved fields.", timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
+      "nonzero_noncreate_context", DOKAN_EVENT_ALLOW_IPC_BATCHING,
+      PackTwoRawReplyHeaders(valid1, nonzero_noncreate_ctx),
+      L"Non-zero EVENT_INFORMATION.Context on non-create or failed create "
+      L"reply.",
+      timeout_ms));
   ASSERT_NO_FATAL_FAILURE(RunUnmatchedMalformedBatchLogCase(
       "batch_disabled", /*event_flags=*/0u,
       PackTwoRawReplyHeaders(valid1, valid2),
@@ -6370,14 +7176,12 @@ void FillDefaultVolumeReply(const EVENT_CONTEXT *ev,
   constexpr ULONG kAttrClass =
       static_cast<ULONG>(fstest::nt::FsInfoClass::FileFsAttributeInformation);
   if (ev->Operation.Volume.FsInformationClass != kAttrClass) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_NOT_IMPLEMENTED;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_NOT_IMPLEMENTED;
     return;
   }
   const ULONG caller_len = ev->Operation.Volume.BufferLength;
   if (caller_len < sizeof(fstest::nt::FileFsAttributeInfo)) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_BUFFER_OVERFLOW;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_BUFFER_OVERFLOW;
     return;
   }
   constexpr wchar_t kFsName[] = L"NTFS";
@@ -6388,7 +7192,7 @@ void FillDefaultVolumeReply(const EVENT_CONTEXT *ev,
   const std::vector<uint8_t> payload = MakeAttrInfoPayload(
       kBaseAttrFlags, 255, static_cast<ULONG>(copy_bytes), kFsName, copy_bytes);
   EVENT_INFORMATION *reply = reply_buf->Reset(
-      ev->SerialNumber, ev->Context, static_cast<ULONG>(payload.size()));
+      ev->SerialNumber, 0u, static_cast<ULONG>(payload.size()));
   std::memcpy(reply_buf->payload(), payload.data(), payload.size());
   reply->Status = overflow ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
 }
@@ -6396,17 +7200,17 @@ void FillDefaultVolumeReply(const EVENT_CONTEXT *ev,
 void FillRawVolumePumpReply(RawVolumePumpState *state, const EVENT_CONTEXT *ev,
                             RawVolumeReplyBuffer *reply_buf) {
   if (ev->MajorFunction == IRP_MJ_CREATE) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_OBJECT_NAME_NOT_FOUND;
+    EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u);
+    reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+    reply->Status = STATUS_OBJECT_NAME_NOT_FOUND;
     return;
   }
   if (ev->MajorFunction == IRP_MJ_CLEANUP) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status = STATUS_SUCCESS;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_SUCCESS;
     return;
   }
   if (ev->MajorFunction != IRP_MJ_QUERY_VOLUME_INFORMATION) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_NOT_IMPLEMENTED;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_NOT_IMPLEMENTED;
     return;
   }
 
@@ -6417,9 +7221,8 @@ void FillRawVolumePumpReply(RawVolumePumpState *state, const EVENT_CONTEXT *ev,
     FillDefaultVolumeReply(ev, reply_buf);
     return;
   }
-  EVENT_INFORMATION *reply =
-      reply_buf->Reset(ev->SerialNumber, ev->Context,
-                       static_cast<ULONG>(scripted_payload.size()));
+  EVENT_INFORMATION *reply = reply_buf->Reset(
+      ev->SerialNumber, 0u, static_cast<ULONG>(scripted_payload.size()));
   if (!scripted_payload.empty()) {
     std::memcpy(reply_buf->payload(), scripted_payload.data(),
                 scripted_payload.size());

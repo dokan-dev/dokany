@@ -1975,20 +1975,20 @@ struct RawAttrPumpState {
 void FillRawAttrPumpReply(RawAttrPumpState *state, const EVENT_CONTEXT *ev,
                           AlignedEventInfoBuffer *reply_buf) {
   if (ev->MajorFunction == kRawIrpMjCreate) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_OBJECT_NAME_NOT_FOUND;
+    EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u);
+    reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+    reply->Status = STATUS_OBJECT_NAME_NOT_FOUND;
     return;
   }
   if (ev->MajorFunction == kRawIrpMjCleanup) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status = STATUS_SUCCESS;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_SUCCESS;
     return;
   }
   constexpr ULONG kAttrClass =
       static_cast<ULONG>(fstest::nt::FsInfoClass::FileFsAttributeInformation);
   if (ev->MajorFunction != kRawIrpMjQueryVolumeInformation ||
       ev->Operation.Volume.FsInformationClass != kAttrClass) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_NOT_IMPLEMENTED;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_NOT_IMPLEMENTED;
     return;
   }
 
@@ -1997,8 +1997,7 @@ void FillRawAttrPumpReply(RawAttrPumpState *state, const EVENT_CONTEXT *ev,
   }
   const ULONG caller_len = ev->Operation.Volume.BufferLength;
   if (caller_len < sizeof(fstest::nt::FileFsAttributeInfo)) {
-    reply_buf->Reset(ev->SerialNumber, ev->Context)->Status =
-        STATUS_BUFFER_OVERFLOW;
+    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_BUFFER_OVERFLOW;
     return;
   }
 
@@ -2021,7 +2020,7 @@ void FillRawAttrPumpReply(RawAttrPumpState *state, const EVENT_CONTEXT *ev,
   hdr.file_system_name_length = copy_bytes;
 
   EVENT_INFORMATION *reply =
-      reply_buf->Reset(ev->SerialNumber, ev->Context, payload_bytes);
+      reply_buf->Reset(ev->SerialNumber, 0u, payload_bytes);
   uint8_t *out = reply_buf->payload();
   std::memcpy(out, &hdr, kAttrHdr);
   std::memcpy(out + kAttrHdr, kFsName, copy_bytes);
@@ -4111,19 +4110,26 @@ bool IsLogLockProbeCreate(const uint8_t *frame, size_t frame_len,
 
 void ReplyToRawLogPumpEvent(const uint8_t *frame, size_t frame_len,
                             const EVENT_CONTEXT &ev, RawLogPumpState *state) {
-  if (ev.MajorFunction == kLogPumpIrpMjClose) {
+  if (ev.SerialNumber == 0u || ev.MajorFunction == kLogPumpIrpMjClose ||
+      ev.MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
     return;
   }
   alignas(8) EVENT_INFORMATION reply{};
   reply.Length = static_cast<ULONG>(sizeof(reply));
   reply.SerialNumber = ev.SerialNumber;
-  reply.Context = ev.Context;
+  reply.Flags = DOKAN_EVENT_INFO_NO_PULL;
+  EVENT_CONTEXT orphan_out{};
+  void *out_ptr = nullptr;
+  ULONG out_len = 0;
   if (ev.MajorFunction == kLogPumpIrpMjCreate) {
+    reply.Flags |= DOKAN_EVENT_INFO_CREATE_REPLY;
     if (IsLogLockProbeCreate(frame, frame_len, ev)) {
       reply.Status = STATUS_SUCCESS;
       reply.Context = 1u;
       reply.Operation.Create.Information =
           static_cast<ULONG>(fstest::nt::kFileOpened);
+      out_ptr = &orphan_out;
+      out_len = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
     } else {
       reply.Status = STATUS_OBJECT_NAME_NOT_FOUND;
     }
@@ -4134,7 +4140,7 @@ void ReplyToRawLogPumpEvent(const uint8_t *frame, size_t frame_len,
   }
   const FsctlOutcome ack = SendFsctlBounded(
       state->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &reply,
-      static_cast<ULONG>(sizeof(reply)), nullptr, 0, state->timeout_ms);
+      static_cast<ULONG>(sizeof(reply)), out_ptr, out_len, state->timeout_ms);
   if (!ack.succeeded_strict() &&
       !state->stop->load(std::memory_order_acquire) &&
       ack.status != STATUS_NO_SUCH_DEVICE) {

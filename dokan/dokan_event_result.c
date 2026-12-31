@@ -27,6 +27,11 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <stdint.h>
 #include <stdlib.h>
 
+// dokan3.dll sends at most one reply frame per FSCTL_EVENT_PROCESS_N_PULL call
+// (C <= 1), so a pooled IoBatch buffer always fits an inline 0x21 frame.
+C_ASSERT(BATCH_EVENT_CONTEXT_SIZE >= DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+C_ASSERT(sizeof(EVENT_CONTEXT) >= DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+
 BOOL DokanValidateEventContextFrame(_In_reads_bytes_opt_(RemainingBytes)
                                         const EVENT_CONTEXT *Context,
                                     _In_ size_t RemainingBytes,
@@ -403,7 +408,10 @@ static NTSTATUS CreateDispatchCommonInternal(PDOKAN_IO_EVENT IoEvent,
   assert(((uintptr_t)&IoEvent->EventResult->Buffer[0] % 64) == 0);
 
   IoEvent->EventResult->Length = sizeof(EVENT_INFORMATION);
-  IoEvent->EventResult->Flags = 0;
+  IoEvent->EventResult->Flags =
+      (IoEvent->EventContext->MajorFunction == IRP_MJ_CREATE)
+          ? DOKAN_EVENT_INFO_CREATE_REPLY
+          : 0u;
   IoEvent->EventResult->SerialNumber = IoEvent->EventContext->SerialNumber;
   IoEvent->EventResult->Reserved0 = 0;
   // Context is create-only; only DispatchCreate populates it on a successful
@@ -439,7 +447,8 @@ BOOL DokanHasPendingEventReply(_In_opt_ const DOKAN_IO_EVENT *IoEvent) {
 
 static BOOL IsKnownNoReplyMajorFunction(ULONG MajorFunction) {
   return MajorFunction == IRP_MJ_CLOSE ||
-         MajorFunction == DOKAN_IRP_LOG_MESSAGE;
+         MajorFunction == DOKAN_IRP_LOG_MESSAGE ||
+         MajorFunction == DOKAN_IRP_ORPHAN_CREATE;
 }
 
 BOOL DokanSetupIoEventForProcessing(PDOKAN_IO_EVENT IoEvent) {
@@ -465,6 +474,10 @@ BOOL DokanSetupIoEventForProcessing(PDOKAN_IO_EVENT IoEvent) {
     // handler so reply-producing dispatchers never emit a serial-0 reply.
     return FALSE;
   }
+  if (major == DOKAN_IRP_ORPHAN_CREATE &&
+      IoEvent->EventContext->SerialNumber != 0) {
+    return FALSE;
+  }
   if (major == IRP_MJ_CREATE) {
     return openId == 0;
   }
@@ -479,6 +492,10 @@ BOOL DokanSetupIoEventForProcessing(PDOKAN_IO_EVENT IoEvent) {
     entry =
         DokanOpenTableTakeForClose(&IoEvent->DokanInstance->OpenTable, openId,
                                    IoEvent->EventContext->ProcessId);
+  } else if (major == DOKAN_IRP_ORPHAN_CREATE) {
+    entry = DokanOpenTableTakeForOrphan(
+        &IoEvent->DokanInstance->OpenTable, openId,
+        IoEvent->EventContext->Operation.OrphanCreate.OriginalSerialNumber);
   } else {
     entry = DokanOpenTableAcquire(&IoEvent->DokanInstance->OpenTable, openId);
   }
@@ -516,6 +533,17 @@ VOID DokanRejectInvalidOpenId(PDOKAN_IO_EVENT IoEvent) {
         "0x%llx (serial %llu).\n",
         (unsigned long long)IoEvent->EventContext->Context,
         (unsigned long long)serial);
+    return;
+  }
+  if (major == DOKAN_IRP_ORPHAN_CREATE) {
+    DbgPrint(
+        "Dokan Warning: Ignoring DOKAN_IRP_ORPHAN_CREATE with invalid, "
+        "mismatched, or closed OpenId 0x%llx (serial %llu, orig serial "
+        "%llu).\n",
+        (unsigned long long)IoEvent->EventContext->Context,
+        (unsigned long long)serial,
+        (unsigned long long)
+            IoEvent->EventContext->Operation.OrphanCreate.OriginalSerialNumber);
     return;
   }
   if (serial == 0) {
@@ -649,6 +677,9 @@ static VOID PrepareFallbackReply(_In_ const DOKAN_IO_EVENT *IoEvent,
   assert(IoEvent->EventContext != NULL);
   ZeroMemory(FallbackReply, sizeof(*FallbackReply));
   FallbackReply->Length = sizeof(EVENT_INFORMATION);
+  FallbackReply->Flags = (IoEvent->EventContext->MajorFunction == IRP_MJ_CREATE)
+                             ? DOKAN_EVENT_INFO_CREATE_REPLY
+                             : 0u;
   FallbackReply->SerialNumber = IoEvent->EventContext->SerialNumber;
   FallbackReply->Status = IoEvent->FallbackStatus;
   // Context is create-only and never echoed on error or non-create replies.
@@ -663,6 +694,94 @@ static VOID PrepareFallbackReply(_In_ const DOKAN_IO_EVENT *IoEvent,
   Reply->OwnsEventResult = FALSE;
 }
 
+static VOID DispatchInlineOrphanCreate(_Inout_ PDOKAN_INSTANCE DokanInstance,
+                                       _Inout_ PEVENT_CONTEXT OrphanContext,
+                                       _In_ DWORD OrphanBytes) {
+  // Validate directly instead of calling DokanValidateEventContextFrame: on
+  // 32-bit x86 MSVC, a plain stack EVENT_CONTEXT is only guaranteed 4-byte
+  // aligned, whereas DokanValidateEventContextFrame asserts 8-byte alignment
+  // for pooled DOKAN_IO_BATCH buffers.
+  if (OrphanBytes != DOKAN_EVENT_CONTEXT_V3_0_SIZE ||
+      OrphanContext->Length != DOKAN_EVENT_CONTEXT_V3_0_SIZE ||
+      OrphanContext->HeaderSize != DOKAN_EVENT_CONTEXT_V3_0_SIZE ||
+      OrphanContext->MajorFunction != DOKAN_IRP_ORPHAN_CREATE ||
+      OrphanContext->SerialNumber != 0) {
+    DokanDbgPrintW(
+        L"Dokan Error: Ignoring malformed inline orphan-create frame "
+        L"(bytes=%lu, length=%lu, header=%u, major=0x%x, serial=%llu).\n",
+        OrphanBytes, OrphanContext->Length,
+        (unsigned int)OrphanContext->HeaderSize,
+        (unsigned int)OrphanContext->MajorFunction,
+        (unsigned long long)OrphanContext->SerialNumber);
+    return;
+  }
+  DOKAN_IO_EVENT orphanEvent = {0};
+  orphanEvent.DokanInstance = DokanInstance;
+  orphanEvent.EventContext = OrphanContext;
+  if (DokanSetupIoEventForProcessing(&orphanEvent)) {
+    ReleaseDokanOpenInfo(&orphanEvent);
+  } else {
+    DokanRejectInvalidOpenId(&orphanEvent);
+  }
+}
+
+static DWORD SendEventInformationNoPull(_Inout_ PDOKAN_INSTANCE DokanInstance,
+                                        _Inout_ DOKAN_PENDING_REPLY *Reply) {
+  assert(Reply->EventInfo != NULL);
+  Reply->EventInfo->Flags |= DOKAN_EVENT_INFO_NO_PULL;
+  const BOOL expectPossibleOrphan =
+      (Reply->EventInfo->Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u &&
+      NT_SUCCESS(Reply->EventInfo->Status);
+  EVENT_CONTEXT orphanBuf = {0};
+  DWORD orphanBytes = 0;
+  PVOID outputBuffer = NULL;
+  DWORD outputLength = 0;
+  PDWORD bytesReturned = NULL;
+  if (expectPossibleOrphan) {
+    outputBuffer = &orphanBuf;
+    outputLength = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+    bytesReturned = &orphanBytes;
+  }
+  DWORD lastError = SendOverlappedDeviceIoControl(
+      DokanInstance->Device, FSCTL_EVENT_PROCESS_N_PULL, Reply->EventInfo,
+      Reply->InputLength, outputBuffer, outputLength, /*IoBatch=*/NULL,
+      bytesReturned);
+  if (Reply->OwnsEventResult) {
+    FreeIoEventResult(Reply->EventInfo, Reply->EventResultSize,
+                      Reply->PoolAllocated);
+  }
+  // Never treat an IOCTL error as "create rejected": only an explicit inline
+  // DOKAN_IRP_ORPHAN_CREATE frame proves the kernel discarded the open.
+  if (lastError == (DWORD)ERROR_SUCCESS && expectPossibleOrphan &&
+      orphanBytes > 0) {
+    DispatchInlineOrphanCreate(DokanInstance, &orphanBuf, orphanBytes);
+  }
+  return lastError;
+}
+
+static VOID TakePendingReplyFromIoEvent(_Inout_ PDOKAN_IO_EVENT IoEvent,
+                                        _In_opt_ const DOKAN_IO_BATCH *IoBatch,
+                                        _In_ ULONG PullTimeoutMs,
+                                        _In_ BOOL ReleaseBatchBuffers,
+                                        PEVENT_INFORMATION FallbackReply,
+                                        _Inout_ DOKAN_PENDING_REPLY *Reply) {
+  assert(!ReleaseBatchBuffers || IoBatch == NULL ||
+         IoEvent->IoBatch != IoBatch);
+  UNREFERENCED_PARAMETER(IoBatch);
+  if (IoEvent->EventResult != NULL) {
+    PrepareEventResultReply(IoEvent, PullTimeoutMs, Reply);
+  } else if (IoEvent->HasFallbackStatus) {
+    PrepareFallbackReply(IoEvent, PullTimeoutMs, FallbackReply, Reply);
+  }
+
+  if (ReleaseBatchBuffers) {
+    // Release only after copying needed EventContext fields above.
+    ReleaseIoEventBuffers(IoEvent);
+  } else {
+    ClearIoEventReplyState(IoEvent);
+  }
+}
+
 DWORD SendAndPullEventInformation(_Inout_opt_ PDOKAN_IO_EVENT IoEvent,
                                   _Inout_opt_ PDOKAN_IO_BATCH IoBatch,
                                   _In_ BOOL ReleaseBatchBuffers) {
@@ -671,8 +790,9 @@ DWORD SendAndPullEventInformation(_Inout_opt_ PDOKAN_IO_EVENT IoEvent,
   }
 
   const BOOL mainPullThread = IoBatch != NULL && IoBatch->MainPullThread;
-  const ULONG pullTimeoutMs =
-      mainPullThread ? /*infinite*/ 0u : (ULONG)DOKAN_PULL_EVENT_TIMEOUT_MS;
+  const ULONG pullTimeoutMs = (IoBatch == NULL || mainPullThread)
+                                  ? /*infinite or no-pull*/ 0u
+                                  : (ULONG)DOKAN_PULL_EVENT_TIMEOUT_MS;
   PDOKAN_INSTANCE dokanInstance =
       IoBatch != NULL ? IoBatch->DokanInstance : IoEvent->DokanInstance;
   assert(dokanInstance != NULL);
@@ -686,20 +806,8 @@ DWORD SendAndPullEventInformation(_Inout_opt_ PDOKAN_IO_EVENT IoEvent,
   DOKAN_PENDING_REPLY reply = {0};
 
   if (IoEvent != NULL) {
-    assert(!ReleaseBatchBuffers || IoBatch == NULL ||
-           IoEvent->IoBatch != IoBatch);
-    if (IoEvent->EventResult != NULL) {
-      PrepareEventResultReply(IoEvent, pullTimeoutMs, &reply);
-    } else if (IoEvent->HasFallbackStatus) {
-      PrepareFallbackReply(IoEvent, pullTimeoutMs, &fallbackReply, &reply);
-    }
-
-    if (ReleaseBatchBuffers) {
-      // Release only after copying needed EventContext fields above.
-      ReleaseIoEventBuffers(IoEvent);
-    } else {
-      ClearIoEventReplyState(IoEvent);
-    }
+    TakePendingReplyFromIoEvent(IoEvent, IoBatch, pullTimeoutMs,
+                                ReleaseBatchBuffers, &fallbackReply, &reply);
   }
 
   if (reply.EventInfo != NULL) {
@@ -716,21 +824,18 @@ DWORD SendAndPullEventInformation(_Inout_opt_ PDOKAN_IO_EVENT IoEvent,
     return ERROR_SUCCESS;
   }
 
-  PVOID outputBuffer = NULL;
-  DWORD outputLength = 0;
-  PDWORD bytesReturned = NULL;
-  if (IoBatch != NULL) {
-    outputBuffer = &IoBatch->EventContext[0];
-    outputLength = BATCH_EVENT_CONTEXT_SIZE;
-    bytesReturned = &IoBatch->NumberOfBytesTransferred;
-  }
-
-  DWORD lastError = SendOverlappedDeviceIoControl(
-      dokanInstance->Device, FSCTL_EVENT_PROCESS_N_PULL, reply.EventInfo,
-      reply.InputLength, outputBuffer, outputLength, IoBatch, bytesReturned);
-  if (reply.OwnsEventResult) {
-    FreeIoEventResult(reply.EventInfo, reply.EventResultSize,
-                      reply.PoolAllocated);
+  DWORD lastError = ERROR_SUCCESS;
+  if (IoBatch == NULL) {
+    lastError = SendEventInformationNoPull(dokanInstance, &reply);
+  } else {
+    lastError = SendOverlappedDeviceIoControl(
+        dokanInstance->Device, FSCTL_EVENT_PROCESS_N_PULL, reply.EventInfo,
+        reply.InputLength, &IoBatch->EventContext[0], BATCH_EVENT_CONTEXT_SIZE,
+        IoBatch, &IoBatch->NumberOfBytesTransferred);
+    if (reply.OwnsEventResult) {
+      FreeIoEventResult(reply.EventInfo, reply.EventResultSize,
+                        reply.PoolAllocated);
+    }
   }
   if (lastError != (DWORD)ERROR_SUCCESS && !dokanInstance->FileSystemStopped) {
     DokanDbgPrintW(
@@ -773,15 +878,150 @@ VOID DokanHandleMissingIoBatch(_Inout_ PDOKAN_INSTANCE DokanInstance,
   OnDeviceIoCtlFailed(DokanInstance, ERROR_OUTOFMEMORY);
 }
 
+static VOID DispatchRemainingOrphanCreates(
+    _Inout_ PDOKAN_INSTANCE DokanInstance, _Inout_ PDOKAN_IO_BATCH IoBatch,
+    _In_opt_ PEVENT_CONTEXT NextContext, _In_ LONG RemainingFrames) {
+  if (NextContext == NULL || IoBatch->NumberOfBytesTransferred == 0) {
+    return;
+  }
+  assert(IoBatch->NumberOfBytesTransferred <= BATCH_EVENT_CONTEXT_SIZE);
+  const size_t totalBytes = (size_t)IoBatch->NumberOfBytesTransferred;
+  PCHAR base = (PCHAR)&IoBatch->EventContext[0];
+  const uintptr_t baseAddr = (uintptr_t)base;
+  const uintptr_t nextAddr = (uintptr_t)NextContext;
+  if (nextAddr < baseAddr || nextAddr - baseAddr >= totalBytes) {
+    assert(FALSE);
+    return;
+  }
+  size_t offset = (size_t)(nextAddr - baseAddr);
+  for (LONG i = 0; i < RemainingFrames && offset < totalBytes; ++i) {
+    const size_t avail = totalBytes - offset;
+    if (avail < DOKAN_EVENT_CONTEXT_V3_0_SIZE) {
+      break;
+    }
+    PEVENT_CONTEXT frame = (PEVENT_CONTEXT)(base + offset);
+    const ULONG frameLen = frame->Length;
+    if (frameLen < DOKAN_EVENT_CONTEXT_V3_0_SIZE || (size_t)frameLen > avail ||
+        (frameLen & 7u) != 0u) {
+      break;
+    }
+    if (frame->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
+      DispatchInlineOrphanCreate(DokanInstance, frame, (DWORD)frameLen);
+    }
+    offset += (size_t)frameLen;
+  }
+}
+
 VOID DokanHandleMissingIoEvent(_Inout_ PDOKAN_INSTANCE DokanInstance,
                                _Inout_ PDOKAN_IO_BATCH IoBatch,
+                               _In_opt_ PEVENT_CONTEXT NextContext,
                                _In_ LONG RemainingFrames) {
   assert(DokanInstance != NULL);
   assert(IoBatch != NULL);
   assert(IoBatch->DokanInstance == DokanInstance);
   assert(RemainingFrames > 0);
   DokanDbgPrintW(L"Dokan Error: IoEvent allocation failed.\n");
+  // Dispatch any already-delivered 0x21 frame(s) on a stack DOKAN_IO_EVENT
+  // while RemainingFrames keeps IoBatch alive and before OnDeviceIoCtlFailed
+  // increments UnmountedCalled (matching DokanHandleMissingIoBatch).
+  DispatchRemainingOrphanCreates(DokanInstance, IoBatch, NextContext,
+                                 RemainingFrames);
   DokanRetireRemainingBatch(IoBatch, /*IoEvent=*/NULL, RemainingFrames);
   SendReleaseIRP(DokanInstance->DeviceName);
   OnDeviceIoCtlFailed(DokanInstance, ERROR_OUTOFMEMORY);
+}
+
+PDOKAN_SHARED_FILENAME DokanOpenInfoAcquireFileName(
+    _In_opt_ PDOKAN_OPEN_INFO OpenInfo) {
+  if (OpenInfo == NULL || OpenInfo->DokanInstance == NULL ||
+      OpenInfo->NameSlot == NULL) {
+    return NULL;
+  }
+  return DokanFilenameTableAcquire(&OpenInfo->DokanInstance->FileNameTable,
+                                   OpenInfo->NameSlot);
+}
+
+static VOID InitReleasedFileInfo(_Out_ PDOKAN_FILE_INFO FileInfo,
+                                 _In_ const DOKAN_INSTANCE *Instance,
+                                 _In_ ULONG64 UserContext, _In_ ULONG ProcessId,
+                                 _In_ UCHAR IsDirectory) {
+  RtlZeroMemory(FileInfo, sizeof(*FileInfo));
+  FileInfo->Context = UserContext;
+  FileInfo->DokanOptions = Instance->DokanOptions;
+  FileInfo->ProcessId = ProcessId;
+  FileInfo->IsDirectory = IsDirectory;
+}
+
+static VOID InvokeReleasedOpenCallbacks(
+    _Inout_ PDOKAN_INSTANCE Instance, _In_ LPCWSTR FileName,
+    _In_ BOOL OrphanCleanupPending, _In_ BOOL CleanedUp,
+    _In_ ULONG64 UserContext, _In_ ULONG ProcessId, _In_ UCHAR IsDirectory) {
+  if (OrphanCleanupPending &&
+      InterlockedCompareExchange(&Instance->UnmountedCalled, 0, 0) != 0) {
+    return;
+  }
+  const DOKAN_OPERATIONS *ops = Instance->DokanOperations;
+  if (ops == NULL) {
+    return;
+  }
+  if (OrphanCleanupPending && !CleanedUp && ops->Cleanup != NULL) {
+    DOKAN_FILE_INFO cleanupFileInfo;
+    InitReleasedFileInfo(&cleanupFileInfo, Instance, UserContext, ProcessId,
+                         IsDirectory);
+    ops->Cleanup(FileName, &cleanupFileInfo);
+  }
+  if (ops->CloseFile != NULL) {
+    // Pass a fresh descriptor so a deferred or orphan CloseFile never inherits
+    // per-request flags, ProcessId, or DokanContext from the last in-flight
+    // operation (such as a canceled ReadFile). Once orphan Cleanup starts
+    // above, always finish CloseFile so the pair is not split even if Unmounted
+    // begins concurrently.
+    DOKAN_FILE_INFO closeFileInfo;
+    InitReleasedFileInfo(&closeFileInfo, Instance, UserContext, ProcessId,
+                         IsDirectory);
+    ops->CloseFile(FileName, &closeFileInfo);
+  }
+}
+
+VOID DokanReleaseOpenInfo(PDOKAN_IO_EVENT IoEvent) {
+  if (!IoEvent->DokanOpenInfo) {
+    return;
+  }
+  PDOKAN_OPEN_INFO openInfo = IoEvent->DokanOpenInfo;
+  if (!DokanOpenEntryRelease(&openInfo->TableEntry)) {
+    // Still waiting for IRP_MJ_CLOSE, DOKAN_IRP_ORPHAN_CREATE, or another
+    // in-flight callback.
+    return;
+  }
+
+  // RefCount reached 0; InterlockedDecrement provides a full barrier, making
+  // TakeForClose/TakeForOrphan state and all prior callbacks visible before
+  // recycle.
+  PDOKAN_INSTANCE instance = IoEvent->DokanInstance;
+  const BOOL closePending = openInfo->TableEntry.ClosePending;
+  const BOOL orphanCleanupPending = openInfo->TableEntry.OrphanCleanupPending;
+  const BOOL cleanedUp = (openInfo->CleanedUp != 0);
+  const ULONG processId = orphanCleanupPending
+                              ? openInfo->CreateProcessId
+                              : openInfo->TableEntry.CloseProcessId;
+  const ULONG64 userContext = openInfo->UserContext;
+  const UCHAR isDirectory = (UCHAR)openInfo->IsDirectory;
+  PDOKAN_SHARED_FILENAME fileNameForClose = NULL;
+  if (closePending) {
+    fileNameForClose = DokanOpenInfoAcquireFileName(openInfo);
+  }
+  DokanFilenameTableDetach(&instance->FileNameTable, &openInfo->NameSlot);
+  PushFileOpenInfo(openInfo);
+  IoEvent->DokanOpenInfo = NULL;
+  if (IoEvent->EventResult) {
+    // Keep Context zeroed on any late reply frame; Context is create-only and
+    // must be 0 on non-create replies.
+    IoEvent->EventResult->Context = 0;
+  }
+  if (fileNameForClose) {
+    InvokeReleasedOpenCallbacks(instance, fileNameForClose->Buffer,
+                                orphanCleanupPending, cleanedUp, userContext,
+                                processId, isDirectory);
+    DokanFilenameStringRelease(fileNameForClose);
+  }
 }

@@ -559,6 +559,88 @@ jobs:
             }
           }
 
+      - name: Verify sys/abi_static_asserts.c (UM /Zp1 and KM modern NTDDI_VERSION)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\build_helper.ps1
+          Add-VisualStudio-Path
+          $abiOut = Join-Path $env:RUNNER_TEMP 'dokan-abi-check'
+          if (Test-Path -LiteralPath $abiOut) {
+            Remove-Item -LiteralPath $abiOut -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $abiOut -Force | Out-Null
+          $overrideTargets = Join-Path $abiOut 'abi_overrides.targets'
+          # WDK km\ntifs.h emits a bare '#pragma pack()' that resets packing to
+          # the command-line /Zp value (triggering C4103 and 1-byte packing for
+          # the rest of ntifs.h under /Zp1), so pass /Zp1 on UM
+          # (Win32/x64/ARM64) and keep KM at default packing with
+          # NTDDI_WIN10_FE. sys/abi_static_asserts.c still includes public.h
+          # inside '#pragma pack(push, 1)' with DOKAN_PACK_RESTORE_SENTINEL in
+          # both UM and KM.
+          $targetsLines = @(
+            '<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">',
+            '  <Target Name="DokanAbiCheckOverrides" BeforeTargets="ClCompile">',
+            '    <ItemGroup>',
+            '      <ClCompile>',
+            '        <StructMemberAlignment Condition="''$(DokanModernNtddi)'' != ''true''">1Byte</StructMemberAlignment>',
+            '        <TreatWarningAsError>true</TreatWarningAsError>',
+            '        <PreprocessorDefinitions Condition="''$(DokanModernNtddi)'' == ''true''">$([MSBuild]::Unescape($([System.String]::Copy(''%(ClCompile.PreprocessorDefinitions)'').Replace(''NTDDI_VERSION=0x0A000000'', ''NTDDI_VERSION=0x0A00000A''))));DOKAN_REQUIRE_MODERN_NTDDI_ASSERTS</PreprocessorDefinitions>',
+            '        <PreprocessorDefinitions Condition="''$(DokanModernNtddi)'' != ''true''">%(ClCompile.PreprocessorDefinitions);DOKAN_REQUIRE_ZP1</PreprocessorDefinitions>',
+            '      </ClCompile>',
+            '    </ItemGroup>',
+            '  </Target>',
+            '</Project>'
+          )
+          try {
+            Set-Content -LiteralPath $overrideTargets -Value ($targetsLines -join [Environment]::NewLine) -Encoding ASCII
+            foreach ($platform in @('Win32', 'x64', 'ARM64')) {
+              $intDir = (Join-Path $abiOut "um-$platform") + '\'
+              Write-Host "Checking sys/abi_static_asserts.c UM /Zp1 ($platform)..."
+              $msArgs = @(
+                '.\dokan\dokan.vcxproj',
+                '/nodeReuse:False',
+                '/t:ClCompile',
+                '/p:SelectedFiles=..\sys\abi_static_asserts.c',
+                '/p:Configuration=Debug',
+                "/p:Platform=$platform",
+                "/p:IntDir=$intDir",
+                '/p:BuildProjectReferences=false',
+                '/p:RunCodeAnalysis=false',
+                "/p:ForceImportAfterCppTargets=$overrideTargets"
+              )
+              Exec-External { msbuild @msArgs }
+              if (-not (Test-Path -LiteralPath (Join-Path $intDir 'abi_static_asserts.obj') -PathType Leaf)) {
+                throw "Expected UM /Zp1 object output missing for $platform"
+              }
+            }
+            foreach ($platform in @('x64', 'ARM64')) {
+              $intDir = (Join-Path $abiOut "km-$platform") + '\'
+              Write-Host "Checking sys/abi_static_asserts.c KM NTDDI_WIN10_FE ($platform)..."
+              $msArgs = @(
+                '.\sys\sys.vcxproj',
+                '/nodeReuse:False',
+                '/t:ClCompile',
+                '/p:SelectedFiles=abi_static_asserts.c',
+                '/p:Configuration=Debug',
+                "/p:Platform=$platform",
+                "/p:IntDir=$intDir",
+                '/p:DOKAN_TREAT_WARNING_AS_ERROR=true',
+                '/p:DokanModernNtddi=true',
+                '/p:BuildProjectReferences=false',
+                '/p:RunCodeAnalysis=false',
+                '/p:SignMode=Off',
+                "/p:ForceImportAfterCppTargets=$overrideTargets"
+              )
+              Exec-External { msbuild @msArgs }
+              if (-not (Test-Path -LiteralPath (Join-Path $intDir 'abi_static_asserts.obj') -PathType Leaf)) {
+                throw "Expected KM modern NTDDI object output missing for $platform"
+              }
+            }
+          } finally {
+            Remove-Item -LiteralPath $abiOut -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Build dokan_wix/WiXCA Debug (x64, ARM64)
         shell: powershell
         run: |

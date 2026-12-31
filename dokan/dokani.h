@@ -149,6 +149,10 @@ typedef struct _DOKAN_OPEN_INFO {
   ULONG64 UserContext;
   /** Event Id */
   ULONG EventId;
+  /** ProcessId from the originating IRP_MJ_CREATE, used on orphan teardown. */
+  ULONG CreateProcessId;
+  /** Non-zero once DispatchCleanup has begun invoking Cleanup on this open. */
+  volatile LONG CleanedUp;
   /** DOKAN_OPTIONS linked to the mount */
   BOOL IsDirectory;
   /** Shared filename slot tracking this handle's current cached path. */
@@ -372,10 +376,14 @@ VOID FreeIoEventResult(PEVENT_INFORMATION EventResult, ULONG EventResultSize,
 // releases IoEvent and its IoBatch (when non-NULL) if ReleaseBatchBuffers is
 // TRUE (otherwise clears reply state on IoEvent), and pulls the next batch when
 // IoBatch is non-NULL. Returns ERROR_INVALID_PARAMETER when both IoEvent and
-// IoBatch are NULL. When IoBatch is NULL, sends any pending reply without
-// waiting or pulling, or skips the IOCTL and returns ERROR_SUCCESS when there
-// is no pending reply. Non-main threads with no pending reply also skip the
-// IOCTL, set IoBatch->NumberOfBytesTransferred to 0, and return ERROR_SUCCESS.
+// IoBatch are NULL. When IoBatch is NULL, sends any pending reply with
+// DOKAN_EVENT_INFO_NO_PULL (PullEventTimeoutMs == 0) without waiting or
+// pulling, supplying a 128-byte stack output buffer on successful
+// DOKAN_EVENT_INFO_CREATE_REPLY frames and dispatching any returned inline
+// DOKAN_IRP_ORPHAN_CREATE frame via ReleaseDokanOpenInfo; or skips the IOCTL
+// and returns ERROR_SUCCESS when there is no pending reply. Non-main threads
+// with no pending reply also skip the IOCTL, set
+// IoBatch->NumberOfBytesTransferred to 0, and return ERROR_SUCCESS.
 DWORD SendAndPullEventInformation(_Inout_opt_ PDOKAN_IO_EVENT IoEvent,
                                   _Inout_opt_ PDOKAN_IO_BATCH IoBatch,
                                   _In_ BOOL ReleaseBatchBuffers);
@@ -398,13 +406,16 @@ VOID DokanRetireRemainingBatch(_Inout_ PDOKAN_IO_BATCH IoBatch,
 VOID DokanHandleMissingIoBatch(_Inout_ PDOKAN_INSTANCE DokanInstance,
                                _Inout_opt_ PDOKAN_IO_EVENT IoEvent);
 
-// Handles PopIoEventBuffer() failure while dispatching IoBatch: retires the
-// RemainingFrames (> 0) unpopped batch references, initiates kernel release via
-// SendReleaseIRP, and calls OnDeviceIoCtlFailed with ERROR_OUTOFMEMORY.
+// Handles PopIoEventBuffer() failure while dispatching IoBatch: dispatches any
+// remaining DOKAN_IRP_ORPHAN_CREATE frames starting at NextContext (when
+// non-NULL) using a stack DOKAN_IO_EVENT before retiring the RemainingFrames
+// (> 0) unpopped batch references, then initiates kernel release via
+// SendReleaseIRP and calls OnDeviceIoCtlFailed with ERROR_OUTOFMEMORY.
 // IoBatch->DokanInstance must equal DokanInstance, and callers must not access
 // IoBatch afterward.
 VOID DokanHandleMissingIoEvent(_Inout_ PDOKAN_INSTANCE DokanInstance,
                                _Inout_ PDOKAN_IO_BATCH IoBatch,
+                               _In_opt_ PEVENT_CONTEXT NextContext,
                                _In_ LONG RemainingFrames);
 
 // Returns TRUE when IoEvent has an allocated EventResult or a recorded fallback
@@ -417,20 +428,23 @@ BOOL DokanTryGetEventInformationLength(ULONG BufferSize,
 // Resolves IoEvent->EventContext->Context against OpenTable and populates
 // IoEvent->DokanOpenInfo and IoEvent->DokanFileInfo. Skips lookup and returns
 // TRUE for DOKAN_IRP_LOG_MESSAGE; skips lookup and returns FALSE for any other
-// SerialNumber == 0 event except IRP_MJ_CLOSE (unknown notifications and
-// unexpected serial-0 reply-expecting IRPs); requires Context == 0 for
+// SerialNumber == 0 event except IRP_MJ_CLOSE and DOKAN_IRP_ORPHAN_CREATE
+// (unknown notifications and unexpected serial-0 reply-expecting IRPs);
+// requires SerialNumber == 0 for DOKAN_IRP_ORPHAN_CREATE and Context == 0 for
 // IRP_MJ_CREATE; allows Context == 0 otherwise only for
 // IRP_MJ_QUERY_VOLUME_INFORMATION; removes and transfers the table reference
-// for IRP_MJ_CLOSE; and acquires a reference for all other IRPs. Returns FALSE
-// when the OpenId is invalid or already closed.
+// for IRP_MJ_CLOSE and (when OriginalSerialNumber matches CreateSerialNumber)
+// DOKAN_IRP_ORPHAN_CREATE; and acquires a reference for all other IRPs. Returns
+// FALSE when the OpenId is invalid, mismatched, or already closed.
 BOOL DokanSetupIoEventForProcessing(PDOKAN_IO_EVENT IoEvent);
 
 // Handles an event for which DokanSetupIoEventForProcessing returned FALSE.
-// Logs and ignores IRP_MJ_CLOSE and any SerialNumber == 0 notification without
-// replying; otherwise replies with STATUS_INVALID_PARAMETER for IRP_MJ_CREATE
-// or STATUS_INVALID_HANDLE for all other IRPs, with reply Context set to 0
-// (including stack-allocated fallback replies on default-pool allocation
-// failure).
+// Logs and ignores IRP_MJ_CLOSE, DOKAN_IRP_ORPHAN_CREATE, and any
+// SerialNumber == 0 notification without replying; otherwise replies with
+// STATUS_INVALID_PARAMETER for IRP_MJ_CREATE (with
+// DOKAN_EVENT_INFO_CREATE_REPLY) or STATUS_INVALID_HANDLE for all other IRPs,
+// with reply Context set to 0 (including stack-allocated fallback replies on
+// default-pool allocation failure).
 VOID DokanRejectInvalidOpenId(PDOKAN_IO_EVENT IoEvent);
 
 // Handles an unsupported EVENT_CONTEXT.MajorFunction. Logs and releases any
@@ -497,10 +511,19 @@ VOID CheckFileName(LPWSTR FileName);
 
 DOKAN_UPCASE_WCHAR_FN DokanGetUpcaseUnicodeCharFn(VOID);
 
+PDOKAN_SHARED_FILENAME DokanOpenInfoAcquireFileName(
+    _In_opt_ PDOKAN_OPEN_INFO OpenInfo);
+
 PDOKAN_SHARED_FILENAME DokanAcquireEventFileNameOrFail(PDOKAN_IO_EVENT IoEvent);
 
 BOOL DokanIsVolumeRootPath(_In_opt_ LPCWSTR FileName);
 
+// Open-info release implementation (dokan_event_result.c), including deferred
+// CloseFile and orphan Cleanup/CloseFile teardown when RefCount hits 0.
+VOID DokanReleaseOpenInfo(PDOKAN_IO_EVENT IoEvent);
+
+// Production entry point (dokan.c) forwarding to DokanReleaseOpenInfo; kept as
+// a separate link seam so unit tests can intercept releases.
 VOID ReleaseDokanOpenInfo(PDOKAN_IO_EVENT IoEvent);
 
 VOID OnDeviceIoCtlFailed(PDOKAN_INSTANCE DokanInstance, DWORD Result);
