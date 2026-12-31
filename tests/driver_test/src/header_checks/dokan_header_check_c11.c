@@ -343,6 +343,109 @@ _Static_assert(_Generic(((DOKAN_OPTIONS *)0)->VolumeSecurityDescriptor,
                        default: 0) == 1,
                "DOKAN_OPTIONS.VolumeSecurityDescriptor must be const VOID *");
 
+// DOKAN_FILE_INFO flags and layout (56 B on Win32, 64 B on x64/ARM64, 0
+// implicit padding even under ambient pack(1)).
+_Static_assert(DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED == (1u << 0),
+               "DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED");
+_Static_assert(DOKAN_FILE_INFO_FLAG_CHILD_PROBE == (1u << 1),
+               "DOKAN_FILE_INFO_FLAG_CHILD_PROBE");
+_Static_assert(DOKAN_FILE_INFO_FLAG_NESTED == (1u << 2),
+               "DOKAN_FILE_INFO_FLAG_NESTED");
+_Static_assert(DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE == (1u << 3),
+               "DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE");
+_Static_assert((DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED +
+                DOKAN_FILE_INFO_FLAG_CHILD_PROBE + DOKAN_FILE_INFO_FLAG_NESTED +
+                DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE) ==
+                   (DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED |
+                    DOKAN_FILE_INFO_FLAG_CHILD_PROBE |
+                    DOKAN_FILE_INFO_FLAG_NESTED |
+                    DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE),
+               "DOKAN_FILE_INFO_FLAG_* bits must be distinct (sum == OR)");
+#if DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED != 1u || \
+    DOKAN_FILE_INFO_FLAG_CHILD_PROBE != 2u ||    \
+    DOKAN_FILE_INFO_FLAG_NESTED != 4u ||         \
+    DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE != 8u
+#error "DOKAN_FILE_INFO_FLAG_* macros must evaluate cleanly in #if expressions"
+#endif
+#if defined(DOKAN_FILE_INFO_FLAG_UNLINKED) ||           \
+    defined(DOKAN_FILE_INFO_FLAG_HAS_ACTIVE_SECTION) || \
+    defined(DOKAN_FILE_INFO_FLAG_STREAM_RENAME) ||      \
+    defined(DOKAN_FILE_INFO_FLAG_FLUSH_AND_PURGE)
+#error "Reserved 3.x DOKAN_FILE_INFO_FLAG_* bits must remain comment-only"
+#endif
+_Static_assert(sizeof(DOKAN_FILE_INFO) == (sizeof(void *) == 8 ? 64u : 56u),
+               "DOKAN_FILE_INFO size");
+_Static_assert(sizeof(DOKAN_FILE_INFO) == 48u + 2u * sizeof(PVOID),
+               "DOKAN_FILE_INFO scalar + even pointer size");
+_Static_assert((sizeof(DOKAN_FILE_INFO) & 7u) == 0u,
+               "DOKAN_FILE_INFO size must be a multiple of 8");
+_Static_assert(DOKAN_FILE_INFO_V3_0_SIZE == sizeof(DOKAN_FILE_INFO),
+               "DOKAN_FILE_INFO_V3_0_SIZE");
+_Static_assert(offsetof(DOKAN_FILE_INFO, StructSize) == 0u,
+               "DOKAN_FILE_INFO.StructSize offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, Flags) == 4u,
+               "DOKAN_FILE_INFO.Flags offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, Context) == 8u,
+               "DOKAN_FILE_INFO.Context offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, DokanContext) == 16u,
+               "DOKAN_FILE_INFO.DokanContext offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, FcbId) == 24u,
+               "DOKAN_FILE_INFO.FcbId offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, ProcessId) == 32u,
+               "DOKAN_FILE_INFO.ProcessId offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, LockKey) == 36u,
+               "DOKAN_FILE_INFO.LockKey offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, IsDirectory) == 40u,
+               "DOKAN_FILE_INFO.IsDirectory offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, DeletePending) == 41u,
+               "DOKAN_FILE_INFO.DeletePending offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, PagingIo) == 42u,
+               "DOKAN_FILE_INFO.PagingIo offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, SynchronousIo) == 43u,
+               "DOKAN_FILE_INFO.SynchronousIo offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, Nocache) == 44u,
+               "DOKAN_FILE_INFO.Nocache offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, WriteToEndOfFile) == 45u,
+               "DOKAN_FILE_INFO.WriteToEndOfFile offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, CaseSensitive) == 46u,
+               "DOKAN_FILE_INFO.CaseSensitive offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, Reserved0) == 47u,
+               "DOKAN_FILE_INFO.Reserved0 offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, DokanOptions) == 48u,
+               "DOKAN_FILE_INFO.DokanOptions offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, ReservedPtr) == 48u + sizeof(void *),
+               "DOKAN_FILE_INFO.ReservedPtr offset");
+_Static_assert(offsetof(DOKAN_FILE_INFO, ReservedPtr) + sizeof(PVOID) ==
+                   sizeof(DOKAN_FILE_INFO),
+               "DOKAN_FILE_INFO zero tail padding");
+_Static_assert(_Generic(((DOKAN_FILE_INFO *)0)->StructSize,
+                       ULONG: 1,
+                       default: 0) == 1,
+               "DOKAN_FILE_INFO.StructSize must be ULONG");
+_Static_assert(_Generic(((DOKAN_FILE_INFO *)0)->Flags, ULONG: 1, default: 0) ==
+                   1,
+               "DOKAN_FILE_INFO.Flags must be ULONG");
+_Static_assert(_Generic(((DOKAN_FILE_INFO *)0)->FcbId,
+                       ULONG64: 1,
+                       default: 0) == 1,
+               "DOKAN_FILE_INFO.FcbId must be ULONG64");
+_Static_assert(_Generic(((DOKAN_FILE_INFO *)0)->LockKey,
+                       ULONG: 1,
+                       default: 0) == 1,
+               "DOKAN_FILE_INFO.LockKey must be ULONG");
+_Static_assert(_Generic(((DOKAN_FILE_INFO *)0)->Reserved0,
+                       UCHAR: 1,
+                       default: 0) == 1,
+               "DOKAN_FILE_INFO.Reserved0 must be UCHAR");
+_Static_assert(_Generic(((DOKAN_FILE_INFO *)0)->DokanOptions,
+                       const DOKAN_OPTIONS *: 1,
+                       default: 0) == 1,
+               "DOKAN_FILE_INFO.DokanOptions must be const DOKAN_OPTIONS *");
+_Static_assert(_Generic(((DOKAN_FILE_INFO *)0)->ReservedPtr,
+                       PVOID: 1,
+                       default: 0) == 1,
+               "DOKAN_FILE_INFO.ReservedPtr must be PVOID");
+
 // DOKAN_OPERATIONS layout (104 B on Win32, 200 B on x64/ARM64, 0 tail padding).
 _Static_assert(sizeof(DOKAN_OPERATIONS) == (sizeof(void *) == 8 ? 200u : 104u),
                "DOKAN_OPERATIONS size");

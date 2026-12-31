@@ -44,6 +44,13 @@ VOID DispatchCleanup(PDOKAN_IO_EVENT IoEvent) {
   if (IoEvent->EventContext->FileFlags & DOKAN_DELETE_ON_CLOSE) {
     IoEvent->DokanFileInfo.DeletePending = 1;
   }
+  const ULONG cleanupFlags = IoEvent->EventContext->Operation.Cleanup.Flags;
+  if ((cleanupFlags & DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE) != 0u) {
+    IoEvent->DokanFileInfo.Flags |= DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE;
+  }
+  if ((cleanupFlags & DOKAN_CLEANUP_FLAG_OPEN_CANCELLED) != 0u) {
+    IoEvent->DokanFileInfo.Flags |= DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED;
+  }
 
   if (IoEvent->DokanInstance->DokanOperations->Cleanup) {
     if (IoEvent->DokanOpenInfo != NULL) {

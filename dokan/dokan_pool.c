@@ -395,6 +395,7 @@ PDOKAN_IO_EVENT PopIoEventBuffer() {
 
 VOID PushIoEventBuffer(PDOKAN_IO_EVENT IoEvent) {
   assert(IoEvent);
+  assert(IoEvent->FillFindContext == NULL);
   EnterCriticalSection(&g_IoEventBufferCriticalSection);
   {
     if (DokanVector_GetCount(g_IoEventBufferPool) < DOKAN_IO_EVENT_POOL_SIZE) {
@@ -640,6 +641,7 @@ PDOKAN_OPEN_INFO PopFileOpenInfo() {
     fileInfo->MoreItems = FALSE;
     fileInfo->BaseIndex = 0;
     fileInfo->UserContext = 0;
+    fileInfo->FcbId = 0;
     fileInfo->EventId = 0;
     fileInfo->CreateProcessId = 0;
     fileInfo->CleanedUp = 0;
@@ -669,6 +671,7 @@ VOID CleanupFileOpenInfo(PDOKAN_OPEN_INFO FileInfo) {
       FileInfo->DirList = NULL;
     }
     DokanOpenEntryInit(&FileInfo->TableEntry);
+    FileInfo->FcbId = 0;
     FileInfo->CreateProcessId = 0;
     FileInfo->CleanedUp = 0;
     FileInfo->MoreItems = FALSE;

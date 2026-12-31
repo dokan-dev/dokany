@@ -120,9 +120,13 @@ NTSTATUS DokanGetCachedVolumeSerialNumber(PDOKAN_IO_EVENT IoEvent,
   DWORD maxComLength = 0;
   DWORD fsFlags = 0;
   WCHAR fsName[MAX_PATH];
-  DOKAN_FILE_INFO localFileInfo = IoEvent->DokanFileInfo;
-  localFileInfo.Context = 0;
-  localFileInfo.ProcessingContext = NULL;
+  DOKAN_FILE_INFO localFileInfo;
+  RtlZeroMemory(&localFileInfo, sizeof(localFileInfo));
+  localFileInfo.StructSize = sizeof(localFileInfo);
+  localFileInfo.Flags = DOKAN_FILE_INFO_FLAG_NESTED;
+  localFileInfo.DokanContext = IoEvent->DokanFileInfo.DokanContext;
+  localFileInfo.ProcessId = IoEvent->DokanFileInfo.ProcessId;
+  localFileInfo.DokanOptions = dokanInstance->DokanOptions;
 
   NTSTATUS status = DokanGetVolumeInformation(
       dokanInstance, dokanInstance->DokanOperations, volumeName,

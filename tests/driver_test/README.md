@@ -15,6 +15,13 @@ FSCTL/IOCTL calls to `\\.\Dokan_3` and mounted volume/disk devices.
   `nlohmann/json` definitions from `tests/fstest/deps.json` via
   `add_subdirectory(... EXCLUDE_FROM_ALL)` without compiling `ntfs_suite`,
   `dokan_fstest`, or `fstest_self_test`.
+- Compiles the `samples/dokan_memfs` and `samples/dokan_mirror` callback layers
+  as `OBJECT` libraries (`dokan_memfs_obj`, `dokan_mirror_obj`) with
+  `DOKAN_EXPORTING` and a minimal no-op `spdlog` stub under
+  `src/sample_stubs/spdlog` (so the `spdlog` submodule is not required).
+  `SampleOpenCancelSuite` forwards their `Dokan*` calls through the dynamically
+  loaded `dokan3.dll` table (preserving zero static `dokan3.dll` imports) and
+  backs its `dokan_mirror` tests with a temporary directory under `%TEMP%`.
 - Built with `/utf-8` (matching `tests/fstest/` and its linked `ntfs_helpers` /
   `fstest_cli_lib` targets, so third-party `<nlohmann/json.hpp>` and shared
   headers stay safe on DBCS code pages); `driver_test`'s own `.h`/`.cpp`

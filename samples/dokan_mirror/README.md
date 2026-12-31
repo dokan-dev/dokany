@@ -74,6 +74,22 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   `FILE_DISPOSITION_ON_CLOSE` (without falling back to legacy
   `FileDispositionInformation`) so clearing `FILE_DELETE_ON_CLOSE` via
   `FileDispositionInformationEx` cancels it on the backing NTFS handle as well.
+  When `MirrorCleanup` (or the no-prior-`Cleanup` fallback in `MirrorCloseFile`)
+  observes `DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED` with `DeletePending == FALSE`
+  and `DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE` clear on a handle opened
+  with `FILE_DELETE_ON_CLOSE`, it makes a best-effort
+  `MirrorSetDispositionOnHandle(handle, FILE_DISPOSITION_ON_CLOSE)` call before
+  `NtClose` to clear only that handle's delete-on-close state while preserving
+  any delete-pending state set by another handle (and leaving it armed when
+  `DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE` is set, matching `dokan3.sys`'s
+  report-only `FO_FILE_OPEN_CANCELLED` handling). Clearing the latch does not
+  roll back creation of a newly created object (such as an orphaned
+  `FILE_CREATE` or `FILE_OPEN_IF` create), leaving it in place like an orphaned
+  create without `FILE_DELETE_ON_CLOSE`. **Windows Server 2016
+  limitation:** `FILE_DISPOSITION_ON_CLOSE` requires Windows 10 1809 / Windows
+  Server 2019 or later, so on Windows Server 2016 backing NTFS an
+  already-opened `FILE_DELETE_ON_CLOSE` handle still deletes the file on
+  `NtClose`.
 - **`FILE_NO_INTERMEDIATE_BUFFERING` & Paging EOF Clamping:**
   Because Dokan IPC buffers may not satisfy backing volume address alignment,
   `MirrorReadFile` and `MirrorWriteFile` allocate an aligned bounce buffer only

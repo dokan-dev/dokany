@@ -296,6 +296,7 @@ class ScopedSetFileHarness {
   DOKAN_IO_EVENT &io_event() noexcept { return io_event_; }
   DOKAN_INSTANCE &instance() noexcept { return instance_; }
   DOKAN_OPEN_INFO &open_info() noexcept { return open_info_; }
+  DOKAN_OPERATIONS &ops() noexcept { return ops_; }
 
  private:
   DOKAN_OPERATIONS ops_{};
@@ -1181,6 +1182,7 @@ TEST(DokanEventResultSuite, SetupIoEventForProcessingAndRejectInvalidOpenId) {
   DOKAN_OPEN_INFO open_info{};
   DokanOpenEntryInit(&open_info.TableEntry);
   open_info.UserContext = 0x1122334455667788ULL;
+  open_info.FcbId = 0xCAFEBABE00000042ULL;
   open_info.IsDirectory = TRUE;
 
   DOKAN_OPTIONS options{};
@@ -1200,10 +1202,20 @@ TEST(DokanEventResultSuite, SetupIoEventForProcessingAndRejectInvalidOpenId) {
     context.ProcessId = 10u;
     context.Context = ctx;
     DOKAN_IO_EVENT io_event{};
+    std::memset(&io_event.DokanFileInfo, 0xA5, sizeof(io_event.DokanFileInfo));
+    io_event.FillFindContext = &options;
     io_event.DokanInstance = &instance;
     io_event.EventContext = &context;
     EXPECT_NE(DokanSetupIoEventForProcessing(&io_event), FALSE);
     EXPECT_EQ(io_event.DokanOpenInfo, nullptr);
+    EXPECT_EQ(io_event.FillFindContext, nullptr);
+    EXPECT_EQ(io_event.DokanFileInfo.StructSize, sizeof(DOKAN_FILE_INFO));
+    EXPECT_EQ(io_event.DokanFileInfo.Flags, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.Context, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.FcbId, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.LockKey, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.Reserved0, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.ReservedPtr, nullptr);
     EXPECT_EQ(io_event.DokanFileInfo.DokanOptions, &options);
     EXPECT_EQ(io_event.DokanFileInfo.ProcessId, 10u);
     EXPECT_EQ(io_event.DokanFileInfo.DokanContext,
@@ -1219,10 +1231,19 @@ TEST(DokanEventResultSuite, SetupIoEventForProcessingAndRejectInvalidOpenId) {
     context.ProcessId = 20u;
     context.Context = 0u;
     DOKAN_IO_EVENT io_event{};
+    std::memset(&io_event.DokanFileInfo, 0xA5, sizeof(io_event.DokanFileInfo));
+    io_event.FillFindContext = &options;
     io_event.DokanInstance = &instance;
     io_event.EventContext = &context;
     EXPECT_NE(DokanSetupIoEventForProcessing(&io_event), FALSE);
     EXPECT_EQ(io_event.DokanOpenInfo, nullptr);
+    EXPECT_EQ(io_event.FillFindContext, nullptr);
+    EXPECT_EQ(io_event.DokanFileInfo.StructSize, sizeof(DOKAN_FILE_INFO));
+    EXPECT_EQ(io_event.DokanFileInfo.Flags, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.FcbId, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.LockKey, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.Reserved0, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.ReservedPtr, nullptr);
     EXPECT_EQ(io_event.DokanFileInfo.ProcessId, 20u);
   }
   ExpectRejectedOpenId(&instance, IRP_MJ_CREATE, live_id,
@@ -1237,10 +1258,18 @@ TEST(DokanEventResultSuite, SetupIoEventForProcessingAndRejectInvalidOpenId) {
     context.SerialNumber = 22u;
     context.Context = 0u;
     DOKAN_IO_EVENT io_event{};
+    std::memset(&io_event.DokanFileInfo, 0xA5, sizeof(io_event.DokanFileInfo));
     io_event.DokanInstance = &instance;
     io_event.EventContext = &context;
     EXPECT_NE(DokanSetupIoEventForProcessing(&io_event), FALSE);
     EXPECT_EQ(io_event.DokanOpenInfo, nullptr);
+    EXPECT_EQ(io_event.DokanFileInfo.StructSize, sizeof(DOKAN_FILE_INFO));
+    EXPECT_EQ(io_event.DokanFileInfo.Flags, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.Context, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.FcbId, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.LockKey, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.Reserved0, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.ReservedPtr, nullptr);
   }
   const ULONG64 unknown_id = (999ULL << DOKAN_OPEN_TABLE_SHARD_BITS) | 1ULL;
   ExpectRejectedOpenId(&instance, IRP_MJ_QUERY_VOLUME_INFORMATION, unknown_id,
@@ -1265,12 +1294,23 @@ TEST(DokanEventResultSuite, SetupIoEventForProcessingAndRejectInvalidOpenId) {
     context.FileFlags = DOKAN_PAGING_IO | DOKAN_WRITE_TO_END_OF_FILE |
                         DOKAN_SYNCHRONOUS_IO | DOKAN_NOCACHE;
     DOKAN_IO_EVENT io_event{};
+    std::memset(&io_event.DokanFileInfo, 0xA5, sizeof(io_event.DokanFileInfo));
+    io_event.FillFindContext = &options;
     io_event.DokanInstance = &instance;
     io_event.EventContext = &context;
     ASSERT_NE(DokanSetupIoEventForProcessing(&io_event), FALSE);
     EXPECT_EQ(io_event.DokanOpenInfo, &open_info);
+    EXPECT_EQ(io_event.FillFindContext, nullptr);
+    EXPECT_EQ(io_event.DokanFileInfo.StructSize, sizeof(DOKAN_FILE_INFO));
+    EXPECT_EQ(io_event.DokanFileInfo.Flags, 0u);
     EXPECT_EQ(io_event.DokanFileInfo.Context, 0x1122334455667788ULL);
+    EXPECT_EQ(io_event.DokanFileInfo.FcbId, 0xCAFEBABE00000042ULL);
+    EXPECT_EQ(io_event.DokanFileInfo.LockKey, 0u);
     EXPECT_EQ(io_event.DokanFileInfo.IsDirectory, 1u);
+    EXPECT_EQ(io_event.DokanFileInfo.DeletePending, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.CaseSensitive, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.Reserved0, 0u);
+    EXPECT_EQ(io_event.DokanFileInfo.ReservedPtr, nullptr);
     EXPECT_EQ(io_event.DokanFileInfo.PagingIo, 1u);
     EXPECT_EQ(io_event.DokanFileInfo.WriteToEndOfFile, 1u);
     EXPECT_EQ(io_event.DokanFileInfo.SynchronousIo, 1u);
@@ -2812,12 +2852,19 @@ EVENT_CONTEXT MakeOrphanCreateFrame(ULONG64 open_id, ULONG64 orig_serial,
 struct OrphanCallbackRecord {
   bool is_cleanup = false;
   std::wstring path;
+  ULONG struct_size = 0u;
+  ULONG flags = 0xFFFFFFFFu;
   ULONG64 context = 0u;
   ULONG64 dokan_context = UINT64_MAX;
+  ULONG64 fcb_id = 0u;
   ULONG process_id = 0u;
+  ULONG lock_key = 0xFFFFFFFFu;
   UCHAR is_directory = 0u;
   UCHAR delete_pending = 0xFFu;
-  PDOKAN_OPTIONS options = nullptr;
+  UCHAR case_sensitive = 0xFFu;
+  UCHAR reserved0 = 0xFFu;
+  const DOKAN_OPTIONS *options = nullptr;
+  PVOID reserved_ptr = reinterpret_cast<PVOID>(static_cast<uintptr_t>(1u));
   bool name_slot_detached = false;
   bool open_info_pushed = false;
 };
@@ -2832,12 +2879,19 @@ struct OrphanCallbackSpy {
     rec.is_cleanup = is_cleanup;
     rec.path = (file_name != nullptr) ? file_name : L"";
     if (info != nullptr) {
+      rec.struct_size = info->StructSize;
+      rec.flags = info->Flags;
       rec.context = info->Context;
       rec.dokan_context = info->DokanContext;
+      rec.fcb_id = info->FcbId;
       rec.process_id = info->ProcessId;
+      rec.lock_key = info->LockKey;
       rec.is_directory = info->IsDirectory;
       rec.delete_pending = info->DeletePending;
+      rec.case_sensitive = info->CaseSensitive;
+      rec.reserved0 = info->Reserved0;
       rec.options = info->DokanOptions;
+      rec.reserved_ptr = info->ReservedPtr;
     }
     rec.name_slot_detached = (watched_open_info != nullptr &&
                               watched_open_info->NameSlot == nullptr);
@@ -3386,6 +3440,7 @@ TEST(DokanEventResultSuite,
 TEST(DokanEventResultSuite, DokanReleaseOpenInfoOrphanCallbacksAndLifecycle) {
   constexpr ULONG64 kSerial = 707u;
   constexpr ULONG kCreatePid = 5150u;
+  constexpr ULONG64 kFcbId = 0x00001234ABCD0009ULL;
 
   // (a) Immediate orphan release (including UserContext == 0 and IsDirectory):
   // NameSlot is detached and PushFileOpenInfo has already run before Cleanup.
@@ -3395,6 +3450,7 @@ TEST(DokanEventResultSuite, DokanReleaseOpenInfoOrphanCallbacksAndLifecycle) {
     ScopedOrphanReleaseHarness h(L"\\orphan_dir", user_ctx, kSerial, kCreatePid,
                                  /*is_dir=*/TRUE);
     ASSERT_TRUE(h.valid());
+    h.open_info().FcbId = kFcbId;
     ASSERT_EQ(DokanOpenTableTakeForOrphan(&h.instance().OpenTable, h.open_id(),
                                           kSerial),
               &h.open_info().TableEntry);
@@ -3409,12 +3465,19 @@ TEST(DokanEventResultSuite, DokanReleaseOpenInfoOrphanCallbacksAndLifecycle) {
       const auto &rec = h.spy().calls[i];
       EXPECT_EQ(rec.is_cleanup, i == 0u);
       EXPECT_EQ(rec.path, L"\\orphan_dir");
+      EXPECT_EQ(rec.struct_size, sizeof(DOKAN_FILE_INFO));
+      EXPECT_EQ(rec.flags, DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
       EXPECT_EQ(rec.context, user_ctx);
       EXPECT_EQ(rec.dokan_context, 0u);
+      EXPECT_EQ(rec.fcb_id, kFcbId);
       EXPECT_EQ(rec.process_id, kCreatePid);
+      EXPECT_EQ(rec.lock_key, 0u);
       EXPECT_EQ(rec.is_directory, TRUE);
       EXPECT_EQ(rec.delete_pending, FALSE);
+      EXPECT_EQ(rec.case_sensitive, FALSE);
+      EXPECT_EQ(rec.reserved0, 0u);
       EXPECT_EQ(rec.options, &h.options());
+      EXPECT_EQ(rec.reserved_ptr, nullptr);
       EXPECT_TRUE(rec.name_slot_detached);
       EXPECT_TRUE(rec.open_info_pushed);
     }
@@ -3428,6 +3491,7 @@ TEST(DokanEventResultSuite, DokanReleaseOpenInfoOrphanCallbacksAndLifecycle) {
     ScopedOrphanReleaseHarness h(L"\\deferred.bin", 0x44u, kSerial, kCreatePid,
                                  /*is_dir=*/FALSE);
     ASSERT_TRUE(h.valid());
+    h.open_info().FcbId = kFcbId + 1u;
     ASSERT_EQ(DokanOpenTableAcquire(&h.instance().OpenTable, h.open_id()),
               &h.open_info().TableEntry);
     ASSERT_EQ(DokanOpenTableTakeForOrphan(&h.instance().OpenTable, h.open_id(),
@@ -3447,8 +3511,14 @@ TEST(DokanEventResultSuite, DokanReleaseOpenInfoOrphanCallbacksAndLifecycle) {
     DOKAN_IO_EVENT inflight_ev{};
     inflight_ev.DokanInstance = &h.instance();
     inflight_ev.DokanOpenInfo = &h.open_info();
+    inflight_ev.DokanFileInfo.Flags = DOKAN_FILE_INFO_FLAG_NESTED;
+    inflight_ev.DokanFileInfo.FcbId = 0xBADu;
     inflight_ev.DokanFileInfo.ProcessId = 9999u;
+    inflight_ev.DokanFileInfo.LockKey = 77u;
     inflight_ev.DokanFileInfo.DeletePending = TRUE;
+    inflight_ev.DokanFileInfo.CaseSensitive = TRUE;
+    inflight_ev.DokanFileInfo.Reserved0 = 0x5Au;
+    inflight_ev.DokanFileInfo.ReservedPtr = &late_reply;
     inflight_ev.DokanFileInfo.DokanContext = 0xBADu;
     inflight_ev.EventResult = &late_reply;
     DokanReleaseOpenInfo(&inflight_ev);
@@ -3456,13 +3526,20 @@ TEST(DokanEventResultSuite, DokanReleaseOpenInfoOrphanCallbacksAndLifecycle) {
     EXPECT_EQ(inflight_ev.DokanOpenInfo, nullptr);
     EXPECT_EQ(late_reply.Context, 0u);
     ASSERT_EQ(h.spy().calls.size(), 2u);
-    EXPECT_TRUE(h.spy().calls[0].is_cleanup);
-    EXPECT_EQ(h.spy().calls[0].delete_pending, FALSE);
-    EXPECT_EQ(h.spy().calls[0].process_id, kCreatePid);
-    EXPECT_EQ(h.spy().calls[0].dokan_context, 0u);
-    EXPECT_FALSE(h.spy().calls[1].is_cleanup);
-    EXPECT_EQ(h.spy().calls[1].process_id, kCreatePid);
-    EXPECT_EQ(h.spy().calls[1].dokan_context, 0u);
+    for (size_t i = 0; i < 2u; ++i) {
+      const auto &rec = h.spy().calls[i];
+      EXPECT_EQ(rec.is_cleanup, i == 0u);
+      EXPECT_EQ(rec.struct_size, sizeof(DOKAN_FILE_INFO));
+      EXPECT_EQ(rec.flags, DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+      EXPECT_EQ(rec.fcb_id, kFcbId + 1u);
+      EXPECT_EQ(rec.lock_key, 0u);
+      EXPECT_EQ(rec.delete_pending, FALSE);
+      EXPECT_EQ(rec.case_sensitive, FALSE);
+      EXPECT_EQ(rec.reserved0, 0u);
+      EXPECT_EQ(rec.reserved_ptr, nullptr);
+      EXPECT_EQ(rec.process_id, kCreatePid);
+      EXPECT_EQ(rec.dokan_context, 0u);
+    }
   }
 
   // (c) CleanedUp == 1 skips Cleanup and still calls CloseFile.
@@ -3471,6 +3548,7 @@ TEST(DokanEventResultSuite, DokanReleaseOpenInfoOrphanCallbacksAndLifecycle) {
     ScopedOrphanReleaseHarness h(L"\\already_clean.bin", 0x55u, kSerial,
                                  kCreatePid, /*is_dir=*/FALSE);
     ASSERT_TRUE(h.valid());
+    h.open_info().FcbId = kFcbId + 2u;
     h.open_info().CleanedUp = 1;
     ASSERT_EQ(DokanOpenTableTakeForOrphan(&h.instance().OpenTable, h.open_id(),
                                           kSerial),
@@ -3481,6 +3559,9 @@ TEST(DokanEventResultSuite, DokanReleaseOpenInfoOrphanCallbacksAndLifecycle) {
     DokanReleaseOpenInfo(&ev);
     ASSERT_EQ(h.spy().calls.size(), 1u);
     EXPECT_FALSE(h.spy().calls[0].is_cleanup);
+    EXPECT_EQ(h.spy().calls[0].struct_size, sizeof(DOKAN_FILE_INFO));
+    EXPECT_EQ(h.spy().calls[0].flags, DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+    EXPECT_EQ(h.spy().calls[0].fcb_id, kFcbId + 2u);
     EXPECT_EQ(h.spy().calls[0].process_id, kCreatePid);
   }
 
@@ -3523,6 +3604,353 @@ TEST(DokanEventResultSuite, DokanReleaseOpenInfoOrphanCallbacksAndLifecycle) {
     ASSERT_EQ(h.spy().calls.size(), 2u);
     EXPECT_TRUE(h.spy().calls[0].is_cleanup);
     EXPECT_FALSE(h.spy().calls[1].is_cleanup);
+    EXPECT_EQ(h.spy().calls[0].flags, DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+    EXPECT_EQ(h.spy().calls[1].flags, DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+  }
+
+  // (f) Normal IRP_MJ_CLOSE preserves FcbId and normalized IsDirectory with
+  // Flags == 0, DokanContext == 0, and CaseSensitive == FALSE.
+  {
+    ScopedStubState stub_guard;
+    ScopedOrphanReleaseHarness h(L"\\normal_dir", 0x88u, kSerial, kCreatePid,
+                                 /*is_dir=*/TRUE);
+    ASSERT_TRUE(h.valid());
+    h.open_info().FcbId = kFcbId + 3u;
+    h.open_info().IsDirectory = 7;  // Non-zero BOOL normalizes to 1.
+    constexpr ULONG kClosePid = 6262u;
+    ASSERT_EQ(DokanOpenTableTakeForClose(&h.instance().OpenTable, h.open_id(),
+                                         kClosePid),
+              &h.open_info().TableEntry);
+    DOKAN_IO_EVENT ev{};
+    ev.DokanInstance = &h.instance();
+    ev.DokanOpenInfo = &h.open_info();
+    ev.DokanFileInfo.Flags = DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED;
+    ev.DokanFileInfo.CaseSensitive = TRUE;
+    ev.DokanFileInfo.DokanContext = 0xBADu;
+    DokanReleaseOpenInfo(&ev);
+    ASSERT_EQ(h.spy().calls.size(), 1u);
+    const auto &rec = h.spy().calls[0];
+    EXPECT_FALSE(rec.is_cleanup);
+    EXPECT_EQ(rec.struct_size, sizeof(DOKAN_FILE_INFO));
+    EXPECT_EQ(rec.flags, 0u);
+    EXPECT_EQ(rec.context, 0x88u);
+    EXPECT_EQ(rec.dokan_context, 0u);
+    EXPECT_EQ(rec.fcb_id, kFcbId + 3u);
+    EXPECT_EQ(rec.process_id, kClosePid);
+    EXPECT_EQ(rec.lock_key, 0u);
+    EXPECT_EQ(rec.is_directory, 1u);
+    EXPECT_EQ(rec.delete_pending, FALSE);
+    EXPECT_EQ(rec.case_sensitive, FALSE);
+    EXPECT_EQ(rec.reserved0, 0u);
+    EXPECT_EQ(rec.options, &h.options());
+    EXPECT_EQ(rec.reserved_ptr, nullptr);
+  }
+}
+
+struct FileInfoDispatchSpy {
+  int cleanup_calls = 0;
+  int get_file_info_calls = 0;
+  int set_disp_calls = 0;
+  int get_vol_info_calls = 0;
+  DWORD file_attributes = FILE_ATTRIBUTE_NORMAL;
+  DWORD volume_serial = 0x20261231u;
+  DOKAN_FILE_INFO cleanup_info{};
+  DOKAN_FILE_INFO get_file_info{};
+  DOKAN_FILE_INFO set_disp_info{};
+  DOKAN_FILE_INFO get_vol_info{};
+};
+
+FileInfoDispatchSpy *SpyFromOptions(const DOKAN_FILE_INFO *info) noexcept {
+  if (info == nullptr || info->DokanOptions == nullptr) {
+    return nullptr;
+  }
+  return reinterpret_cast<FileInfoDispatchSpy *>(
+      static_cast<uintptr_t>(info->DokanOptions->GlobalContext));
+}
+
+void DOKAN_CALLBACK SpyDispatchCleanup(LPCWSTR, const DOKAN_FILE_INFO *info) {
+  if (auto *spy = SpyFromOptions(info); spy != nullptr) {
+    ++spy->cleanup_calls;
+    spy->cleanup_info = *info;
+  }
+}
+
+NTSTATUS DOKAN_CALLBACK SpyNestedGetFileInfo(LPCWSTR,
+                                             PDOKAN_FILE_INFORMATION buf,
+                                             const DOKAN_FILE_INFO *info) {
+  if (auto *spy = SpyFromOptions(info); spy != nullptr) {
+    ++spy->get_file_info_calls;
+    spy->get_file_info = *info;
+    buf->FileAttributes = spy->file_attributes;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS DOKAN_CALLBACK SpyNestedSetDisposition(LPCWSTR, ULONG,
+                                                const DOKAN_FILE_INFO *info) {
+  if (auto *spy = SpyFromOptions(info); spy != nullptr) {
+    ++spy->set_disp_calls;
+    spy->set_disp_info = *info;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS DOKAN_CALLBACK
+SpyNestedGetVolumeInfo(LPWSTR vol_name, DWORD vol_name_size, LPDWORD vol_serial,
+                       LPDWORD max_comp_len, LPDWORD fs_flags, LPWSTR fs_name,
+                       DWORD fs_name_size, const DOKAN_FILE_INFO *info) {
+  auto *spy = SpyFromOptions(info);
+  if (spy != nullptr) {
+    ++spy->get_vol_info_calls;
+    spy->get_vol_info = *info;
+    *vol_serial = spy->volume_serial;
+  }
+  wcscpy_s(vol_name, vol_name_size, L"SPY");
+  *max_comp_len = 255u;
+  *fs_flags = FILE_UNICODE_ON_DISK;
+  wcscpy_s(fs_name, fs_name_size, L"NTFS");
+  return STATUS_SUCCESS;
+}
+
+TEST(DokanEventResultSuite, DispatchCleanupMapsWireFlagsAndDeletePending) {
+  struct CleanupCase {
+    const char *label;
+    ULONG wire_flags;
+    ULONG file_flags;
+    ULONG expected_flags;
+    UCHAR expected_delete_pending;
+  };
+  const CleanupCase kCases[] = {
+      {"none", 0u, 0u, 0u, 0u},
+      {"handle_delete_on_close", DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE, 0u,
+       DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE, 0u},
+      {"open_cancelled", DOKAN_CLEANUP_FLAG_OPEN_CANCELLED, 0u,
+       DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED, 0u},
+      {"both_flags",
+       DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE |
+           DOKAN_CLEANUP_FLAG_OPEN_CANCELLED,
+       0u,
+       DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE |
+           DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED,
+       0u},
+      {"open_cancelled_with_delete_pending", DOKAN_CLEANUP_FLAG_OPEN_CANCELLED,
+       DOKAN_DELETE_ON_CLOSE, DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED, 1u},
+      {"unknown_wire_bits_ignored", (1u << 31) | (1u << 2) | (1u << 3), 0u, 0u,
+       0u},
+  };
+
+  for (const auto &tc : kCases) {
+    SCOPED_TRACE(tc.label);
+    ScopedStubState stub_guard;
+    ScopedSetFileHarness harness(L"\\cleanup.bin");
+    FileInfoDispatchSpy spy;
+    DOKAN_OPTIONS options{};
+    options.StructSize = sizeof(options);
+    options.GlobalContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&spy));
+    harness.instance().DokanOptions = &options;
+    harness.ops().Cleanup = SpyDispatchCleanup;
+    harness.open_info().CleanedUp = 0;
+
+    EVENT_CONTEXT ctx{};
+    ctx.HeaderSize = static_cast<USHORT>(DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+    ctx.Length = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+    ctx.MajorFunction = IRP_MJ_CLEANUP;
+    ctx.SerialNumber = 51u;
+    ctx.ProcessId = 3133u;
+    ctx.FileFlags = tc.file_flags;
+    ctx.Operation.Cleanup.Flags = tc.wire_flags;
+
+    DOKAN_IO_EVENT &ev = harness.io_event();
+    ev.EventContext = &ctx;
+    ev.DokanFileInfo.StructSize = sizeof(DOKAN_FILE_INFO);
+    ev.DokanFileInfo.DokanContext =
+        static_cast<ULONG64>(reinterpret_cast<UINT_PTR>(&ev));
+    ev.DokanFileInfo.Context = 0x55AAULL;
+    ev.DokanFileInfo.FcbId = 0x123456789ABCDEF0ULL;
+    ev.DokanFileInfo.ProcessId = ctx.ProcessId;
+    ev.DokanFileInfo.DokanOptions = &options;
+
+    DispatchCleanup(&ev);
+
+    EXPECT_EQ(spy.cleanup_calls, 1);
+    EXPECT_EQ(harness.open_info().CleanedUp, 1);
+    EXPECT_EQ(spy.cleanup_info.StructSize, sizeof(DOKAN_FILE_INFO));
+    EXPECT_EQ(spy.cleanup_info.Flags, tc.expected_flags);
+    EXPECT_EQ(spy.cleanup_info.DeletePending, tc.expected_delete_pending);
+    EXPECT_EQ(spy.cleanup_info.Context, 0x55AAULL);
+    EXPECT_EQ(spy.cleanup_info.FcbId, 0x123456789ABCDEF0ULL);
+    EXPECT_EQ(spy.cleanup_info.DokanContext,
+              static_cast<ULONG64>(reinterpret_cast<UINT_PTR>(&ev)));
+    EXPECT_EQ(spy.cleanup_info.LockKey, 0u);
+    EXPECT_EQ(spy.cleanup_info.Reserved0, 0u);
+    EXPECT_EQ(spy.cleanup_info.ReservedPtr, nullptr);
+    EXPECT_EQ(g_stub.event_completion_calls, 1);
+    EXPECT_EQ(g_stub.completed_status, STATUS_SUCCESS);
+  }
+}
+
+TEST(DokanEventResultSuite, NestedVolumeAndSetFileCallbacksIsolateFileInfo) {
+  // (a) Lazy DokanGetCachedVolumeSerialNumber builds a fresh NESTED descriptor
+  // with Context == 0 and FcbId == 0 without mutating IoEvent->DokanFileInfo.
+  {
+    FileInfoDispatchSpy spy;
+    DOKAN_OPTIONS options{};
+    options.StructSize = sizeof(options);
+    options.GlobalContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&spy));
+    DOKAN_OPERATIONS ops{};
+    ops.GetVolumeInformation = SpyNestedGetVolumeInfo;
+    DOKAN_INSTANCE instance{};
+    instance.DokanOptions = &options;
+    instance.DokanOperations = &ops;
+
+    DOKAN_IO_EVENT ev{};
+    ev.DokanInstance = &instance;
+    const ULONG64 expected_dokan_ctx =
+        static_cast<ULONG64>(reinterpret_cast<UINT_PTR>(&ev));
+    ev.DokanFileInfo.StructSize = sizeof(DOKAN_FILE_INFO);
+    ev.DokanFileInfo.Context = 0xCAFEULL;
+    ev.DokanFileInfo.DokanContext = expected_dokan_ctx;
+    ev.DokanFileInfo.FcbId = 0x7777ULL;
+    ev.DokanFileInfo.ProcessId = 4242u;
+    ev.DokanFileInfo.LockKey = 9u;
+    ev.DokanFileInfo.IsDirectory = 1u;
+    ev.DokanFileInfo.DeletePending = 1u;
+    ev.DokanFileInfo.PagingIo = 1u;
+    ev.DokanFileInfo.SynchronousIo = 1u;
+    ev.DokanFileInfo.Nocache = 1u;
+    ev.DokanFileInfo.WriteToEndOfFile = 1u;
+    ev.DokanFileInfo.CaseSensitive = 1u;
+    ev.DokanFileInfo.Reserved0 = 0x5Au;
+    ev.DokanFileInfo.DokanOptions = &options;
+    ev.DokanFileInfo.ReservedPtr = &options;
+
+    ULONG serial = 0u;
+    ASSERT_EQ(DokanGetCachedVolumeSerialNumber(&ev, &serial), STATUS_SUCCESS);
+    EXPECT_EQ(serial, 0x20261231u);
+    ASSERT_EQ(spy.get_vol_info_calls, 1);
+    EXPECT_EQ(spy.get_vol_info.StructSize, sizeof(DOKAN_FILE_INFO));
+    EXPECT_EQ(spy.get_vol_info.Flags, DOKAN_FILE_INFO_FLAG_NESTED);
+    EXPECT_EQ(spy.get_vol_info.Context, 0u);
+    EXPECT_EQ(spy.get_vol_info.DokanContext, expected_dokan_ctx);
+    EXPECT_EQ(spy.get_vol_info.FcbId, 0u);
+    EXPECT_EQ(spy.get_vol_info.ProcessId, 4242u);
+    EXPECT_EQ(spy.get_vol_info.LockKey, 0u);
+    EXPECT_EQ(spy.get_vol_info.IsDirectory, 0u);
+    EXPECT_EQ(spy.get_vol_info.DeletePending, 0u);
+    EXPECT_EQ(spy.get_vol_info.PagingIo, 0u);
+    EXPECT_EQ(spy.get_vol_info.SynchronousIo, 0u);
+    EXPECT_EQ(spy.get_vol_info.Nocache, 0u);
+    EXPECT_EQ(spy.get_vol_info.WriteToEndOfFile, 0u);
+    EXPECT_EQ(spy.get_vol_info.CaseSensitive, 0u);
+    EXPECT_EQ(spy.get_vol_info.Reserved0, 0u);
+    EXPECT_EQ(spy.get_vol_info.DokanOptions, &options);
+    EXPECT_EQ(spy.get_vol_info.ReservedPtr, nullptr);
+    EXPECT_EQ(ev.DokanFileInfo.Flags, 0u);
+    EXPECT_EQ(ev.DokanFileInfo.Context, 0xCAFEULL);
+    EXPECT_EQ(ev.DokanFileInfo.FcbId, 0x7777ULL);
+
+    ULONG cached_serial = 0u;
+    EXPECT_EQ(DokanGetCachedVolumeSerialNumber(&ev, &cached_serial),
+              STATUS_SUCCESS);
+    EXPECT_EQ(cached_serial, 0x20261231u);
+    EXPECT_EQ(spy.get_vol_info_calls, 1);
+  }
+
+  // (b) DispatchSetInformation's read-only check passes a NESTED copy (keeping
+  // Context and FcbId) without leaking NESTED into SetFileDisposition, and
+  // FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE skips the nested query.
+  auto run_disp = [](ULONG info_class, const void *payload, ULONG payload_len,
+                     DWORD attrs, FileInfoDispatchSpy *spy_out,
+                     NTSTATUS *status_out) {
+    constexpr ULONG kHdr = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+    const ULONG total = (kHdr + payload_len + 7u) & ~7u;
+    std::vector<uint64_t> words(total / sizeof(uint64_t), 0u);
+    auto *raw = reinterpret_cast<uint8_t *>(words.data());
+    auto *ctx = reinterpret_cast<EVENT_CONTEXT *>(raw);
+    ctx->HeaderSize = static_cast<USHORT>(kHdr);
+    ctx->Length = total;
+    ctx->MajorFunction = IRP_MJ_SET_INFORMATION;
+    ctx->SerialNumber = 77u;
+    ctx->ProcessId = 1234u;
+    ctx->Operation.SetFile.FileInformationClass = info_class;
+    ctx->Operation.SetFile.BufferOffset = kHdr;
+    ctx->Operation.SetFile.BufferLength = payload_len;
+    std::memcpy(raw + kHdr, payload, payload_len);
+
+    ScopedStubState stub_guard;
+    ScopedSetFileHarness harness(L"\\disp.bin");
+    spy_out->file_attributes = attrs;
+    DOKAN_OPTIONS options{};
+    options.StructSize = sizeof(options);
+    options.GlobalContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(spy_out));
+    harness.instance().DokanOptions = &options;
+    harness.ops().GetFileInformation = SpyNestedGetFileInfo;
+    harness.ops().SetFileDisposition = SpyNestedSetDisposition;
+
+    DOKAN_IO_EVENT &ev = harness.io_event();
+    ev.EventContext = ctx;
+    ev.DokanFileInfo.StructSize = sizeof(DOKAN_FILE_INFO);
+    ev.DokanFileInfo.Context = 0xBEEFULL;
+    ev.DokanFileInfo.FcbId = 0x8888ULL;
+    ev.DokanFileInfo.ProcessId = 1234u;
+    ev.DokanFileInfo.DokanContext =
+        static_cast<ULONG64>(reinterpret_cast<UINT_PTR>(&ev));
+    ev.DokanFileInfo.DokanOptions = &options;
+
+    DispatchSetInformation(&ev);
+    *status_out = g_stub.completed_status;
+  };
+
+  {
+    FILE_DISPOSITION_INFORMATION disp{};
+    disp.DeleteFile = TRUE;
+    FileInfoDispatchSpy spy;
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    run_disp(static_cast<ULONG>(FileDispositionInformation), &disp,
+             sizeof(disp), FILE_ATTRIBUTE_NORMAL, &spy, &status);
+    EXPECT_EQ(status, STATUS_SUCCESS);
+    ASSERT_EQ(spy.get_file_info_calls, 1);
+    EXPECT_EQ(spy.get_file_info.StructSize, sizeof(DOKAN_FILE_INFO));
+    EXPECT_EQ(spy.get_file_info.Flags, DOKAN_FILE_INFO_FLAG_NESTED);
+    EXPECT_EQ(spy.get_file_info.Context, 0xBEEFULL);
+    EXPECT_EQ(spy.get_file_info.FcbId, 0x8888ULL);
+    EXPECT_EQ(spy.get_file_info.DeletePending, 0u);
+    EXPECT_EQ(spy.get_file_info.Reserved0, 0u);
+    EXPECT_EQ(spy.get_file_info.ReservedPtr, nullptr);
+    ASSERT_EQ(spy.set_disp_calls, 1);
+    EXPECT_EQ(spy.set_disp_info.Flags, 0u);
+    EXPECT_EQ(spy.set_disp_info.DeletePending, TRUE);
+    EXPECT_EQ(spy.set_disp_info.Context, 0xBEEFULL);
+    EXPECT_EQ(spy.set_disp_info.FcbId, 0x8888ULL);
+  }
+  {
+    FILE_DISPOSITION_INFORMATION disp{};
+    disp.DeleteFile = TRUE;
+    FileInfoDispatchSpy spy;
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    run_disp(static_cast<ULONG>(FileDispositionInformation), &disp,
+             sizeof(disp), FILE_ATTRIBUTE_READONLY, &spy, &status);
+    EXPECT_EQ(status, STATUS_CANNOT_DELETE);
+    EXPECT_EQ(spy.get_file_info_calls, 1);
+    EXPECT_EQ(spy.get_file_info.Flags, DOKAN_FILE_INFO_FLAG_NESTED);
+    EXPECT_EQ(spy.set_disp_calls, 0);
+  }
+  {
+    FILE_DISPOSITION_INFORMATION_EX disp_ex{};
+    disp_ex.Flags =
+        FILE_DISPOSITION_DELETE | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE;
+    FileInfoDispatchSpy spy;
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    run_disp(static_cast<ULONG>(FileDispositionInformationEx), &disp_ex,
+             sizeof(disp_ex), FILE_ATTRIBUTE_READONLY, &spy, &status);
+    EXPECT_EQ(status, STATUS_SUCCESS);
+    EXPECT_EQ(spy.get_file_info_calls, 0);
+    ASSERT_EQ(spy.set_disp_calls, 1);
+    EXPECT_EQ(spy.set_disp_info.Flags, 0u);
+    EXPECT_EQ(spy.set_disp_info.DeletePending, TRUE);
   }
 }
 

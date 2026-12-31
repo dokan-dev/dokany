@@ -296,6 +296,7 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
   ctx->IsDirectory = isDirectory;
   ctx->Synchronous = synchronous;
   ctx->NoBuffering = (CreateOptions & FILE_NO_INTERMEDIATE_BUFFERING) != 0;
+  ctx->OpenedDeleteOnClose = (backingOptions & FILE_DELETE_ON_CLOSE) != 0;
   if (hasGrantedAccess) {
     ctx->ExecuteOnly = (grantedAccess & FILE_EXECUTE) != 0 &&
                        (grantedAccess & FILE_READ_DATA) == 0;
@@ -334,6 +335,33 @@ fail:
   return status;
 }
 
+// Best-effort rollback of per-handle FILE_DELETE_ON_CLOSE when an open is
+// cancelled without dokan3.sys promoting deletion to the FCB (such as orphaned
+// or locally rejected IRP_MJ_CREATE retirement). Leaves delete-on-close armed
+// when DeletePending or DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE is set,
+// because dokan3.sys reports FO_FILE_OPEN_CANCELLED on IRP_MJ_CLEANUP without
+// suppressing FILE_DELETE_ON_CLOSE promotion. FILE_DISPOSITION_ON_CLOSE targets
+// only this handle and requires Windows 10 1809 / Server 2019+; on Windows
+// Server 2016 backing NTFS it fails and NtClose still deletes the file.
+static void MirrorClearCancelledDeleteOnClose(
+    _In_ const MIRROR_HANDLE_CONTEXT *Ctx, _In_ HANDLE Handle,
+    _In_ const DOKAN_FILE_INFO *DokanFileInfo) {
+  const ULONG cancelMask = DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED |
+                           DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE;
+  if (!Ctx->OpenedDeleteOnClose || DokanFileInfo->DeletePending != 0 ||
+      (DokanFileInfo->Flags & cancelMask) !=
+          DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED) {
+    return;
+  }
+  NTSTATUS status =
+      MirrorSetDispositionOnHandle(Handle, FILE_DISPOSITION_ON_CLOSE);
+  if (!NT_SUCCESS(status)) {
+    MirrorDbgPrint(
+        L"\tFailed to clear cancelled FILE_DELETE_ON_CLOSE: 0x%08lx\n",
+        (unsigned long)status);
+  }
+}
+
 // Dokan contract (Cleanup - IRP_MJ_CLEANUP):
 // Invoked when the last user-mode handle for a FileObject closes. Release
 // backing share locks synchronously here (closing ctx->Handle under exclusive
@@ -350,13 +378,15 @@ static void DOKAN_CALLBACK MirrorCleanup(LPCWSTR FileName,
     return;
   }
 
-  MirrorDbgPrint(L"Cleanup: %ls (DeletePending=%u)\n\n", FileName,
-                 (unsigned)DokanFileInfo->DeletePending);
+  MirrorDbgPrint(L"Cleanup: %ls (DeletePending=%u, Flags=0x%lx)\n\n", FileName,
+                 (unsigned)DokanFileInfo->DeletePending,
+                 (unsigned long)DokanFileInfo->Flags);
 
   AcquireSRWLockExclusive(&ctx->HandleLock);
   HANDLE handle = ctx->Handle;
   if (MirrorIsValidHandle(handle)) {
     ctx->Handle = INVALID_HANDLE_VALUE;
+    MirrorClearCancelledDeleteOnClose(ctx, handle, DokanFileInfo);
     NtClose(handle);
   }
   ReleaseSRWLockExclusive(&ctx->HandleLock);
@@ -374,6 +404,7 @@ MirrorCloseFile(LPCWSTR FileName, const DOKAN_FILE_INFO *DokanFileInfo) {
     if (MirrorIsValidHandle(ctx->Handle)) {
       MirrorDbgPrint(
           L"\tclosing backing handle in CloseFile (no prior Cleanup)\n\n");
+      MirrorClearCancelledDeleteOnClose(ctx, ctx->Handle, DokanFileInfo);
       NtClose(ctx->Handle);
       ctx->Handle = INVALID_HANDLE_VALUE;
     }

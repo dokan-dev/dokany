@@ -73,6 +73,7 @@ typedef struct _MIRROR_HANDLE_CONTEXT {
   BOOL Synchronous;  // TRUE if opened with FILE_SYNCHRONOUS_IO_*.
   BOOL NoBuffering;  // TRUE if opened with FILE_NO_INTERMEDIATE_BUFFERING.
   BOOL ExecuteOnly;  // TRUE if FILE_EXECUTE without FILE_READ_DATA.
+  BOOL OpenedDeleteOnClose;  // TRUE if opened with FILE_DELETE_ON_CLOSE.
 } MIRROR_HANDLE_CONTEXT, *PMIRROR_HANDLE_CONTEXT;
 
 static __inline HANDLE MirrorGetOpenerToken(

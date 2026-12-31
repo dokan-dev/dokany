@@ -144,7 +144,8 @@ bool is_target_directory_probe(const create_request &req) {
 // In dokan3.sys, DokanCheckShareAccess (sys/create.c:294-295, 1012) rejects any
 // create on a delete-pending FCB whenever fcb->OpenCount > 1. Therefore, when
 // a real plain base-file open (not an SL_OPEN_TARGET_DIRECTORY existence probe
-// from dokan/create.c:352) reaches memfs while another plain base-file handle
+// from DokanProbeTargetDirectoryChild in dokan/create.c) reaches memfs while
+// another plain base-file handle
 // is open on the same FCB and no handle that called SetFileDisposition remains
 // open, the kernel FCB is guaranteed not delete-pending (for example, an
 // earlier SetFileDisposition was rejected due to an active SEC_IMAGE section
