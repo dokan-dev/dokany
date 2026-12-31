@@ -741,14 +741,15 @@ DWORD DOKANAPI DokanWaitForFileSystemClosed(_In_ DOKAN_HANDLE DokanInstance,
                                             _In_ DWORD dwMilliseconds) {
   DOKAN_INSTANCE *instance = (DOKAN_INSTANCE *)DokanInstance;
   if (!instance) {
-    return FALSE;
+    SetLastError(ERROR_INVALID_HANDLE);
+    return WAIT_FAILED;
   }
   return WaitForSingleObject(instance->DeviceClosedWaitHandle, dwMilliseconds);
 }
 
 BOOL DOKANAPI DokanRegisterWaitForFileSystemClosed(
     _In_ DOKAN_HANDLE DokanInstance, _Out_ PHANDLE WaitHandle,
-    _In_ WAITORTIMERCALLBACKFUNC Callback, _In_ PVOID Context,
+    _In_ WAITORTIMERCALLBACKFUNC Callback, _In_opt_ PVOID Context,
     ULONG dwMilliseconds) {
   DOKAN_INSTANCE *instance = (DOKAN_INSTANCE *)DokanInstance;
   if (!instance) {
@@ -781,15 +782,14 @@ VOID DOKANAPI DokanCloseHandle(_In_ DOKAN_HANDLE DokanInstance) {
 
 int DOKANAPI DokanMain(PDOKAN_OPTIONS DokanOptions,
                        PDOKAN_OPERATIONS DokanOperations) {
-  DOKAN_INSTANCE *instance = NULL;
+  DOKAN_HANDLE instance = NULL;
   int returnCode;
-  returnCode = DokanCreateFileSystem(DokanOptions, DokanOperations,
-                                     (DOKAN_HANDLE *)&instance);
+  returnCode = DokanCreateFileSystem(DokanOptions, DokanOperations, &instance);
   if (returnCode != DOKAN_SUCCESS) {
     return returnCode;
   }
-  DokanWaitForFileSystemClosed((DOKAN_HANDLE)instance, INFINITE);
-  DeleteDokanInstance(instance);
+  DokanWaitForFileSystemClosed(instance, INFINITE);
+  DeleteDokanInstance((DOKAN_INSTANCE *)instance);
   return returnCode;
 }
 
@@ -1136,7 +1136,7 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
   }
 
   if (DokanInstance) {
-    *DokanInstance = dokanInstance;
+    *DokanInstance = (DOKAN_HANDLE)dokanInstance;
   }
   return DOKAN_SUCCESS;
 }
@@ -1862,6 +1862,8 @@ VOID DOKANAPI DokanMapKernelToUserCreateFileFlags(
                       FILE_FLAG_DELETE_ON_CLOSE, FILE_DELETE_ON_CLOSE);
     DokanMapKernelBit(*outFileAttributesAndFlags, CreateOptions,
                       FILE_FLAG_BACKUP_SEMANTICS, FILE_OPEN_FOR_BACKUP_INTENT);
+    DokanMapKernelBit(*outFileAttributesAndFlags, CreateOptions,
+                      FILE_FLAG_OPEN_NO_RECALL, FILE_OPEN_NO_RECALL);
 
 #if (_WIN32_WINNT >= _WIN32_WINNT_WIN8)
     DokanMapKernelBit(*outFileAttributesAndFlags, CreateOptions,
@@ -1885,9 +1887,8 @@ VOID DOKANAPI DokanMapKernelToUserCreateFileFlags(
       *outCreationDisposition = TRUNCATE_EXISTING;
       break;
     case FILE_SUPERSEDE:
-    // The documentation isn't clear on the difference between replacing a file
-    // and truncating it.
-    // For now we just map it to create/truncate
+    // Win32 CreateFile has no supersede disposition; this lossy mapping is
+    // documented on DokanMapKernelToUserCreateFileFlags in dokan.h.
     case FILE_OVERWRITE_IF:
       *outCreationDisposition = CREATE_ALWAYS;
       break;
@@ -2139,9 +2140,9 @@ static BOOL SendNotifyRelativePath(const DOKAN_INSTANCE *Instance,
   return result ? TRUE : FALSE;
 }
 
-BOOL DOKANAPI DokanNotifyPath(_In_ DOKAN_HANDLE DokanInstance,
-                              _In_ LPCWSTR FilePath,
-                              _In_ ULONG CompletionFilter, _In_ ULONG Action) {
+static BOOL DokanNotifyPath(_In_ DOKAN_HANDLE DokanInstance,
+                            _In_ LPCWSTR FilePath, _In_ ULONG CompletionFilter,
+                            _In_ ULONG Action) {
   DOKAN_INSTANCE *instance = (DOKAN_INSTANCE *)DokanInstance;
   LPCWSTR relativePath = NULL;
   USHORT byteLength = 0;
@@ -2177,7 +2178,7 @@ BOOL DOKANAPI DokanNotifyUpdate(_In_ DOKAN_HANDLE DokanInstance,
 
 BOOL DOKANAPI DokanNotifyXAttrUpdate(_In_ DOKAN_HANDLE DokanInstance,
                                      _In_ LPCWSTR FilePath) {
-  return DokanNotifyPath(DokanInstance, FilePath, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+  return DokanNotifyPath(DokanInstance, FilePath, FILE_NOTIFY_CHANGE_EA,
                          FILE_ACTION_MODIFIED);
 }
 

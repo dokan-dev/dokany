@@ -66,10 +66,11 @@ static_assert(kLargeHeapWriteSize > EVENT_CONTEXT_MAX_SIZE * 4u);
 constexpr DWORD kOplockRh = OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE;
 constexpr DWORD kOplockRw = OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE;
 constexpr DWORD kOplockRwh = kOplockRh | OPLOCK_LEVEL_CACHE_WRITE;
-// Mirrors DOKAN_IRP_PENDING_TIMEOUT and DOKAN_IRP_PENDING_TIMEOUT_RESET_MAX in
-// sys/dokan.h (kernel-only header; dcb->IrpTimeout clamps into this range).
-constexpr DWORD kMinIrpTimeoutMs = 15000u;
-constexpr DWORD kMaxIrpTimeoutMs = 300000u;
+// Published IRP timeout clamp bounds from dokan/dokan.h (matching
+// DOKAN_IRP_PENDING_TIMEOUT and DOKAN_IRP_PENDING_TIMEOUT_RESET_MAX in
+// sys/dokan.h; dcb->IrpTimeout clamps into this range).
+constexpr DWORD kMinIrpTimeoutMs = DOKAN_IRP_TIMEOUT_MIN_MS;
+constexpr DWORD kMaxIrpTimeoutMs = DOKAN_IRP_TIMEOUT_MAX_MS;
 
 MountConfig MakeLongIrpTimeoutConfig(DWORD wait_ms) noexcept {
   MountConfig cfg;

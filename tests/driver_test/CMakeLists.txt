@@ -93,7 +93,7 @@ add_library(dokan_event_result_obj OBJECT
     "${CMAKE_CURRENT_SOURCE_DIR}/../../sys/core/path_rules.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../sys/core/wire_validate.c")
 target_compile_definitions(dokan_event_result_obj PRIVATE
-    _EXPORTING
+    DOKAN_EXPORTING
     UNICODE
     _UNICODE)
 target_include_directories(dokan_event_result_obj PRIVATE
@@ -110,6 +110,43 @@ if(DRIVER_TEST_WERROR)
   target_compile_options(dokan_event_result_obj PRIVATE /WX)
 endif()
 
+# Compile-only C11 and C++20 checks for standalone dokan/dokan.h hygiene
+# (WIN32_NO_STATUS preservation, _EXPORTING isolation, #pragma pack(push, 8),
+# parenthesized error macros, and opaque DOKAN_HANDLE). Kept unlinked so
+# dokan_driver_test retains zero static imports from dokan3.dll.
+function(add_dokan_header_check target_name)
+  add_library(${target_name} OBJECT
+      src/header_checks/dokan_header_check_c11.c
+      src/header_checks/dokan_header_check_cxx.cpp)
+  target_compile_definitions(${target_name} PRIVATE
+      UNICODE
+      _UNICODE
+      ${ARGN})
+  target_include_directories(${target_name} PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MSVC)
+    target_compile_options(${target_name} PRIVATE
+        /W4 /utf-8 /clang:-Wall /clang:-Wextra)
+  elseif(MSVC)
+    target_compile_options(${target_name} PRIVATE
+        /W4 /utf-8 /MP
+        $<$<COMPILE_LANGUAGE:CXX>:/permissive-;/Zc:__cplusplus>)
+  endif()
+  if(DRIVER_TEST_WERROR)
+    target_compile_options(${target_name} PRIVATE /WX)
+  endif()
+endfunction()
+
+add_dokan_header_check(dokan_header_check_default)
+add_dokan_header_check(dokan_header_check_predef
+    DOKAN_HEADER_CHECK_PREDEF WIN32_NO_STATUS=1 _EXPORTING)
+add_dokan_header_check(dokan_header_check_pack1
+    DOKAN_HEADER_CHECK_PACK1 _EXPORTING)
+add_dokan_header_check(dokan_header_check_post_windows
+    DOKAN_HEADER_CHECK_POST_WINDOWS)
+add_dokan_header_check(dokan_header_check_post_windows_no_status
+    DOKAN_HEADER_CHECK_POST_WINDOWS_NO_STATUS)
+
 add_executable(dokan_driver_test
     src/main.cpp
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/dokan_filename.c"
@@ -117,6 +154,13 @@ add_executable(dokan_driver_test
     $<TARGET_OBJECTS:dokan_event_result_obj>
     ${DRIVER_TEST_HARNESS_SOURCES}
     ${DRIVER_TEST_SUITE_SOURCES})
+
+add_dependencies(dokan_driver_test
+    dokan_header_check_default
+    dokan_header_check_predef
+    dokan_header_check_pack1
+    dokan_header_check_post_windows
+    dokan_header_check_post_windows_no_status)
 
 set_source_files_properties(
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/dokan_filename.c"

@@ -44,10 +44,6 @@
           "reason": "DokanNotifyReportChange0 maps alternate-stream FILE_NOTIFY_CHANGE_FILE_NAME events to FILE_NOTIFY_CHANGE_STREAM_NAME, leaves FILE_ACTION_RENAMED_OLD_NAME/NEW_NAME unconverted, and clears non-stream filter bits instead of emitting NTFS host LAST_WRITE and stream STREAM_WRITE events.",
           "gap": "GAP-15"
         },
-        "NotificationSuite.NotifyXAttrUpdateDeliversEaChange": {
-          "reason": "DokanNotifyXAttrUpdate (dokan/dokan.c) passes FILE_NOTIFY_CHANGE_ATTRIBUTES instead of FILE_NOTIFY_CHANGE_EA (0x80), unlike its dokan/dokan.h contract.",
-          "gap": "GAP-13"
-        },
         "PagingAndFcbLockSuite.ImageSectionCreateWithContendedCreatesNoTimeout": {
           "reason": "DokanFilterCallbackAcquireForCreateSection (sys/dokan.c) holds DokanFCBLockRW during SEC_IMAGE creation while DokanCompleteCreate (sys/create.c) on a completing contending create blocks the pull thread on the same exclusive FCB lock, starving the pool until IrpTimeout returns ERROR_NO_SYSTEM_RESOURCES (1450); timing-dependent (reproduced on Server 2025 single_thread round=1, passed on Server 2016/2019/2022 and Win11 26200) (#1119).",
           "gap": "GAP-40",

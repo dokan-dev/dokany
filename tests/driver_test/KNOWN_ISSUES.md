@@ -36,7 +36,9 @@ timeout on unpatched build `26100`, `#1497`), `GAP-03` (synchronous
 `CloseFile`, `#1461`), `GAP-10`
 (volume-root `FILE_DELETE_ON_CLOSE` poisoning the root FCB, `#1459`), `GAP-12`
 (the `DokanEventWrite` cancel-routine race under Verifier, `#1403`, removed in
-commit `f89cc0d9`), `GAP-17` (open-descendant directory rename succeeding
+commit `f89cc0d9`), `GAP-13` (`DokanNotifyXAttrUpdate` emitting
+`FILE_NOTIFY_CHANGE_ATTRIBUTES` instead of `FILE_NOTIFY_CHANGE_EA`), `GAP-17`
+(open-descendant directory rename succeeding
 instead of returning `STATUS_ACCESS_DENIED`), `GAP-29` (case-sensitive pre-start
 `\System Volume Information` prefix matching, `#1488`), `GAP-31` (missing
 kernel byte-range lock check on non-paging non-append `IRP_MJ_WRITE`, `#894`;
@@ -56,7 +58,6 @@ have been fixed and removed.
 | :--- | :--- | :--- | :--- |
 | [GAP-09](#gap-09-volume-lock-unlock-and-dismount-fsctls-lack-vcb-contract) | Volume Lock, Unlock, and Dismount FSCTLs Lack VCB Contract | [#1412](https://github.com/dokan-dev/dokany/issues/1412) | Medium |
 | [GAP-11](#gap-11-zero-allocationsize-placeholders-skip-read-oplock-breaks) | Zero AllocationSize Placeholders Skip Read Oplock Breaks | [#1411](https://github.com/dokan-dev/dokany/issues/1411) | Medium |
-| [GAP-13](#gap-13-dokannotifyxattrupdate-emits-attributes-instead-of-ea-filter) | DokanNotifyXAttrUpdate Emits Attributes Instead of EA Filter | Unfiled | Low |
 | [GAP-15](#gap-15-dokannotifyrename-on-alternate-streams-diverges-from-ntfs) | DokanNotifyRename on Alternate Streams Diverges From NTFS | Unfiled | Low |
 | [GAP-18](#gap-18-filefslabelinformation-validation-diverges-from-ntfs) | FileFsLabelInformation Validation Diverges From NTFS | [#1495](https://github.com/dokan-dev/dokany/issues/1495) | Medium |
 | [GAP-21](#gap-21-fsctl_mountpoint_cleanup-accepts-unprivileged-and-filtered-admin-callers) | FSCTL_MOUNTPOINT_CLEANUP Accepts Unprivileged and Filtered-Admin Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
@@ -116,29 +117,6 @@ once `AdvancedFCBHeader.AllocationSize` is clamped to at least `FileSize`.
 - `PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeBreaksReadOplockAfterAllAndNetworkOpenQuery` (`dokan_driver`)
 - `PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeRejectsReadOplockWhileLocked` (`dokan_driver`)
 - `PagingAndFcbLockSuite.PlaceholderZeroAllocationSizeStillBreaksReadOplock` (`dokan_driver`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-13: DokanNotifyXAttrUpdate Emits Attributes Instead of EA Filter
-
-**Tracking Issue:** Unfiled
-
-`dokan/dokan.c` (`DokanNotifyXAttrUpdate`) forwards
-`FILE_NOTIFY_CHANGE_ATTRIBUTES` with `FILE_ACTION_MODIFIED` rather than
-`FILE_NOTIFY_CHANGE_EA` (`0x00000080`), even though `dokan/dokan.h`
-(`DokanNotifyXAttrUpdate`) documents it as reporting extended attribute
-changes. On Windows 11 (`26200`), `ReadDirectoryChangesW` accepts
-`FILE_NOTIFY_CHANGE_EA`, times out on `DokanNotifyXAttrUpdate`, and instead
-signals a parallel watcher registered for `FILE_NOTIFY_CHANGE_ATTRIBUTES`.
-Executes live and fails with exit `3` (`XPASS`) if behavior changes.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `NotificationSuite.NotifyXAttrUpdateDeliversEaChange` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 

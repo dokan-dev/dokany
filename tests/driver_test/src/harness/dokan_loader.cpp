@@ -162,6 +162,8 @@ bool BindExports(HMODULE module, DokanApi *api, std::string *error_out) {
          LoadExport(module, "DokanVersion", &api->Version, error_out) &&
          LoadExport(module, "DokanDriverVersion", &api->DriverVersion,
                     error_out) &&
+         LoadExport(module, "DokanMapKernelToUserCreateFileFlags",
+                    &api->MapKernelToUserCreateFileFlags, error_out) &&
          LoadExport(module, "DokanNtStatusFromWin32", &api->NtStatusFromWin32,
                     error_out) &&
          LoadExport(module, "DokanDriverUnload", &api->DriverUnload, error_out);

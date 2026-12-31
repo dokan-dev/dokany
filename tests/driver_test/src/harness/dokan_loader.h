@@ -49,6 +49,10 @@ struct DokanApi {
                                           BOOL);
   using FnVersion = ULONG(DOKANAPI *)();
   using FnDriverVersion = ULONG(DOKANAPI *)();
+  using FnMapKernelToUserCreateFileFlags = VOID(DOKANAPI *)(ACCESS_MASK, ULONG,
+                                                            ULONG, ULONG,
+                                                            ACCESS_MASK *,
+                                                            DWORD *, DWORD *);
   using FnNtStatusFromWin32 = NTSTATUS(DOKANAPI *)(DWORD);
   using FnDriverUnload = BOOL(DOKANAPI *)();
 
@@ -72,6 +76,7 @@ struct DokanApi {
   FnNotifyRename NotifyRename = nullptr;
   FnVersion Version = nullptr;
   FnDriverVersion DriverVersion = nullptr;
+  FnMapKernelToUserCreateFileFlags MapKernelToUserCreateFileFlags = nullptr;
   FnNtStatusFromWin32 NtStatusFromWin32 = nullptr;
   FnDriverUnload DriverUnload = nullptr;
 

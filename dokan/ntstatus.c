@@ -22,11 +22,25 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "dokani.h"
 
+#ifndef FACILITY_NTWIN32
+#define FACILITY_NTWIN32 0x7
+#endif
+
 NTSTATUS DOKANAPI DokanNtStatusFromWin32(DWORD Error) {
   switch (Error) {
 #include "ntstatus.i"
   default:
-    DbgPrintW(L"DokanNtStatusFromWin32 - Unknown Win32 error code %d\n", Error);
-    return STATUS_ACCESS_DENIED;
+    DbgPrintW(L"DokanNtStatusFromWin32 - Unknown Win32 error code %lu\n",
+              Error);
+    // NO_ERROR (ERROR_SUCCESS, 0) is already mapped to STATUS_SUCCESS in
+    // ntstatus.i, so Error <= 0xFFFFu covers unmapped codes in 1..0xFFFF.
+    if (Error <= 0xFFFFu) {
+#if defined(NTSTATUS_FROM_WIN32) || defined(INLINE_NTSTATUS_FROM_WIN32)
+      return NTSTATUS_FROM_WIN32(Error);
+#else
+      return (NTSTATUS)(Error | ((ULONG)FACILITY_NTWIN32 << 16) | 0xC0000000u);
+#endif
+    }
+    return STATUS_UNSUCCESSFUL;
   }
 }
