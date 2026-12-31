@@ -43,11 +43,32 @@ enum class parse_result {
   kError,
 };
 
-struct dokan_runtime_guard {
-  dokan_runtime_guard() { DokanInit(); }
-  ~dokan_runtime_guard() { DokanShutdown(); }
+class dokan_runtime_guard {
+ public:
+  dokan_runtime_guard() {
+    const int status = DokanInit(nullptr);
+    if (status != DOKAN_SUCCESS) {
+      const DWORD last_error = GetLastError();
+      throw std::runtime_error("DokanInit failed (status " +
+                               std::to_string(status) + ", error " +
+                               std::to_string(last_error) + ")");
+    }
+  }
+  int shutdown() noexcept {
+    if (!initialized_) {
+      return DOKAN_SUCCESS;
+    }
+    initialized_ = false;
+    return DokanShutdown();
+  }
+  ~dokan_runtime_guard() { static_cast<void>(shutdown()); }
   dokan_runtime_guard(const dokan_runtime_guard&) = delete;
   dokan_runtime_guard& operator=(const dokan_runtime_guard&) = delete;
+  dokan_runtime_guard(dokan_runtime_guard &&) = delete;
+  dokan_runtime_guard &operator=(dokan_runtime_guard &&) = delete;
+
+ private:
+  bool initialized_ = true;
 };
 
 void show_usage() {
@@ -219,11 +240,17 @@ int __cdecl wmain(ULONG argc, PWCHAR argv[]) {
     }
 
     dokan_runtime_guard dokan_runtime;
-    memfs::memfs fs(std::move(config));
-    fs.start();
     {
+      memfs::memfs fs(std::move(config));
+      fs.start();
       active_mount_guard mount_guard(&fs);
       fs.wait();
+    }
+    const int shutdown_status = dokan_runtime.shutdown();
+    if (shutdown_status != DOKAN_SUCCESS) {
+      spdlog::error("DokanShutdown failed (status {}, error {})",
+                    shutdown_status, GetLastError());
+      return 1;
     }
   } catch (const std::exception& ex) {
     spdlog::error("dokan_memfs failure: {}", ex.what());

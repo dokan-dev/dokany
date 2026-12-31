@@ -147,7 +147,8 @@ static BOOL DokanServiceControl(LPCWSTR ServiceName, ULONG Type) {
   if (QueryServiceStatus(serviceHandle, &ss) != 0) {
     if (Type == DOKAN_SERVICE_DELETE) {
       if (DeleteService(serviceHandle)) {
-        DokanDbgPrintW(L"DokanServiceControl: Service (%s) deleted\n",
+        DokanLogPrintW(DOKAN_LOG_LEVEL_INFO,
+                       L"DokanServiceControl: Service (%s) deleted\n",
                        ServiceName);
         result = TRUE;
       } else {
@@ -159,7 +160,8 @@ static BOOL DokanServiceControl(LPCWSTR ServiceName, ULONG Type) {
     } else if (ss.dwCurrentState == SERVICE_STOPPED &&
                Type == DOKAN_SERVICE_START) {
       if (StartService(serviceHandle, 0, NULL)) {
-        DokanDbgPrintW(L"DokanServiceControl: Service (%s) started\n",
+        DokanLogPrintW(DOKAN_LOG_LEVEL_INFO,
+                       L"DokanServiceControl: Service (%s) started\n",
                        ServiceName);
         result = TRUE;
       } else {
@@ -171,7 +173,8 @@ static BOOL DokanServiceControl(LPCWSTR ServiceName, ULONG Type) {
     } else if (ss.dwCurrentState == SERVICE_RUNNING &&
                Type == DOKAN_SERVICE_STOP) {
       if (ControlService(serviceHandle, SERVICE_CONTROL_STOP, &ss)) {
-        DokanDbgPrintW(L"DokanServiceControl: Service (%s) stopped\n",
+        DokanLogPrintW(DOKAN_LOG_LEVEL_INFO,
+                       L"DokanServiceControl: Service (%s) stopped\n",
                        ServiceName);
         result = TRUE;
       } else {
@@ -254,7 +257,8 @@ BOOL DOKANAPI DokanServiceInstall(LPCWSTR ServiceName, DWORD ServiceType,
   if (serviceHandle == NULL) {
     BOOL error = GetLastError();
     if (error == ERROR_SERVICE_EXISTS) {
-      DokanDbgPrintW(
+      DokanLogPrintW(
+          DOKAN_LOG_LEVEL_WARNING,
           L"DokanServiceInstall: Service (%s) is already installed\n",
           ServiceName);
     } else {
@@ -269,14 +273,16 @@ BOOL DOKANAPI DokanServiceInstall(LPCWSTR ServiceName, DWORD ServiceType,
   CloseServiceHandle(serviceHandle);
   CloseServiceHandle(controlHandle);
 
-  DokanDbgPrintW(L"DokanServiceInstall: Service (%s) installed\n", ServiceName);
+  DokanLogPrintW(DOKAN_LOG_LEVEL_INFO,
+                 L"DokanServiceInstall: Service (%s) installed\n", ServiceName);
 
   if (!DokanServiceControl(ServiceName, DOKAN_SERVICE_START)) {
     DokanDbgPrintW(L"DokanServiceInstall: Service (%s) start failed\n",
                    ServiceName);
     return FALSE;
   }
-  DokanDbgPrintW(L"DokanServiceInstall: Service (%s) started\n", ServiceName);
+  DokanLogPrintW(DOKAN_LOG_LEVEL_INFO,
+                 L"DokanServiceInstall: Service (%s) started\n", ServiceName);
 
   DokanDriverEventLogInstall();
   return TRUE;
@@ -380,7 +386,7 @@ BOOL DOKANAPI DokanUnmount(WCHAR DriveLetter) {
 #define DOKAN_NP_ORDER_KEY                                                     \
   L"System\\CurrentControlSet\\Control\\NetworkProvider\\Order"
 
-BOOL DOKANAPI DokanNetworkProviderInstall(void) {
+BOOL DOKANAPI DokanNetworkProviderInstall(VOID) {
   HKEY key;
   DWORD position;
   DWORD type;
@@ -436,7 +442,7 @@ BOOL DOKANAPI DokanNetworkProviderInstall(void) {
   return TRUE;
 }
 
-BOOL DOKANAPI DokanNetworkProviderUninstall(void) {
+BOOL DOKANAPI DokanNetworkProviderUninstall(VOID) {
   HKEY key;
   DWORD type;
   WCHAR commanp[64];

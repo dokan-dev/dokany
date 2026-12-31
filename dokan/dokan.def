@@ -6,18 +6,16 @@ EXPORTS
 DokanMain
 DokanUnmount
 DokanIsNameInExpression
-DokanServiceInstall
-DokanServiceDelete
+DokanServiceInstall PRIVATE
+DokanServiceDelete PRIVATE
 DokanVersion
 DokanDriverVersion
 DokanResetTimeout
-DokanNetworkProviderInstall
-DokanNetworkProviderUninstall
-DokanSetDebugMode
+DokanNetworkProviderInstall PRIVATE
+DokanNetworkProviderUninstall PRIVATE
+DokanSetDebugMode PRIVATE
 DokanOpenRequestorToken
 DokanRemoveMountPoint
-DokanUseStdErr
-DokanDebugMode
 DokanMapKernelToUserCreateFileFlags
 DokanGetMountPointList
 DokanReleaseMountPointList
@@ -35,4 +33,4 @@ DokanWaitForFileSystemClosed
 DokanRegisterWaitForFileSystemClosed
 DokanUnregisterWaitForFileSystemClosed
 DokanCloseHandle
-DokanDriverUnload
+DokanDriverUnload PRIVATE

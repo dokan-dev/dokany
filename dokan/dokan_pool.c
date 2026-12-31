@@ -63,7 +63,45 @@ CRITICAL_SECTION g_FileInfoCriticalSection;
 PDOKAN_VECTOR g_DirectoryListPool = NULL;
 CRITICAL_SECTION g_DirectoryListCriticalSection;
 
-PTP_POOL GetThreadPool() { return g_ThreadPool; }
+static CRITICAL_SECTION *const kPoolCriticalSections[] = {
+    &g_IoBatchBufferCriticalSection,   &g_IoEventBufferCriticalSection,
+    &g_EventResultCriticalSection,     &g_16KEventResultCriticalSection,
+    &g_32KEventResultCriticalSection,  &g_64KEventResultCriticalSection,
+    &g_128KEventResultCriticalSection, &g_FileInfoCriticalSection,
+    &g_DirectoryListCriticalSection,
+};
+
+typedef struct _DOKAN_POOL_VECTOR_SPEC {
+  PDOKAN_VECTOR *Pool;
+  size_t Capacity;
+} DOKAN_POOL_VECTOR_SPEC;
+
+static const DOKAN_POOL_VECTOR_SPEC kPoolVectors[] = {
+    {&g_IoBatchBufferPool, DOKAN_IO_BATCH_POOL_SIZE},
+    {&g_IoEventBufferPool, DOKAN_IO_EVENT_POOL_SIZE},
+    {&g_EventResultPool, DOKAN_IO_EVENT_POOL_SIZE},
+    {&g_16KEventResultPool, DOKAN_IO_EXTRA_EVENT_POOL_SIZE},
+    {&g_32KEventResultPool, DOKAN_IO_EXTRA_EVENT_POOL_SIZE},
+    {&g_64KEventResultPool, DOKAN_IO_EXTRA_EVENT_POOL_SIZE},
+    {&g_128KEventResultPool, DOKAN_IO_EXTRA_EVENT_POOL_SIZE},
+    {&g_FileInfoPool, DOKAN_IO_EVENT_POOL_SIZE},
+    {&g_DirectoryListPool, DOKAN_DIRECTORY_LIST_POOL_SIZE},
+};
+
+static VOID DeletePoolCriticalSections(size_t Count) {
+  for (size_t i = 0; i < Count; ++i) {
+    DeleteCriticalSection(kPoolCriticalSections[i]);
+  }
+}
+
+static VOID FreeEmptyPoolVectors(VOID) {
+  for (size_t i = 0; i < ARRAYSIZE(kPoolVectors); ++i) {
+    DokanVector_Free(*kPoolVectors[i].Pool);
+    *kPoolVectors[i].Pool = NULL;
+  }
+}
+
+PTP_POOL GetThreadPool(VOID) { return g_ThreadPool; }
 
 VOID FreeIoEventBuffer(PDOKAN_IO_EVENT IoEvent) {
   if (IoEvent) {
@@ -71,61 +109,51 @@ VOID FreeIoEventBuffer(PDOKAN_IO_EVENT IoEvent) {
   }
 }
 
-int InitializePool() {
-  (void)InitializeCriticalSectionAndSpinCount(&g_IoBatchBufferCriticalSection,
-                                              0x80000400);
-  (void)InitializeCriticalSectionAndSpinCount(&g_IoEventBufferCriticalSection,
-                                              0x80000400);
-  (void)InitializeCriticalSectionAndSpinCount(&g_EventResultCriticalSection,
-                                              0x80000400);
-  (void)InitializeCriticalSectionAndSpinCount(&g_16KEventResultCriticalSection,
-                                              0x80000400);
-  (void)InitializeCriticalSectionAndSpinCount(&g_32KEventResultCriticalSection,
-                                              0x80000400);
-  (void)InitializeCriticalSectionAndSpinCount(&g_64KEventResultCriticalSection,
-                                              0x80000400);
-  (void)InitializeCriticalSectionAndSpinCount(&g_128KEventResultCriticalSection,
-                                              0x80000400);
-  (void)InitializeCriticalSectionAndSpinCount(&g_FileInfoCriticalSection,
-                                              0x80000400);
-  (void)InitializeCriticalSectionAndSpinCount(&g_DirectoryListCriticalSection,
-                                              0x80000400);
-
-  if (g_ThreadPool) {
+int InitializePool(VOID) {
+  if (g_ThreadPool != NULL) {
     DokanDbgPrint("Dokan Error: Thread pool has already been created.\n");
-    return DOKAN_DRIVER_INSTALL_ERROR;
+    SetLastError(ERROR_ALREADY_INITIALIZED);
+    return DOKAN_RESOURCE_ERROR;
+  }
+
+  for (size_t i = 0; i < ARRAYSIZE(kPoolCriticalSections); ++i) {
+    if (!InitializeCriticalSectionAndSpinCount(kPoolCriticalSections[i],
+                                               0x80000400)) {
+      DWORD lastError = GetLastError();
+      DeletePoolCriticalSections(i);
+      SetLastError(lastError != ERROR_SUCCESS ? lastError : ERROR_OUTOFMEMORY);
+      return DOKAN_RESOURCE_ERROR;
+    }
   }
 
   // It seems this is only needed if LoadLibrary() and FreeLibrary() are used and it should be called by the exe
   // SetThreadpoolCallbackLibrary(&g_ThreadPoolCallbackEnvironment, hModule);
   g_ThreadPool = CreateThreadpool(NULL);
   if (!g_ThreadPool) {
+    DWORD lastError = GetLastError();
     DokanDbgPrint("Dokan Error: Failed to create thread pool.\n");
-    return DOKAN_DRIVER_INSTALL_ERROR;
+    DeletePoolCriticalSections(ARRAYSIZE(kPoolCriticalSections));
+    SetLastError(lastError != ERROR_SUCCESS ? lastError : ERROR_OUTOFMEMORY);
+    return DOKAN_RESOURCE_ERROR;
   }
 
-  g_IoBatchBufferPool =
-      DokanVector_AllocWithCapacity(sizeof(PVOID), DOKAN_IO_BATCH_POOL_SIZE);
-  g_IoEventBufferPool =
-      DokanVector_AllocWithCapacity(sizeof(PVOID), DOKAN_IO_EVENT_POOL_SIZE);
-  g_EventResultPool =
-      DokanVector_AllocWithCapacity(sizeof(PVOID), DOKAN_IO_EVENT_POOL_SIZE);
-  g_16KEventResultPool = DokanVector_AllocWithCapacity(
-      sizeof(PVOID), DOKAN_IO_EXTRA_EVENT_POOL_SIZE);
-  g_32KEventResultPool = DokanVector_AllocWithCapacity(
-      sizeof(PVOID), DOKAN_IO_EXTRA_EVENT_POOL_SIZE);
-  g_64KEventResultPool = DokanVector_AllocWithCapacity(
-      sizeof(PVOID), DOKAN_IO_EXTRA_EVENT_POOL_SIZE);
-  g_128KEventResultPool = DokanVector_AllocWithCapacity(
-      sizeof(PVOID), DOKAN_IO_EXTRA_EVENT_POOL_SIZE);
-  g_FileInfoPool =
-      DokanVector_AllocWithCapacity(sizeof(PVOID), DOKAN_IO_EVENT_POOL_SIZE);
-  g_DirectoryListPool = DokanVector_AllocWithCapacity(
-      sizeof(PVOID), DOKAN_DIRECTORY_LIST_POOL_SIZE);
+  for (size_t i = 0; i < ARRAYSIZE(kPoolVectors); ++i) {
+    *kPoolVectors[i].Pool =
+        DokanVector_AllocWithCapacity(sizeof(PVOID), kPoolVectors[i].Capacity);
+    if (*kPoolVectors[i].Pool == NULL) {
+      DokanDbgPrint("Dokan Error: Failed to allocate object pool.\n");
+      FreeEmptyPoolVectors();
+      CloseThreadpool(g_ThreadPool);
+      g_ThreadPool = NULL;
+      DeletePoolCriticalSections(ARRAYSIZE(kPoolCriticalSections));
+      SetLastError(ERROR_OUTOFMEMORY);
+      return DOKAN_RESOURCE_ERROR;
+    }
+  }
   return DOKAN_SUCCESS;
 }
 
-VOID CleanupPool() {
+VOID CleanupPool(VOID) {
   if (g_ThreadPool) {
     CloseThreadpool(g_ThreadPool);
     g_ThreadPool = NULL;

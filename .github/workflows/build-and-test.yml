@@ -326,6 +326,33 @@ jobs:
             }
           }
 
+      - name: Verify dokan3 export parity (Release)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\build_helper.ps1
+          $dumpbinCmd = Get-Command dumpbin.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          $dumpbin = if ($dumpbinCmd) { $dumpbinCmd.Source } else { '' }
+          if (-not $dumpbin) {
+            $vs = Find-DokanVisualStudio -Requires 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' -Latest -RequireVsWhere | Select-Object -First 1
+            if ($vs) {
+              $found = Get-ChildItem -Path (Join-Path $vs.Path 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe') -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending | Select-Object -First 1
+              if ($found) { $dumpbin = $found.FullName }
+            }
+          }
+          if (-not $dumpbin) {
+            throw 'dumpbin.exe not found; cannot verify dokan3.lib/dokan3.dll export parity.'
+          }
+          $exportArgs = @(
+            '-B', '.\scripts\ci\check_dokan_exports.py',
+            '--dumpbin', $dumpbin,
+            '--pair', 'Win32', '.\Win32\Release\dokan3.lib', '.\Win32\Release\dokan3.dll',
+            '--pair', 'x64', '.\x64\Release\dokan3.lib', '.\x64\Release\dokan3.dll',
+            '--pair', 'ARM64', '.\ARM64\Release\dokan3.lib', '.\ARM64\Release\dokan3.dll'
+          )
+          Exec-External { & python @exportArgs }
+
       - name: Save WiX NuGet packages cache
         if: github.event_name != 'pull_request' && steps.wix-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6

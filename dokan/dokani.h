@@ -507,6 +507,10 @@ BOOL SendReleaseIRP(LPCWSTR DeviceName);
 
 BOOL SendGlobalReleaseIRP(LPCWSTR MountPoint);
 
+// Forces the driver to clean up stale mount points left behind after a dirty
+// unmount so they become available for a new mount (internal, unexported).
+BOOL DokanMountPointsCleanUp(VOID);
+
 VOID CheckFileName(LPWSTR FileName);
 
 DOKAN_UPCASE_WCHAR_FN DokanGetUpcaseUnicodeCharFn(VOID);

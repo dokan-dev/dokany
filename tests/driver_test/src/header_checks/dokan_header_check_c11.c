@@ -108,6 +108,14 @@ _Static_assert(sizeof(DOKAN_HC_STR(WIN32_NO_STATUS)) == 1,
 #error "dokan/dokan.h must not leak DOKAN_RESTORE_WIN32_NO_STATUS_"
 #endif
 
+#if defined(DOKAN_EXCEPTION_NOT_INITIALIZED) ||       \
+    defined(DOKAN_EXCEPTION_INITIALIZATION_FAILED) || \
+    defined(DOKAN_EXCEPTION_SHUTDOWN_FAILED)
+#error "dokan/dokan.h must not expose removed DOKAN_EXCEPTION_* macros"
+#endif
+
+#include <stddef.h>
+
 _Static_assert(WAIT_OBJECT_0 == 0, "WAIT_OBJECT_0 must remain usable");
 
 // _EXPORTING must not strip __declspec(dllimport); only DOKAN_EXPORTING does.
@@ -144,6 +152,11 @@ _Static_assert(-DOKAN_START_ERROR == 4, "DOKAN_START_ERROR value");
 _Static_assert(-DOKAN_MOUNT_ERROR == 5, "DOKAN_MOUNT_ERROR value");
 _Static_assert(-DOKAN_MOUNT_POINT_ERROR == 6, "DOKAN_MOUNT_POINT_ERROR value");
 _Static_assert(-DOKAN_VERSION_ERROR == 7, "DOKAN_VERSION_ERROR value");
+_Static_assert(-DOKAN_NOT_INITIALIZED_ERROR == 8,
+               "DOKAN_NOT_INITIALIZED_ERROR value");
+_Static_assert(-DOKAN_INVALID_PARAMETER_ERROR == 9,
+               "DOKAN_INVALID_PARAMETER_ERROR value");
+_Static_assert(-DOKAN_RESOURCE_ERROR == 10, "DOKAN_RESOURCE_ERROR value");
 _Static_assert(sizeof(DOKAN_HC_STR(DOKAN_ERROR)) == sizeof("(-1)"),
                "DOKAN_ERROR must be parenthesized");
 _Static_assert(sizeof(DOKAN_HC_STR(DOKAN_DRIVE_LETTER_ERROR)) == sizeof("(-2)"),
@@ -159,6 +172,57 @@ _Static_assert(sizeof(DOKAN_HC_STR(DOKAN_MOUNT_POINT_ERROR)) == sizeof("(-6)"),
                "DOKAN_MOUNT_POINT_ERROR must be parenthesized");
 _Static_assert(sizeof(DOKAN_HC_STR(DOKAN_VERSION_ERROR)) == sizeof("(-7)"),
                "DOKAN_VERSION_ERROR must be parenthesized");
+_Static_assert(sizeof(DOKAN_HC_STR(DOKAN_NOT_INITIALIZED_ERROR)) ==
+                   sizeof("(-8)"),
+               "DOKAN_NOT_INITIALIZED_ERROR must be parenthesized");
+_Static_assert(sizeof(DOKAN_HC_STR(DOKAN_INVALID_PARAMETER_ERROR)) ==
+                   sizeof("(-9)"),
+               "DOKAN_INVALID_PARAMETER_ERROR must be parenthesized");
+_Static_assert(sizeof(DOKAN_HC_STR(DOKAN_RESOURCE_ERROR)) == sizeof("(-10)"),
+               "DOKAN_RESOURCE_ERROR must be parenthesized");
+
+// Log level and initialization option constants and layout (16 B on Win32,
+// 24 B on x64/ARM64, zero implicit padding even under ambient pack(1)).
+_Static_assert(DOKAN_LOG_LEVEL_DEFAULT == 0u, "DOKAN_LOG_LEVEL_DEFAULT");
+_Static_assert(DOKAN_LOG_LEVEL_ERROR == 1u, "DOKAN_LOG_LEVEL_ERROR");
+_Static_assert(DOKAN_LOG_LEVEL_WARNING == 2u, "DOKAN_LOG_LEVEL_WARNING");
+_Static_assert(DOKAN_LOG_LEVEL_INFO == 3u, "DOKAN_LOG_LEVEL_INFO");
+_Static_assert(DOKAN_LOG_LEVEL_DEBUG == 4u, "DOKAN_LOG_LEVEL_DEBUG");
+_Static_assert(DOKAN_INIT_FLAG_DEBUG == (1u << 0), "DOKAN_INIT_FLAG_DEBUG");
+_Static_assert(DOKAN_INIT_FLAG_STDERR == (1u << 1), "DOKAN_INIT_FLAG_STDERR");
+_Static_assert(sizeof(DOKAN_INIT_OPTIONS) == (sizeof(void *) == 8 ? 24u : 16u),
+               "DOKAN_INIT_OPTIONS size");
+_Static_assert(_Alignof(DOKAN_INIT_OPTIONS) == sizeof(void *),
+               "DOKAN_INIT_OPTIONS alignment");
+_Static_assert(DOKAN_INIT_OPTIONS_V3_0_SIZE == sizeof(DOKAN_INIT_OPTIONS),
+               "DOKAN_INIT_OPTIONS_V3_0_SIZE");
+_Static_assert(offsetof(DOKAN_INIT_OPTIONS, StructSize) == 0u,
+               "DOKAN_INIT_OPTIONS.StructSize offset");
+_Static_assert(offsetof(DOKAN_INIT_OPTIONS, Flags) == 4u,
+               "DOKAN_INIT_OPTIONS.Flags offset");
+_Static_assert(offsetof(DOKAN_INIT_OPTIONS, LogCallback) == 8u,
+               "DOKAN_INIT_OPTIONS.LogCallback offset");
+_Static_assert(offsetof(DOKAN_INIT_OPTIONS, LogContext) == 8u + sizeof(void *),
+               "DOKAN_INIT_OPTIONS.LogContext offset");
+_Static_assert(offsetof(DOKAN_INIT_OPTIONS, LogContext) + sizeof(PVOID) ==
+                   sizeof(DOKAN_INIT_OPTIONS),
+               "DOKAN_INIT_OPTIONS zero tail padding");
+_Static_assert(_Generic((PDOKAN_INIT_OPTIONS)0,
+                       DOKAN_INIT_OPTIONS *: 1,
+                       default: 0) == 1,
+               "PDOKAN_INIT_OPTIONS must be DOKAN_INIT_OPTIONS *");
+_Static_assert(_Generic((DOKAN_LOG_CALLBACK)0,
+                       VOID(DOKAN_CALLBACK *)(ULONG, LPCWSTR, PVOID): 1,
+                       default: 0) == 1,
+               "DOKAN_LOG_CALLBACK signature");
+_Static_assert(_Generic(&DokanInit,
+                       int(__stdcall *)(const DOKAN_INIT_OPTIONS *): 1,
+                       default: 0) == 1,
+               "DokanInit signature");
+_Static_assert(_Generic(&DokanShutdown,
+                       int(__stdcall *)(void): 1,
+                       default: 0) == 1,
+               "DokanShutdown signature");
 
 // Published IRP timeout constants (exercised against the driver in
 // cancel_test.cpp).

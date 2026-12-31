@@ -43,46 +43,6 @@ std::unordered_map<std::wstring, SubprocessHelperFn> &HelperRegistry() {
   return *registry;
 }
 
-std::wstring GetSelfExecutablePath() {
-  std::wstring buf(MAX_PATH, L'\0');
-  for (;;) {
-    const DWORD len = ::GetModuleFileNameW(nullptr, buf.data(),
-                                           static_cast<DWORD>(buf.size()));
-    if (len == 0) {
-      return {};
-    }
-    if (len < buf.size()) {
-      buf.resize(len);
-      return buf;
-    }
-    buf.resize(buf.size() * 2);
-  }
-}
-
-std::wstring QuoteWindowsArg(std::wstring_view arg) {
-  if (!arg.empty() && arg.find_first_of(L" \t\"") == std::wstring_view::npos) {
-    return std::wstring(arg);
-  }
-  std::wstring out(1, L'"');
-  size_t backslashes = 0;
-  for (wchar_t ch : arg) {
-    if (ch == L'\\') {
-      ++backslashes;
-    } else if (ch == L'"') {
-      out.append(backslashes * 2 + 1, L'\\');
-      out.push_back(L'"');
-      backslashes = 0;
-    } else {
-      out.append(backslashes, L'\\');
-      out.push_back(ch);
-      backslashes = 0;
-    }
-  }
-  out.append(backslashes * 2, L'\\');
-  out.push_back(L'"');
-  return out;
-}
-
 fstest::core::UniqueHandle CreateKillOnCloseJob(std::string *error_out) {
   fstest::core::UniqueHandle job(::CreateJobObjectW(nullptr, nullptr));
   if (!job.valid()) {
@@ -168,6 +128,46 @@ std::wstring MakeUniqueKernelObjectName(std::wstring_view tag) {
   const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed) + 1;
   return L"Local\\dokan_dt_" + std::to_wstring(::GetCurrentProcessId()) + L"_" +
          std::to_wstring(seq) + L"_" + std::wstring(tag);
+}
+
+std::wstring GetSelfExecutablePath() {
+  std::wstring buf(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD len = ::GetModuleFileNameW(nullptr, buf.data(),
+                                           static_cast<DWORD>(buf.size()));
+    if (len == 0) {
+      return {};
+    }
+    if (len < buf.size()) {
+      buf.resize(len);
+      return buf;
+    }
+    buf.resize(buf.size() * 2);
+  }
+}
+
+std::wstring QuoteWindowsArg(std::wstring_view arg) {
+  if (!arg.empty() && arg.find_first_of(L" \t\"") == std::wstring_view::npos) {
+    return std::wstring(arg);
+  }
+  std::wstring out(1, L'"');
+  size_t backslashes = 0;
+  for (wchar_t ch : arg) {
+    if (ch == L'\\') {
+      ++backslashes;
+    } else if (ch == L'"') {
+      out.append(backslashes * 2 + 1, L'\\');
+      out.push_back(L'"');
+      backslashes = 0;
+    } else {
+      out.append(backslashes, L'\\');
+      out.push_back(ch);
+      backslashes = 0;
+    }
+  }
+  out.append(backslashes * 2, L'\\');
+  out.push_back(L'"');
+  return out;
 }
 
 ChildHelperProcess::~ChildHelperProcess() { Close(); }

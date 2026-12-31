@@ -74,6 +74,9 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #ifndef _In_opt_
 #define _In_opt_
 #endif
+#ifndef _In_z_
+#define _In_z_
+#endif
 #ifndef _Out_
 #define _Out_
 #endif
@@ -527,6 +530,54 @@ extern "C" {
 
 /** @} */
 
+/**
+ * \defgroup DOKAN_LOG_LEVEL DOKAN_LOG_LEVEL
+ * \brief Severity levels passed to \ref DOKAN_LOG_CALLBACK.
+ */
+/** @{ */
+
+/** Default log level (unspecified; use the library default). */
+#define DOKAN_LOG_LEVEL_DEFAULT 0u
+/** Error diagnostic (unconditional failure message). */
+#define DOKAN_LOG_LEVEL_ERROR 1u
+/** Warning diagnostic (recoverable or unexpected condition). */
+#define DOKAN_LOG_LEVEL_WARNING 2u
+/** Informational diagnostic (for example, service lifecycle status). */
+#define DOKAN_LOG_LEVEL_INFO 3u
+/** Verbose debug diagnostic (emitted when debug logging is enabled). */
+#define DOKAN_LOG_LEVEL_DEBUG 4u
+
+/** @} */
+
+/**
+ * \defgroup DOKAN_INIT_FLAG DOKAN_INIT_FLAG
+ * \brief Initialization flags used in \ref DOKAN_INIT_OPTIONS.Flags.
+ */
+/** @{ */
+
+/**
+ * Enable verbose process-default debug logging (\ref DOKAN_LOG_LEVEL_DEBUG).
+ *
+ * Applied on the \c 0 to \c 1 \ref DokanInit transition. Note that
+ * \ref DokanCreateFileSystem and \ref DokanMain currently still update the
+ * process-default debug and \c stderr flags from \ref DOKAN_OPTION_DEBUG and
+ * \ref DOKAN_OPTION_STDERR while leaving \ref DOKAN_INIT_OPTIONS.LogCallback
+ * intact.
+ */
+#define DOKAN_INIT_FLAG_DEBUG (1u << 0)
+/**
+ * Direct the built-in process-default log sink to \c stderr instead of
+ * \c OutputDebugString when \ref DOKAN_INIT_OPTIONS.LogCallback is \c NULL.
+ *
+ * Unlike legacy \ref DOKAN_OPTION_STDERR, setting this flag does not enable
+ * \ref DOKAN_INIT_FLAG_DEBUG on its own. When
+ * \ref DOKAN_INIT_OPTIONS.LogCallback is non-\c NULL, emitted messages are
+ * delivered to the callback instead of \c stderr or \c OutputDebugString.
+ */
+#define DOKAN_INIT_FLAG_STDERR (1u << 1)
+
+/** @} */
+
 /*
  * Pin all public structs and unions to 8-byte packing (/Zp8) so their layouts
  * do not depend on a caller's ambient /Zp or #pragma pack setting.
@@ -640,6 +691,87 @@ typedef struct _DOKAN_BASIC_INFORMATION {
 typedef struct DOKAN_HANDLE__ *DOKAN_HANDLE;
 /** Pointer to a \ref DOKAN_HANDLE. */
 typedef DOKAN_HANDLE *PDOKAN_HANDLE;
+
+/**
+ * \brief Callback invoked for formatted Dokan library log messages.
+ *
+ * May be invoked concurrently from multiple threads, including internal worker
+ * threads and detached broadcast callbacks, and while internal library locks
+ * are held (for example, on a mount worker thread before filesystem
+ * termination is signaled). \a Message is a NUL-terminated UTF-16 string valid
+ * only for the duration of the call.
+ *
+ * The callback must not unwind exceptions across the C ABI boundary, must not
+ * call back into \ref DokanInit, \ref DokanShutdown, \ref DokanMain,
+ * \ref DokanCreateFileSystem, \ref DokanCloseHandle, or
+ * \ref DokanWaitForFileSystemClosed (or otherwise wait synchronously on
+ * filesystem termination or the emitting worker's progress; queue teardown to
+ * another thread and return promptly), must not perform blocking I/O on a
+ * mounted Dokan volume, and must not block on a lock held by any thread inside
+ * a Dokan API call (such as \ref DokanInit, \ref DokanShutdown,
+ * \ref DokanMain, \ref DokanCreateFileSystem, \ref DokanCloseHandle, or
+ * \ref DokanWaitForFileSystemClosed). Re-entrant library log emissions on the
+ * same thread while a callback is executing are suppressed.
+ *
+ * The callback and \a Context must remain valid until the final
+ * \ref DokanShutdown call (dropping the initialization reference count from
+ * \c 1 to \c 0) returns; that call waits for any in-flight callback
+ * invocations to finish before returning.
+ *
+ * \param Level One of the \ref DOKAN_LOG_LEVEL severity constants.
+ * \param Message NUL-terminated UTF-16 formatted diagnostic message.
+ * \param Context Opaque pointer supplied in \ref DOKAN_INIT_OPTIONS.LogContext.
+ */
+typedef VOID(DOKAN_CALLBACK *DOKAN_LOG_CALLBACK)(_In_ ULONG Level,
+                                                 _In_z_ LPCWSTR Message,
+                                                 _In_opt_ PVOID Context);
+
+/**
+ * \struct DOKAN_INIT_OPTIONS
+ * \brief Extensible process-wide initialization options for \ref DokanInit.
+ *
+ * Zero-initialize this structure and set \ref DOKAN_INIT_OPTIONS.StructSize to
+ * \c sizeof(DOKAN_INIT_OPTIONS). Callers compiled against a newer 3.x header
+ * may pass a larger \ref DOKAN_INIT_OPTIONS.StructSize that is a multiple of
+ * \c sizeof(PVOID) provided every trailing byte in
+ * `[sizeof(DOKAN_INIT_OPTIONS), StructSize)` is zero.
+ */
+typedef struct _DOKAN_INIT_OPTIONS {
+  /**
+   * Size of this structure, in bytes. Must be at least
+   * \ref DOKAN_INIT_OPTIONS_V3_0_SIZE and a multiple of \c sizeof(PVOID).
+   */
+  ULONG StructSize;
+  /** Bitmask of \ref DOKAN_INIT_FLAG values. Unknown bits are rejected. */
+  ULONG Flags;
+  /**
+   * Optional process-default log callback, or \c NULL to use
+   * \c OutputDebugString (or \c stderr when \ref DOKAN_INIT_FLAG_STDERR is
+   * set). When non-\c NULL, emitted messages are routed to this callback
+   * instead of the built-in sink (narrow messages fall back to the built-in
+   * sink only if UTF-16 conversion fails).
+   */
+  DOKAN_LOG_CALLBACK LogCallback;
+  /**
+   * Opaque caller context forwarded to \ref DOKAN_INIT_OPTIONS.LogCallback, or
+   * \c NULL. Ignored when \ref DOKAN_INIT_OPTIONS.LogCallback is \c NULL.
+   */
+  PVOID LogContext;
+} DOKAN_INIT_OPTIONS, *PDOKAN_INIT_OPTIONS;
+
+#if defined(_WIN64) || defined(__LP64__)
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_INIT_OPTIONS layout
+ * (16 bytes on 32-bit targets, 24 bytes on 64-bit targets).
+ */
+#define DOKAN_INIT_OPTIONS_V3_0_SIZE 24u
+#else
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_INIT_OPTIONS layout
+ * (16 bytes on 32-bit targets, 24 bytes on 64-bit targets).
+ */
+#define DOKAN_INIT_OPTIONS_V3_0_SIZE 16u
+#endif
 
 /**
  * \struct DOKAN_OPTIONS
@@ -795,13 +927,6 @@ typedef struct _DOKAN_FILE_INFO {
    */
   UCHAR CaseSensitive;
 } DOKAN_FILE_INFO, *PDOKAN_FILE_INFO;
-
-/** Exception raised when Dokan APIs are called before \ref DokanInit. */
-#define DOKAN_EXCEPTION_NOT_INITIALIZED 0x0f0ff0ff
-/** Exception raised when \ref DokanInit fails to initialize resources. */
-#define DOKAN_EXCEPTION_INITIALIZATION_FAILED 0x0fbadbad
-/** Exception raised when \ref DokanShutdown fails to release resources. */
-#define DOKAN_EXCEPTION_SHUTDOWN_FAILED 0x0fbadf00
 
 /**
  * Explicit zero-on-disk AllocationSize sentinel.
@@ -1685,11 +1810,12 @@ typedef struct _DOKAN_OPERATIONS {
 
 /**
  * \defgroup DokanMainResult DokanMainResult
- * \brief \ref DokanMain \ref DokanCreateFileSystem returns error codes
+ * \brief Status codes returned by \ref DokanInit, \ref DokanShutdown,
+ *        \ref DokanMain, and \ref DokanCreateFileSystem.
  */
 /** @{ */
 
-/** Dokan mount succeed. */
+/** Operation succeeded. */
 #define DOKAN_SUCCESS 0
 /** Dokan mount error. */
 #define DOKAN_ERROR (-1)
@@ -1718,6 +1844,24 @@ typedef struct _DOKAN_OPERATIONS {
  * Requested an incompatible version.
  */
 #define DOKAN_VERSION_ERROR (-7)
+/**
+ * Dokan library is not initialized (call \ref DokanInit first, or avoid
+ * unbalanced \ref DokanShutdown calls). Sets \c GetLastError() to
+ * \c ERROR_NOT_READY.
+ */
+#define DOKAN_NOT_INITIALIZED_ERROR (-8)
+/**
+ * A caller-supplied parameter, \c StructSize, flag bit, or reserved/trailing
+ * field is invalid. Sets \c GetLastError() to \c ERROR_INVALID_PARAMETER.
+ */
+#define DOKAN_INVALID_PARAMETER_ERROR (-9)
+/**
+ * Failed to allocate or initialize an internal resource (such as memory, a
+ * synchronization primitive, or the thread pool), or the initialization
+ * reference count would overflow. Call \c GetLastError() for the Win32 error
+ * code (for example \c ERROR_OUTOFMEMORY or \c ERROR_ARITHMETIC_OVERFLOW).
+ */
+#define DOKAN_RESOURCE_ERROR (-10)
 
 /** @} */
 
@@ -1727,20 +1871,66 @@ typedef struct _DOKAN_OPERATIONS {
 /** @{ */
 
 /**
- * \brief Initialize all required Dokan internal resources.
+ * \brief Initialize process-wide Dokan library resources (reference-counted).
  *
- * This needs to be called only once before trying to use \ref DokanMain or \ref DokanCreateFileSystem for the first time.
- * Otherwise both will fail and raise an exception.
+ * Must succeed at least once before calling \ref DokanMain or
+ * \ref DokanCreateFileSystem; otherwise both fail with
+ * \ref DOKAN_NOT_INITIALIZED_ERROR and \c GetLastError() set to
+ * \c ERROR_NOT_READY (no SEH exception is raised).
+ *
+ * Calls to \ref DokanInit and \ref DokanShutdown are serialized internally and
+ * maintain a process-wide reference count. Each successful \ref DokanInit must
+ * be paired with one \ref DokanShutdown call. Passing \c NULL for \a Options
+ * selects default options (debug logging disabled, built-in
+ * \c OutputDebugString sink, no \ref DOKAN_LOG_CALLBACK). When the library is
+ * already initialized, \c NULL increments the reference count, and a
+ * non-\c NULL \a Options is still validated on every call (returning
+ * \ref DOKAN_INVALID_PARAMETER_ERROR without changing the reference count on
+ * failure) but is applied only on the \c 0 to \c 1 transition.
+ *
+ * On failure, all partially initialized resources are rolled back, the
+ * reference count and process-default log sink are left unchanged, and
+ * \c GetLastError() is set to the originating Win32 error code. Because
+ * \ref DokanInit is serialized with \ref DokanShutdown, callers must not hold
+ * any lock required by an active \ref DOKAN_INIT_OPTIONS.LogCallback.
+ *
+ * \param Options Optional pointer to a \ref DOKAN_INIT_OPTIONS structure, or
+ *        \c NULL for defaults.
+ * \return \ref DOKAN_SUCCESS on success, \ref DOKAN_INVALID_PARAMETER_ERROR
+ *         (\c ERROR_INVALID_PARAMETER) if \a Options is invalid, or
+ *         \ref DOKAN_RESOURCE_ERROR on resource-allocation failure or
+ *         reference-count overflow.
+ * \see DokanShutdown
+ * \see DOKAN_INIT_OPTIONS
+ * \see DOKAN_LOG_CALLBACK
  */
-VOID DOKANAPI DokanInit(void);
+int DOKANAPI DokanInit(_In_opt_ const DOKAN_INIT_OPTIONS *Options);
 
 /**
- * \brief Release all allocated resources by \ref DokanInit when they are no longer needed.
+ * \brief Release one reference to the resources initialized by \ref DokanInit.
  *
- * This should be called when the application no longer expects to create a new FileSystem with
- * \ref DokanMain or \ref DokanCreateFileSystem and after all devices are unmount.
+ * Serialized with \ref DokanInit. Decrements the process-wide initialization
+ * reference count; when it drops from \c 1 to \c 0, closes any still-registered
+ * file system instances, destroys the shared thread pool and buffer pools, and
+ * resets the process-default log sink to defaults after waiting for any
+ * in-flight \ref DOKAN_LOG_CALLBACK calls to complete.
+ *
+ * Callers must ensure every \ref DokanMain and \ref DokanCreateFileSystem call
+ * has returned and all \ref DOKAN_HANDLE instances have been closed via
+ * \ref DokanCloseHandle before invoking the final \ref DokanShutdown. Because
+ * all \ref DokanShutdown calls are serialized with \ref DokanInit and with the
+ * final callback drain, callers must not hold any lock required by
+ * \ref DOKAN_INIT_OPTIONS.LogCallback on any \ref DokanShutdown call.
+ *
+ * Calling \ref DokanShutdown when the reference count is \c 0 leaves the
+ * reference count at \c 0, sets \c GetLastError() to \c ERROR_NOT_READY, and
+ * returns \ref DOKAN_NOT_INITIALIZED_ERROR (no SEH exception is raised).
+ *
+ * \return \ref DOKAN_SUCCESS on success, or \ref DOKAN_NOT_INITIALIZED_ERROR
+ *         (\c ERROR_NOT_READY) if the library is not currently initialized.
+ * \see DokanInit
  */
-VOID DOKANAPI DokanShutdown(void);
+int DOKANAPI DokanShutdown(VOID);
 
 /**
  * \brief Mount a new Dokan Volume.
@@ -1760,16 +1950,21 @@ int DOKANAPI DokanMain(PDOKAN_OPTIONS DokanOptions,
 /**
  * \brief Mount a new Dokan Volume.
  *
- * It is mandatory to have called \ref DokanInit previously to use this API.
- * 
+ * It is mandatory to have called \ref DokanInit previously to use this API;
+ * otherwise it returns \ref DOKAN_NOT_INITIALIZED_ERROR with \c GetLastError()
+ * set to \c ERROR_NOT_READY.
+ *
  * This function returns directly on device mount or on failure.
  * See \ref DokanMainResult for possible errors.
- * 
- * \ref DokanWaitForFileSystemClosed can be used to wait until the device is unmount.
+ *
+ * \ref DokanWaitForFileSystemClosed can be used to wait until the device is
+ * unmount.
  *
  * \param DokanOptions a \ref DOKAN_OPTIONS that describe the mount.
- * \param DokanOperations Instance of \ref DOKAN_OPERATIONS that will be called for each request made by the kernel.
- * \param DokanInstance Dokan mount instance context that can be used for related instance calls like \ref DokanIsFileSystemRunning .
+ * \param DokanOperations Instance of \ref DOKAN_OPERATIONS that will be called
+ * for each request made by the kernel.
+ * \param DokanInstance Dokan mount instance context that can be used for
+ * related instance calls like \ref DokanIsFileSystemRunning .
  * \return \ref DokanMainResult status.
  */
 int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,

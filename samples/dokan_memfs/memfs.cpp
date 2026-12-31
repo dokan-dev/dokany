@@ -121,6 +121,12 @@ void memfs::start() {
       throw std::runtime_error("Mount point error");
     case DOKAN_VERSION_ERROR:
       throw std::runtime_error("Version error");
+    case DOKAN_NOT_INITIALIZED_ERROR:
+      throw std::runtime_error("Dokan library is not initialized");
+    case DOKAN_INVALID_PARAMETER_ERROR:
+      throw std::runtime_error("Invalid parameter");
+    case DOKAN_RESOURCE_ERROR:
+      throw std::runtime_error("Resource allocation error");
     default:
       spdlog::error(L"DokanCreateFileSystem failed with {}", status);
       throw std::runtime_error("Unknown error");

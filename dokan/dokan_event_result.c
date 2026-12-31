@@ -569,7 +569,8 @@ VOID DokanRejectInvalidOpenId(PDOKAN_IO_EVENT IoEvent) {
 
 VOID HandleUnknownEvent(PDOKAN_IO_EVENT IoEvent) {
   const ULONG64 serial = IoEvent->EventContext->SerialNumber;
-  DokanDbgPrintW(
+  DokanLogPrintW(
+      DOKAN_LOG_LEVEL_WARNING,
       L"Dokan Warning: Unsupported IRP 0x%x (serial %llu), event Info = "
       L"0x%p.\n",
       (unsigned int)IoEvent->EventContext->MajorFunction,

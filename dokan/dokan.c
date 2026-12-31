@@ -40,23 +40,186 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
   if (((src) & (kernelBit)) == (kernelBit))                                    \
   (dest) |= (userBit)
 
-// DokanOptions->DebugMode is ON?
-BOOL g_DebugMode = TRUE;
+#define DOKAN_INIT_FLAG_VALID_MASK \
+  (DOKAN_INIT_FLAG_DEBUG | DOKAN_INIT_FLAG_STDERR)
 
-// DokanOptions->UseStdErr is ON?
-BOOL g_UseStdErr = FALSE;
+C_ASSERT(sizeof(DOKAN_INIT_OPTIONS) == DOKAN_INIT_OPTIONS_V3_0_SIZE);
+C_ASSERT(sizeof(DOKAN_INIT_OPTIONS) == 8u + 2u * sizeof(PVOID));
+C_ASSERT(offsetof(DOKAN_INIT_OPTIONS, LogContext) + sizeof(PVOID) ==
+         sizeof(DOKAN_INIT_OPTIONS));
 
-// Dokan DLL critical section
+// Keep the shared PRIVATE control-export function-pointer typedefs in
+// dokan/dokanc.h locked to the exported prototypes across all architectures.
+_Static_assert(_Generic(&DokanServiceInstall,
+                       DOKAN_SERVICE_INSTALL_FN: 1,
+                       default: 0) == 1,
+               "DOKAN_SERVICE_INSTALL_FN must match DokanServiceInstall");
+_Static_assert(_Generic(&DokanServiceDelete,
+                       DOKAN_SERVICE_DELETE_FN: 1,
+                       default: 0) == 1,
+               "DOKAN_SERVICE_DELETE_FN must match DokanServiceDelete");
+_Static_assert(_Generic(&DokanDriverUnload,
+                       DOKAN_DRIVER_UNLOAD_FN: 1,
+                       default: 0) == 1,
+               "DOKAN_DRIVER_UNLOAD_FN must match DokanDriverUnload");
+_Static_assert(
+    _Generic(&DokanNetworkProviderInstall,
+            DOKAN_NETWORK_PROVIDER_INSTALL_FN: 1,
+            default: 0) == 1,
+    "DOKAN_NETWORK_PROVIDER_INSTALL_FN must match DokanNetworkProviderInstall");
+_Static_assert(_Generic(&DokanNetworkProviderUninstall,
+                       DOKAN_NETWORK_PROVIDER_UNINSTALL_FN: 1,
+                       default: 0) == 1,
+               "DOKAN_NETWORK_PROVIDER_UNINSTALL_FN must match "
+               "DokanNetworkProviderUninstall");
+_Static_assert(_Generic(&DokanSetDebugMode,
+                       DOKAN_SET_DEBUG_MODE_FN: 1,
+                       default: 0) == 1,
+               "DOKAN_SET_DEBUG_MODE_FN must match DokanSetDebugMode");
+
+// Process-wide lifecycle and log sink state.
+// Lock order (g_LogLock is a leaf library lock):
+//   g_LifecycleLock -> g_InstanceCriticalSection -> g_LogLock
+//   openInfo->DirScanLock -> openInfo->CriticalSection -> g_LogLock
+// g_LogFlags packs DOKAN_INIT_FLAG_DEBUG and DOKAN_INIT_FLAG_STDERR into one
+// LONG updated with a single InterlockedExchange (preventing torn flag pairs
+// across concurrent callers) and read with ReadNoFence so disabled DbgPrint
+// sites stay a single fence-free load (inlined in Release builds via
+// WholeProgramOptimization) and flag-only updates never block on an active
+// LogCallback. g_LogLock is held shared across LogCallback invocations so the
+// final DokanShutdown (acquiring it exclusive) waits for every in-flight
+// callback, including detached DokanBroadcastCallback workers, before
+// returning.
+static SRWLOCK g_LifecycleLock = SRWLOCK_INIT;
+static SRWLOCK g_LogLock = SRWLOCK_INIT;
+static volatile LONG g_LogFlags = 0;
+static DOKAN_LOG_CALLBACK g_LogCallback = NULL;
+static PVOID g_LogContext = NULL;
+static __declspec(thread) BOOL g_InLogCallback = FALSE;
+
+// Dokan DLL critical section (initialized on 0 -> 1 DokanInit, deleted on
+// 1 -> 0 DokanShutdown).
 CRITICAL_SECTION g_InstanceCriticalSection;
 
 // Global linked list of mounted Dokan instances
 LIST_ENTRY g_InstanceList;
 
-volatile LONG g_DokanInitialized = 0;
+// Reference count guarded by g_LifecycleLock for all writes; read atomically in
+// DokanCreateFileSystem so uninitialized callers fail without locking.
+static volatile LONG g_DokanInitialized = 0;
 
-VOID DOKANAPI DokanUseStdErr(BOOL Status) { g_UseStdErr = Status; }
+BOOL DokanIsDebugLogEnabled(VOID) {
+  return ((ULONG)ReadNoFence(&g_LogFlags) & DOKAN_INIT_FLAG_DEBUG) != 0u;
+}
 
-VOID DOKANAPI DokanDebugMode(BOOL Status) { g_DebugMode = Status; }
+static VOID DokanSetProcessLogFlags(BOOL DebugMode, BOOL UseStdErr) {
+  const ULONG flags = (DebugMode ? DOKAN_INIT_FLAG_DEBUG : 0u) |
+                      (UseStdErr ? DOKAN_INIT_FLAG_STDERR : 0u);
+  (void)InterlockedExchange(&g_LogFlags, (LONG)flags);
+}
+
+static VOID DokanSetProcessLogSink(BOOL DebugMode, BOOL UseStdErr,
+                                   _In_opt_ DOKAN_LOG_CALLBACK LogCallback,
+                                   _In_opt_ PVOID LogContext) {
+  AcquireSRWLockExclusive(&g_LogLock);
+  g_LogCallback = LogCallback;
+  g_LogContext = (LogCallback != NULL) ? LogContext : NULL;
+  DokanSetProcessLogFlags(DebugMode, UseStdErr);
+  ReleaseSRWLockExclusive(&g_LogLock);
+}
+
+static BOOL InvokeLogCallbackFromAnsi(_In_ DOKAN_LOG_CALLBACK Callback,
+                                      _In_opt_ PVOID Context, _In_ ULONG Level,
+                                      _In_z_ LPCSTR Message) {
+  WCHAR stackBuffer[256];
+  WCHAR *heapBuffer = NULL;
+  int needed = MultiByteToWideChar(CP_ACP, 0, Message, -1, NULL, 0);
+  if (needed <= 0) {
+    return FALSE;
+  }
+  WCHAR *target = stackBuffer;
+  if ((size_t)needed > ARRAYSIZE(stackBuffer)) {
+    if ((size_t)needed > SIZE_MAX / sizeof(WCHAR)) {
+      return FALSE;
+    }
+    heapBuffer = (WCHAR *)malloc((size_t)needed * sizeof(WCHAR));
+    if (heapBuffer == NULL) {
+      return FALSE;
+    }
+    target = heapBuffer;
+  }
+  int written = MultiByteToWideChar(CP_ACP, 0, Message, -1, target, needed);
+  if (written > 0) {
+    g_InLogCallback = TRUE;
+    Callback(Level, target, Context);
+    g_InLogCallback = FALSE;
+  }
+  free(heapBuffer);
+  return written > 0;
+}
+
+static VOID DokanWriteBuiltInLog(BOOL UseStdErr, _In_opt_z_ LPCSTR MessageA,
+                                 _In_opt_z_ LPCWSTR MessageW) {
+  if (MessageW != NULL) {
+    if (UseStdErr) {
+      fputws(MessageW, stderr);
+      fflush(stderr);
+    } else {
+      OutputDebugStringW(MessageW);
+    }
+    return;
+  }
+  if (MessageA != NULL) {
+    if (UseStdErr) {
+      fputs(MessageA, stderr);
+      fflush(stderr);
+    } else {
+      OutputDebugStringA(MessageA);
+    }
+  }
+}
+
+static VOID DokanLogWrite(_In_ ULONG Level, _In_opt_z_ LPCSTR MessageA,
+                          _In_opt_z_ LPCWSTR MessageW) {
+  if ((MessageA == NULL && MessageW == NULL) || g_InLogCallback) {
+    return;
+  }
+  const DWORD savedError = GetLastError();
+  BOOL handled = FALSE;
+  AcquireSRWLockShared(&g_LogLock);
+  const ULONG flags = (ULONG)ReadNoFence(&g_LogFlags);
+  if (Level == DOKAN_LOG_LEVEL_DEBUG && (flags & DOKAN_INIT_FLAG_DEBUG) == 0u) {
+    ReleaseSRWLockShared(&g_LogLock);
+    SetLastError(savedError);
+    return;
+  }
+  const BOOL useStdErr = (flags & DOKAN_INIT_FLAG_STDERR) != 0u;
+  DOKAN_LOG_CALLBACK callback = g_LogCallback;
+  PVOID context = g_LogContext;
+  if (callback != NULL) {
+    if (MessageW != NULL) {
+      g_InLogCallback = TRUE;
+      callback(Level, MessageW, context);
+      g_InLogCallback = FALSE;
+      handled = TRUE;
+    } else {
+      handled = InvokeLogCallbackFromAnsi(callback, context, Level, MessageA);
+    }
+  }
+  ReleaseSRWLockShared(&g_LogLock);
+  if (!handled) {
+    DokanWriteBuiltInLog(useStdErr, MessageA, MessageW);
+  }
+  SetLastError(savedError);
+}
+
+VOID DokanLogWriteA(_In_ ULONG Level, _In_z_ LPCSTR Message) {
+  DokanLogWrite(Level, Message, NULL);
+}
+
+VOID DokanLogWriteW(_In_ ULONG Level, _In_z_ LPCWSTR Message) {
+  DokanLogWrite(Level, NULL, Message);
+}
 
 VOID DispatchDriverLogs(PDOKAN_IO_EVENT IoEvent) {
   const EVENT_CONTEXT *eventContext = IoEvent->EventContext;
@@ -118,9 +281,10 @@ NewDokanInstance(BOOL CaseSensitive, BOOL UseAltStream) {
   {
     PTP_POOL threadPool = GetThreadPool();
     if (!threadPool) {
-      DokanDbgPrint("Dokan Error: Cannot create Dokan instance because the "
-                    "thread pool hasn't been created.\n");
       LeaveCriticalSection(&g_InstanceCriticalSection);
+      DokanDbgPrint(
+          "Dokan Error: Cannot create Dokan instance because the "
+          "thread pool hasn't been created.\n");
       DokanOpenTableDestroy(&dokanInstance->OpenTable, NULL);
       DeleteCriticalSection(&dokanInstance->CriticalSection);
       CloseHandle(dokanInstance->DeviceClosedWaitHandle);
@@ -131,9 +295,9 @@ NewDokanInstance(BOOL CaseSensitive, BOOL UseAltStream) {
     dokanInstance->ThreadInfo.ThreadPool = threadPool;
     dokanInstance->ThreadInfo.CleanupGroup = CreateThreadpoolCleanupGroup();
     if (!dokanInstance->ThreadInfo.CleanupGroup) {
+      LeaveCriticalSection(&g_InstanceCriticalSection);
       DokanDbgPrint(
           "Dokan Error: Failed to create thread pool cleanup group.\n");
-      LeaveCriticalSection(&g_InstanceCriticalSection);
       DokanOpenTableDestroy(&dokanInstance->OpenTable, NULL);
       DeleteCriticalSection(&dokanInstance->CriticalSection);
       CloseHandle(dokanInstance->DeviceClosedWaitHandle);
@@ -878,20 +1042,25 @@ int DOKANAPI DokanCreateFileSystem(_In_ PDOKAN_OPTIONS DokanOptions,
     *DokanInstance = NULL;
   }
 
-  if (InterlockedAdd(&g_DokanInitialized, 0) <= 0) {
-    RaiseException(DOKAN_EXCEPTION_NOT_INITIALIZED, 0, 0, NULL);
+  if (InterlockedCompareExchange(&g_DokanInitialized, 0, 0) <= 0) {
+    SetLastError(ERROR_NOT_READY);
+    return DOKAN_NOT_INITIALIZED_ERROR;
   }
 
-  g_DebugMode = (DokanOptions->Options & DOKAN_OPTION_DEBUG) != 0;
-  g_UseStdErr = (DokanOptions->Options & DOKAN_OPTION_STDERR) != 0;
+  // Keep legacy DOKAN_OPTION_DEBUG/DOKAN_OPTION_STDERR updates on the
+  // process-default sink until per-instance DOKAN_OPTIONS logging replaces
+  // them; any LogCallback registered in DokanInit stays intact.
+  const BOOL debugMode = (DokanOptions->Options & DOKAN_OPTION_DEBUG) != 0;
+  const BOOL useStdErr = (DokanOptions->Options & DOKAN_OPTION_STDERR) != 0;
+  DokanSetProcessLogFlags(debugMode, useStdErr);
 
-  if (g_DebugMode) {
+  if (debugMode) {
     DbgPrintW(L"Dokan: debug mode on\n");
   }
 
-  if (g_UseStdErr) {
+  if (useStdErr) {
     DbgPrintW(L"Dokan: use stderr\n");
-    g_DebugMode = TRUE;
+    DokanSetProcessLogFlags(/*DebugMode=*/TRUE, /*UseStdErr=*/TRUE);
   }
 
   int optionStatus = ValidateCreateFileSystemMountOptions(DokanOptions);
@@ -1569,7 +1738,7 @@ BOOL DOKANAPI DokanSetDebugMode(ULONG Mode) {
                       sizeof(ULONG), NULL, 0, &returnedLength);
 }
 
-BOOL DOKANAPI DokanMountPointsCleanUp(void) {
+BOOL DokanMountPointsCleanUp(VOID) {
   ULONG returnedLength;
   return SendToDevice(DOKAN_GLOBAL_DEVICE_NAME, FSCTL_MOUNTPOINT_CLEANUP, NULL,
                       0, NULL, 0, &returnedLength);
@@ -1930,54 +2099,122 @@ VOID DOKANAPI DokanMapKernelToUserCreateFileFlags(
   }
 }
 
-VOID DOKANAPI DokanInit(void) {
+static BOOL ValidateAndCopyInitOptions(
+    _In_opt_ const DOKAN_INIT_OPTIONS *Options,
+    _Out_ PDOKAN_INIT_OPTIONS Snapshot) {
+  ZeroMemory(Snapshot, sizeof(*Snapshot));
+  Snapshot->StructSize = (ULONG)sizeof(*Snapshot);
+  if (Options == NULL) {
+    return TRUE;
+  }
+  const ULONG structSize = Options->StructSize;
+  if (structSize < DOKAN_INIT_OPTIONS_V3_0_SIZE ||
+      (structSize % (ULONG)sizeof(PVOID)) != 0u) {
+    return FALSE;
+  }
+  // Copy the 3.0 prefix once before checking Flags so caller fields are not
+  // re-read after validation (C_ASSERT above pins sizeof == V3_0_SIZE).
+  memcpy(Snapshot, Options, DOKAN_INIT_OPTIONS_V3_0_SIZE);
+  if ((Snapshot->Flags & ~DOKAN_INIT_FLAG_VALID_MASK) != 0u) {
+    return FALSE;
+  }
+  const UCHAR *bytes = (const UCHAR *)Options;
+  for (ULONG i = (ULONG)sizeof(DOKAN_INIT_OPTIONS); i < structSize; ++i) {
+    if (bytes[i] != 0u) {
+      return FALSE;
+    }
+  }
+  Snapshot->StructSize = (ULONG)sizeof(*Snapshot);
+  return TRUE;
+}
+
+int DOKANAPI DokanInit(_In_opt_ const DOKAN_INIT_OPTIONS *Options) {
   // Ensure 64-byte Buffer alignment matches AllocAlignedEventResult.
   assert(FIELD_OFFSET(EVENT_INFORMATION, Buffer) == 128);
 
-  // this is not as safe as a critical section so to some degree we rely on
-  // the user to do the right thing
-  LONG initRefCount = InterlockedIncrement(&g_DokanInitialized);
-  if (initRefCount <= 0) {
-    RaiseException(DOKAN_EXCEPTION_INITIALIZATION_FAILED,
-                   EXCEPTION_NONCONTINUABLE, 0, NULL);
-    return;
-  }
-  if (initRefCount > 1) {
-    return;
+  DOKAN_INIT_OPTIONS snapshot;
+  if (!ValidateAndCopyInitOptions(Options, &snapshot)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return DOKAN_INVALID_PARAMETER_ERROR;
   }
 
-  (void)InitializeCriticalSectionAndSpinCount(&g_InstanceCriticalSection,
-                                              0x80000400);
+  AcquireSRWLockExclusive(&g_LifecycleLock);
+  const LONG currentRefCount =
+      InterlockedCompareExchange(&g_DokanInitialized, 0, 0);
+  if (currentRefCount == LONG_MAX) {
+    ReleaseSRWLockExclusive(&g_LifecycleLock);
+    SetLastError(ERROR_ARITHMETIC_OVERFLOW);
+    return DOKAN_RESOURCE_ERROR;
+  }
+  if (currentRefCount > 0) {
+    (void)InterlockedExchange(&g_DokanInitialized, currentRefCount + 1);
+    ReleaseSRWLockExclusive(&g_LifecycleLock);
+    return DOKAN_SUCCESS;
+  }
+
+  if (!InitializeCriticalSectionAndSpinCount(&g_InstanceCriticalSection,
+                                             0x80000400)) {
+    DWORD lastError = GetLastError();
+    ReleaseSRWLockExclusive(&g_LifecycleLock);
+    SetLastError(lastError != ERROR_SUCCESS ? lastError : ERROR_OUTOFMEMORY);
+    return DOKAN_RESOURCE_ERROR;
+  }
 
   InitializeListHead(&g_InstanceList);
-  EnterCriticalSection(&g_InstanceCriticalSection);
-  { InitializePool(); }
-  LeaveCriticalSection(&g_InstanceCriticalSection);
+  if (InitializePool() != DOKAN_SUCCESS) {
+    DWORD lastError = GetLastError();
+    DeleteCriticalSection(&g_InstanceCriticalSection);
+    ReleaseSRWLockExclusive(&g_LifecycleLock);
+    SetLastError(lastError != ERROR_SUCCESS ? lastError : ERROR_OUTOFMEMORY);
+    return DOKAN_RESOURCE_ERROR;
+  }
+
+  // Publish the caller's log sink only after resource setup succeeds so a
+  // failed DokanInit leaves process-default logging untouched.
+  DokanSetProcessLogSink((snapshot.Flags & DOKAN_INIT_FLAG_DEBUG) != 0u,
+                         (snapshot.Flags & DOKAN_INIT_FLAG_STDERR) != 0u,
+                         snapshot.LogCallback, snapshot.LogContext);
+  (void)InterlockedExchange(&g_DokanInitialized, 1);
+  ReleaseSRWLockExclusive(&g_LifecycleLock);
+  return DOKAN_SUCCESS;
 }
 
-VOID DOKANAPI DokanShutdown(void) {
-  LONG initRefCount = InterlockedDecrement(&g_DokanInitialized);
-  if (initRefCount < 0) {
-    RaiseException(DOKAN_EXCEPTION_SHUTDOWN_FAILED, EXCEPTION_NONCONTINUABLE, 0,
-                   NULL);
-    return;
+int DOKANAPI DokanShutdown(VOID) {
+  AcquireSRWLockExclusive(&g_LifecycleLock);
+  const LONG currentRefCount =
+      InterlockedCompareExchange(&g_DokanInitialized, 0, 0);
+  if (currentRefCount <= 0) {
+    ReleaseSRWLockExclusive(&g_LifecycleLock);
+    SetLastError(ERROR_NOT_READY);
+    return DOKAN_NOT_INITIALIZED_ERROR;
   }
-  if (initRefCount > 0) {
-    return;
+  if (currentRefCount > 1) {
+    (void)InterlockedExchange(&g_DokanInitialized, currentRefCount - 1);
+    ReleaseSRWLockExclusive(&g_LifecycleLock);
+    return DOKAN_SUCCESS;
   }
 
+  (void)InterlockedExchange(&g_DokanInitialized, 0);
   EnterCriticalSection(&g_InstanceCriticalSection);
-  {
-    while (!IsListEmpty(&g_InstanceList)) {
-      PLIST_ENTRY entry = RemoveHeadList(&g_InstanceList);
-      PDOKAN_INSTANCE dokanInstance =
-          CONTAINING_RECORD(entry, DOKAN_INSTANCE, ListEntry);
-      DokanCloseHandle((DOKAN_HANDLE)dokanInstance);
-    }
-    CleanupPool();
+  while (!IsListEmpty(&g_InstanceList)) {
+    PLIST_ENTRY entry = RemoveHeadList(&g_InstanceList);
+    // Detach the link before DokanCloseHandle -> DeleteDokanInstance runs
+    // RemoveEntryList on it.
+    InitializeListHead(entry);
+    PDOKAN_INSTANCE dokanInstance =
+        CONTAINING_RECORD(entry, DOKAN_INSTANCE, ListEntry);
+    DokanCloseHandle((DOKAN_HANDLE)dokanInstance);
   }
+  CleanupPool();
   LeaveCriticalSection(&g_InstanceCriticalSection);
   DeleteCriticalSection(&g_InstanceCriticalSection);
+
+  // Stop new debug-level emissions first, then clear the sink under g_LogLock
+  // exclusive so all in-flight LogCallback calls finish before returning.
+  (void)InterlockedAnd(&g_LogFlags, (LONG)(~DOKAN_INIT_FLAG_DEBUG));
+  DokanSetProcessLogSink(/*DebugMode=*/FALSE, /*UseStdErr=*/FALSE, NULL, NULL);
+  ReleaseSRWLockExclusive(&g_LifecycleLock);
+  return DOKAN_SUCCESS;
 }
 
 // Matches Prefix (without trailing backslashes) case-insensitively using

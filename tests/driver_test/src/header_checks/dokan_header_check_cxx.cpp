@@ -109,6 +109,13 @@ static_assert(sizeof(DOKAN_HC_STR(WIN32_NO_STATUS)) == 1,
 #error "dokan/dokan.h must not leak DOKAN_RESTORE_WIN32_NO_STATUS_"
 #endif
 
+#if defined(DOKAN_EXCEPTION_NOT_INITIALIZED) ||       \
+    defined(DOKAN_EXCEPTION_INITIALIZATION_FAILED) || \
+    defined(DOKAN_EXCEPTION_SHUTDOWN_FAILED)
+#error "dokan/dokan.h must not expose removed DOKAN_EXCEPTION_* macros"
+#endif
+
+#include <cstddef>
 #include <string_view>
 #include <type_traits>
 
@@ -142,6 +149,9 @@ static_assert(-DOKAN_START_ERROR == 4);
 static_assert(-DOKAN_MOUNT_ERROR == 5);
 static_assert(-DOKAN_MOUNT_POINT_ERROR == 6);
 static_assert(-DOKAN_VERSION_ERROR == 7);
+static_assert(-DOKAN_NOT_INITIALIZED_ERROR == 8);
+static_assert(-DOKAN_INVALID_PARAMETER_ERROR == 9);
+static_assert(-DOKAN_RESOURCE_ERROR == 10);
 static_assert(std::string_view(DOKAN_HC_STR(DOKAN_ERROR)) == "(-1)");
 static_assert(std::string_view(DOKAN_HC_STR(DOKAN_DRIVE_LETTER_ERROR)) ==
               "(-2)");
@@ -152,6 +162,36 @@ static_assert(std::string_view(DOKAN_HC_STR(DOKAN_MOUNT_ERROR)) == "(-5)");
 static_assert(std::string_view(DOKAN_HC_STR(DOKAN_MOUNT_POINT_ERROR)) ==
               "(-6)");
 static_assert(std::string_view(DOKAN_HC_STR(DOKAN_VERSION_ERROR)) == "(-7)");
+static_assert(std::string_view(DOKAN_HC_STR(DOKAN_NOT_INITIALIZED_ERROR)) ==
+              "(-8)");
+static_assert(std::string_view(DOKAN_HC_STR(DOKAN_INVALID_PARAMETER_ERROR)) ==
+              "(-9)");
+static_assert(std::string_view(DOKAN_HC_STR(DOKAN_RESOURCE_ERROR)) == "(-10)");
+
+// Log level and initialization option constants and layout (16 B on Win32,
+// 24 B on x64/ARM64, zero implicit padding even under ambient pack(1)).
+static_assert(DOKAN_LOG_LEVEL_DEFAULT == 0u);
+static_assert(DOKAN_LOG_LEVEL_ERROR == 1u);
+static_assert(DOKAN_LOG_LEVEL_WARNING == 2u);
+static_assert(DOKAN_LOG_LEVEL_INFO == 3u);
+static_assert(DOKAN_LOG_LEVEL_DEBUG == 4u);
+static_assert(DOKAN_INIT_FLAG_DEBUG == (1u << 0));
+static_assert(DOKAN_INIT_FLAG_STDERR == (1u << 1));
+static_assert(sizeof(DOKAN_INIT_OPTIONS) == (sizeof(void *) == 8 ? 24u : 16u));
+static_assert(alignof(DOKAN_INIT_OPTIONS) == sizeof(void *));
+static_assert(DOKAN_INIT_OPTIONS_V3_0_SIZE == sizeof(DOKAN_INIT_OPTIONS));
+static_assert(offsetof(DOKAN_INIT_OPTIONS, StructSize) == 0u);
+static_assert(offsetof(DOKAN_INIT_OPTIONS, Flags) == 4u);
+static_assert(offsetof(DOKAN_INIT_OPTIONS, LogCallback) == 8u);
+static_assert(offsetof(DOKAN_INIT_OPTIONS, LogContext) == 8u + sizeof(void *));
+static_assert(offsetof(DOKAN_INIT_OPTIONS, LogContext) + sizeof(PVOID) ==
+              sizeof(DOKAN_INIT_OPTIONS));
+static_assert(std::is_same_v<PDOKAN_INIT_OPTIONS, DOKAN_INIT_OPTIONS *>);
+static_assert(std::is_same_v<DOKAN_LOG_CALLBACK,
+                             VOID(DOKAN_CALLBACK *)(ULONG, LPCWSTR, PVOID)>);
+static_assert(std::is_same_v<decltype(&DokanInit),
+                             int(__stdcall *)(const DOKAN_INIT_OPTIONS *)>);
+static_assert(std::is_same_v<decltype(&DokanShutdown), int(__stdcall *)()>);
 
 // Published IRP timeout constants (exercised against the driver in
 // cancel_test.cpp).

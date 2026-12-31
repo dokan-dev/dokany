@@ -308,8 +308,9 @@ class ScopedSetFileHarness {
 
 extern "C" {
 
-BOOL g_DebugMode = FALSE;
-BOOL g_UseStdErr = FALSE;
+BOOL DokanIsDebugLogEnabled() { return FALSE; }
+VOID DokanLogWriteA(ULONG, LPCSTR) {}
+VOID DokanLogWriteW(ULONG, LPCWSTR) {}
 
 PEVENT_INFORMATION AllocAlignedEventResult(size_t Size) {
   ++g_stub.aligned_alloc_calls;
