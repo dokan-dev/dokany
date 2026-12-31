@@ -51,6 +51,12 @@ int RunSubprocessHelper(const std::wstring &mode,
 // Builds a unique process-scoped kernel object name ("Local\dokan_dt_...").
 std::wstring MakeUniqueKernelObjectName(std::wstring_view tag);
 
+// Returns the full path of the current executable, or empty on failure.
+std::wstring GetSelfExecutablePath();
+
+// Quotes a single argument for Windows CommandLineToArgvW / MSVC CRT parsing.
+std::wstring QuoteWindowsArg(std::wstring_view arg);
+
 // Owns a child instance of dokan_driver_test.exe bound to a kill-on-close Job
 // Object so test failures or aborts cannot orphan helper processes.
 class ChildHelperProcess {

@@ -1969,6 +1969,9 @@ python3 -B tests/driver_test/scripts/check_known_issues.py --self-test
 echo "=== 10. sys/tools/ci_hygiene_check.py Layer 1 & manifest hygiene ==="
 python3 -B sys/tools/ci_hygiene_check.py --self-test
 
+echo "=== 10b. scripts/ci/check_dokan_exports.py export parity ==="
+python3 -B scripts/ci/check_dokan_exports.py --strict-lf --self-test
+
 echo "=== 11. tests/bench comparator unit tests, v2_baseline.json schema & run_vm_bench.sh ==="
 python3 -B -m unittest discover -s tests/bench/scripts -v
 python3 -B scripts/ci/test_bench_baseline.py

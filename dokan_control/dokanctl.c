@@ -29,6 +29,7 @@ THE SOFTWARE.
 #include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "../dokan/dokan.h"
 #include "../dokan/dokanc.h"
@@ -36,6 +37,42 @@ THE SOFTWARE.
 
 #define DOKAN_DRIVER_FULL_PATH                                                 \
   L"%SystemRoot%\\system32\\drivers\\dokan" DOKAN_MAJOR_API_VERSION L".sys"
+#define DOKAN_DLL_NAME L"dokan" DOKAN_MAJOR_API_VERSION L".dll"
+
+// DOKAN_*_FN typedefs come from dokan/dokanc.h and are compile-time checked
+// against the six PRIVATE control-export prototypes in dokan/dokan.c.
+C_ASSERT(sizeof(DOKAN_SERVICE_INSTALL_FN) == sizeof(FARPROC));
+C_ASSERT(sizeof(DOKAN_SERVICE_DELETE_FN) == sizeof(FARPROC));
+C_ASSERT(sizeof(DOKAN_DRIVER_UNLOAD_FN) == sizeof(FARPROC));
+C_ASSERT(sizeof(DOKAN_NETWORK_PROVIDER_INSTALL_FN) == sizeof(FARPROC));
+C_ASSERT(sizeof(DOKAN_NETWORK_PROVIDER_UNINSTALL_FN) == sizeof(FARPROC));
+C_ASSERT(sizeof(DOKAN_SET_DEBUG_MODE_FN) == sizeof(FARPROC));
+
+// dokanctl statically imports public APIs (such as DokanInit, DokanShutdown,
+// DokanVersion, and DokanRemoveMountPoint) from dokan3.dll without delay-load,
+// so the module is already mapped in this process.
+_Success_(return != FALSE) static BOOL
+    ResolveDokanControlExport(_In_z_ LPCSTR Name,
+                              _Out_writes_bytes_(sizeof(FARPROC)) void *OutFn) {
+  ZeroMemory(OutFn, sizeof(FARPROC));
+  HMODULE module = GetModuleHandleW(DOKAN_DLL_NAME);
+  if (module == NULL) {
+    DWORD err = GetLastError();
+    fwprintf(stderr, L"Failed to locate loaded %ls (error = %lu)\n",
+             DOKAN_DLL_NAME, err);
+    SetLastError(err);
+    return FALSE;
+  }
+  FARPROC proc = GetProcAddress(module, Name);
+  if (proc == NULL) {
+    DWORD err = GetLastError();
+    fprintf(stderr, "Failed to resolve %s (error = %lu)\n", Name, err);
+    SetLastError(err);
+    return FALSE;
+  }
+  memcpy(OutFn, &proc, sizeof(proc));
+  return TRUE;
+}
 
 int ShowUsage() {
   fprintf(stderr,
@@ -83,8 +120,12 @@ int InstallDriver(LPCWSTR driverFullPath) {
     return EXIT_FAILURE;
   }
 
-  if (!DokanServiceInstall(DOKAN_DRIVER_SERVICE, SERVICE_FILE_SYSTEM_DRIVER,
-                           DOKAN_DRIVER_FULL_PATH)) {
+  DOKAN_SERVICE_INSTALL_FN serviceInstall = NULL;
+  if (!ResolveDokanControlExport("DokanServiceInstall", &serviceInstall)) {
+    return EXIT_FAILURE;
+  }
+  if (!serviceInstall(DOKAN_DRIVER_SERVICE, SERVICE_FILE_SYSTEM_DRIVER,
+                      DOKAN_DRIVER_FULL_PATH)) {
     fprintf(stderr, "Driver install failed\n");
     return EXIT_FAILURE;
   }
@@ -95,7 +136,11 @@ int InstallDriver(LPCWSTR driverFullPath) {
 
 int DeleteDokanService(LPCWSTR ServiceName) {
   fwprintf(stdout, L"Removing '%ls'...\n", ServiceName);
-  if (!DokanServiceDelete(ServiceName)) {
+  DOKAN_SERVICE_DELETE_FN serviceDelete = NULL;
+  if (!ResolveDokanControlExport("DokanServiceDelete", &serviceDelete)) {
+    return EXIT_FAILURE;
+  }
+  if (!serviceDelete(ServiceName)) {
     fwprintf(stderr, L"Error removing '%ls'\n", ServiceName);
     return EXIT_FAILURE;
   }
@@ -109,6 +154,159 @@ int DeleteDokanService(LPCWSTR ServiceName) {
        ? towlower((argv)[(index)][1])                                          \
        : L'\0')
 
+static BOOL ParseTargetType(int argc, PWCHAR argv[], _Out_ WCHAR *OutType) {
+  *OutType = L'\0';
+  if (argc < 3 || argv[2] == NULL || argv[2][0] == L'\0') {
+    return FALSE;
+  }
+  WCHAR type = towlower(argv[2][0]);
+  if (type != L'd' && type != L'n' && type != L'a') {
+    return FALSE;
+  }
+  *OutType = type;
+  return TRUE;
+}
+
+static int HandleInstallOption(int argc, PWCHAR argv[],
+                               LPCWSTR driverFullPath) {
+  WCHAR type = L'\0';
+  if (!ParseTargetType(argc, argv, &type)) {
+    return DefaultCaseOption();
+  }
+  int result = EXIT_SUCCESS;
+  if (type == L'd' || type == L'a') {
+    result = InstallDriver(driverFullPath);
+  }
+  if (result != EXIT_SUCCESS || (type != L'n' && type != L'a')) {
+    return result;
+  }
+  DOKAN_NETWORK_PROVIDER_INSTALL_FN npInstall = NULL;
+  if (!ResolveDokanControlExport("DokanNetworkProviderInstall", &npInstall)) {
+    return EXIT_FAILURE;
+  }
+  if (npInstall()) {
+    fprintf(stdout, "Network provider install ok\n");
+  } else {
+    fprintf(stderr, "Network provider install failed\n");
+    result = EXIT_FAILURE;
+  }
+  return result;
+}
+
+static int HandleRemoveOption(int argc, PWCHAR argv[]) {
+  WCHAR type = L'\0';
+  if (!ParseTargetType(argc, argv, &type)) {
+    return DefaultCaseOption();
+  }
+  int result = EXIT_SUCCESS;
+  if (type == L'd' || type == L'a') {
+    result = DeleteDokanService(DOKAN_DRIVER_SERVICE);
+  }
+  if (type != L'n' && type != L'a') {
+    return result;
+  }
+  DOKAN_NETWORK_PROVIDER_UNINSTALL_FN npUninstall = NULL;
+  if (!ResolveDokanControlExport("DokanNetworkProviderUninstall",
+                                 &npUninstall)) {
+    return EXIT_FAILURE;
+  }
+  if (npUninstall()) {
+    fprintf(stdout, "Network provider remove ok\n");
+  } else {
+    fprintf(stderr, "Network provider remove failed\n");
+    result = EXIT_FAILURE;
+  }
+  return result;
+}
+
+static int HandleDebugModeOption(int argc, PWCHAR argv[]) {
+  if (argc < 3 || argv[2] == NULL || argv[2][0] == L'\0') {
+    return DefaultCaseOption();
+  }
+  WCHAR type = towlower(argv[2][0]);
+  if (L'0' > type || type > L'7') {
+    return DefaultCaseOption();
+  }
+  DOKAN_SET_DEBUG_MODE_FN setDebugMode = NULL;
+  if (!ResolveDokanControlExport("DokanSetDebugMode", &setDebugMode)) {
+    return EXIT_FAILURE;
+  }
+  ULONG mode = (ULONG)(type - L'0');
+  if (!setDebugMode(mode)) {
+    fprintf(stderr, "set debug mode failed\n");
+    return EXIT_FAILURE;
+  }
+  fprintf(stdout, "set debug mode ok\n");
+  return EXIT_SUCCESS;
+}
+
+static int HandleUnloadOption(int argc) {
+  if (argc != 2) {
+    return DefaultCaseOption();
+  }
+  DOKAN_DRIVER_UNLOAD_FN driverUnload = NULL;
+  if (!ResolveDokanControlExport("DokanDriverUnload", &driverUnload)) {
+    return EXIT_FAILURE;
+  }
+  if (!driverUnload()) {
+    DWORD err = GetLastError();
+    fprintf(stderr, "Driver unload failed (error = %lu)\n", err);
+    return EXIT_FAILURE;
+  }
+  fprintf(stdout, "Driver unloaded successfully.\n");
+  return EXIT_SUCCESS;
+}
+
+static int HandleListOption(VOID) {
+  ULONG nbRead = 0;
+  PDOKAN_MOUNT_POINT_INFO dokanMountPointInfo =
+      DokanGetMountPointList(FALSE, &nbRead);
+  if (dokanMountPointInfo == NULL) {
+    fwprintf(stderr, L"  Cannot retrieve mount point list.\n");
+    return EXIT_FAILURE;
+  }
+
+  fwprintf(stdout, L"  Mount points: %lu\n", nbRead);
+  for (ULONG p = 0; p < nbRead; ++p) {
+    fwprintf(stdout, L"  %lu# MountPoint: %ls - UNC: %ls - DeviceName: %ls\n",
+             p, dokanMountPointInfo[p].MountPoint,
+             dokanMountPointInfo[p].UNCName, dokanMountPointInfo[p].DeviceName);
+  }
+  DokanReleaseMountPointList(dokanMountPointInfo);
+  return EXIT_SUCCESS;
+}
+
+static int DispatchOption(WCHAR option, int argc, PWCHAR argv[],
+                          LPCWSTR driverFullPath) {
+  switch (option) {
+    // Admin rights required
+    case L'i':
+      return HandleInstallOption(argc, argv, driverFullPath);
+    case L'r':
+      return HandleRemoveOption(argc, argv);
+    case L'd':
+      return HandleDebugModeOption(argc, argv);
+    case L'u':
+      if (argc < 3) {
+        return DefaultCaseOption();
+      }
+      return Unmount(argv[2]);
+    case L's':
+      return HandleUnloadOption(argc);
+
+    // No admin rights required
+    case L'l':
+      return HandleListOption();
+    case L'v':
+      fprintf(stdout, "dokanctl : %s %s\n", __DATE__, __TIME__);
+      fprintf(stdout, "Dokan version : %lu\n", DokanVersion());
+      fprintf(stdout, "Dokan driver version : 0x%lx\n", DokanDriverVersion());
+      return EXIT_SUCCESS;
+    default:
+      return DefaultCaseOption();
+  }
+}
+
 int __cdecl wmain(int argc, PWCHAR argv[]) {
   size_t i;
   WCHAR fileName[MAX_PATH];
@@ -117,8 +315,6 @@ int __cdecl wmain(int argc, PWCHAR argv[]) {
   BOOL isAdmin;
 
   isAdmin = IsUserAnAdmin();
-
-  DokanUseStdErr(TRUE); // Set dokan library debug output
 
   Wow64DisableWow64FsRedirection(&wow64OldValue); // Disable system32 direct
   // setlocale(LC_ALL, "");
@@ -146,120 +342,28 @@ int __cdecl wmain(int argc, PWCHAR argv[]) {
     return EXIT_FAILURE;
   }
 
-  switch (option) {
-  // Admin rights required
-  case L'i': {
-    if (argc < 3 || argv[2] == NULL || argv[2][0] == L'\0') {
-      return DefaultCaseOption();
-    }
-    WCHAR type = towlower(argv[2][0]);
-    int result = EXIT_SUCCESS;
-    if (type != L'd' && type != L'n' && type != L'a') {
-      return DefaultCaseOption();
-    }
-    if (type == L'd' || type == L'a') {
-      result = InstallDriver(driverFullPath);
-    }
-    if (result != EXIT_SUCCESS || (type != L'n' && type != L'a')) {
-      return result;
-    }
-    if (DokanNetworkProviderInstall()) {
-      fprintf(stdout, "Network provider install ok\n");
-    } else {
-      fprintf(stderr, "Network provider install failed\n");
-      result = EXIT_FAILURE;
-    }
-    return result;
+  // Route Dokan library diagnostics (including debug messages) to stderr,
+  // matching prior DokanUseStdErr(TRUE) behavior.
+  DOKAN_INIT_OPTIONS initOptions;
+  ZeroMemory(&initOptions, sizeof(initOptions));
+  initOptions.StructSize = (ULONG)sizeof(initOptions);
+  initOptions.Flags = DOKAN_INIT_FLAG_STDERR | DOKAN_INIT_FLAG_DEBUG;
+  int initStatus = DokanInit(&initOptions);
+  if (initStatus != DOKAN_SUCCESS) {
+    fprintf(stderr, "DokanInit failed (status = %d, error = %lu)\n", initStatus,
+            GetLastError());
+    return EXIT_FAILURE;
   }
 
-  case L'r': {
-    if (argc < 3 || argv[2] == NULL || argv[2][0] == L'\0') {
-      return DefaultCaseOption();
+  int exitCode = DispatchOption(option, argc, argv, driverFullPath);
+
+  int shutdownStatus = DokanShutdown();
+  if (shutdownStatus != DOKAN_SUCCESS) {
+    fprintf(stderr, "DokanShutdown failed (status = %d, error = %lu)\n",
+            shutdownStatus, GetLastError());
+    if (exitCode == EXIT_SUCCESS) {
+      exitCode = EXIT_FAILURE;
     }
-    WCHAR type = towlower(argv[2][0]);
-    int result = EXIT_SUCCESS;
-    if (type != L'd' && type != L'n' && type != L'a') {
-      return DefaultCaseOption();
-    }
-    if (type == L'd' || type == L'a') {
-      result = DeleteDokanService(DOKAN_DRIVER_SERVICE);
-    }
-    if (type == L'n' || type == L'a') {
-      if (DokanNetworkProviderUninstall()) {
-        fprintf(stdout, "Network provider remove ok\n");
-      } else {
-        fprintf(stderr, "Network provider remove failed\n");
-        result = EXIT_FAILURE;
-      }
-    }
-    return result;
   }
-
-  case L'd': {
-    if (argc < 3 || argv[2] == NULL || argv[2][0] == L'\0') {
-      return DefaultCaseOption();
-    }
-    WCHAR type = towlower(argv[2][0]);
-    if (L'0' > type || type > L'7')
-      return DefaultCaseOption();
-
-    ULONG mode = type - L'0';
-    if (DokanSetDebugMode(mode)) {
-      fprintf(stdout, "set debug mode ok\n");
-    } else {
-      fprintf(stderr, "set debug mode failed\n");
-      return EXIT_FAILURE;
-    }
-  } break;
-
-  case L'u': {
-    if (argc < 3) {
-      return DefaultCaseOption();
-    }
-    return Unmount(argv[2]);
-  }
-
-  case L's': {
-    if (argc != 2) {
-      return DefaultCaseOption();
-    }
-    if (!DokanDriverUnload()) {
-      DWORD err = GetLastError();
-      fprintf(stderr, "Driver unload failed (error = %lu)\n", err);
-      return EXIT_FAILURE;
-    }
-    fprintf(stdout, "Driver unloaded successfully.\n");
-    return EXIT_SUCCESS;
-  }
-
-  // No admin rights required
-  case L'l': {
-    ULONG nbRead = 0;
-    PDOKAN_MOUNT_POINT_INFO dokanMountPointInfo =
-        DokanGetMountPointList(FALSE, &nbRead);
-    if (dokanMountPointInfo == NULL) {
-      fwprintf(stderr, L"  Cannot retrieve mount point list.\n");
-      return EXIT_FAILURE;
-    }
-
-    fwprintf(stdout, L"  Mount points: %lu\n", nbRead);
-    for (ULONG p = 0; p < nbRead; ++p)
-      fwprintf(stdout, L"  %lu# MountPoint: %ls - UNC: %ls - DeviceName: %ls\n",
-               p, dokanMountPointInfo[p].MountPoint,
-               dokanMountPointInfo[p].UNCName,
-               dokanMountPointInfo[p].DeviceName);
-    DokanReleaseMountPointList(dokanMountPointInfo);
-  } break;
-
-  case L'v': {
-    fprintf(stdout, "dokanctl : %s %s\n", __DATE__, __TIME__);
-    fprintf(stdout, "Dokan version : %ld\n", DokanVersion());
-    fprintf(stdout, "Dokan driver version : 0x%lx\n", DokanDriverVersion());
-  } break;
-
-  default:
-    return DefaultCaseOption();
-  }
-
-  return EXIT_SUCCESS;
+  return exitCode;
 }

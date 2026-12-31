@@ -29,8 +29,8 @@ namespace dokan_driver_test {
 
 // Dynamically resolved dispatch table for dokan3.dll exports.
 struct DokanApi {
-  using FnInit = VOID(DOKANAPI *)();
-  using FnShutdown = VOID(DOKANAPI *)();
+  using FnInit = int(DOKANAPI *)(const DOKAN_INIT_OPTIONS *);
+  using FnShutdown = int(DOKANAPI *)();
   using FnCreateFileSystem = int(DOKANAPI *)(PDOKAN_OPTIONS, PDOKAN_OPERATIONS,
                                              DOKAN_HANDLE *);
   using FnIsFileSystemRunning = BOOL(DOKANAPI *)(DOKAN_HANDLE);
@@ -84,7 +84,8 @@ struct DokanApi {
 };
 
 // Loads dokan3.dll (explicit override, %DokanLibrary3%\dokan3.dll, or the
-// directory beside the executable) and calls DokanInit()/DokanShutdown() once.
+// directory beside the executable) and calls DokanInit(nullptr)/DokanShutdown()
+// once.
 class DokanRuntime {
  public:
   DokanRuntime() = default;

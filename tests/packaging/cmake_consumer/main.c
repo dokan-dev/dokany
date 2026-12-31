@@ -12,6 +12,18 @@ int main(void) {
             (unsigned long)DOKAN_VERSION, (unsigned long)version);
     return 1;
   }
+  int init_status = DokanInit(NULL);
+  if (init_status != DOKAN_SUCCESS) {
+    fprintf(stderr, "DokanInit(NULL) failed: status=%d error=%lu\n",
+            init_status, (unsigned long)GetLastError());
+    return 1;
+  }
+  int shutdown_status = DokanShutdown();
+  if (shutdown_status != DOKAN_SUCCESS) {
+    fprintf(stderr, "DokanShutdown() failed: status=%d error=%lu\n",
+            shutdown_status, (unsigned long)GetLastError());
+    return 1;
+  }
 #ifdef DOKAN_TEST_FUSE
   int fuse_ver = fuse_version();
   printf("FuseVersion=%d\n", fuse_ver);

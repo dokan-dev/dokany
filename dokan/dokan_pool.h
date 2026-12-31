@@ -41,9 +41,12 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #define DOKAN_EVENT_INFO_128K_SIZE                                             \
   (FIELD_OFFSET(EVENT_INFORMATION, Buffer) + (128 * 1024))
 
-PTP_POOL GetThreadPool();
-int InitializePool();
-VOID CleanupPool();
+PTP_POOL GetThreadPool(VOID);
+// Initializes the shared thread pool and buffer pools. On failure, rolls back
+// all partially initialized state, sets GetLastError(), and returns
+// DOKAN_RESOURCE_ERROR.
+int InitializePool(VOID);
+VOID CleanupPool(VOID);
 
 PDOKAN_IO_BATCH PopIoBatchBuffer();
 DWORD EnsureIoBatchOverlappedEvent(_Inout_ PDOKAN_IO_BATCH IoBatch,

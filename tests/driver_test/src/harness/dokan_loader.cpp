@@ -208,7 +208,15 @@ bool DokanRuntime::Initialize(const std::wstring &override_path,
     ::FreeLibrary(module);
     return false;
   }
-  loaded.Init();
+  const int init_rc = loaded.Init(nullptr);
+  if (init_rc != DOKAN_SUCCESS) {
+    const DWORD err = ::GetLastError();
+    *error_out = "DokanInit(nullptr) failed with status " +
+                 std::to_string(init_rc) + ": " +
+                 fstest::core::FormatWin32Error(err);
+    ::FreeLibrary(module);
+    return false;
+  }
   api_ = std::move(loaded);
   initialized_ = true;
   return true;
@@ -224,7 +232,13 @@ void DokanRuntime::Shutdown() noexcept {
     return;
   }
   if (initialized_ && api_.Shutdown != nullptr) {
-    api_.Shutdown();
+    const int shutdown_rc = api_.Shutdown();
+    if (shutdown_rc != DOKAN_SUCCESS) {
+      std::fprintf(stderr,
+                   "[DokanRuntime] DokanShutdown() failed with status %d "
+                   "(error %lu).\n",
+                   shutdown_rc, ::GetLastError());
+    }
   }
   initialized_ = false;
   if (api_.module != nullptr) {

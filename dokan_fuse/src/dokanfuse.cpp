@@ -5,6 +5,7 @@
 #include "utils.h"
 #include "fusemain.h"
 #include "dokanfuse.h"
+#include <cstring>
 #include <stdio.h>
 
 #if defined(__GNUC__)
@@ -582,8 +583,23 @@ int do_fuse_loop(struct fuse *fs, bool mt) {
   return res;
 }
 
+namespace {
+
+template <typename Fn>
+bool ResolveDokanExport(HMODULE dll, const char *name, Fn *out) {
+  static_assert(sizeof(Fn) == sizeof(FARPROC),
+                "Function pointer size must match FARPROC");
+  FARPROC proc = GetProcAddress(dll, name);
+  if (!proc) return false;
+  std::memcpy(out, &proc, sizeof(proc));
+  return true;
+}
+
+}  // namespace
+
 bool fuse_chan::init() {
-  dokanDll = LoadLibraryW(DOKAN_DLL);
+  if (dokanInitialized) return true;
+  if (!dokanDll) dokanDll = LoadLibraryW(DOKAN_DLL);
   if (!dokanDll)
     return false;
 
@@ -595,26 +611,38 @@ bool fuse_chan::init() {
   if (!ResolvedDokanVersion || ResolvedDokanVersion() < DOKAN_VERSION)
     return false;
 
-  ResolvedDokanInit =
-      reinterpret_cast<DokanInitType>(GetProcAddress(dokanDll, "DokanInit"));
-  ResolvedDokanShutdown = reinterpret_cast<DokanShutdownType>(
-      GetProcAddress(dokanDll, "DokanShutdown"));
-  ResolvedDokanMain = reinterpret_cast<DokanMainType>(GetProcAddress(dokanDll, "DokanMain"));
-  ResolvedDokanUnmount =
-      reinterpret_cast<DokanUnmountType>(GetProcAddress(dokanDll, "DokanUnmount"));
-  ResolvedDokanRemoveMountPoint = reinterpret_cast<DokanRemoveMountPointType>(GetProcAddress(
-    dokanDll, "DokanRemoveMountPoint"));
-
-  if (!ResolvedDokanMain || !ResolvedDokanUnmount ||
-      !ResolvedDokanRemoveMountPoint)
+  DokanInitType dokanInit = nullptr;
+  DokanShutdownType dokanShutdown = nullptr;
+  DokanMainType dokanMain = nullptr;
+  DokanUnmountType dokanUnmount = nullptr;
+  DokanRemoveMountPointType dokanRemoveMountPoint = nullptr;
+  if (!ResolveDokanExport(dokanDll, "DokanInit", &dokanInit) ||
+      !ResolveDokanExport(dokanDll, "DokanShutdown", &dokanShutdown) ||
+      !ResolveDokanExport(dokanDll, "DokanMain", &dokanMain) ||
+      !ResolveDokanExport(dokanDll, "DokanUnmount", &dokanUnmount) ||
+      !ResolveDokanExport(dokanDll, "DokanRemoveMountPoint",
+                          &dokanRemoveMountPoint)) {
     return false;
-  ResolvedDokanInit();
+  }
+  if (dokanInit(nullptr) != DOKAN_SUCCESS) return false;
+
+  // Publish resolved entry points only after DokanInit succeeds so teardown
+  // (fuse_teardown -> fuse_unmount) cannot unmount an unrelated filesystem at
+  // the same mount point after an initialization failure.
+  ResolvedDokanInit = dokanInit;
+  ResolvedDokanShutdown = dokanShutdown;
+  ResolvedDokanMain = dokanMain;
+  ResolvedDokanUnmount = dokanUnmount;
+  ResolvedDokanRemoveMountPoint = dokanRemoveMountPoint;
+  dokanInitialized = true;
   return true;
 }
 
 fuse_chan::~fuse_chan() {
   if (dokanDll) {
-    ResolvedDokanShutdown();
+    if (dokanInitialized && ResolvedDokanShutdown) {
+      (void)ResolvedDokanShutdown();
+    }
     FreeLibrary(dokanDll);
   }
 }
@@ -720,7 +748,7 @@ void fuse_unmount(const char *mountpoint, struct fuse_chan *ch) {
   fuse_chan chan;
   if (!ch) {
     ch = &chan;
-    ch->init();
+    if (!ch->init()) return;
     ch->mountpoint = mountpoint;
   }
 

@@ -46,30 +46,31 @@ struct fuse_session
 	fuse_chan *ch;
 };
 
-struct fuse_chan
-{
-	fuse_chan() = default;
-	~fuse_chan();
-	fuse_chan(fuse_chan &other) = delete;
-	fuse_chan &operator=(const fuse_chan &other) = delete;
+struct fuse_chan {
+  fuse_chan() = default;
+  ~fuse_chan();
+  fuse_chan(fuse_chan &other) = delete;
+  fuse_chan &operator=(const fuse_chan &other) = delete;
 
-	//This method dynamically loads DOKAN functions
-	bool init();
+  // This method dynamically loads DOKAN functions
+  bool init();
 
-	typedef VOID (__stdcall *DokanInitType)();
-	typedef VOID(__stdcall *DokanShutdownType)();
-	typedef int (__stdcall *DokanMainType)(PDOKAN_OPTIONS,PDOKAN_OPERATIONS);
-	typedef BOOL (__stdcall *DokanUnmountType)(WCHAR DriveLetter);
-	typedef BOOL (__stdcall *DokanRemoveMountPointType)(LPCWSTR MountPoint);
-	DokanInitType ResolvedDokanInit = nullptr;
-	DokanShutdownType ResolvedDokanShutdown = nullptr;
-	DokanMainType ResolvedDokanMain = nullptr;
-	DokanUnmountType ResolvedDokanUnmount = nullptr;
-	DokanRemoveMountPointType ResolvedDokanRemoveMountPoint = nullptr;
+  typedef int(__stdcall *DokanInitType)(const DOKAN_INIT_OPTIONS *);
+  typedef int(__stdcall *DokanShutdownType)();
+  typedef int(__stdcall *DokanMainType)(PDOKAN_OPTIONS, PDOKAN_OPERATIONS);
+  typedef BOOL(__stdcall *DokanUnmountType)(WCHAR DriveLetter);
+  typedef BOOL(__stdcall *DokanRemoveMountPointType)(LPCWSTR MountPoint);
+  DokanInitType ResolvedDokanInit = nullptr;
+  DokanShutdownType ResolvedDokanShutdown = nullptr;
+  DokanMainType ResolvedDokanMain = nullptr;
+  DokanUnmountType ResolvedDokanUnmount = nullptr;
+  DokanRemoveMountPointType ResolvedDokanRemoveMountPoint = nullptr;
 
-	std::string mountpoint;
-private:
-	HMODULE dokanDll = nullptr;
+  std::string mountpoint;
+
+ private:
+  HMODULE dokanDll = nullptr;
+  bool dokanInitialized = false;
 };
 
 struct fuse

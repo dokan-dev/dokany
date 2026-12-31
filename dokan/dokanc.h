@@ -24,7 +24,10 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #define DOKANC_H_
 
 #include "dokan.h"
-#include <malloc.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,59 +41,101 @@ extern "C" {
 #define DOKAN_SERVICE_STOP 2
 #define DOKAN_SERVICE_DELETE 3
 
-// DokanOptions->DebugMode is ON?
-extern BOOL g_DebugMode;
+#ifdef DOKAN_EXPORTING
 
-// DokanOptions->UseStdErr is ON?
-extern BOOL g_UseStdErr;
+// Internal process-default log sink implemented in dokan/dokan.c.
+BOOL DokanIsDebugLogEnabled(VOID);
+VOID DokanLogWriteA(_In_ ULONG Level, _In_z_ LPCSTR Message);
+VOID DokanLogWriteW(_In_ ULONG Level, _In_z_ LPCWSTR Message);
 
 #if defined(_MSC_VER) || (defined(__GNUC__) && !defined(__CYGWIN__))
 
-static VOID DokanDbgPrint(LPCSTR format, ...) {
-  const char *outputString = format; // fallback
-  char *buffer = NULL;
-  int length;
-  va_list argp;
+static inline VOID DokanLogPrintVA(_In_ ULONG level, _In_z_ LPCSTR format,
+                                   va_list args) {
+  const DWORD savedError = GetLastError();
+  const char *outputString = format;  // fallback
+  char stackBuffer[512];
+  char *heapBuffer = NULL;
+  va_list countArgs;
+  int count;
 
-  va_start(argp, format);
-  length = _vscprintf(format, argp) + 1;
-  if ((length - 1) != -1) {
-    buffer = (char *)_malloca(length * sizeof(char));
+  va_copy(countArgs, args);
+  count = _vscprintf(format, countArgs);
+  va_end(countArgs);
+
+  if (count >= 0) {
+    size_t capacity = (size_t)count + 1u;
+    char *target = stackBuffer;
+    if (capacity > sizeof(stackBuffer)) {
+      heapBuffer = (char *)malloc(capacity);
+      target = heapBuffer;
+    }
+    if (target != NULL && vsprintf_s(target, capacity, format, args) != -1) {
+      outputString = target;
+    }
   }
-  if (buffer && vsprintf_s(buffer, length, format, argp) != -1) {
-    outputString = buffer;
-  }
-  if (g_UseStdErr)
-    fputs(outputString, stderr);
-  else
-    OutputDebugStringA(outputString);
-  if (buffer)
-    _freea(buffer);
-  va_end(argp);
-  if (g_UseStdErr)
-    fflush(stderr);
+  DokanLogWriteA(level, outputString);
+  free(heapBuffer);
+  SetLastError(savedError);
 }
 
-static VOID DokanDbgPrintW(LPCWSTR format, ...) {
-  const WCHAR *outputString = format; // fallback
-  WCHAR *buffer = NULL;
-  int length;
-  va_list argp;
+static inline VOID DokanLogPrintVW(_In_ ULONG level, _In_z_ LPCWSTR format,
+                                   va_list args) {
+  const DWORD savedError = GetLastError();
+  const WCHAR *outputString = format;  // fallback
+  WCHAR stackBuffer[256];
+  WCHAR *heapBuffer = NULL;
+  va_list countArgs;
+  int count;
 
+  va_copy(countArgs, args);
+  count = _vscwprintf(format, countArgs);
+  va_end(countArgs);
+
+  if (count >= 0) {
+    size_t capacity = (size_t)count + 1u;
+    WCHAR *target = stackBuffer;
+    if (capacity > ARRAYSIZE(stackBuffer)) {
+      if (capacity <= SIZE_MAX / sizeof(WCHAR)) {
+        heapBuffer = (WCHAR *)malloc(capacity * sizeof(WCHAR));
+      }
+      target = heapBuffer;
+    }
+    if (target != NULL && vswprintf_s(target, capacity, format, args) != -1) {
+      outputString = target;
+    }
+  }
+  DokanLogWriteW(level, outputString);
+  free(heapBuffer);
+  SetLastError(savedError);
+}
+
+static inline VOID DokanLogPrintA(_In_ ULONG level, _In_z_ LPCSTR format, ...) {
+  va_list argp;
   va_start(argp, format);
-  length = _vscwprintf(format, argp) + 1;
-  if ((length - 1) != -1) {
-    buffer = (WCHAR *)_malloca(length * sizeof(WCHAR));
-  }
-  if (buffer && vswprintf_s(buffer, length, format, argp) != -1) {
-    outputString = buffer;
-  }
-  if (g_UseStdErr)
-    fputws(outputString, stderr);
-  else
-    OutputDebugStringW(outputString);
-  if (buffer)
-    _freea(buffer);
+  DokanLogPrintVA(level, format, argp);
+  va_end(argp);
+}
+
+static inline VOID DokanLogPrintW(_In_ ULONG level, _In_z_ LPCWSTR format,
+                                  ...) {
+  va_list argp;
+  va_start(argp, format);
+  DokanLogPrintVW(level, format, argp);
+  va_end(argp);
+}
+
+static inline VOID DokanDbgPrint(_In_z_ LPCSTR format, ...) {
+  va_list argp;
+  va_start(argp, format);
+  DokanLogPrintVA(DOKAN_LOG_LEVEL_ERROR, format, argp);
+  va_end(argp);
+}
+
+static inline VOID DokanDbgPrintW(_In_z_ LPCWSTR format, ...) {
+  va_list argp;
+  va_start(argp, format);
+  DokanLogPrintVW(DOKAN_LOG_LEVEL_ERROR, format, argp);
   va_end(argp);
 }
 
@@ -98,8 +143,8 @@ static VOID DokanDbgPrintW(LPCWSTR format, ...) {
 
 #define DbgPrint(...)                                                 \
   do {                                                                \
-    if (g_DebugMode) {                                                \
-      DokanDbgPrint(__VA_ARGS__);                                     \
+    if (DokanIsDebugLogEnabled()) {                                   \
+      DokanLogPrintA(DOKAN_LOG_LEVEL_DEBUG, __VA_ARGS__);             \
     }                                                                 \
   }                                                                   \
   __pragma(warning(push)) __pragma(warning(disable : 4127)) while (0) \
@@ -107,53 +152,54 @@ static VOID DokanDbgPrintW(LPCWSTR format, ...) {
 
 #define DbgPrintW(...)                                                \
   do {                                                                \
-    if (g_DebugMode) {                                                \
-      DokanDbgPrintW(__VA_ARGS__);                                    \
+    if (DokanIsDebugLogEnabled()) {                                   \
+      DokanLogPrintW(DOKAN_LOG_LEVEL_DEBUG, __VA_ARGS__);             \
     }                                                                 \
   }                                                                   \
   __pragma(warning(push)) __pragma(warning(disable : 4127)) while (0) \
       __pragma(warning(pop))
 
-#endif // defined(_MSC_VER)
+#elif defined(__GNUC__)
 
-#if defined(__GNUC__)
-
-#define DbgPrint(format, ...)                                                  \
-  do {                                                                         \
-    if (g_DebugMode) {                                                         \
-      DokanDbgPrint(format, ##__VA_ARGS__);                                    \
-    }                                                                          \
+#define DbgPrint(format, ...)                                       \
+  do {                                                              \
+    if (DokanIsDebugLogEnabled()) {                                 \
+      DokanLogPrintA(DOKAN_LOG_LEVEL_DEBUG, format, ##__VA_ARGS__); \
+    }                                                               \
   } while (0)
 
-#define DbgPrintW(format, ...)                                                 \
-  do {                                                                         \
-    if (g_DebugMode) {                                                         \
-      DokanDbgPrintW(format, ##__VA_ARGS__);                                   \
-    }                                                                          \
+#define DbgPrintW(format, ...)                                      \
+  do {                                                              \
+    if (DokanIsDebugLogEnabled()) {                                 \
+      DokanLogPrintW(DOKAN_LOG_LEVEL_DEBUG, format, ##__VA_ARGS__); \
+    }                                                               \
   } while (0)
 
-#endif // defined(__GNUC__)
+#endif  // defined(_MSC_VER)
 
-#endif // defined(_MSC_VER) || (defined(__GNUC__) && !defined(__CYGWIN__))
+#endif  // defined(_MSC_VER) || (defined(__GNUC__) && !defined(__CYGWIN__))
 
+#endif  // DOKAN_EXPORTING
+
+#ifndef NT_SUCCESS
 #define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
+#endif
 
-/**
- * \brief Output the debug logs to StdErr or not.
+/*
+ * Non-SDK control exports.
  *
- * Note: By default they are sent to the debugger.
+ * The six functions below are exported from dokan3.dll with PRIVATE in
+ * dokan/dokan.def, so they are intentionally omitted from the dokan3.lib import
+ * library and are not part of the public SDK (dokanc.h is not installed).
+ * External callers such as dokanctl must resolve them at runtime via
+ * GetProcAddress rather than linking against dokan3.lib.
  */
-VOID DOKANAPI DokanUseStdErr(BOOL Status);
 
 /**
- * \brief Enable or not the debug logs for the Library.
- */
-VOID DOKANAPI DokanDebugMode(BOOL Status);
-
-/**
- * \brief Create an start a Windows service.
- * 
- * Note: This is only used by dokanctl to install the Dokan driver.
+ * \brief Create and start a Windows service.
+ *
+ * Non-SDK PRIVATE export of dokan3.dll (omitted from dokan3.lib); resolve at
+ * runtime via GetProcAddress. Used by dokanctl to install the Dokan driver.
  */
 BOOL DOKANAPI DokanServiceInstall(LPCWSTR ServiceName, DWORD ServiceType,
                                   LPCWSTR ServiceFullPath);
@@ -161,12 +207,16 @@ BOOL DOKANAPI DokanServiceInstall(LPCWSTR ServiceName, DWORD ServiceType,
 /**
  * \brief Stop and delete a Windows service.
  *
- * Note: This is only used by dokanctl to remove the Dokan driver.
+ * Non-SDK PRIVATE export of dokan3.dll (omitted from dokan3.lib); resolve at
+ * runtime via GetProcAddress. Used by dokanctl to remove the Dokan driver.
  */
 BOOL DOKANAPI DokanServiceDelete(LPCWSTR ServiceName);
 
 /**
  * \brief Request a clean unload of the Dokan kernel driver without rebooting.
+ *
+ * Non-SDK PRIVATE export of dokan3.dll (omitted from dokan3.lib); resolve at
+ * runtime via GetProcAddress.
  *
  * Requires an elevated caller and opens the SCM service handle before sending
  * FSCTL_UNLOAD so failures prior to the request leave the driver untouched.
@@ -195,33 +245,40 @@ BOOL DOKANAPI DokanDriverUnload(VOID);
 /**
  * \brief Install dokan network provider.
  *
- * Note: This is only used by dokanctl.
+ * Non-SDK PRIVATE export of dokan3.dll (omitted from dokan3.lib); resolve at
+ * runtime via GetProcAddress. Used by dokanctl.
  */
-BOOL DOKANAPI DokanNetworkProviderInstall(void);
+BOOL DOKANAPI DokanNetworkProviderInstall(VOID);
 
 /**
  * \brief Uninstall dokan network provider.
  *
- * Note: This is only used by dokanctl.
+ * Non-SDK PRIVATE export of dokan3.dll (omitted from dokan3.lib); resolve at
+ * runtime via GetProcAddress. Used by dokanctl.
  */
-BOOL DOKANAPI DokanNetworkProviderUninstall(void);
+BOOL DOKANAPI DokanNetworkProviderUninstall(VOID);
 
 /**
  * \brief Change the current debug log level in the driver.
  *
- * See DOKAN_DEBUG_* in public.h of the driver folder
- * for the different options.
+ * Non-SDK PRIVATE export of dokan3.dll (omitted from dokan3.lib); resolve at
+ * runtime via GetProcAddress. See DOKAN_DEBUG_* in sys/public.h for the valid
+ * mode bits.
  */
 BOOL DOKANAPI DokanSetDebugMode(ULONG Mode);
 
-/**
- * \brief Force the driver to cleanup mount points
- *
- * During a dirty unmount, it is possible that the driver
- * keeps the used mount point active. The function forces the driver
- * to remove them from the system for being again available for a new mount.
- */
-BOOL DOKANAPI DokanMountPointsCleanUp(void);
+// Function-pointer typedefs for GetProcAddress callers of the six PRIVATE
+// control exports above (checked against the prototypes in dokan/dokan.c).
+// Uses __stdcall directly because DOKANAPI includes __declspec(dllimport)
+// outside DOKAN_EXPORTING.
+typedef BOOL(__stdcall *DOKAN_SERVICE_INSTALL_FN)(LPCWSTR ServiceName,
+                                                  DWORD ServiceType,
+                                                  LPCWSTR ServiceFullPath);
+typedef BOOL(__stdcall *DOKAN_SERVICE_DELETE_FN)(LPCWSTR ServiceName);
+typedef BOOL(__stdcall *DOKAN_DRIVER_UNLOAD_FN)(VOID);
+typedef BOOL(__stdcall *DOKAN_NETWORK_PROVIDER_INSTALL_FN)(VOID);
+typedef BOOL(__stdcall *DOKAN_NETWORK_PROVIDER_UNINSTALL_FN)(VOID);
+typedef BOOL(__stdcall *DOKAN_SET_DEBUG_MODE_FN)(ULONG Mode);
 
 #ifdef __cplusplus
 }

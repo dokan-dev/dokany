@@ -37,8 +37,12 @@ Output: `tests\driver_test\build\bin\Release\dokan_driver_test.exe`.
 
 ## Running
 
-Requires `dokan3.sys` and `dokan3.dll` installed on the machine (ideally inside
-a test VM with `verifier.exe /standard /driver dokan3.sys`):
+Requires an elevated (Administrator) shell for the full suite, `dokan3.sys` and
+`dokan3.dll` installed on the machine, and `dokanctl.exe` located in the same
+directory as the loaded `dokan3.dll` (used by
+`HarnessSmokeTest.DokanCtlVersionListAndPrivateUnloadSmoke`, including
+`dokanctl.exe /s`), ideally inside a test VM with
+`verifier.exe /standard /driver dokan3.sys`:
 
 ```powershell
 .\tests\driver_test\build\bin\Release\dokan_driver_test.exe `
@@ -95,8 +99,12 @@ a test VM with `verifier.exe /standard /driver dokan3.sys`):
   (`"suite": "dokan_driver_test"`).
 - `--verbose`: print full failure traces for expected `XFAIL` tests.
 - `--helper=<mode>`: standalone helper entrypoint (exits before GTest init and
-  without loading `dokan3.dll`). Used for isolated child test helpers (bound to
-  a kill-on-close Job Object) and for CI post-unload inspection via
+  skips default `DokanRuntime` loading of `dokan3.dll`; individual helpers such
+  as `--helper=init-lifecycle` may load `dokan3.dll` explicitly). Helpers
+  launched via `ChildHelperProcess` are bound to a kill-on-close Job Object,
+  while output-capturing helpers such as `--helper=init-lifecycle` run via
+  `RunConsoleCommand` (bounded wait with `TerminateProcess` on timeout, without
+  a Job Object). Also used for CI post-unload inspection via
   `--helper=list-nt-dir --dir=<nt_path>` (consumed by
   `scripts/ci/vm/run_guest_tests.ps1`).
 - All remaining flags (such as `--gtest_filter`, `--gtest_repeat`, and

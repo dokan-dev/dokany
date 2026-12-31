@@ -553,6 +553,15 @@ static void PrintDokanStatus(int Status) {
     case DOKAN_VERSION_ERROR:
       fprintf(stderr, "Version error\n");
       break;
+    case DOKAN_NOT_INITIALIZED_ERROR:
+      fprintf(stderr, "Dokan library is not initialized\n");
+      break;
+    case DOKAN_INVALID_PARAMETER_ERROR:
+      fprintf(stderr, "Invalid parameter\n");
+      break;
+    case DOKAN_RESOURCE_ERROR:
+      fprintf(stderr, "Resource allocation error\n");
+      break;
     default:
       fprintf(stderr, "Unknown error: %d\n", Status);
       break;
@@ -610,9 +619,23 @@ int __cdecl wmain(ULONG argc, PWCHAR argv[]) {
     return EXIT_FAILURE;
   }
 
-  DokanInit();
-  int status = DokanMain(&dokanOptions, &dokanOperations);
-  DokanShutdown();
+  int status = DokanInit(NULL);
+  if (status != DOKAN_SUCCESS) {
+    fwprintf(stderr, L"[Mirror] DokanInit failed (status %d, error %lu)\n",
+             status, GetLastError());
+    MirrorShutdownBackend();
+    PrintDokanStatus(status);
+    return EXIT_FAILURE;
+  }
+  status = DokanMain(&dokanOptions, &dokanOperations);
+  int shutdownStatus = DokanShutdown();
+  if (shutdownStatus != DOKAN_SUCCESS) {
+    fwprintf(stderr, L"[Mirror] DokanShutdown failed (status %d, error %lu)\n",
+             shutdownStatus, GetLastError());
+    if (status == DOKAN_SUCCESS) {
+      status = shutdownStatus;
+    }
+  }
   MirrorShutdownBackend();
   PrintDokanStatus(status);
   return (status == DOKAN_SUCCESS) ? EXIT_SUCCESS : EXIT_FAILURE;
