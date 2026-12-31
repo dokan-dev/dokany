@@ -1325,27 +1325,37 @@ TEST(IoctlSecurityAndBoundsSuite, EventReleaseRejectsUnauthorizedCallers) {
       << fstest::core::FormatNtStatus(inverted_out.status);
   EXPECT_EQ(inverted_out.information, 0u);
 
-  // Even byte length >= sizeof(DOKAN_CONTROL::MountPoint) - 12 * sizeof(WCHAR)
-  // (where MountPoint holds MAX_PATH WCHARs prefixed by "\DosDevices\") must be
-  // rejected with STATUS_BUFFER_OVERFLOW.
-  constexpr USHORT kOverflowMountLen =
-      static_cast<USHORT>((MAX_PATH - 12) * sizeof(WCHAR));
-  std::vector<uint8_t> max_buf(
-      FIELD_OFFSET(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer) +
-          kOverflowMountLen,
-      0);
-  auto *max_str =
-      reinterpret_cast<PDOKAN_UNICODE_STRING_INTERMEDIATE>(max_buf.data());
-  max_str->Length = kOverflowMountLen;
-  max_str->MaximumLength = kOverflowMountLen;
-  std::fill_n(max_str->Buffer, kOverflowMountLen / sizeof(WCHAR), L'X');
-  const FsctlOutcome max_out = SendFsctlBounded(
-      global.value->get(), FSCTL_EVENT_RELEASE, max_buf.data(),
-      static_cast<ULONG>(max_buf.size()), nullptr, 0, timeout_ms);
+  // Raw mount points exceeding 32754 WCHARs (65508 bytes) cannot fit a
+  // NUL-terminated "\DosDevices\"-prefixed UNICODE_STRING (32766 WCHARs + NUL
+  // = 65534 bytes <= UINT16_MAX) and must fail with STATUS_BUFFER_OVERFLOW.
+  // An exact 32754-WCHAR syntactically valid unmounted path must pass
+  // normalization and return STATUS_BUFFER_TOO_SMALL (not found).
+  auto send_global_release_raw = [&](size_t raw_chars) {
+    const std::wstring mp = L"C:\\" + std::wstring(raw_chars - 3u, L'X');
+    const USHORT byte_len = static_cast<USHORT>(mp.size() * sizeof(WCHAR));
+    const size_t data_offset =
+        FIELD_OFFSET(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer);
+    std::vector<uint8_t> buf(data_offset + byte_len, 0u);
+    DOKAN_UNICODE_STRING_INTERMEDIATE hdr{};
+    hdr.Length = byte_len;
+    hdr.MaximumLength = byte_len;
+    std::memcpy(buf.data(), &hdr, data_offset);
+    std::memcpy(buf.data() + data_offset, mp.data(), byte_len);
+    return SendFsctlBounded(global.value->get(), FSCTL_EVENT_RELEASE,
+                            buf.data(), static_cast<ULONG>(buf.size()), nullptr,
+                            0, timeout_ms);
+  };
+  const FsctlOutcome max_out = send_global_release_raw(32755u);
   EXPECT_FALSE(max_out.timed_out);
   EXPECT_EQ(max_out.status, STATUS_BUFFER_OVERFLOW)
       << fstest::core::FormatNtStatus(max_out.status);
   EXPECT_EQ(max_out.information, 0u);
+
+  const FsctlOutcome exact_max_out = send_global_release_raw(32754u);
+  EXPECT_FALSE(exact_max_out.timed_out);
+  EXPECT_EQ(exact_max_out.status, STATUS_BUFFER_TOO_SMALL)
+      << fstest::core::FormatNtStatus(exact_max_out.status);
+  EXPECT_EQ(exact_max_out.information, 0u);
 
   // Mount must remain registered until authorized teardown runs.
   error.clear();
@@ -1512,7 +1522,7 @@ TEST(IoctlSecurityAndBoundsSuite, SetDebugModeValidatesMaskAndRestoresDefault) {
 }
 
 // Verifies DokanGlobalEventRelease rejects zero and short odd byte lengths
-// ({1, 3, 5, 7}) via DokanCoreValidateCountedUtf16LE without touching the
+// ({1, 3, 5, 7}) via DokanCorePlanNormalizeMountPoint without touching the
 // active mount. Pins STATUS_BUFFER_OVERFLOW to match the Length >= 8 odd-length
 // check in EventReleaseRejectsUnauthorizedCallers.
 void AssertGlobalEventReleaseRejectsShortLength(USHORT declared_len,
@@ -9787,37 +9797,49 @@ TEST(IoctlSecurityAndBoundsSuite,
                          PackEventStart(nul_unc), STATUS_INVALID_PARAMETER,
                          timeout_ms);
 
-  RawEventStartParams long_nul_mp;
-  long_nul_mp.mount_point.assign(300, L'a');
-  long_nul_mp.mount_point[100] = L'\0';
-  ExpectEventStartStatus("mp_over_capacity_embedded_nul", global.value->get(),
-                         PackEventStart(long_nul_mp), STATUS_INVALID_PARAMETER,
-                         timeout_ms);
+  // Embedded NULs in over-capacity slices are still rejected as Tier 1
+  // STATUS_INVALID_PARAMETER, including NULs located past the 32754-WCHAR cap.
+  for (const size_t nul_pos : {size_t{100u}, size_t{32760u}}) {
+    RawEventStartParams long_nul_mp;
+    long_nul_mp.mount_point.assign(32767u, L'a');
+    long_nul_mp.mount_point[nul_pos] = L'\0';
+    ExpectEventStartStatus(nul_pos == 100u ? "mp_over_capacity_embedded_nul"
+                                           : "mp_over_capacity_embedded_nul_hi",
+                           global.value->get(), PackEventStart(long_nul_mp),
+                           STATUS_INVALID_PARAMETER, timeout_ms);
+  }
 
   RawEventStartParams long_mp;
-  long_mp.mount_point.assign(300, L'a');
+  long_mp.mount_point.assign(32767u, L'a');
   ExpectEventStartFailedInfo("mp_over_capacity", global.value->get(),
                              PackEventStart(long_mp), STATUS_NAME_TOO_LONG,
                              timeout_ms);
-  // 244..255-WCHAR directory paths exceed the 256-WCHAR normalized buffer once
-  // the 12-WCHAR "\DosDevices\" prefix and NUL are added (243 is the max).
-  for (const size_t total_chars : {size_t{244u}, size_t{255u}}) {
+  // Raw directory paths above 32754 WCHARs exceed the NUL-terminated USHORT
+  // UNICODE_STRING cap (32766 WCHARs + NUL = 65534 bytes) once the 12-WCHAR
+  // "\DosDevices\" prefix is prepended.
+  for (const size_t total_chars : {size_t{32755u}, size_t{32767u}}) {
     RawEventStartParams prefix_long_mp;
     prefix_long_mp.mount_point = L"C:\\" + std::wstring(total_chars - 3u, L'a');
-    ExpectEventStartFailedInfo(
-        total_chars == 244u ? "mp_over_capacity_244" : "mp_over_capacity_255",
-        global.value->get(), PackEventStart(prefix_long_mp),
-        STATUS_NAME_TOO_LONG, timeout_ms);
+    ExpectEventStartFailedInfo(total_chars == 32755u ? "mp_over_capacity_32755"
+                                                     : "mp_over_capacity_32767",
+                               global.value->get(),
+                               PackEventStart(prefix_long_mp),
+                               STATUS_NAME_TOO_LONG, timeout_ms);
   }
-  RawEventStartParams max_mp;
-  max_mp.mount_point = L"C:\\" + std::wstring(240u, L'a');
-  max_mp.flags = DOKAN_EVENT_CURRENT_SESSION | DOKAN_EVENT_MOUNT_MANAGER;
-  ExpectEventStartFailedInfo("mp_at_capacity_243_not_too_long",
-                             global.value->get(), PackEventStart(max_mp),
-                             STATUS_INVALID_PARAMETER, timeout_ms);
+  for (const size_t total_chars :
+       {size_t{244u}, size_t{300u}, size_t{32754u}}) {
+    RawEventStartParams max_mp;
+    max_mp.mount_point = L"C:\\" + std::wstring(total_chars - 3u, L'a');
+    max_mp.flags = DOKAN_EVENT_CURRENT_SESSION | DOKAN_EVENT_MOUNT_MANAGER;
+    const std::string label =
+        "mp_within_capacity_" + std::to_string(total_chars) + "_not_too_long";
+    ExpectEventStartFailedInfo(label.c_str(), global.value->get(),
+                               PackEventStart(max_mp), STATUS_INVALID_PARAMETER,
+                               timeout_ms);
+  }
   RawEventStartParams long_unc;
   long_unc.mount_point = slot.mount_point();
-  long_unc.unc_name = L"\\" + std::wstring(80, L'u');
+  long_unc.unc_name = L"\\" + std::wstring(32766u, L'u');
   ExpectEventStartFailedInfo("unc_over_capacity", global.value->get(),
                              PackEventStart(long_unc), STATUS_NAME_TOO_LONG,
                              timeout_ms);
@@ -9825,6 +9847,12 @@ TEST(IoctlSecurityAndBoundsSuite,
   ExpectEventStartFailedInfo("unc_over_capacity_network", global.value->get(),
                              PackEventStart(long_unc), STATUS_NAME_TOO_LONG,
                              timeout_ms);
+  RawEventStartParams max_unc;
+  max_unc.mount_point = slot.mount_point();
+  max_unc.unc_name = L"\\" + std::wstring(32765u, L'u');
+  ExpectEventStartFailedInfo("unc_at_capacity_32766_not_too_long",
+                             global.value->get(), PackEventStart(max_unc),
+                             STATUS_INVALID_PARAMETER, timeout_ms);
   for (const wchar_t *malformed : {L"1:", L"ab", L"Z/", L"Z:a"}) {
     RawEventStartParams short_bad;
     short_bad.mount_point = malformed;
@@ -10449,6 +10477,284 @@ TEST(IoctlSecurityAndBoundsSuite, MountPointListEncodesNormalizedWireType) {
     ASSERT_TRUE(found) << fstest::core::WideToUtf8(expected_mp);
     EXPECT_EQ(wire_entry.StructSize, DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE);
     EXPECT_EQ(wire_entry.Type, device_type);
+  }
+}
+
+bool FindDecodedRawMountPoint(HANDLE global, const std::wstring &expected_mp,
+                              DWORD timeout_ms, bool *found_out,
+                              RawMountPointEntry *out) {
+  return FindDecodedMountPointRaw(
+      global, timeout_ms,
+      [&expected_mp](const RawMountPointEntry &entry) {
+        return entry.mount_point == expected_mp;
+      },
+      found_out, out);
+}
+
+bool WaitUntilRawMountPointAbsent(HANDLE global,
+                                  const std::wstring &expected_mp,
+                                  DWORD timeout_ms) {
+  return WaitUntilRawMountAbsent(
+      global, timeout_ms, [&expected_mp](const RawMountPointEntry &entry) {
+        return entry.mount_point == expected_mp;
+      });
+}
+
+std::wstring MakeLongMultiComponentDir(size_t total_chars) {
+  std::wstring path = L"C:\\";
+  path.reserve(total_chars);
+  size_t seg_len = 0u;
+  while (path.size() + 3u < total_chars) {
+    if (seg_len == 80u) {
+      path.push_back(L'\\');
+      seg_len = 0u;
+    } else {
+      path.push_back(L'd');
+      ++seg_len;
+    }
+  }
+  path.append(L"END");
+  return path;
+}
+
+std::wstring ToExtendedWin32Path(const std::wstring &path) {
+  if (path.rfind(L"\\\\?\\", 0u) == 0u) {
+    return path;
+  }
+  return L"\\\\?\\" + path;
+}
+
+struct LongRawMountCleanupGuard {
+  HANDLE global = nullptr;
+  EVENT_DRIVER_INFO info{};
+  std::wstring raw_mp;
+  std::wstring expected_wire_mp;
+  DWORD timeout_ms = 0;
+  MountSlot *host_slot = nullptr;
+  bool *still_mounted_out = nullptr;
+  bool armed = true;
+
+  ~LongRawMountCleanupGuard() {
+    if (!armed) {
+      return;
+    }
+    ReleaseDeviceByDriverInfo(info, timeout_ms);
+    bool absent =
+        WaitUntilRawMountPointAbsent(global, expected_wire_mp, timeout_ms);
+    if (!absent) {
+      static_cast<void>(ReleaseMountByNameRaw(global, raw_mp, timeout_ms));
+      absent =
+          WaitUntilRawMountPointAbsent(global, expected_wire_mp, timeout_ms);
+    }
+    if (!absent) {
+      MarkMountAbandoned();
+      MarkHarnessLeaked();
+      RecordFatalTeardownFailure();
+      if (still_mounted_out != nullptr) {
+        *still_mounted_out = true;
+      }
+      if (host_slot != nullptr) {
+        host_slot->Abandon();
+      }
+    }
+  }
+};
+
+struct ExtendedNestedDirsGuard {
+  std::vector<std::wstring> dirs;
+  const bool *keep = nullptr;
+  MountSlot *host_slot = nullptr;
+
+  ~ExtendedNestedDirsGuard() {
+    if (keep != nullptr && *keep) {
+      if (host_slot != nullptr) {
+        host_slot->Abandon();
+      }
+      return;
+    }
+    for (auto it = dirs.rbegin(); it != dirs.rend(); ++it) {
+      const std::wstring ext = ToExtendedWin32Path(*it);
+      const DWORD attrs = ::GetFileAttributesW(ext.c_str());
+      if (attrs != INVALID_FILE_ATTRIBUTES &&
+          (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        if (host_slot != nullptr) {
+          host_slot->Abandon();
+        }
+        return;
+      }
+      static_cast<void>(::RemoveDirectoryW(ext.c_str()));
+    }
+  }
+};
+
+TEST(IoctlSecurityAndBoundsSuite,
+     LongDirectoryMountPointRoundTripsAndReleases) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  // Subcase A: real NTFS directory > MAX_PATH (260 WCHARs) mounted via raw
+  // FSCTL_EVENT_START + DOKAN_EVENT_MOUNT_MANAGER, round-tripped via raw
+  // FSCTL_EVENT_MOUNTPOINT_LIST, collision-checked, and released by name.
+  {
+    SCOPED_TRACE("real_ntfs_long_dir_mount_manager");
+    MountSlot dir_slot;
+    std::string error;
+    ASSERT_TRUE(MountSlot::ReserveJunctionDir(&dir_slot, &error)) << error;
+    SlotAbandonGuard dir_guard(&dir_slot);
+
+    std::wstring long_dir = dir_slot.mount_point();
+    while (long_dir.size() > 3u && long_dir.back() == L'\\') {
+      long_dir.pop_back();
+    }
+    ASSERT_GE(long_dir.size(), 3u);
+    ASSERT_EQ(long_dir[1], L':');
+    ASSERT_EQ(long_dir[2], L'\\');
+
+    bool still_mounted = false;
+    ExtendedNestedDirsGuard nested_guard;
+    nested_guard.keep = &still_mounted;
+    nested_guard.host_slot = &dir_slot;
+    for (int seg = 0; long_dir.size() < 320u; ++seg) {
+      long_dir.push_back(L'\\');
+      long_dir += L"s" + std::to_wstring(seg) + L"_" +
+                  std::wstring(77u, static_cast<wchar_t>(L'a' + (seg % 26)));
+      const std::wstring ext = ToExtendedWin32Path(long_dir);
+      ASSERT_NE(::CreateDirectoryW(ext.c_str(), nullptr), FALSE)
+          << fstest::core::FormatWin32Error(::GetLastError());
+      nested_guard.dirs.push_back(long_dir);
+    }
+    ASSERT_GT(long_dir.size(), size_t{MAX_PATH});
+    const std::wstring ext_long_dir = ToExtendedWin32Path(long_dir);
+    const std::wstring expected_mp = L"\\DosDevices\\" + long_dir;
+
+    RawEventStartParams params;
+    params.mount_point = long_dir;
+    params.flags = DOKAN_EVENT_MOUNT_MANAGER;
+    EVENT_DRIVER_INFO info{};
+    const FsctlOutcome start_out = SendPackedEventStart(
+        global.value->get(), PackEventStart(params), &info, timeout_ms);
+    ASSERT_FALSE(start_out.timed_out);
+    ASSERT_EQ(start_out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(start_out.status);
+    ASSERT_EQ(info.Status, static_cast<ULONG>(DOKAN_MOUNTED))
+        << "detail=" << fstest::core::FormatNtStatus(info.DetailStatus)
+        << " flags=" << info.Flags;
+    LongRawMountCleanupGuard mount_guard{
+        global.value->get(), info,      long_dir,       expected_mp,
+        timeout_ms,          &dir_slot, &still_mounted, true};
+
+    const DWORD mounted_attrs = ::GetFileAttributesW(ext_long_dir.c_str());
+    ASSERT_NE(mounted_attrs, INVALID_FILE_ATTRIBUTES)
+        << fstest::core::FormatWin32Error(::GetLastError());
+    EXPECT_NE(mounted_attrs & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+
+    bool found = false;
+    RawMountPointEntry decoded;
+    ASSERT_TRUE(FindDecodedRawMountPoint(global.value->get(), expected_mp,
+                                         timeout_ms, &found, &decoded));
+    ASSERT_TRUE(found);
+    EXPECT_EQ(decoded.struct_size, DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE);
+    EXPECT_EQ(decoded.type, DOKAN_DISK_FILE_SYSTEM);
+    EXPECT_EQ(decoded.mount_point_length,
+              static_cast<ULONG>(expected_mp.size() * sizeof(WCHAR)));
+    EXPECT_EQ(decoded.unc_name_length, 0u);
+    EXPECT_EQ(decoded.mount_point, expected_mp);
+    EXPECT_TRUE(decoded.unc_name.empty());
+    EXPECT_EQ(decoded.device_name,
+              KernelDeviceToNtPath(ExtractDriverDeviceName(info)));
+
+    RawEventStartParams dup_params;
+    dup_params.mount_point = long_dir;
+    ExpectEventStartFailedInfo("duplicate_long_dir_mount", global.value->get(),
+                               PackEventStart(dup_params),
+                               STATUS_OBJECT_NAME_COLLISION, timeout_ms);
+
+    const FsctlOutcome rel_out =
+        ReleaseMountByNameRaw(global.value->get(), long_dir, timeout_ms);
+    EXPECT_FALSE(rel_out.timed_out);
+    EXPECT_EQ(rel_out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(rel_out.status);
+    ASSERT_TRUE(WaitUntilRawMountPointAbsent(global.value->get(), expected_mp,
+                                             timeout_ms));
+    mount_guard.armed = false;
+    ASSERT_TRUE(WaitUntilMountAbsent(long_dir, timeout_ms));
+
+    const DWORD after_attrs = ::GetFileAttributesW(ext_long_dir.c_str());
+    ASSERT_NE(after_attrs, INVALID_FILE_ATTRIBUTES)
+        << fstest::core::FormatWin32Error(::GetLastError());
+    EXPECT_EQ(after_attrs & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+    dir_guard.Disarm();
+  }
+
+  // Subcase B: exact maximum 32754-WCHAR raw directory mount point (32766
+  // normalized WCHARs = 65532 bytes, 65534-byte MaximumLength with NUL) using
+  // DOKAN_EVENT_CURRENT_SESSION (no Mount Manager / NTFS directory needed).
+  {
+    SCOPED_TRACE("max_32754_raw_dir_current_session");
+    const std::wstring max_dir = MakeLongMultiComponentDir(32754u);
+    ASSERT_EQ(max_dir.size(), 32754u);
+    const std::wstring expected_mp = L"\\DosDevices\\" + max_dir;
+    ASSERT_EQ(expected_mp.size(), 32766u);
+
+    RawEventStartParams params;
+    params.mount_point = max_dir;
+    params.flags = DOKAN_EVENT_CURRENT_SESSION;
+    EVENT_DRIVER_INFO info{};
+    const FsctlOutcome start_out = SendPackedEventStart(
+        global.value->get(), PackEventStart(params), &info, timeout_ms);
+    ASSERT_FALSE(start_out.timed_out);
+    ASSERT_EQ(start_out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(start_out.status);
+    ASSERT_EQ(info.Status, static_cast<ULONG>(DOKAN_MOUNTED))
+        << "detail=" << fstest::core::FormatNtStatus(info.DetailStatus);
+    LongRawMountCleanupGuard mount_guard{
+        global.value->get(), info,    max_dir, expected_mp,
+        timeout_ms,          nullptr, nullptr, true};
+
+    for (const ULONG small_cap : {ULONG{16u * 1024u}, ULONG{64u * 1024u}}) {
+      std::vector<uint8_t> small_buf(small_cap, kRejectPoisonByte);
+      const FsctlOutcome overflow_out =
+          SendFsctlBounded(global.value->get(), FSCTL_EVENT_MOUNTPOINT_LIST,
+                           nullptr, 0, small_buf.data(), small_cap, timeout_ms);
+      EXPECT_FALSE(overflow_out.timed_out);
+      EXPECT_EQ(overflow_out.status, STATUS_BUFFER_OVERFLOW)
+          << "cap=" << small_cap << " "
+          << fstest::core::FormatNtStatus(overflow_out.status);
+      EXPECT_LE(overflow_out.information, small_cap);
+      if (overflow_out.information <= small_cap) {
+        EXPECT_TRUE(AllBytesEqual(small_buf.data(), overflow_out.information,
+                                  small_cap, kRejectPoisonByte));
+      }
+    }
+
+    bool found = false;
+    RawMountPointEntry decoded;
+    ASSERT_TRUE(FindDecodedRawMountPoint(global.value->get(), expected_mp,
+                                         timeout_ms, &found, &decoded));
+    ASSERT_TRUE(found);
+    EXPECT_EQ(decoded.struct_size, DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE);
+    EXPECT_EQ(decoded.type, DOKAN_DISK_FILE_SYSTEM);
+    EXPECT_EQ(decoded.mount_point_length, 65532u);
+    EXPECT_EQ(decoded.unc_name_length, 0u);
+    EXPECT_EQ(decoded.mount_point, expected_mp);
+    EXPECT_TRUE(decoded.unc_name.empty());
+    EXPECT_EQ(decoded.device_name,
+              KernelDeviceToNtPath(ExtractDriverDeviceName(info)));
+
+    ExpectEventStartFailedInfo("duplicate_max_dir_mount", global.value->get(),
+                               PackEventStart(params),
+                               STATUS_OBJECT_NAME_COLLISION, timeout_ms);
+
+    const FsctlOutcome rel_out =
+        ReleaseMountByNameRaw(global.value->get(), max_dir, timeout_ms);
+    EXPECT_FALSE(rel_out.timed_out);
+    EXPECT_EQ(rel_out.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(rel_out.status);
+    ASSERT_TRUE(WaitUntilRawMountPointAbsent(global.value->get(), expected_mp,
+                                             timeout_ms));
+    mount_guard.armed = false;
+    ASSERT_TRUE(WaitUntilMountAbsent(max_dir, timeout_ms));
   }
 }
 

@@ -653,15 +653,24 @@ typedef struct _DokanDiskControlBlock {
 #define MAX_PATH 260
 #endif
 
+// Stack fast-path capacity (in WCHARs, including trailing NUL) for Dokan disk
+// and network device names, covering "\Device\Volume{GUID}\" (54 WCHARs) and
+// up to a 13-WCHAR DOKAN_DEVICE_PREFIX_NAME network device name (71 WCHARs)
+// without pool allocation; callers fall back to DokanAllocZero for longer
+// custom overrides.
+#define DOKAN_DEVICE_NAME_STACK_CHARS 80u
+
 typedef struct _DOKAN_CONTROL {
   // File System Type
   ULONG Type;
-  // Mount point. Can be "M:\" (drive letter) or "C:\mount\dokan" (path in NTFS)
-  WCHAR MountPoint[MAX_PATH];
-  // UNC name used for network volume
-  WCHAR UNCName[64];
-  // Disk Device Name
-  WCHAR DeviceName[64];
+  // Normalized mount point (e.g. "\DosDevices\M:" or "\DosDevices\C:\mnt").
+  // Owned NonPagedPoolNx NUL-terminated buffer when Length > 0 (MaximumLength
+  // == Length + sizeof(WCHAR) <= 65534); {0, 0, NULL} when empty.
+  UNICODE_STRING MountPoint;
+  // UNC name used for network volume (same ownership/NUL invariant).
+  UNICODE_STRING UNCName;
+  // Disk Device Name (same ownership/NUL invariant).
+  UNICODE_STRING DeviceName;
   // Always set on MOUNT_ENTRY
   PDokanDCB Dcb;
   // Always set on MOUNT_ENTRY
@@ -2299,6 +2308,10 @@ NTSTATUS
 DokanSetVolumeSecurity(__in PDEVICE_OBJECT DeviceObject,
                        __in PSECURITY_DESCRIPTOR SecurityDescriptor);
 
+// Creates the disk device object and populates DokanControl. On entry,
+// DokanControl must not hold owned string buffers. On success, the caller owns
+// DokanControl's string buffers and must release them with
+// DokanFreeControlStrings; on failure, DokanControl is zeroed.
 NTSTATUS
 DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
                       __in PWCHAR MountPoint, __in PWCHAR UNCName,
@@ -2330,9 +2343,13 @@ VOID DokanReleaseVcbOpenRef(__in PDokanVCB Vcb);
 // Reaps all VcbDismounted entries on DokanGlobal->VcbList whose OpenFileCount
 // and Vpb->ReferenceCount are both 0 and whose VPB teardown is ready.
 VOID DokanScanForDismountedVcb(__in_opt PDOKAN_GLOBAL DokanGlobal);
-// Zero-allocation mount entry removal matching DiskDeviceName.
-VOID DokanRemoveMountEntryByDeviceName(__in PDOKAN_GLOBAL DokanGlobal,
-                                       __in PUNICODE_STRING DiskDeviceName);
+// Zero-allocation mount entry removal matching DiskDeviceName (best-effort
+// DokanLogInfo logging inside FindMountEntryLocked still allocates temporary
+// buffers at PASSIVE_LEVEL and ignores allocation failure). Caller must be at
+// PASSIVE_LEVEL and must not hold any MountEntry lock.
+VOID DokanRemoveMountEntryByDeviceName(
+    __in PDOKAN_GLOBAL DokanGlobal,
+    __in_opt const UNICODE_STRING *DiskDeviceName);
 VOID DokanDeleteMountPoint(__in_opt PREQUEST_CONTEXT RequestContext,
                            __in PDokanDCB Dcb);
 
@@ -2517,15 +2534,21 @@ BOOLEAN IsDeletePending(__in PDEVICE_OBJECT DeviceObject);
 
 BOOLEAN IsUnmountPendingVcb(__in PDokanVCB vcb);
 
-// Inserts a new mount entry for the given DokanControl. Returns TRUE on
-// success, or FALSE if allocation fails.
+// Frees any owned string buffers in DokanControl and resets them to
+// {0, 0, NULL}. Does not free the DOKAN_CONTROL struct itself.
+VOID DokanFreeControlStrings(__inout_opt PDOKAN_CONTROL DokanControl);
+
+// Inserts a new mount entry holding a deep copy of DokanControl (caller retains
+// ownership of DokanControl's string buffers). Returns TRUE on success, or
+// FALSE if allocation or initialization fails.
 BOOLEAN InsertMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
-                         __in PDOKAN_CONTROL DokanControl);
+                         __in const DOKAN_CONTROL *DokanControl);
 
 // Returns the mount entry for the given DokanControl if present.
 // The mount entry returned has its resource locked
 // and must be released when its access is no longer required.
-// Caller must be in a critical region and must not hold any MountEntry lock.
+// Caller must be at PASSIVE_LEVEL in a critical region and must not hold any
+// MountEntry lock.
 // clang-format off
 _Ret_maybenull_
 _When_(return != NULL && ExclusiveLock,
@@ -2533,25 +2556,48 @@ _When_(return != NULL && ExclusiveLock,
 _When_(return != NULL && !ExclusiveLock,
        _Acquires_shared_lock_(return->Resource))
 PMOUNT_ENTRY FindMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
-                            __in PDOKAN_CONTROL DokanControl,
+                            __in const DOKAN_CONTROL *DokanControl,
                             __in BOOLEAN ExclusiveLock);
 
-// Returns the mount entry matching DiskDeviceName if present. Uses a
-// stack-local lookup buffer instead of a fallible pool allocation, so the
+// Returns the mount entry matching normalized MountPoint and SessionId (or
+// global DOKAN_GLOBAL_SESSION_ID) if present. Compares MountPoint directly as
+// a UNICODE_STRING without allocating or borrowing into a DOKAN_CONTROL, so
+// the lookup cannot fail with OOM (returns NULL when MountPoint is invalid or
+// has no matching entry); best-effort DokanLogInfo logging inside
+// FindMountEntryLocked still allocates temporary buffers at PASSIVE_LEVEL and
+// ignores allocation failure.
+// The mount entry returned has its resource locked
+// and must be released when its access is no longer required.
+// Caller must be at PASSIVE_LEVEL in a critical region and must not hold any
+// MountEntry lock.
+_Ret_maybenull_
+_When_(return != NULL && ExclusiveLock,
+       _Acquires_exclusive_lock_(return->Resource))
+_When_(return != NULL && !ExclusiveLock,
+       _Acquires_shared_lock_(return->Resource))
+PMOUNT_ENTRY FindMountEntryByMountPoint(
+    __in PDOKAN_GLOBAL DokanGlobal,
+    __in_opt const UNICODE_STRING *MountPoint,
+    __in ULONG SessionId,
+    __in BOOLEAN ExclusiveLock);
+
+// Returns the mount entry matching DiskDeviceName if present. Compares
+// DiskDeviceName directly as a UNICODE_STRING without allocating, so the
 // lookup cannot fail with OOM (returns NULL only when DiskDeviceName is invalid
 // or has no matching entry); best-effort DokanLogInfo logging inside
 // FindMountEntryLocked still allocates temporary buffers at PASSIVE_LEVEL and
 // ignores allocation failure.
 // The mount entry returned has its resource locked
 // and must be released when its access is no longer required.
-// Caller must be in a critical region and must not hold any MountEntry lock.
+// Caller must be at PASSIVE_LEVEL in a critical region and must not hold any
+// MountEntry lock.
 _Ret_maybenull_
 _When_(return != NULL && ExclusiveLock,
        _Acquires_exclusive_lock_(return->Resource))
 _When_(return != NULL && !ExclusiveLock,
        _Acquires_shared_lock_(return->Resource))
 PMOUNT_ENTRY FindMountEntryByName(__in PDOKAN_GLOBAL DokanGlobal,
-                                  __in PUNICODE_STRING DiskDeviceName,
+                                  __in_opt const UNICODE_STRING *DiskDeviceName,
                                   __in BOOLEAN ExclusiveLock);
 // clang-format on
 

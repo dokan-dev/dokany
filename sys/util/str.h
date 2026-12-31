@@ -27,30 +27,61 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 extern const UNICODE_STRING g_DosDevicesPrefix;
 extern const UNICODE_STRING g_VolumeGuidPrefix;
 extern const UNICODE_STRING g_ObjectManagerPrefix;
+extern const UNICODE_STRING g_EmptyUnicodeString;
 
-// Duplicates the given null-terminated string into a new UNICODE_STRING.
-PUNICODE_STRING DokanAllocateUnicodeString(__in PCWSTR String);
+// Returns a non-NULL UNICODE_STRING with a valid Buffer suitable for %wZ
+// formatting (substituting g_EmptyUnicodeString when Str is NULL or empty).
+static inline const UNICODE_STRING *DokanSafeLogUnicodeString(
+    _In_opt_ const UNICODE_STRING *Str) {
+  if (Str == NULL || Str->Buffer == NULL || Str->Length == 0) {
+    return &g_EmptyUnicodeString;
+  }
+  return Str;
+}
+
+// Duplicates the given NUL-terminated string into a new NUL-terminated
+// UNICODE_STRING (MaximumLength = Length + sizeof(WCHAR) <= 65534). Returns
+// NULL if String is NULL, exceeds 32766 WCHARs (excluding NUL), or allocation
+// fails.
+_Ret_maybenull_ PUNICODE_STRING
+DokanAllocateUnicodeString(_In_opt_z_ PCWSTR String);
 
 // Free UNICODE_STRING allocated with DokanAllocateUnicodeString.
 VOID DokanFreeUnicodeString(__in_opt PUNICODE_STRING UnicodeString);
 
+// Frees UnicodeString->Buffer (if non-NULL) and resets Length, MaximumLength,
+// and Buffer to zero without freeing the UNICODE_STRING struct itself.
+VOID DokanResetUnicodeString(_Inout_opt_ PUNICODE_STRING UnicodeString);
+
 // Allocates a new UNICODE_STRING and then deep copies the given one into it.
-// Returns NULL if `Src` is NULL, malformed, or allocation fails. When
-// `Src->MaximumLength == 0` (and `Src->Length == 0`), returns a non-NULL
+// Returns NULL if `Src` is NULL, malformed, exceeds 65532 bytes, or allocation
+// fails. When `Src->Length == 0` (and `Src` is well-formed), returns a non-NULL
 // UNICODE_STRING with `Buffer == NULL` (safely freed by
 // DokanFreeUnicodeString).
-PUNICODE_STRING DokanAllocDuplicateString(__in const PUNICODE_STRING Src);
+_Ret_maybenull_ PUNICODE_STRING
+DokanAllocDuplicateString(_In_opt_ const UNICODE_STRING *Src);
 
-// Performs a deep copy of a UNICODE_STRING, where the actual destination
-// UNICODE_STRING struct already exists. If the destination struct has a
-// buffer already allocated, this function replaces it after copying so
-// self-copy (`Dest == Src`) is safe and failure leaves `Dest` unchanged.
-// Returns FALSE if `Dest` or `Src` is NULL, `Src->Length > Src->MaximumLength`,
+// Performs a deep copy of a UNICODE_STRING into an existing destination struct,
+// copying only `Src->Length` bytes (never `Src->MaximumLength`) and appending
+// a NUL terminator via DokanAllocZero. If `Dest->Buffer` is already allocated,
+// replaces it after copying so self-copy (`Dest == Src`) is safe and failure
+// leaves `Dest` unchanged. Returns FALSE if `Dest` or `Src` is NULL,
+// `Src->Length` is odd, `Src->Length > Src->MaximumLength`,
+// `Src->Length > 65532` (no room for NUL in USHORT MaximumLength),
 // `Src->MaximumLength > 0 && Src->Buffer == NULL`, or allocation fails. When
-// `Src->MaximumLength == 0`, returns TRUE with `Dest->Buffer == NULL` (freeing
-// any prior `Dest->Buffer`) without allocating zero bytes.
-BOOLEAN DokanDuplicateUnicodeString(__inout PUNICODE_STRING Dest,
-                                    __in const PUNICODE_STRING Src);
+// `Src->Length == 0` (and `Src` is well-formed), resets `Dest` to
+// `{0, 0, NULL}` (freeing any prior `Dest->Buffer`) without allocating.
+BOOLEAN DokanDuplicateUnicodeString(_Inout_opt_ PUNICODE_STRING Dest,
+                                    _In_opt_ const UNICODE_STRING *Src);
+
+// Copies a NUL-terminated wide string into an existing UNICODE_STRING using a
+// NUL-terminated DokanAllocZero buffer. NULL or empty `Source` resets `Dest` to
+// `{0, 0, NULL}` without allocating. Returns STATUS_NAME_TOO_LONG if `Source`
+// exceeds 32766 WCHARs (excluding NUL), STATUS_INSUFFICIENT_RESOURCES on OOM,
+// or STATUS_INVALID_PARAMETER if `Dest` is NULL; failure leaves `Dest`
+// unchanged.
+_Must_inspect_result_ NTSTATUS DokanCopyWideStringToUnicodeString(
+    _Inout_opt_ PUNICODE_STRING Dest, _In_opt_z_ PCWSTR Source);
 
 // Wraps the given raw string as a UNICODE_STRING with no copying.
 inline UNICODE_STRING DokanWrapUnicodeString(__in WCHAR* Buffer,
@@ -84,15 +115,29 @@ BOOLEAN StartsWithVolumeGuidPrefix(__in const UNICODE_STRING* Str);
 // drive letter.
 BOOLEAN IsMountPointDriveLetter(__in const UNICODE_STRING* MountPoint);
 
-// Normalizes a raw user-mode mount point into Dest (without truncation):
-// - "" -> ""
+// Validates and normalizes a counted UTF-16 mount point into a newly allocated
+// NUL-terminated buffer (free with DokanFree), writing the normalized WCHAR
+// count (excluding NUL, <= 32766) to OutChars when non-NULL:
+// - "" (when AllowEmpty is TRUE) -> "" (2-byte NUL-terminated buffer)
 // - "X", "X:", or "X:\" (ASCII letter) -> "\DosDevices\X:" (uppercased)
 // - directory paths matching "<ASCII letter>:\<subpath>" (with no ".."
 //   segments) -> "\DosDevices\<RawMountPoint>"
-// Returns FALSE for malformed inputs or insufficient Dest.
-BOOLEAN DokanNormalizeMountPoint(__in_opt PCWSTR RawMountPoint,
-                                 _Out_writes_opt_z_(DestChars) PWCHAR Dest,
-                                 __in SIZE_T DestChars);
+// Returns STATUS_NAME_TOO_LONG if RawBytes exceeds
+// DOKAN_CORE_MAX_RAW_MOUNT_POINT_BYTES (32754 WCHARs),
+// STATUS_INSUFFICIENT_RESOURCES on allocation failure, or
+// STATUS_INVALID_PARAMETER for malformed inputs.
+_Must_inspect_result_ NTSTATUS DokanAllocNormalizedMountPointCounted(
+    _In_reads_bytes_opt_(RawBytes) const WCHAR *RawMountPoint,
+    _In_ SIZE_T RawBytes, _In_ BOOLEAN AllowEmpty,
+    _Outptr_result_nullonfailure_ PWCHAR *OutNormalized,
+    _Out_opt_ PSIZE_T OutChars);
+
+// NUL-terminated wrapper around DokanAllocNormalizedMountPointCounted with
+// AllowEmpty = TRUE.
+_Must_inspect_result_ NTSTATUS DokanAllocNormalizedMountPoint(
+    _In_opt_z_ PCWSTR RawMountPoint,
+    _Outptr_result_nullonfailure_ PWCHAR *OutNormalized,
+    _Out_opt_ PSIZE_T OutChars);
 
 // Replace the Prefix if present by the NewPrefix in the UNICODE_STRING Str.
 // With HasPrefix enabled, the function will fail if Prefix is not present.

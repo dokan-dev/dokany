@@ -28,6 +28,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -151,6 +152,40 @@ bool QueryDriverVersionRaw(ULONG *version_out, DWORD timeout_ms,
 bool QueryVolumeMetricsRaw(std::wstring_view kernel_device_name,
                            VolumeMetricsSnapshot *metrics_out, DWORD timeout_ms,
                            std::string *error_out);
+
+struct RawMountPointEntry {
+  ULONG struct_size = 0;
+  ULONG type = 0;
+  ULONG session_id = 0;
+  ULONG64 mount_options = 0;
+  ULONG mount_point_length = 0;
+  ULONG unc_name_length = 0;
+  ULONG device_name_length = 0;
+  std::wstring mount_point;
+  std::wstring unc_name;
+  std::wstring device_name;
+};
+
+// Queries FSCTL_EVENT_MOUNTPOINT_LIST (growing from 16 KiB up to 4 MiB on
+// STATUS_BUFFER_OVERFLOW, pre-filling with 0xCC) and decodes every
+// 8-byte-aligned EVENT_MOUNT_POINT_INFO entry, verifying slice bounds and the
+// kernel-written trailing NUL terminator on each non-empty string.
+bool QueryDecodedMountPointListRaw(
+    HANDLE global_handle, DWORD timeout_ms,
+    std::vector<RawMountPointEntry> *entries_out);
+
+// Queries QueryDecodedMountPointListRaw and returns the first entry matching
+// `matches`. Returns false if the query fails or any wire entry is malformed.
+bool FindDecodedMountPointRaw(
+    HANDLE global_handle, DWORD timeout_ms,
+    const std::function<bool(const RawMountPointEntry &)> &matches,
+    bool *found_out, RawMountPointEntry *entry_out);
+
+// Polls QueryDecodedMountPointListRaw until the query succeeds with no entry
+// matching `matches`, or timeout_ms elapses.
+bool WaitUntilRawMountAbsent(
+    HANDLE global_handle, DWORD timeout_ms,
+    const std::function<bool(const RawMountPointEntry &)> &matches);
 
 // Sends FSCTL_EVENT_RELEASE directly to the global control device or a disk
 // device handle.

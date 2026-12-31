@@ -24,6 +24,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -348,6 +349,186 @@ TEST(PathRulesTest, NormalizeMountPointDriveLettersStrictDirsAndCapacity) {
   ASSERT_TRUE(normalize(u"Global\\C:", false, false, 64u, &out, &is_drive));
   EXPECT_EQ(out, u"\\DosDevices\\Global\\C:");
   EXPECT_FALSE(is_drive);
+}
+
+TEST(PathRulesTest, NormalizeMountPointLongPathsPlanAndBoundaries) {
+  static_assert(DOKAN_CORE_DOS_DEVICES_PREFIX_CHARS == 12u, "");
+  static_assert(DOKAN_CORE_MAX_NUL_TERM_UTF16_CHARS == 32766u, "");
+  static_assert(DOKAN_CORE_MAX_NUL_TERM_UTF16_BYTES == 65532u, "");
+  static_assert(DOKAN_CORE_MAX_RAW_MOUNT_POINT_CHARS == 32754u, "");
+  static_assert(DOKAN_CORE_MAX_RAW_MOUNT_POINT_BYTES == 65508u, "");
+
+  auto make_long_dir = [](size_t total_chars) {
+    std::u16string s = u"C:\\";
+    s.reserve(total_chars);
+    size_t seg_len = 0u;
+    while (s.size() + 3u < total_chars) {
+      if (seg_len == 80u) {
+        s.push_back(u'\\');
+        seg_len = 0u;
+      } else {
+        s.push_back(u'a');
+        ++seg_len;
+      }
+    }
+    s.append(u"END");
+    return s;
+  };
+
+  // Plan rejects NULL out_units, NULL non-empty raw_units, odd byte lengths,
+  // malformed short spellings, and embedded NULs while zeroing outputs.
+  const auto drv_m = ToUtf16(u"m:\\");
+  bool is_drive = true;
+  EXPECT_FALSE(DokanCorePlanNormalizeMountPoint(
+      drv_m.data(), drv_m.size() * sizeof(uint16_t), true, true, nullptr,
+      &is_drive));
+  EXPECT_FALSE(is_drive);
+
+  size_t planned = 99u;
+  is_drive = true;
+  ASSERT_TRUE(DokanCorePlanNormalizeMountPoint(nullptr, 0u, true, true,
+                                               &planned, &is_drive));
+  EXPECT_EQ(planned, 0u);
+  EXPECT_FALSE(is_drive);
+  planned = 99u;
+  is_drive = true;
+  EXPECT_FALSE(DokanCorePlanNormalizeMountPoint(nullptr, 0u, false, true,
+                                                &planned, &is_drive));
+  EXPECT_EQ(planned, 0u);
+  EXPECT_FALSE(is_drive);
+  EXPECT_FALSE(DokanCorePlanNormalizeMountPoint(nullptr, 2u, true, true,
+                                                &planned, &is_drive));
+  EXPECT_FALSE(DokanCorePlanNormalizeMountPoint(drv_m.data(), 3u, true, true,
+                                                &planned, &is_drive));
+
+  for (std::u16string_view drv : {u"m", u"M:", u"m:\\"}) {
+    const auto rv = ToUtf16(drv);
+    planned = 0u;
+    is_drive = false;
+    ASSERT_TRUE(DokanCorePlanNormalizeMountPoint(
+        rv.data(), rv.size() * sizeof(uint16_t), false, true, &planned,
+        &is_drive));
+    EXPECT_EQ(planned, 14u);
+    EXPECT_TRUE(is_drive);
+    planned = 0u;
+    ASSERT_TRUE(DokanCorePlanNormalizeMountPoint(
+        rv.data(), rv.size() * sizeof(uint16_t), false, true, &planned,
+        nullptr));
+    EXPECT_EQ(planned, 14u);
+  }
+  for (std::u16string_view bad : {u"1:", u"ab", u"Z/", u"Z:a"}) {
+    const auto rv = ToUtf16(bad);
+    planned = 7u;
+    is_drive = true;
+    EXPECT_FALSE(DokanCorePlanNormalizeMountPoint(
+        rv.data(), rv.size() * sizeof(uint16_t), true, true, &planned,
+        &is_drive));
+    EXPECT_EQ(planned, 0u);
+    EXPECT_FALSE(is_drive);
+  }
+
+  auto long_nul = ToUtf16(make_long_dir(300u));
+  long_nul[275u] = 0u;
+  EXPECT_FALSE(DokanCorePlanNormalizeMountPoint(
+      long_nul.data(), long_nul.size() * sizeof(uint16_t), false, true,
+      &planned, &is_drive));
+
+  // Directory mount points beyond legacy 243/260 caps up to exact max (32754
+  // raw -> 32766 normalized, 32767 with trailing NUL).
+  for (const size_t raw_len :
+       {size_t{244u}, size_t{260u}, size_t{300u}, size_t{1024u}, size_t{32750u},
+        size_t{DOKAN_CORE_MAX_RAW_MOUNT_POINT_CHARS}}) {
+    const std::u16string raw = make_long_dir(raw_len);
+    ASSERT_EQ(raw.size(), raw_len);
+    const auto rv = ToUtf16(raw);
+    const size_t raw_bytes = rv.size() * sizeof(uint16_t);
+    const size_t expected_units = DOKAN_CORE_DOS_DEVICES_PREFIX_CHARS + raw_len;
+
+    planned = 0u;
+    is_drive = true;
+    ASSERT_TRUE(DokanCorePlanNormalizeMountPoint(rv.data(), raw_bytes, false,
+                                                 true, &planned, &is_drive));
+    EXPECT_EQ(planned, expected_units);
+    EXPECT_FALSE(is_drive);
+
+    // Exact off-by-one: capacity == expected_units lacks room for trailing NUL.
+    std::vector<uint16_t> too_small(expected_units, 0xBEEFu);
+    size_t written = 123u;
+    is_drive = true;
+    EXPECT_FALSE(DokanCoreNormalizeMountPoint(
+        rv.data(), raw_bytes, false, true, too_small.data(), too_small.size(),
+        &written, &is_drive));
+    EXPECT_EQ(written, 0u);
+    EXPECT_FALSE(is_drive);
+    EXPECT_EQ(too_small[0], 0u);
+
+    std::vector<uint16_t> exact(expected_units + 1u, 0xBEEFu);
+    written = 0u;
+    is_drive = true;
+    ASSERT_TRUE(DokanCoreNormalizeMountPoint(rv.data(), raw_bytes, false, true,
+                                             exact.data(), exact.size(),
+                                             &written, &is_drive));
+    EXPECT_EQ(written, expected_units);
+    EXPECT_FALSE(is_drive);
+    EXPECT_EQ(exact[expected_units], 0u);
+    const std::u16string expected = std::u16string(u"\\DosDevices\\") + raw;
+    EXPECT_EQ(std::u16string(reinterpret_cast<const char16_t *>(exact.data()),
+                             written),
+              expected);
+  }
+
+  // 32755 and 32767 raw code units exceed the NUL-terminated 16-bit cap and
+  // fail even with a 65536-unit destination buffer and non-strict syntax.
+  std::vector<uint16_t> huge_dest(65536u, 0xBEEFu);
+  for (const size_t over_len : {size_t{32755u}, size_t{32767u}}) {
+    const auto rv = ToUtf16(make_long_dir(over_len));
+    const size_t raw_bytes = rv.size() * sizeof(uint16_t);
+    for (const bool strict : {true, false}) {
+      planned = 55u;
+      is_drive = true;
+      EXPECT_FALSE(DokanCorePlanNormalizeMountPoint(
+          rv.data(), raw_bytes, false, strict, &planned, &is_drive));
+      EXPECT_EQ(planned, 0u);
+      EXPECT_FALSE(is_drive);
+      huge_dest[0] = 0xBEEFu;
+      EXPECT_FALSE(DokanCoreNormalizeMountPoint(
+          rv.data(), raw_bytes, false, strict, huge_dest.data(),
+          huge_dest.size(), &planned, &is_drive));
+      EXPECT_EQ(planned, 0u);
+      EXPECT_EQ(huge_dest[0], 0u);
+    }
+  }
+
+  // Overflow-sized and just-over-cap byte counts fail in O(1) without reading
+  // past a tiny input buffer.
+  const uint16_t tiny[4] = {u'C', u':', u'\\', u'a'};
+  for (const size_t huge_bytes :
+       {static_cast<size_t>(DOKAN_CORE_MAX_RAW_MOUNT_POINT_BYTES) + 2u,
+        SIZE_MAX - 1u, SIZE_MAX}) {
+    planned = 42u;
+    is_drive = true;
+    EXPECT_FALSE(DokanCorePlanNormalizeMountPoint(tiny, huge_bytes, false,
+                                                  false, &planned, &is_drive));
+    EXPECT_EQ(planned, 0u);
+    EXPECT_FALSE(is_drive);
+  }
+
+  // ".." segments (with either '\' or '/') are rejected in long paths under
+  // strict_dir_syntax and allowed in non-strict mode.
+  for (const size_t raw_len : {size_t{300u}, size_t{32750u}}) {
+    for (const std::u16string_view dotdot : {u"\\..\\x", u"/../x"}) {
+      std::u16string raw = make_long_dir(raw_len - dotdot.size());
+      raw.append(dotdot);
+      ASSERT_EQ(raw.size(), raw_len);
+      const auto rv = ToUtf16(raw);
+      const size_t raw_bytes = rv.size() * sizeof(uint16_t);
+      EXPECT_FALSE(DokanCorePlanNormalizeMountPoint(rv.data(), raw_bytes, false,
+                                                    true, &planned, &is_drive));
+      EXPECT_TRUE(DokanCorePlanNormalizeMountPoint(rv.data(), raw_bytes, false,
+                                                   false, &planned, &is_drive));
+      EXPECT_EQ(planned, DOKAN_CORE_DOS_DEVICES_PREFIX_CHARS + raw_len);
+    }
+  }
 }
 
 TEST(PathRulesTest, PlanRelativeNameAndUshortBounds) {

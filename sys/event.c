@@ -2883,7 +2883,7 @@ static BOOLEAN HasSameMountOwner(__in PDOKAN_LOGGER Logger,
   return TRUE;
 }
 
-// Unmounts OldDcb so the caller can replace it with NewControl. Caller must
+// Unmounts OldDcb so the caller can replace it at MountPoint. Caller must
 // pin OldDcb->DeviceObject and must not hold DokanGlobal->Resource or its
 // critical region. Returns FALSE if ownership differs or the mount entry is
 // still present after unmount.
@@ -2892,11 +2892,12 @@ BOOLEAN MaybeUnmountOldDrive(__in PREQUEST_CONTEXT RequestContext,
                              __in PDOKAN_GLOBAL DokanGlobal,
                              __in const DOKAN_AUTH_CONTEXT *NewAuth,
                              __in PDokanDCB OldDcb,
-                             __in PDOKAN_CONTROL NewControl) {
+                             __in const UNICODE_STRING *MountPoint,
+                             __in ULONG SessionId) {
   DokanLogInfo(Logger,
                L"Mount point exists and"
-               L" DOKAN_EVENT_REPLACE_DOKAN_DRIVE_IF_EXISTS is set: %s",
-               NewControl->MountPoint);
+               L" DOKAN_EVENT_REPLACE_DOKAN_DRIVE_IF_EXISTS is set: %wZ",
+               DokanSafeLogUnicodeString(MountPoint));
   if (!HasSameMountOwner(Logger, NewAuth, &OldDcb->AuthContext)) {
     DokanLogInfo(Logger,
                  L"Not replacing existing drive with different owner.");
@@ -2905,8 +2906,8 @@ BOOLEAN MaybeUnmountOldDrive(__in PREQUEST_CONTEXT RequestContext,
   DokanLogInfo(Logger, L"Unmounting the existing drive.");
   DokanUnmount(RequestContext, OldDcb);
   KeEnterCriticalRegion();
-  PMOUNT_ENTRY entryAfterUnmount =
-      FindMountEntry(DokanGlobal, NewControl, /*ExclusiveLock=*/FALSE);
+  PMOUNT_ENTRY entryAfterUnmount = FindMountEntryByMountPoint(
+      DokanGlobal, MountPoint, SessionId, /*ExclusiveLock=*/FALSE);
   if (entryAfterUnmount != NULL) {
     DokanLogInfo(
         Logger,
@@ -3101,6 +3102,7 @@ typedef struct _PARSED_EVENT_START {
   PWCHAR MountPoint;
   PWCHAR UNCName;
   PWCHAR NormalizedMountPoint;
+  SIZE_T NormalizedMountPointChars;
   PSECURITY_DESCRIPTOR VolumeSecurityDescriptor;
   ULONG ResolvedAllocationUnitSize;
   USHORT ResolvedSectorSize;
@@ -3120,6 +3122,7 @@ static VOID FreeParsedEventStart(__inout PPARSED_EVENT_START Parsed) {
     DokanFree(Parsed->NormalizedMountPoint);
     Parsed->NormalizedMountPoint = NULL;
   }
+  Parsed->NormalizedMountPointChars = 0;
   if (Parsed->VolumeSecurityDescriptor != NULL) {
     DokanFree(Parsed->VolumeSecurityDescriptor);
     Parsed->VolumeSecurityDescriptor = NULL;
@@ -3278,17 +3281,12 @@ static BOOLEAN ValidateEventStartSliceLayout(_In_ const EVENT_START *Header,
 
 static NTSTATUS ParseEventStartRequest(__in PREQUEST_CONTEXT RequestContext,
                                        __out PPARSED_EVENT_START Parsed) {
-  // The EVENT_START wire format is variable-length; internal DOKAN_CONTROL and
-  // mount-point storage currently caps the accepted string length without
-  // silent truncation. Reserve headroom for the "\DosDevices\" prefix prepended
-  // by DokanNormalizeMountPoint so 244..255-WCHAR directory mount points report
-  // STATUS_NAME_TOO_LONG rather than STATUS_INVALID_PARAMETER.
-  const ULONG maxMountPointBytes =
-      (ULONG)((MAXIMUM_FILENAME_LENGTH - 1u) * sizeof(WCHAR)) -
-      (ULONG)g_DosDevicesPrefix.Length;
-  const ULONG maxUncNameBytes =
-      (RTL_FIELD_SIZE(DOKAN_CONTROL, UNCName) / sizeof(WCHAR) - 1) *
-      sizeof(WCHAR);
+  // Bound MountPoint and UNCName so NUL-terminated UNICODE_STRING storage fits
+  // in USHORT MaximumLength (<= 65534 bytes, 32766 WCHARs + NUL) without silent
+  // truncation. Reserve headroom for the "\DosDevices\" prefix on MountPoint so
+  // 32755..32766-WCHAR directory mount points report STATUS_NAME_TOO_LONG.
+  const ULONG maxMountPointBytes = DOKAN_CORE_MAX_RAW_MOUNT_POINT_BYTES;
+  const ULONG maxUncNameBytes = DOKAN_CORE_MAX_NUL_TERM_UTF16_BYTES;
   RtlZeroMemory(Parsed, sizeof(*Parsed));
   ULONG inBufferLen = GetProvidedInputSize(RequestContext->Irp);
   const UCHAR *raw =
@@ -3342,11 +3340,16 @@ static NTSTATUS ParseEventStartRequest(__in PREQUEST_CONTEXT RequestContext,
         Parsed->Header.VolumeSecurityDescriptorLength,
         &Parsed->VolumeSecurityDescriptor);
   }
-  if (NT_SUCCESS(status)) {
-    Parsed->NormalizedMountPoint =
-        DokanAllocZero(MAXIMUM_FILENAME_LENGTH * sizeof(WCHAR));
-    if (Parsed->NormalizedMountPoint == NULL) {
-      status = STATUS_INSUFFICIENT_RESOURCES;
+  if (NT_SUCCESS(status) && !Parsed->CapacityExceeded) {
+    NTSTATUS normStatus = DokanAllocNormalizedMountPointCounted(
+        Parsed->MountPoint, Parsed->Header.MountPointLength,
+        /*AllowEmpty=*/TRUE, &Parsed->NormalizedMountPoint,
+        &Parsed->NormalizedMountPointChars);
+    // Defer malformed-syntax rejection to ValidateEventStartNegotiation so it
+    // preserves Tier 2 ordering (DOKAN_START_FAILED + DetailStatus); only
+    // allocation failure is a Tier 1 IRP error.
+    if (normStatus == STATUS_INSUFFICIENT_RESOURCES) {
+      status = normStatus;
     }
   }
   if (!NT_SUCCESS(status)) {
@@ -3380,6 +3383,55 @@ typedef struct _DOKAN_TRIGGER_MOUNT_PARAMS {
   NTSTATUS TriggerStatus;
 } DOKAN_TRIGGER_MOUNT_PARAMS, *PDOKAN_TRIGGER_MOUNT_PARAMS;
 
+// Builds "<DiskDeviceName>\" into StackBuffer when it fits, falling back to a
+// DokanAllocZero buffer returned in *OutHeapBuffer for longer device names.
+static NTSTATUS BuildDiskRootPath(
+    _In_opt_ const UNICODE_STRING *DiskDeviceName,
+    _Out_writes_z_(DOKAN_DEVICE_NAME_STACK_CHARS) PWCHAR StackBuffer,
+    _Out_ PUNICODE_STRING OutRootPath,
+    _Outptr_result_maybenull_ PWCHAR *OutHeapBuffer) {
+  StackBuffer[0] = L'\0';
+  RtlZeroMemory(OutRootPath, sizeof(*OutRootPath));
+  *OutHeapBuffer = NULL;
+
+  // Reserve room for both the trailing backslash and NUL terminator within
+  // USHORT MaximumLength (<= 65534 bytes).
+  if (DiskDeviceName == NULL || DiskDeviceName->Buffer == NULL ||
+      DiskDeviceName->Length == 0 ||
+      (DiskDeviceName->Length % sizeof(WCHAR)) != 0 ||
+      DiskDeviceName->Length > DiskDeviceName->MaximumLength ||
+      DiskDeviceName->Length >
+          DOKAN_CORE_MAX_NUL_TERM_UTF16_BYTES - sizeof(WCHAR)) {
+    return STATUS_NAME_TOO_LONG;
+  }
+
+  const SIZE_T nameChars = DiskDeviceName->Length / sizeof(WCHAR);
+  const SIZE_T copyBytes = nameChars * sizeof(WCHAR);
+  const SIZE_T allocBytes = (nameChars + 2u) * sizeof(WCHAR);
+  PWCHAR buf = NULL;
+  if (nameChars <= DOKAN_DEVICE_NAME_STACK_CHARS - 2u) {
+    RtlCopyMemory(StackBuffer, DiskDeviceName->Buffer,
+                  nameChars * sizeof(WCHAR));
+    StackBuffer[nameChars] = L'\\';
+    StackBuffer[nameChars + 1u] = L'\0';
+    buf = StackBuffer;
+  } else {
+    PWCHAR heapBuf = DokanAllocZero(allocBytes);
+    if (heapBuf == NULL) {
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlCopyMemory(heapBuf, DiskDeviceName->Buffer, copyBytes);
+    heapBuf[nameChars] = L'\\';
+    heapBuf[nameChars + 1u] = L'\0';
+    *OutHeapBuffer = heapBuf;
+    buf = heapBuf;
+  }
+  OutRootPath->Buffer = buf;
+  OutRootPath->Length = (USHORT)(copyBytes + sizeof(WCHAR));
+  OutRootPath->MaximumLength = (USHORT)allocBytes;
+  return STATUS_SUCCESS;
+}
+
 // Triggers IopMountVolume on a newly created disk device using the standard
 // Windows mount path instead of calling IoVerifyVolume on an unmounted disk
 // (IoVerifyVolume allocates a replacement VPB when VPB_MOUNTED is clear,
@@ -3402,26 +3454,18 @@ static VOID NTAPI DokanTriggerVolumeMountCallout(_In_opt_ PVOID Parameter) {
   }
 
   if (!params->IsNetworkFileSystem) {
-    if (dcb->DiskDeviceName == NULL || dcb->DiskDeviceName->Length == 0 ||
-        (dcb->DiskDeviceName->Length % sizeof(WCHAR)) != 0 ||
-        dcb->DiskDeviceName->Length >
-            RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) - sizeof(WCHAR)) {
-      params->TriggerStatus = STATUS_NAME_TOO_LONG;
-      return;
-    }
     // Append a trailing backslash so RemainingName is non-empty and
     // IopCheckVpbMounted does not fall back to a RAW mount if DokanMountVolume
     // fails.
-    WCHAR
-    rootPathBuf[RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) / sizeof(WCHAR) + 1];
-    USHORT nameBytes = dcb->DiskDeviceName->Length;
-    RtlCopyMemory(rootPathBuf, dcb->DiskDeviceName->Buffer, nameBytes);
-    rootPathBuf[nameBytes / sizeof(WCHAR)] = L'\\';
-    rootPathBuf[nameBytes / sizeof(WCHAR) + 1] = L'\0';
+    WCHAR stackRootBuf[DOKAN_DEVICE_NAME_STACK_CHARS];
+    PWCHAR heapRootBuf = NULL;
     UNICODE_STRING rootPath;
-    rootPath.Buffer = rootPathBuf;
-    rootPath.Length = nameBytes + sizeof(WCHAR);
-    rootPath.MaximumLength = sizeof(rootPathBuf);
+    NTSTATUS pathStatus = BuildDiskRootPath(dcb->DiskDeviceName, stackRootBuf,
+                                            &rootPath, &heapRootBuf);
+    if (!NT_SUCCESS(pathStatus)) {
+      params->TriggerStatus = pathStatus;
+      return;
+    }
 
     // Clear DO_DEVICE_INITIALIZING only here, after dcb initialization,
     // InsertMountEntry, DokanStartEventNotificationThread, RemoveLock, and
@@ -3453,6 +3497,9 @@ static VOID NTAPI DokanTriggerVolumeMountCallout(_In_opt_ PVOID Parameter) {
       }
       if (topLevelIrp != NULL) {
         IoSetTopLevelIrp(topLevelIrp);
+      }
+      if (heapRootBuf != NULL) {
+        DokanFree(heapRootBuf);
       }
     }
 
@@ -3591,9 +3638,7 @@ static NTSTATUS ValidateEventStartNegotiation(
   }
   Parsed->ResolvedSectorSize = (USHORT)resolvedSectorSize;
   Parsed->ResolvedAllocationUnitSize = (ULONG)resolvedAllocUnitSize;
-  if (!DokanNormalizeMountPoint(Parsed->MountPoint,
-                                Parsed->NormalizedMountPoint,
-                                MAXIMUM_FILENAME_LENGTH)) {
+  if (Parsed->NormalizedMountPoint == NULL) {
     DokanLogInfo(Logger, L"MountPoint normalization failed in event start.");
     return STATUS_INVALID_PARAMETER;
   }
@@ -3660,6 +3705,7 @@ static VOID CleanupFailedEventStartAfterDcb(
   }
   FreeParsedEventStart(Parsed);
   DokanFree(BaseGuidString);
+  DokanFreeControlStrings(DokanControl);
   DokanFree(DokanControl);
 }
 
@@ -3729,11 +3775,14 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   }
 
   UNICODE_STRING normalizedMountUnicode;
-  RtlInitUnicodeString(&normalizedMountUnicode, parsed.NormalizedMountPoint);
+  normalizedMountUnicode.Buffer = parsed.NormalizedMountPoint;
+  normalizedMountUnicode.Length =
+      (USHORT)(parsed.NormalizedMountPointChars * sizeof(WCHAR));
+  normalizedMountUnicode.MaximumLength =
+      (USHORT)((parsed.NormalizedMountPointChars + 1u) * sizeof(WCHAR));
   isMountPointDriveLetter = IsMountPointDriveLetter(&normalizedMountUnicode);
   BOOLEAN isDirectoryMountPoint =
-      (BOOLEAN)(parsed.NormalizedMountPoint[0] != L'\0' &&
-                !isMountPointDriveLetter);
+      (BOOLEAN)(normalizedMountUnicode.Length > 0 && !isMountPointDriveLetter);
 
   DOKAN_AUTH_CONTEXT authContext;
   status = DokanCaptureStartAuthContext(RequestContext, &authContext);
@@ -3825,7 +3874,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   // above so unauthorized global/UNC mount attempts still fail with
   // STATUS_ACCESS_DENIED, and before allocating DOKAN_CONTROL or taking
   // DokanGlobal->Resource.
-  if (parsed.NormalizedMountPoint[0] == L'\0') {
+  if (normalizedMountUnicode.Length == 0) {
     DokanLogInfo(&logger, L"Empty MountPoint is not supported in event start.");
     DokanReleaseAuthContext(&authContext);
     FreeParsedEventStart(&parsed);
@@ -3872,15 +3921,11 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   }
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
-  RtlStringCchCopyW(dokanControl->MountPoint, MAXIMUM_FILENAME_LENGTH,
-                    parsed.NormalizedMountPoint);
-  dokanControl->SessionId = sessionId;
-  dokanControl->MountOptions = parsed.Header.Flags;
-
-  DOKAN_LOG_FINE_IRP(RequestContext, "Checking for MountPoint %ls",
-                     dokanControl->MountPoint);
-  PMOUNT_ENTRY foundPrevEntry = FindMountEntry(
-      RequestContext->DokanGlobal, dokanControl, /*ExclusiveLock=*/FALSE);
+  DOKAN_LOG_FINE_IRP(RequestContext, "Checking for MountPoint %wZ",
+                     &normalizedMountUnicode);
+  PMOUNT_ENTRY foundPrevEntry = FindMountEntryByMountPoint(
+      RequestContext->DokanGlobal, &normalizedMountUnicode, sessionId,
+      /*ExclusiveLock=*/FALSE);
   if (foundPrevEntry != NULL && !useMountManager) {
     // Legacy behavior: fail on existing mount entry with the same mount point.
     // Note: there are edge cases where this entry (which is internal to dokan)
@@ -3926,7 +3971,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     oldDriveAttempted = TRUE;
     oldDriveUnmounted = MaybeUnmountOldDrive(
         RequestContext, &logger, RequestContext->DokanGlobal, &authContext,
-        oldDcb, dokanControl);
+        oldDcb, &normalizedMountUnicode, sessionId);
     ObDereferenceObject(oldDevice);
 
     KeEnterCriticalRegion();
@@ -3944,8 +3989,9 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
       return STATUS_DELETE_PENDING;
     }
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
-    PMOUNT_ENTRY concurrentEntry = FindMountEntry(
-        RequestContext->DokanGlobal, dokanControl, /*ExclusiveLock=*/FALSE);
+    PMOUNT_ENTRY concurrentEntry = FindMountEntryByMountPoint(
+        RequestContext->DokanGlobal, &normalizedMountUnicode, sessionId,
+        /*ExclusiveLock=*/FALSE);
     if (concurrentEntry != NULL) {
       ExReleaseResourceLite(&concurrentEntry->Resource);
       oldDriveUnmounted = FALSE;
@@ -3994,6 +4040,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     DokanReleaseAuthContext(&authContext);
     FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
+    DokanFreeControlStrings(dokanControl);
     DokanFree(dokanControl);
     return DokanLogError(&logger, status, L"Disk device creation failed.");
   }
@@ -4180,11 +4227,11 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
                          L"completed.");
   }
 
-  // Look up by immutable heap-allocated DeviceName (clearing MountPoint
+  // Look up by immutable heap-allocated DeviceName (resetting MountPoint
   // in-place to reuse dokanControl without a second copy): Mount Manager may
   // have auto-assigned a different drive letter during the mount trigger, and
   // avoiding FindMountEntryByName avoids touching dcb after RemoveLock release.
-  dokanControl->MountPoint[0] = L'\0';
+  DokanResetUnicodeString(&dokanControl->MountPoint);
   PMOUNT_ENTRY mountEntry = FindMountEntry(
       RequestContext->DokanGlobal, dokanControl, /*ExclusiveLock=*/FALSE);
   if (!mountEntry) {
@@ -4204,16 +4251,20 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     // updating the mount entry). We now copy the actual drive letter to the
     // returned info. We expect it to be in the form \DosDevices\G:. If it's a
     // directory mount point, this value is unused by the library.
-    if (RtlCompareMemory(mountEntry->MountControl.MountPoint, L"\\DosDevices\\",
-                         24) == 24) {
-      driverInfo->ActualDriveLetter = mountEntry->MountControl.MountPoint[12];
+    const UNICODE_STRING *actualMp = &mountEntry->MountControl.MountPoint;
+    if (actualMp->Buffer != NULL &&
+        actualMp->Length >=
+            (DOKAN_CORE_DOS_DEVICES_PREFIX_CHARS + 2u) * sizeof(WCHAR) &&
+        IsMountPointDriveLetter(actualMp)) {
+      driverInfo->ActualDriveLetter =
+          actualMp->Buffer[DOKAN_CORE_DOS_DEVICES_PREFIX_CHARS];
       DokanLogInfo(&logger, L"Returning actual mount point %c",
                    driverInfo->ActualDriveLetter);
     } else {
-      DokanLogInfo(
-          &logger,
-          L"Warning: actual mount point %s does not have expected prefix.",
-          mountEntry->MountControl.MountPoint);
+      DokanLogInfo(&logger,
+                   L"Warning: actual mount point %wZ does not have expected "
+                   L"drive-letter form.",
+                   DokanSafeLogUnicodeString(actualMp));
     }
   }
 
@@ -4226,6 +4277,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 
   FreeParsedEventStart(&parsed);
   DokanFree(baseGuidString);
+  DokanFreeControlStrings(dokanControl);
   DokanFree(dokanControl);
 
   if (volumeDeviceObject == NULL) {

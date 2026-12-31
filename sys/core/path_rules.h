@@ -40,19 +40,57 @@ bool DokanCoreStartsWithUtf16(const uint16_t *str, size_t str_bytes,
 bool DokanCoreIsMountPointDriveLetter(const uint16_t *mount_point,
                                       size_t byte_len);
 
-// Normalizes a counted UTF-16 mount point (`raw_units`, `raw_bytes` bytes) into
-// NUL-terminated `dest_units` (`dest_capacity_units` code units).
-// - Rejects odd `raw_bytes`, embedded NULs, insufficient destination capacity,
-//   and empty input when `allow_empty` is false.
-// - Empty input (when `allow_empty` is true) writes `""` (`*out_units = 0`).
+// UTF-16 code-unit length of the "\DosDevices\" prefix (excluding NUL).
+#define DOKAN_CORE_DOS_DEVICES_PREFIX_CHARS 12u
+
+// Maximum UTF-16 code units (and bytes) of a counted string whose trailing NUL
+// terminator still fits in a 16-bit UNICODE_STRING.MaximumLength
+// ((32766 + 1) * 2 = 65534 = UINT16_MAX - 1).
+#define DOKAN_CORE_MAX_NUL_TERM_UTF16_CHARS 32766u
+#define DOKAN_CORE_MAX_NUL_TERM_UTF16_BYTES \
+  (DOKAN_CORE_MAX_NUL_TERM_UTF16_CHARS * 2u)
+
+// Maximum raw UTF-16 mount-point length (excluding NUL) that still fits in a
+// NUL-terminated 16-bit-length string after prepending "\DosDevices\".
+#define DOKAN_CORE_MAX_RAW_MOUNT_POINT_CHARS \
+  (DOKAN_CORE_MAX_NUL_TERM_UTF16_CHARS - DOKAN_CORE_DOS_DEVICES_PREFIX_CHARS)
+#define DOKAN_CORE_MAX_RAW_MOUNT_POINT_BYTES \
+  (DOKAN_CORE_MAX_RAW_MOUNT_POINT_CHARS * 2u)
+
+// Validates a counted UTF-16 mount point (`raw_units`, `raw_bytes` bytes) and
+// computes its normalized UTF-16 code-unit length excluding the trailing NUL
+// (at most `DOKAN_CORE_MAX_NUL_TERM_UTF16_CHARS`, so callers allocate
+// `*out_units + 1` code units, at most 32767 code units / 65534 bytes).
+// - Rejects NULL `out_units`, odd `raw_bytes`, NULL non-empty `raw_units`,
+//   inputs exceeding `DOKAN_CORE_MAX_RAW_MOUNT_POINT_CHARS` (32754 code units),
+//   embedded NULs, and empty input when `allow_empty` is false.
+// - Empty input (when `allow_empty` is true) sets `*out_units = 0`.
 // - Short inputs (< 4 UTF-16 units) accept only `"X"`, `"X:"`, or `"X:\\"`
-//   with ASCII letter `X`, writing `"\DosDevices\<UPPER(X)>:"` and setting
+//   with ASCII letter `X`, setting `*out_units = 14` and
 //   `*out_is_drive_letter = true`.
-// - Inputs of >= 4 UTF-16 units write `"\DosDevices\<raw>"` with
+// - Inputs of >= 4 UTF-16 units set `*out_units = 12 + raw_bytes / 2` and
 //   `*out_is_drive_letter = false`. When `strict_dir_syntax` is true, requires
 //   `<ASCII letter>:\<subpath>` with at least one non-separator character and
 //   no `".."` path segments (rejecting `Global\...`, leading `\`, etc.).
-// Zeroes `dest_units[0]` and non-NULL outputs on failure.
+// Zeroes non-NULL outputs on failure.
+bool DokanCorePlanNormalizeMountPoint(const uint16_t *raw_units,
+                                      size_t raw_bytes, bool allow_empty,
+                                      bool strict_dir_syntax, size_t *out_units,
+                                      bool *out_is_drive_letter);
+
+// Normalizes a counted UTF-16 mount point (`raw_units`, `raw_bytes` bytes) into
+// NUL-terminated `dest_units` (`dest_capacity_units` code units), supporting
+// caller-sized buffers up to 32767 code units (32766 normalized units + NUL).
+// Applies the same validation and length cap as
+// `DokanCorePlanNormalizeMountPoint`, and also rejects NULL `dest_units`, zero
+// `dest_capacity_units`, or `dest_capacity_units <= needed_units`.
+// - Empty input (when `allow_empty` is true) writes `""` (`*out_units = 0`).
+// - Short inputs (< 4 UTF-16 units) write `"\DosDevices\<UPPER(X)>:"` and set
+//   `*out_is_drive_letter = true`.
+// - Inputs of >= 4 UTF-16 units write `"\DosDevices\<raw>"` with
+//   `*out_is_drive_letter = false`.
+// Zeroes `dest_units[0]` (when non-NULL and non-empty) and non-NULL outputs on
+// failure.
 bool DokanCoreNormalizeMountPoint(const uint16_t *raw_units, size_t raw_bytes,
                                   bool allow_empty, bool strict_dir_syntax,
                                   uint16_t *dest_units,
