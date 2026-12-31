@@ -28,6 +28,37 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "core/path_rules.h"
 #include "core/wire_validate.h"
 
+_Static_assert(DOKAN_CORE_FILE_ALL_ACCESS == FILE_ALL_ACCESS,
+               "DOKAN_CORE_FILE_ALL_ACCESS drift");
+_Static_assert(DOKAN_CORE_ACCESS_SYSTEM_SECURITY == ACCESS_SYSTEM_SECURITY,
+               "DOKAN_CORE_ACCESS_SYSTEM_SECURITY drift");
+_Static_assert(DOKAN_CORE_MAXIMUM_ALLOWED == MAXIMUM_ALLOWED,
+               "DOKAN_CORE_MAXIMUM_ALLOWED drift");
+_Static_assert(DOKAN_CORE_GENERIC_ALL == GENERIC_ALL,
+               "DOKAN_CORE_GENERIC_ALL drift");
+_Static_assert(DOKAN_CORE_GENERIC_EXECUTE == GENERIC_EXECUTE,
+               "DOKAN_CORE_GENERIC_EXECUTE drift");
+_Static_assert(DOKAN_CORE_GENERIC_WRITE == GENERIC_WRITE,
+               "DOKAN_CORE_GENERIC_WRITE drift");
+_Static_assert(DOKAN_CORE_GENERIC_READ == GENERIC_READ,
+               "DOKAN_CORE_GENERIC_READ drift");
+_Static_assert(DOKAN_CORE_GENERIC_ACCESS_MASK ==
+                   (GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE |
+                    GENERIC_ALL),
+               "DOKAN_CORE_GENERIC_ACCESS_MASK drift");
+_Static_assert(DOKAN_CORE_CREATE_REPLY_DIRECTORY ==
+                   DOKAN_CREATE_REPLY_DIRECTORY,
+               "DOKAN_CORE_CREATE_REPLY_DIRECTORY drift");
+_Static_assert(DOKAN_CORE_CREATE_REPLY_HAS_GRANTED_ACCESS ==
+                   DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS,
+               "DOKAN_CORE_CREATE_REPLY_HAS_GRANTED_ACCESS drift");
+_Static_assert(DOKAN_CORE_CREATE_REPLY_HAS_SIZES ==
+                   DOKAN_CREATE_REPLY_HAS_SIZES,
+               "DOKAN_CORE_CREATE_REPLY_HAS_SIZES drift");
+_Static_assert(DOKAN_CORE_CREATE_REPLY_VALID_FLAGS ==
+                   DOKAN_CREATE_REPLY_VALID_FLAGS,
+               "DOKAN_CORE_CREATE_REPLY_VALID_FLAGS drift");
+
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, DokanDispatchCreate)
 #pragma alloc_text(PAGE, DokanCheckShareAccess)
@@ -95,6 +126,7 @@ DokanFreeCCB(__in PREQUEST_CONTEXT RequestContext, __in PDokanCCB ccb) {
   DokanFCBLockRW(fcb);
 
   ASSERT(!ccb->AttributeOnlyCounted);
+  ASSERT(!DokanCCBFlagsIsSet(ccb, DOKAN_CCB_PROVISIONAL_DELETE_PENDING));
   DOKAN_LOG_FINE_IRP(RequestContext, "Free CCB=%p", ccb);
 
   if (IsListEmpty(&ccb->NextCCB)) {
@@ -878,7 +910,7 @@ static NTSTATUS DokanHandleCreateShareAccessFailure(
 
   NTSTATUS recheckStatus = DokanCheckShareAccess(
       RequestContext, FileObject, Fcb,
-      EventContext->Operation.Create.SecurityContext.DesiredAccess,
+      RequestContext->IrpSp->Parameters.Create.SecurityContext->DesiredAccess,
       EventContext->Operation.Create.ShareAccess);
   DOKAN_LOG_FINE_IRP(RequestContext,
                      "Checked share access again, status = 0x%08x",
@@ -1437,8 +1469,16 @@ static NTSTATUS DokanBuildCreateEventContext(
                                    (USHORT)inputs.ObjTypeLen, eventContext);
   }
 
+  ACCESS_MASK forwardedDesiredAccess = secCtx->DesiredAccess;
+  if (accessState != NULL &&
+      !FlagOn(accessState->RemainingDesiredAccess, MAXIMUM_ALLOWED)) {
+    // Keep the forwarded DesiredAccess aligned with RemainingDesiredAccess if
+    // an upper filter already resolved MAXIMUM_ALLOWED, so user mode does not
+    // return DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS and get rejected.
+    forwardedDesiredAccess &= ~(ACCESS_MASK)MAXIMUM_ALLOWED;
+  }
   eventContext->Operation.Create.SecurityContext.DesiredAccess =
-      secCtx->DesiredAccess;
+      forwardedDesiredAccess;
   eventContext->Operation.Create.FileAttributes =
       RequestContext->IrpSp->Parameters.Create.FileAttributes;
   eventContext->Operation.Create.CreateOptions = effectiveCreateOptions;
@@ -1784,10 +1824,11 @@ Return Value:
       // complete synchronously so a create parked in FsRtlCheckOplock does not
       // double-count or self-conflict on retry.
 
-      status = DokanCheckShareAccess(
-          RequestContext, fileObject, fcb,
-          eventContext->Operation.Create.SecurityContext.DesiredAccess,
-          eventContext->Operation.Create.ShareAccess);
+      status =
+          DokanCheckShareAccess(RequestContext, fileObject, fcb,
+                                RequestContext->IrpSp->Parameters.Create
+                                    .SecurityContext->DesiredAccess,
+                                eventContext->Operation.Create.ShareAccess);
 
       if (!NT_SUCCESS(status)) {
         status = DokanHandleCreateShareAccessFailure(RequestContext, fileObject,
@@ -1814,6 +1855,11 @@ Return Value:
     if (!NT_SUCCESS(status)) {
       __leave;
     }
+
+    // Snapshot SizeEpoch before registering so a delayed non-destructive
+    // DOKAN_CREATE_REPLY_HAS_SIZES reply (or one overtaken by a non-suppressed
+    // batched query in DokanCompleteIrp) cannot roll back newer cached sizes.
+    RequestContext->QuerySizeEpoch = DokanReadFcbSizeEpoch(fcb);
 
     // register this IRP to waiting IPR list
     status = DokanRegisterPendingIrp(RequestContext, eventContext);
@@ -1898,62 +1944,311 @@ Return Value:
   return status;
 }
 
-// Reconciles cached FCB EOF and emits directory change notifications for a
+// Checks SeSecurityPrivilege against the create IRP's captured subject context
+// (never SeSinglePrivilegeCheck, because DokanCompleteCreate runs on the
+// user-mode pull thread). Honors SL_FORCE_ACCESS_CHECK for kernel-mode IRPs.
+// Must run at PASSIVE_LEVEL because ACCESS_STATE may reside in paged pool.
+static BOOLEAN DokanHasCreateSecurityPrivilege(
+    __in const REQUEST_CONTEXT *RequestContext,
+    __inout PACCESS_STATE AccessState) {
+  const KPROCESSOR_MODE accessMode =
+      FlagOn(RequestContext->IrpSp->Flags, SL_FORCE_ACCESS_CHECK)
+          ? UserMode
+          : RequestContext->Irp->RequestorMode;
+  if (accessMode == KernelMode) {
+    return TRUE;
+  }
+  PSECURITY_SUBJECT_CONTEXT subjectContext =
+      &AccessState->SubjectSecurityContext;
+  if (subjectContext->PrimaryToken == NULL) {
+    return FALSE;
+  }
+  PRIVILEGE_SET privilegeSet;
+  RtlZeroMemory(&privilegeSet, sizeof(privilegeSet));
+  privilegeSet.PrivilegeCount = 1;
+  privilegeSet.Control = PRIVILEGE_SET_ALL_NECESSARY;
+  privilegeSet.Privilege[0].Luid = RtlConvertLongToLuid(SE_SECURITY_PRIVILEGE);
+  privilegeSet.Privilege[0].Attributes = 0;
+
+  SeLockSubjectContext(subjectContext);
+  // Reject anonymous and identification-level impersonation tokens before
+  // checking privileges, matching sys/access.c and sys/notification.c.
+  BOOLEAN held = FALSE;
+  if (subjectContext->ClientToken == NULL ||
+      subjectContext->ImpersonationLevel >= SecurityImpersonation) {
+    held = SePrivilegeCheck(&privilegeSet, subjectContext, accessMode);
+  }
+  SeUnlockSubjectContext(subjectContext);
+  return held;
+}
+
+// Reconciles Fcb->ShareAccess and section-conflict guards against the resolved
+// effective access mask (PreviouslyGrantedAccess | GrantedAccess) for a
+// MAXIMUM_ALLOWED create reply carrying DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS.
+// Must run at PASSIVE_LEVEL outside PendingIrp.ListLock with
+// DokanFCBLockRW(Fcb) held exclusively and neither Vcb->Resource,
+// Fcb->PagingIoResource, nor Fcb->SizeLock held.
+static NTSTATUS DokanReconcileCreateShareAccess(
+    __in PREQUEST_CONTEXT RequestContext, __inout PDokanFCB Fcb,
+    __inout PDokanCCB Ccb, __in ACCESS_MASK EffectiveAccess) {
+  PFILE_OBJECT fileObject = RequestContext->IrpSp->FileObject;
+  const USHORT shareAccess =
+      RequestContext->IrpSp->Parameters.Create.ShareAccess;
+
+  // Remove any dispatch-time reservation (e.g. explicit bits on a mixed
+  // MAXIMUM_ALLOWED | FILE_READ_DATA open) so it cannot self-conflict or
+  // double-count, and clear all six FILE_OBJECT access/share booleans because
+  // IoCheckShareAccess leaves prior bits untouched on a metadata-only mask.
+  DokanRemoveShareAccessIfAdded(fileObject, Ccb);
+  fileObject->ReadAccess = FALSE;
+  fileObject->WriteAccess = FALSE;
+  fileObject->DeleteAccess = FALSE;
+  fileObject->SharedRead = FALSE;
+  fileObject->SharedWrite = FALSE;
+  fileObject->SharedDelete = FALSE;
+
+  if (!FlagOn(shareAccess, FILE_SHARE_WRITE) &&
+      FlagOn(EffectiveAccess, FILE_EXECUTE | FILE_READ_DATA | FILE_WRITE_DATA |
+                                  FILE_APPEND_DATA | DELETE) &&
+      MmDoesFileHaveUserWritableReferences(&Fcb->SectionObjectPointers)) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejecting MAXIMUM_ALLOWED reply: active writable user section FCB=%p",
+        Fcb);
+    return STATUS_SHARING_VIOLATION;
+  }
+
+  // Reject newly granted write/append access against an active SEC_IMAGE
+  // mapping (serialized with DokanFilterCallbackAcquireForCreateSection via
+  // DokanFCBLockRW). Do not skip on DOKAN_CREATE_REPLY_DIRECTORY or
+  // FILE_DIRECTORY_FILE: real directories always have ImageSectionObject ==
+  // NULL, and trusting the reply flag would let a spoofed directory reply
+  // bypass this guard on a mapped image file. Do not call FsRtlOplockBreakH on
+  // the pull thread.
+  if (FlagOn(EffectiveAccess, FILE_WRITE_DATA | FILE_APPEND_DATA) &&
+      Fcb->SectionObjectPointers.ImageSectionObject != NULL &&
+      !MmFlushImageSection(&Fcb->SectionObjectPointers, MmFlushForWrite)) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejecting MAXIMUM_ALLOWED write reply: active image section FCB=%p",
+        Fcb);
+    return STATUS_SHARING_VIOLATION;
+  }
+
+  if (Fcb->ShareAccess.OpenCount == 0) {
+    IoSetShareAccess(EffectiveAccess, shareAccess, fileObject,
+                     &Fcb->ShareAccess);
+    Ccb->ShareAccessAdded = TRUE;
+    return STATUS_SUCCESS;
+  }
+
+  const NTSTATUS shareStatus =
+      IoCheckShareAccess(EffectiveAccess, shareAccess, fileObject,
+                         &Fcb->ShareAccess, /*Update=*/TRUE);
+  if (NT_SUCCESS(shareStatus)) {
+    Ccb->ShareAccessAdded = TRUE;
+  } else {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejecting MAXIMUM_ALLOWED reply: share access conflict 0x%08x FCB=%p",
+        shareStatus, Fcb);
+  }
+  return shareStatus;
+}
+
+// Validates Operation.Create.GrantedAccess on an NT_SUCCESS create reply,
+// verifies SeSecurityPrivilege for newly granted ACCESS_SYSTEM_SECURITY,
+// reconciles Fcb->ShareAccess, and updates AccessState only after every check
+// succeeds. Must run at PASSIVE_LEVEL with DokanFCBLockRW(Fcb) held
+// exclusively.
+static NTSTATUS DokanValidateAndApplyCreateReplyAccess(
+    __in PREQUEST_CONTEXT RequestContext,
+    __in const EVENT_INFORMATION *EventInfo, __inout PDokanFCB Fcb,
+    __inout PDokanCCB Ccb) {
+  PIO_SECURITY_CONTEXT secCtx =
+      RequestContext->IrpSp->Parameters.Create.SecurityContext;
+  if (secCtx == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  PACCESS_STATE accessState = secCtx->AccessState;
+  const BOOLEAN hasGrantedAccess = BooleanFlagOn(
+      EventInfo->Operation.Create.Flags, DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS);
+  const ACCESS_MASK granted = EventInfo->Operation.Create.GrantedAccess;
+  ACCESS_MASK remaining = (accessState != NULL)
+                              ? accessState->RemainingDesiredAccess
+                              : secCtx->DesiredAccess;
+  const ACCESS_MASK prev =
+      (accessState != NULL) ? accessState->PreviouslyGrantedAccess : 0u;
+
+  if ((remaining & DOKAN_CORE_GENERIC_ACCESS_MASK) != 0u) {
+    RtlMapGenericMask(&remaining, IoGetFileObjectGenericMapping());
+  }
+
+  // Keep require_on_max_allowed = false until dokan3.dll populates
+  // GrantedAccess on MAXIMUM_ALLOWED opens (#1424).
+  const NTSTATUS validateStatus =
+      (NTSTATUS)DokanCoreValidateCreateGrantedAccess(
+          hasGrantedAccess != FALSE, (uint32_t)granted, (uint32_t)remaining,
+          (uint32_t)prev, /*require_on_max_allowed=*/false);
+  if (!NT_SUCCESS(validateStatus)) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejected create GrantedAccess=0x%08lx (has=%u remaining=0x%08lx "
+        "prev=0x%08lx): 0x%08x",
+        granted, hasGrantedAccess, remaining, prev, validateStatus);
+    return validateStatus;
+  }
+  if (!hasGrantedAccess) {
+    return STATUS_SUCCESS;
+  }
+  if (accessState == NULL) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejected DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS with NULL AccessState");
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (FlagOn(granted, ACCESS_SYSTEM_SECURITY) &&
+      !FlagOn(prev, ACCESS_SYSTEM_SECURITY) &&
+      !DokanHasCreateSecurityPrivilege(RequestContext, accessState)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Rejected newly granted ACCESS_SYSTEM_SECURITY without "
+                       "SeSecurityPrivilege");
+    return STATUS_PRIVILEGE_NOT_HELD;
+  }
+
+  const NTSTATUS shareStatus =
+      DokanReconcileCreateShareAccess(RequestContext, Fcb, Ccb, prev | granted);
+  if (!NT_SUCCESS(shareStatus)) {
+    return shareStatus;
+  }
+
+  // Leave AccessState untouched on any earlier failure; update it only once
+  // reply, privilege, and share-access checks have all succeeded.
+  accessState->PreviouslyGrantedAccess |= granted;
+  accessState->RemainingDesiredAccess = 0;
+  return STATUS_SUCCESS;
+}
+
+// Publishes validated DOKAN_CREATE_REPLY_HAS_SIZES values for a
+// non-destructive, non-directory IRP_MJ_CREATE completion when Fcb->SizeEpoch
+// has not advanced since dispatch. Leaves ValidDataLength at MAXLONGLONG and
+// clamps AllocationSize >= EndOfFile in the FCB header only. Marked
+// DECLSPEC_NOINLINE so its SizeLock acquisition can never be inlined into
+// pageable DokanDispatchCreate.
+static DECLSPEC_NOINLINE VOID DokanPublishCreateReplySizes(
+    __in PREQUEST_CONTEXT RequestContext, __inout PDokanFCB Fcb,
+    __in LONG64 EndOfFile, __in LONG64 AllocationSize) {
+  NT_ASSERT(EndOfFile >= 0 && AllocationSize >= 0);
+  const LONG64 clampedAlloc =
+      (AllocationSize < EndOfFile) ? EndOfFile : AllocationSize;
+  const LONG64 dispatchEpoch = RequestContext->QuerySizeEpoch;
+  FSRTL_ADVANCED_FCB_HEADER *header = &Fcb->AdvancedFCBHeader;
+  BOOLEAN published = FALSE;
+  LONG64 currentEpoch = 0;
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Fcb->SizeLock, &oldIrql);
+  currentEpoch = Fcb->SizeEpoch;
+  if (currentEpoch == dispatchEpoch) {
+    const BOOLEAN changed =
+        (BOOLEAN)(header->FileSize.QuadPart != EndOfFile ||
+                  header->AllocationSize.QuadPart != clampedAlloc);
+    if (changed) {
+      InterlockedExchange64(&header->FileSize.QuadPart, EndOfFile);
+      InterlockedExchange64(&header->AllocationSize.QuadPart, clampedAlloc);
+      // Keep in sync with DokanCreateReplyHasSizeChange /
+      // DokanClassifyCreateSizeEffect (sys/event.c).
+      DokanBumpFcbSizeEpochLocked(Fcb);
+    }
+    published = TRUE;
+  }
+  KeReleaseSpinLock(&Fcb->SizeLock, oldIrql);
+
+  if (published) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Create reply sizes EndOfFile=%lld AllocationSize=%lld "
+                       "(clamped=%lld)",
+                       EndOfFile, AllocationSize, clampedAlloc);
+  } else {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Skipping stale create reply sizes (dispatchEpoch=%lld "
+                       "currentEpoch=%lld)",
+                       dispatchEpoch, currentEpoch);
+  }
+}
+
+// Reconciles cached FCB sizes and emits directory change notifications for a
 // successful IRP_MJ_CREATE completion while holding DokanFCBLockRW(Fcb)
 // exclusively on the user-mode pull thread. Marked DECLSPEC_NOINLINE so its
 // SizeLock acquisition can never be inlined into pageable DokanDispatchCreate
 // via the error-path DokanCompleteCreate call in this translation unit.
 static DECLSPEC_NOINLINE VOID DokanHandleCreateCompletionMetadataAndNotify(
-    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    __in PREQUEST_CONTEXT RequestContext,
+    __in const EVENT_INFORMATION *EventInfo, __in PDokanFCB Fcb,
     __in PDokanCCB Ccb, __in ULONG OrigDisposition,
     __in BOOLEAN OpenTargetDirectory) {
   if (OpenTargetDirectory) {
     return;
   }
 
-  ULONG_PTR createInfo = RequestContext->Irp->IoStatus.Information;
-  if (createInfo == FILE_CREATED) {
-    ULONG notifyFilter = DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY)
-                             ? FILE_NOTIFY_CHANGE_DIR_NAME
-                             : FILE_NOTIFY_CHANGE_FILE_NAME;
-    DokanNotifyReportChange(RequestContext, Fcb, notifyFilter,
-                            FILE_ACTION_ADDED);
-    return;
-  }
-
+  const ULONG_PTR createInfo = RequestContext->Irp->IoStatus.Information;
   if (DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY)) {
+    if (createInfo == FILE_CREATED) {
+      DokanNotifyReportChange(RequestContext, Fcb, FILE_NOTIFY_CHANGE_DIR_NAME,
+                              FILE_ACTION_ADDED);
+    }
     return;
   }
 
-  BOOLEAN isOverwritten = (BOOLEAN)((OrigDisposition == FILE_OVERWRITE ||
-                                     OrigDisposition == FILE_OVERWRITE_IF) &&
-                                    createInfo == FILE_OVERWRITTEN);
-  BOOLEAN isSuperseded = (BOOLEAN)(OrigDisposition == FILE_SUPERSEDE &&
-                                   createInfo == FILE_SUPERSEDED);
+  const BOOLEAN hasSizes = BooleanFlagOn(EventInfo->Operation.Create.Flags,
+                                         DOKAN_CREATE_REPLY_HAS_SIZES);
+  const LONG64 reportedEof = EventInfo->Operation.Create.EndOfFile.QuadPart;
+  const LONG64 reportedAlloc =
+      EventInfo->Operation.Create.AllocationSize.QuadPart;
+  NT_ASSERT(!hasSizes || (reportedEof >= 0 && reportedAlloc >= 0));
+
+  const BOOLEAN isOverwritten =
+      (BOOLEAN)((OrigDisposition == FILE_OVERWRITE ||
+                 OrigDisposition == FILE_OVERWRITE_IF) &&
+                createInfo == FILE_OVERWRITTEN);
+  const BOOLEAN isSuperseded = (BOOLEAN)(OrigDisposition == FILE_SUPERSEDE &&
+                                         createInfo == FILE_SUPERSEDED);
   if (!isOverwritten && !isSuperseded) {
+    if (hasSizes) {
+      DokanPublishCreateReplySizes(RequestContext, Fcb, reportedEof,
+                                   reportedAlloc);
+    }
+    if (createInfo == FILE_CREATED) {
+      DokanNotifyReportChange(RequestContext, Fcb, FILE_NOTIFY_CHANGE_FILE_NAME,
+                              FILE_ACTION_ADDED);
+    }
     return;
   }
 
-  // Reconcile cached FileSize after user-mode truncation, preserving any
-  // higher EOF recorded by a concurrent non-paging write that completed while
-  // this destructive create was in flight. Cap any other still-pending
-  // destructive CCBs and non-paging resize IRPs on Fcb to reconciledFileSize so
-  // an older late completion cannot resurrect an earlier write superseded by
-  // this truncation. Without
-  // an ABI extension returning an authoritative EOF in
-  // EVENT_INFORMATION.Operation.Create, keeping the per-create concurrent
-  // write max avoids clobbering a post-truncate write back to 0 (conservative
-  // if user mode ran an overlapping write before truncating) without blocking
+  // Reconcile cached FileSize after user-mode truncation, starting from the
+  // reported EndOfFile when DOKAN_CREATE_REPLY_HAS_SIZES is set (else 0) and
+  // preserving any higher EOF recorded by a concurrent non-paging write that
+  // completed while this destructive create was in flight. Cap any other
+  // still-pending destructive CCBs and non-paging resize IRPs on Fcb to
+  // reconciledFileSize so an older late completion cannot resurrect an earlier
+  // write superseded by this truncation. Keeping the per-create concurrent
+  // write max avoids clobbering a post-truncate write (conservative if user
+  // mode ran an overlapping write before truncating) without blocking
   // overlapped WriteFile IRPs on an uncancellable wait. Keep ValidDataLength
-  // at MAXLONGLONG (writes never advance VDL) and leave AllocationSize
-  // untouched so byte-range lock oplock checks stay active before a size
-  // query. Never acquire PagingIoResource or call CcFlushCache here on the
-  // pull thread; DokanPrepareOverwriteOrSupersedeCreate already ran checked
-  // flush/purge on the create dispatch or oplock-retry thread.
-  LONG64 reconciledFileSize = Ccb->PendingOverwriteCounted
-                                  ? InterlockedCompareExchange64(
-                                        &Ccb->OverwriteConcurrentWriteEnd, 0, 0)
-                                  : 0;
+  // at MAXLONGLONG (writes never advance VDL); when HAS_SIZES is set, update
+  // AllocationSize clamped >= reconciledFileSize in the FCB header only, and
+  // otherwise leave AllocationSize untouched so byte-range lock oplock checks
+  // stay active before a size query. Never acquire PagingIoResource or call
+  // CcFlushCache here on the pull thread;
+  // DokanPrepareOverwriteOrSupersedeCreate already ran checked flush/purge on
+  // the create dispatch or oplock-retry thread.
+  LONG64 reconciledFileSize = hasSizes ? reportedEof : 0;
+  if (Ccb->PendingOverwriteCounted) {
+    const LONG64 concurrentWriteEnd =
+        InterlockedCompareExchange64(&Ccb->OverwriteConcurrentWriteEnd, 0, 0);
+    if (concurrentWriteEnd > reconciledFileSize) {
+      reconciledFileSize = concurrentWriteEnd;
+    }
+  }
   LONG otherPendingThreshold = Ccb->PendingOverwriteCounted ? 1 : 0;
   if (ReadAcquire(&Fcb->PendingOverwriteCount) > otherPendingThreshold) {
     DokanCapPendingOverwriteWriteEnds(Fcb, Ccb, /*CompletingTruncate=*/NULL,
@@ -1967,6 +2262,13 @@ static DECLSPEC_NOINLINE VOID DokanHandleCreateCompletionMetadataAndNotify(
   KeAcquireSpinLock(&Fcb->SizeLock, &oldIrql);
   InterlockedExchange64(&Fcb->AdvancedFCBHeader.FileSize.QuadPart,
                         reconciledFileSize);
+  if (hasSizes) {
+    const LONG64 clampedAlloc = (reportedAlloc < reconciledFileSize)
+                                    ? reconciledFileSize
+                                    : reportedAlloc;
+    InterlockedExchange64(&Fcb->AdvancedFCBHeader.AllocationSize.QuadPart,
+                          clampedAlloc);
+  }
   DokanBumpFcbSizeEpochLocked(Fcb);
   KeReleaseSpinLock(&Fcb->SizeLock, oldIrql);
   DokanNotifyReportChange(RequestContext, Fcb,
@@ -2013,8 +2315,9 @@ static VOID DokanFinalizeSuccessfulCreate(
   InterlockedIncrement(&Fcb->UncleanCount);
   ASSERT(Ccb->PendingCreateCounted);
   DokanReleasePendingCreateIfCounted(Ccb);
-  DokanHandleCreateCompletionMetadataAndNotify(
-      RequestContext, Fcb, Ccb, OrigDisposition, OpenTargetDirectory);
+  DokanHandleCreateCompletionMetadataAndNotify(RequestContext, EventInfo, Fcb,
+                                               Ccb, OrigDisposition,
+                                               OpenTargetDirectory);
   DokanReleasePendingOverwriteIfCounted(Ccb);
   Ccb->AtomicOplockRequestPending = FALSE;
   if (Ccb->OplockBreakInProgress) {
@@ -2068,6 +2371,24 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
   RequestContext->Irp->IoStatus.Status = (NTSTATUS)normalizedStatus;
   RequestContext->Irp->IoStatus.Information = (ULONG_PTR)normalizedInfo;
 
+  if (!DokanCoreValidateCreateReplyFlags(
+          (uint32_t)EventInfo->Operation.Create.Flags,
+          (uint32_t)EventInfo->Operation.Create.Reserved0,
+          NT_SUCCESS(RequestContext->Irp->IoStatus.Status) != FALSE,
+          (int64_t)EventInfo->Operation.Create.EndOfFile.QuadPart,
+          (int64_t)EventInfo->Operation.Create.AllocationSize.QuadPart)) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejecting invalid create reply Flags=0x%08lx Reserved0=0x%08lx "
+        "EndOfFile=%lld AllocationSize=%lld",
+        EventInfo->Operation.Create.Flags,
+        EventInfo->Operation.Create.Reserved0,
+        EventInfo->Operation.Create.EndOfFile.QuadPart,
+        EventInfo->Operation.Create.AllocationSize.QuadPart);
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    RequestContext->Irp->IoStatus.Information = 0;
+  }
+
   if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status) && ccb->SdAssignFailed &&
       RequestContext->Irp->IoStatus.Information == FILE_CREATED) {
     ASSERT(!NT_SUCCESS(ccb->SdAssignStatus));
@@ -2077,6 +2398,15 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
         ccb->SdAssignStatus);
     RequestContext->Irp->IoStatus.Status = ccb->SdAssignStatus;
     RequestContext->Irp->IoStatus.Information = 0;
+  }
+
+  if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status)) {
+    const NTSTATUS accessStatus = DokanValidateAndApplyCreateReplyAccess(
+        RequestContext, EventInfo, fcb, ccb);
+    if (!NT_SUCCESS(accessStatus)) {
+      RequestContext->Irp->IoStatus.Status = accessStatus;
+      RequestContext->Irp->IoStatus.Information = 0;
+    }
   }
 
   if (NT_SUCCESS(RequestContext->Irp->IoStatus.Status)) {

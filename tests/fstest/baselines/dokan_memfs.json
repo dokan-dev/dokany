@@ -14,11 +14,11 @@
           "gap": "GAP-39"
         },
         "CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo": {
-          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h) defines GrantedAccess and DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS, but dokan3.dll does not yet populate them and DokanCompleteCreate (sys/create.c) does not yet consume them or update AccessState->PreviouslyGrantedAccess to strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files (#1424)",
+          "reason": "dokan3.sys DokanCompleteCreate (sys/create.c) consumes DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS and GrantedAccess, but dokan3.dll (dokan/create.c) and DOKAN_OPERATIONS::ZwCreateFile do not yet populate them (and require_on_max_allowed remains false) to strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files (#1424)",
           "gap": "GAP-06"
         },
         "CreateOpenTest.MaximumAllowedReadOnlyRejectsWritableMappingAndNarrowsShare": {
-          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h) defines GrantedAccess and DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS, but dokan3.dll does not yet populate them and DokanCompleteCreate (sys/create.c) does not yet consume them or narrow AccessState->PreviouslyGrantedAccess on READONLY files, so PAGE_READWRITE mapping succeeds and a peer open without FILE_SHARE_WRITE fails with ERROR_SHARING_VIOLATION (#1424)",
+          "reason": "dokan3.sys DokanCompleteCreate (sys/create.c) consumes DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS and reconciles Fcb->ShareAccess, but dokan3.dll (dokan/create.c) and DOKAN_OPERATIONS::ZwCreateFile do not yet populate GrantedAccess on READONLY files, so PAGE_READWRITE mapping succeeds and a peer open without FILE_SHARE_WRITE fails with ERROR_SHARING_VIOLATION (#1424)",
           "gap": "GAP-06"
         },
         "CreateOpenTest.NtCreateFileInitialAllocationSize": {
@@ -146,7 +146,7 @@
           "gap": "GAP-05"
         },
         "DeleteTest.DeleteOnCloseNonEmptyDirectoryWithSiblingOpenNotPending": {
-          "reason": "dokan3.sys DokanDispatchCleanup (sys/cleanup.c) unconditionally transfers DOKAN_DELETE_ON_CLOSE to DOKAN_FCB_STATE_DELETE_PENDING without checking directory emptiness, marking sibling handles delete-pending and blocking new opens",
+          "reason": "dokan3.sys (sys/cleanup.c) emits DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE and clears DOKAN_FCB_STATE_DELETE_PENDING on DOKAN_CLEANUP_OUTCOME_DECLINED, but dokan3.dll (dokan/cleanup.c) and DOKAN_OPERATIONS::Cleanup do not yet report Outcome (leaving UNKNOWN), so sibling handles stay delete-pending and block new opens (#1642)",
           "gap": "GAP-42"
         },
         "DeleteTest.DeleteOnCloseOnImageMappedFileFailsCannotDelete": {
@@ -544,7 +544,7 @@
           "gap": "GAP-22"
         },
         "LocksOplocksTest.ByteRangeLockAbove4KiBBreaksReadOplock": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.AllocationSize to 4096, DokanAdvanceFcbSizesMax (sys/write.c) advances AllocationSize only when DOKAN_WRITE_REPLY_HAS_SIZES is set (not yet sent by dokan/write.c), and DokanCommonLockControl (sys/lock.c) invokes DokanCheckOplock only when ByteOffset < AllocationSize, skipping Read oplock breaks on locks at offset >= 4096 even while the FCB stays live unless a host minifilter first refreshes AllocationSize via DokanCompleteQueryInformation (sys/fileinfo.c) (#1390, #1411)",
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.AllocationSize to 4096, and write/create/SetEOF completions update AllocationSize only when DOKAN_WRITE_REPLY_HAS_SIZES, DOKAN_CREATE_REPLY_HAS_SIZES, or DOKAN_SETFILE_REPLY_HAS_SIZES is set (none yet sent by dokan3.dll); DokanCommonLockControl (sys/lock.c) invokes DokanCheckOplock only when ByteOffset < AllocationSize, skipping Read oplock breaks on locks at offset >= 4096 even while the FCB stays live unless a host minifilter first refreshes AllocationSize via DokanCompleteQueryInformation (sys/fileinfo.c) (#1390, #1411)",
           "gap": "GAP-11",
           "allow_xpass": true
         },
@@ -561,7 +561,7 @@
           "gap": "GAP-11"
         },
         "LocksOplocksTest.OplockRequestRejectedWhileByteRangeLockAbove4KiBHeld": {
-          "reason": "dokan3.sys DokanInitializeFcb initializes AdvancedFCBHeader.AllocationSize to 4096, DokanAdvanceFcbSizesMax (sys/write.c) advances AllocationSize only when DOKAN_WRITE_REPLY_HAS_SIZES is set (not yet sent by dokan/write.c), and DokanOplockRequest passes AllocationSize to FsRtlCheckLockForOplockRequest; shared oplock requests can be granted despite locks at offset >= 4096 unless a host minifilter first refreshes AllocationSize via FileStandardInformation/FileNetworkOpenInformation/FileAllInformation (#1411)",
+          "reason": "dokan3.sys DokanInitializeFcb initializes AdvancedFCBHeader.AllocationSize to 4096, and write/create/SetEOF completions update AllocationSize only when DOKAN_WRITE_REPLY_HAS_SIZES, DOKAN_CREATE_REPLY_HAS_SIZES, or DOKAN_SETFILE_REPLY_HAS_SIZES is set (none yet sent by dokan3.dll); DokanOplockRequest passes AllocationSize to FsRtlCheckLockForOplockRequest, so shared oplock requests can be granted despite locks at offset >= 4096 unless a host minifilter first refreshes AllocationSize via FileStandardInformation/FileNetworkOpenInformation/FileAllInformation (#1411)",
           "gap": "GAP-11",
           "allow_xpass": true
         },
@@ -594,7 +594,7 @@
           "gap": "GAP-23"
         },
         "SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights": {
-          "reason": "EVENT_INFORMATION.Operation.Create (sys/public.h) defines GrantedAccess and DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS, but dokan3.dll does not yet populate them and DokanCompleteCreate (sys/create.c) does not yet consume them or update AccessState->PreviouslyGrantedAccess for MAXIMUM_ALLOWED (#1424)",
+          "reason": "dokan3.sys DokanCompleteCreate (sys/create.c) consumes DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS and GrantedAccess, but dokan3.dll (dokan/create.c) and DOKAN_OPERATIONS::ZwCreateFile do not yet populate them (and require_on_max_allowed remains false) for MAXIMUM_ALLOWED (#1424)",
           "gap": "GAP-06"
         },
         "SecurityAclTest.SetSecurityOwnerRejectsWhenCallerDropsRestorePrivilege": {

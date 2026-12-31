@@ -112,6 +112,8 @@ constexpr ULONG64 kSentinelContext = 3;
 constexpr ULONG64 kOtherContext = 4;
 constexpr ULONG64 kTargetBgContext = 5;
 constexpr ULONG64 kDirContext = 6;
+constexpr ULONG64 kDirSentinelContext = 7;
+constexpr ULONG64 kDirBgContext = 8;
 
 constexpr ULONG kFileBasicInfoClass =
     static_cast<ULONG>(FileInfoClass::FileBasicInformation);
@@ -270,6 +272,7 @@ enum class DeferredOpKind {
   kNone,
   kSetSize,
   kOverwriteCreate,
+  kOpenCreate,
 };
 
 struct DeferredOpState {
@@ -282,6 +285,7 @@ struct DeferredOpState {
 
 struct InjectedSetFilePlan {
   bool armed = false;
+  ULONG64 context = kTargetContext;
   ULONG info_class = 0;
   NTSTATUS status = STATUS_SUCCESS;
   ULONG flags = 0;
@@ -292,6 +296,31 @@ struct InjectedSetFilePlan {
   LONGLONG allocation_size = 0;
 };
 
+struct InjectedCreatePlan {
+  bool armed = false;
+  ULONG disposition = 0;
+  NTSTATUS status = STATUS_SUCCESS;
+  ULONG create_info = 0;
+  ULONG flags = 0;
+  LONGLONG end_of_file = 0;
+  LONGLONG allocation_size = 0;
+};
+
+struct InjectedCleanupPlan {
+  bool armed = false;
+  ULONG64 context = 0;
+  NTSTATUS status = STATUS_SUCCESS;
+  ULONG flags = 0;
+  ULONG outcome = DOKAN_CLEANUP_OUTCOME_UNKNOWN;
+};
+
+struct CleanupObservation {
+  ULONG64 context = 0;
+  ULONG file_flags = 0;
+  ULONG cleanup_flags = 0;
+  ULONG reserved0 = 0;
+};
+
 struct RawQueryPumpState {
   UniqueHandle disk;
   UniqueHandle reply_disk;
@@ -300,9 +329,13 @@ struct RawQueryPumpState {
   UniqueHandle deferred_query_event;
   UniqueHandle deferred_write_event;
   UniqueHandle deferred_op_event;
+  UniqueHandle deferred_cleanup_event;
+  UniqueHandle create_reply_done_event;
+  ULONG mount_id = 0;
   DWORD self_pid = 0;
   DWORD timeout_ms = 15000;
   std::atomic<bool> stop{false};
+  std::atomic<bool> isolate_filter_probes{false};
   std::atomic<bool> suppress_target_size_queries{false};
   std::atomic<bool> suppress_size_queries_on_set_eof{false};
   std::atomic<LONGLONG> target_reported_size{kSeededFileSize};
@@ -316,12 +349,22 @@ struct RawQueryPumpState {
   std::atomic<size_t> dir_set_size_seen{0};
   std::atomic<size_t> overwrite_creates_seen{0};
   std::atomic<size_t> setfile_plans_consumed{0};
+  std::atomic<size_t> create_plans_consumed{0};
+  std::atomic<size_t> cleanup_plans_consumed{0};
   std::mutex mu;
   InjectedQueryPlan plan{};
   InjectedSetFilePlan setfile_plan{};
+  InjectedCreatePlan create_plan{};
+  InjectedCleanupPlan cleanup_plan{};
+  ULONG64 last_planned_create_serial = 0;
+  std::vector<EVENT_CONTEXT> orphan_frames;
+  std::vector<CleanupObservation> cleanup_obs;
   DeferredQueryState deferred_query{};
   DeferredWriteState deferred_write{};
   DeferredOpState deferred_op{};
+  size_t defer_cleanup_remaining = 0;
+  ULONG64 defer_cleanup_context = 0;
+  std::vector<ULONG64> deferred_cleanup_serials;
 };
 
 struct RawReplyBuffer {
@@ -558,7 +601,9 @@ bool TryCaptureDeferredOp(RawQueryPumpState *st, DeferredOpKind kind,
   return true;
 }
 
-bool CompleteDeferredOp(RawQueryPumpState *st, NTSTATUS status) {
+bool CompleteDeferredOpWithSizes(RawQueryPumpState *st, NTSTATUS status,
+                                 ULONG op_flags, LONGLONG end_of_file,
+                                 LONGLONG allocation_size) {
   DeferredOpState item{};
   {
     std::lock_guard<std::mutex> lock(st->mu);
@@ -570,7 +615,8 @@ bool CompleteDeferredOp(RawQueryPumpState *st, NTSTATUS status) {
     st->deferred_op = DeferredOpState{};
   }
   RawReplyBuffer reply_buf;
-  const bool is_create = (item.kind == DeferredOpKind::kOverwriteCreate);
+  const bool is_create = (item.kind == DeferredOpKind::kOverwriteCreate ||
+                          item.kind == DeferredOpKind::kOpenCreate);
   const bool is_success_create = is_create && fstest::nt::NtSuccess(status);
   EVENT_INFORMATION *reply =
       reply_buf.Reset(item.serial, is_success_create ? item.context : 0u);
@@ -578,6 +624,13 @@ bool CompleteDeferredOp(RawQueryPumpState *st, NTSTATUS status) {
                  (is_create ? DOKAN_EVENT_INFO_CREATE_REPLY : 0u);
   if (is_success_create) {
     reply->Operation.Create.Information = item.create_info;
+    reply->Operation.Create.Flags = op_flags;
+    reply->Operation.Create.EndOfFile.QuadPart = end_of_file;
+    reply->Operation.Create.AllocationSize.QuadPart = allocation_size;
+  } else if (item.kind == DeferredOpKind::kSetSize) {
+    reply->Operation.SetFile.Flags = op_flags;
+    reply->Operation.SetFile.EndOfFile.QuadPart = end_of_file;
+    reply->Operation.SetFile.AllocationSize.QuadPart = allocation_size;
   }
   reply->Status = status;
   EVENT_CONTEXT orphan_out{};
@@ -588,10 +641,115 @@ bool CompleteDeferredOp(RawQueryPumpState *st, NTSTATUS status) {
   return res.ok();
 }
 
+bool CompleteDeferredOp(RawQueryPumpState *st, NTSTATUS status) {
+  return CompleteDeferredOpWithSizes(st, status, 0u, 0, 0);
+}
+
+void ArmCreatePlan(RawQueryPumpState *st, InjectedCreatePlan plan) {
+  plan.armed = true;
+  std::lock_guard<std::mutex> lock(st->mu);
+  ::ResetEvent(st->create_reply_done_event.get());
+  st->create_plan = plan;
+  st->last_planned_create_serial = 0;
+  st->orphan_frames.clear();
+}
+
+bool TryConsumeCreatePlan(RawQueryPumpState *st, ULONG disp, ULONG64 serial,
+                          InjectedCreatePlan *out) {
+  std::lock_guard<std::mutex> lock(st->mu);
+  if (!st->create_plan.armed || st->create_plan.disposition != disp) {
+    return false;
+  }
+  *out = st->create_plan;
+  st->create_plan = InjectedCreatePlan{};
+  st->last_planned_create_serial = serial;
+  st->create_plans_consumed.fetch_add(1u, std::memory_order_acq_rel);
+  return true;
+}
+
+void ArmCleanupPlan(RawQueryPumpState *st, InjectedCleanupPlan plan) {
+  plan.armed = true;
+  std::lock_guard<std::mutex> lock(st->mu);
+  st->cleanup_plan = plan;
+}
+
+bool HandleRawCleanup(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
+                      RawReplyBuffer *reply_buf) {
+  EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u);
+  reply->Status = STATUS_SUCCESS;
+  if (ev->ProcessId != st->self_pid) {
+    return true;
+  }
+  std::lock_guard<std::mutex> lock(st->mu);
+  if (ev->Context == kDirContext || ev->Context == kTargetContext) {
+    st->cleanup_obs.push_back(CleanupObservation{
+        ev->Context, ev->FileFlags, ev->Operation.Cleanup.Flags,
+        ev->Operation.Cleanup.Reserved0});
+  }
+  if (st->defer_cleanup_remaining > 0u &&
+      st->defer_cleanup_context == ev->Context) {
+    --st->defer_cleanup_remaining;
+    st->deferred_cleanup_serials.push_back(ev->SerialNumber);
+    ::SetEvent(st->deferred_cleanup_event.get());
+    return false;
+  }
+  if (st->cleanup_plan.armed && st->cleanup_plan.context == ev->Context) {
+    reply->Status = st->cleanup_plan.status;
+    reply->Operation.Cleanup.Flags = st->cleanup_plan.flags;
+    reply->Operation.Cleanup.Outcome = st->cleanup_plan.outcome;
+    st->cleanup_plan = InjectedCleanupPlan{};
+    st->cleanup_plans_consumed.fetch_add(1u, std::memory_order_acq_rel);
+  }
+  return true;
+}
+
+bool SendDeferredCleanupReply(RawQueryPumpState *st, ULONG64 serial,
+                              NTSTATUS status, ULONG flags, ULONG outcome) {
+  RawReplyBuffer reply_buf;
+  EVENT_INFORMATION *reply = reply_buf.Reset(serial, 0u);
+  reply->Flags = DOKAN_EVENT_INFO_NO_PULL;
+  reply->Status = status;
+  reply->Operation.Cleanup.Flags = flags;
+  reply->Operation.Cleanup.Outcome = outcome;
+  const FsctlOutcome res = SendFsctlBounded(
+      st->reply_disk.get(), FSCTL_EVENT_PROCESS_N_PULL, reply_buf.data(),
+      reply_buf.byte_size, nullptr, 0u, st->timeout_ms);
+  return res.ok();
+}
+
+bool CompleteDeferredCleanup(RawQueryPumpState *st, ULONG64 serial,
+                             NTSTATUS status, ULONG outcome) {
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    const auto it = std::find(st->deferred_cleanup_serials.begin(),
+                              st->deferred_cleanup_serials.end(), serial);
+    if (it == st->deferred_cleanup_serials.end()) {
+      return false;
+    }
+    st->deferred_cleanup_serials.erase(it);
+  }
+  return SendDeferredCleanupReply(st, serial, status, 0u, outcome);
+}
+
+void DrainDeferredCleanups(RawQueryPumpState *st) {
+  std::vector<ULONG64> pending;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->defer_cleanup_remaining = 0u;
+    st->defer_cleanup_context = 0u;
+    pending.swap(st->deferred_cleanup_serials);
+  }
+  for (const ULONG64 serial : pending) {
+    static_cast<void>(SendDeferredCleanupReply(st, serial, STATUS_SUCCESS, 0u,
+                                               DOKAN_CLEANUP_OUTCOME_UNKNOWN));
+  }
+}
+
 struct DeferredRawReplyGuard {
   RawQueryPumpState *st = nullptr;
   ~DeferredRawReplyGuard() {
     if (st != nullptr) {
+      DrainDeferredCleanups(st);
       static_cast<void>(CompleteDeferredOp(st, STATUS_CANCELLED));
       static_cast<void>(CompleteDeferredWrite(st, STATUS_CANCELLED));
       static_cast<void>(CompleteDeferredQuery(st, 0, 0, STATUS_CANCELLED));
@@ -624,6 +782,89 @@ bool ExtractCreatePath(const EVENT_CONTEXT *ev, ULONG ev_len,
   return true;
 }
 
+struct ResolvedRawCreate {
+  ULONG64 ctx = kOtherContext;
+  bool is_dir = false;
+  bool is_target = false;
+  bool is_dir_sentinel = false;
+};
+
+bool ResolveRawCreatePath(std::wstring_view name, bool is_self,
+                          bool isolate_probe, ResolvedRawCreate *out) {
+  const bool is_fg = is_self && !isolate_probe;
+  if (name == L"\\" || name.empty()) {
+    *out = ResolvedRawCreate{kRootContext, true, false, false};
+    return true;
+  }
+  if (EqualsIgnoreCase(name, L"\\subdir")) {
+    *out = ResolvedRawCreate{is_fg ? kDirContext : kDirBgContext, true, false,
+                             false};
+    return true;
+  }
+  if (EqualsIgnoreCase(name, L"\\dir_sentinel")) {
+    *out = ResolvedRawCreate{kDirSentinelContext, true, false, true};
+    return true;
+  }
+  if (EqualsIgnoreCase(name, L"\\target.bin")) {
+    *out = ResolvedRawCreate{is_fg ? kTargetContext : kTargetBgContext, false,
+                             true, false};
+    return true;
+  }
+  if (EqualsIgnoreCase(name, L"\\sentinel.bin")) {
+    *out = ResolvedRawCreate{is_self ? kSentinelContext : kOtherContext, false,
+                             false, false};
+    return true;
+  }
+  if (EqualsIgnoreCase(name, L"\\fi_probe.bin")) {
+    *out = ResolvedRawCreate{kOtherContext, false, false, false};
+    return true;
+  }
+  return false;
+}
+
+bool HandleRawTargetCreate(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
+                           ULONG64 ctx, ULONG disp, bool is_self,
+                           bool is_filter_probe, ULONG_PTR *create_info_out,
+                           RawReplyBuffer *reply_buf, bool *replied_out) {
+  *replied_out = false;
+  if (disp == fstest::nt::kFileOverwrite ||
+      disp == fstest::nt::kFileOverwriteIf) {
+    *create_info_out = fstest::nt::kFileOverwritten;
+    if (is_self) {
+      st->overwrite_creates_seen.fetch_add(1u, std::memory_order_acq_rel);
+      if (TryCaptureDeferredOp(st, DeferredOpKind::kOverwriteCreate,
+                               ev->SerialNumber, ctx,
+                               static_cast<ULONG>(*create_info_out))) {
+        return false;
+      }
+    }
+  } else if (disp == fstest::nt::kFileSupersede) {
+    *create_info_out = fstest::nt::kFileSuperseded;
+  } else if (disp == fstest::nt::kFileOpen && is_self && !is_filter_probe &&
+             TryCaptureDeferredOp(st, DeferredOpKind::kOpenCreate,
+                                  ev->SerialNumber, ctx,
+                                  static_cast<ULONG>(*create_info_out))) {
+    return false;
+  }
+
+  InjectedCreatePlan create_plan{};
+  if (is_self && !is_filter_probe &&
+      TryConsumeCreatePlan(st, disp, ev->SerialNumber, &create_plan)) {
+    const ULONG64 reply_ctx =
+        fstest::nt::NtSuccess(create_plan.status) ? ctx : 0u;
+    EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, reply_ctx);
+    reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+    reply->Status = create_plan.status;
+    reply->Operation.Create.Flags = create_plan.flags;
+    reply->Operation.Create.Information = create_plan.create_info;
+    reply->Operation.Create.EndOfFile.QuadPart = create_plan.end_of_file;
+    reply->Operation.Create.AllocationSize.QuadPart =
+        create_plan.allocation_size;
+    *replied_out = true;
+  }
+  return true;
+}
+
 bool HandleRawCreate(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
                      ULONG ev_len, RawReplyBuffer *reply_buf) {
   ::SetEvent(st->dispatch_ready.get());
@@ -634,50 +875,44 @@ bool HandleRawCreate(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
     reply->Status = STATUS_INVALID_PARAMETER;
     return true;
   }
-  const bool is_root = (name == L"\\" || name.empty());
-  const bool is_subdir = EqualsIgnoreCase(name, L"\\subdir");
-  const bool is_target = EqualsIgnoreCase(name, L"\\target.bin");
-  const bool is_sentinel = EqualsIgnoreCase(name, L"\\sentinel.bin");
-  const bool is_probe = EqualsIgnoreCase(name, L"\\fi_probe.bin");
-  if (!is_root && !is_subdir && !is_target && !is_sentinel && !is_probe) {
+
+  constexpr ULONG kFilterProbeOpts = fstest::nt::kFileCompleteIfOplocked |
+                                     fstest::nt::kFileOpenForBackupIntent;
+  const ULONG create_opts = ev->Operation.Create.CreateOptions;
+  const bool is_filter_probe = (create_opts & kFilterProbeOpts) != 0u;
+  const bool is_self = (ev->ProcessId == st->self_pid);
+  const bool isolate_probe = is_filter_probe && st->isolate_filter_probes.load(
+                                                    std::memory_order_acquire);
+
+  ResolvedRawCreate resolved{};
+  if (!ResolveRawCreatePath(name, is_self, isolate_probe, &resolved)) {
     EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u);
     reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
     reply->Status = STATUS_OBJECT_NAME_NOT_FOUND;
     return true;
   }
 
-  ULONG64 ctx = kOtherContext;
-  if (is_root) {
-    ctx = kRootContext;
-  } else if (is_subdir) {
-    ctx = kDirContext;
-  } else if (is_target) {
-    ctx = (ev->ProcessId == st->self_pid) ? kTargetContext : kTargetBgContext;
-  } else if (is_sentinel && ev->ProcessId == st->self_pid) {
-    ctx = kSentinelContext;
-  }
-
   ULONG_PTR create_info = fstest::nt::kFileOpened;
-  const ULONG disp = (ev->Operation.Create.CreateOptions >> 24) & 0xFFu;
-  if (is_target && (disp == fstest::nt::kFileOverwrite ||
-                    disp == fstest::nt::kFileOverwriteIf)) {
-    create_info = fstest::nt::kFileOverwritten;
-    if (ev->ProcessId == st->self_pid) {
-      st->overwrite_creates_seen.fetch_add(1u, std::memory_order_acq_rel);
-      if (TryCaptureDeferredOp(st, DeferredOpKind::kOverwriteCreate,
-                               ev->SerialNumber, ctx,
-                               static_cast<ULONG>(create_info))) {
-        return false;
-      }
+  const ULONG disp = (create_opts >> 24) & 0xFFu;
+  if (resolved.is_dir_sentinel &&
+      (disp == fstest::nt::kFileCreate || disp == fstest::nt::kFileOpenIf)) {
+    create_info = fstest::nt::kFileCreated;
+  } else if (resolved.is_target) {
+    bool replied = false;
+    if (!HandleRawTargetCreate(st, ev, resolved.ctx, disp, is_self,
+                               is_filter_probe, &create_info, reply_buf,
+                               &replied)) {
+      return false;
     }
-  } else if (is_target && disp == fstest::nt::kFileSupersede) {
-    create_info = fstest::nt::kFileSuperseded;
+    if (replied) {
+      return true;
+    }
   }
 
-  EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, ctx);
+  EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, resolved.ctx);
   reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
   reply->Status = STATUS_SUCCESS;
-  if (is_root || is_subdir) {
+  if (resolved.is_dir) {
     reply->Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
   }
   reply->Operation.Create.Information = static_cast<ULONG>(create_info);
@@ -750,7 +985,8 @@ bool HandleRawQueryInformation(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
   }
 
   const bool is_dir =
-      (ev->Context == kRootContext || ev->Context == kDirContext);
+      (ev->Context == kRootContext || ev->Context == kDirContext ||
+       ev->Context == kDirBgContext || ev->Context == kDirSentinelContext);
   const ULONG attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
   if (info_class == kFileBasicInfoClass) {
     fstest::nt::FileBasicInfo info{};
@@ -870,10 +1106,11 @@ void ArmSetFilePlan(RawQueryPumpState *st, InjectedSetFilePlan plan) {
   st->setfile_plan = plan;
 }
 
-bool TryConsumeSetFilePlan(RawQueryPumpState *st, ULONG info_class,
-                           InjectedSetFilePlan *out) {
+bool TryConsumeSetFilePlan(RawQueryPumpState *st, ULONG64 context,
+                           ULONG info_class, InjectedSetFilePlan *out) {
   std::lock_guard<std::mutex> lock(st->mu);
-  if (!st->setfile_plan.armed || st->setfile_plan.info_class != info_class) {
+  if (!st->setfile_plan.armed || st->setfile_plan.context != context ||
+      st->setfile_plan.info_class != info_class) {
     return false;
   }
   *out = st->setfile_plan;
@@ -896,8 +1133,8 @@ bool HandleRawSetInformation(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
     return true;
   }
   InjectedSetFilePlan set_plan{};
-  if (ev->Context == kTargetContext && ev->ProcessId == st->self_pid &&
-      TryConsumeSetFilePlan(st, info_class, &set_plan)) {
+  if (ev->ProcessId == st->self_pid &&
+      TryConsumeSetFilePlan(st, ev->Context, info_class, &set_plan)) {
     EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u);
     reply->Status = set_plan.status;
     reply->Operation.SetFile.Flags = set_plan.flags;
@@ -944,8 +1181,7 @@ bool HandleRawEvent(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
     return HandleRawCreate(st, ev, ev_len, reply_buf);
   }
   if (ev->MajorFunction == kIrpMjCleanup) {
-    reply_buf->Reset(ev->SerialNumber, 0u)->Status = STATUS_SUCCESS;
-    return true;
+    return HandleRawCleanup(st, ev, reply_buf);
   }
   if (ev->MajorFunction == kIrpMjRead) {
     HandleRawRead(st, ev, reply_buf);
@@ -975,6 +1211,28 @@ void RecordPumpFailure(RawQueryPumpState *st, const FsctlOutcome &res) {
   if (res.timed_out) {
     st->last_timed_out.store(true, std::memory_order_release);
   }
+}
+
+bool RecordRawCreateReplyOutcome(RawQueryPumpState *st, ULONG64 serial,
+                                 const FsctlOutcome &send_res,
+                                 const EVENT_CONTEXT &orphan_out) {
+  std::lock_guard<std::mutex> lock(st->mu);
+  if (send_res.information == DOKAN_EVENT_CONTEXT_V3_0_SIZE) {
+    if (serial == st->last_planned_create_serial) {
+      st->orphan_frames.push_back(orphan_out);
+    }
+  } else if (send_res.information != 0u) {
+    if (!st->stop.load(std::memory_order_acquire)) {
+      st->last_status.store(STATUS_INFO_LENGTH_MISMATCH,
+                            std::memory_order_release);
+    }
+    ::SetEvent(st->create_reply_done_event.get());
+    return false;
+  }
+  if (serial == st->last_planned_create_serial) {
+    ::SetEvent(st->create_reply_done_event.get());
+  }
+  return true;
 }
 
 bool ProcessPulledBatch(RawQueryPumpState *st, const uint8_t *buf,
@@ -1015,6 +1273,13 @@ bool ProcessPulledBatch(RawQueryPumpState *st, const uint8_t *buf,
         needs_orphan_buf ? DOKAN_EVENT_CONTEXT_V3_0_SIZE : 0u, st->timeout_ms);
     if (!send_res.ok()) {
       RecordPumpFailure(st, send_res);
+      if (needs_orphan_buf) {
+        ::SetEvent(st->create_reply_done_event.get());
+      }
+      return false;
+    }
+    if (needs_orphan_buf && !RecordRawCreateReplyOutcome(
+                                st, ev->SerialNumber, send_res, orphan_out)) {
       return false;
     }
   }
@@ -1729,12 +1994,18 @@ void RunWithRawQuerySession(Body &&body) {
   st->deferred_query_event.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
   st->deferred_write_event.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
   st->deferred_op_event.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  st->deferred_cleanup_event.reset(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  st->create_reply_done_event.reset(
+      ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  st->mount_id = session.info().mount_id;
   st->self_pid = ::GetCurrentProcessId();
   st->timeout_ms = timeout_ms;
-  ASSERT_TRUE(st->pump_ready.valid() && st->dispatch_ready.valid() &&
-              st->deferred_query_event.valid() &&
-              st->deferred_write_event.valid() &&
-              st->deferred_op_event.valid());
+  ASSERT_TRUE(
+      st->pump_ready.valid() && st->dispatch_ready.valid() &&
+      st->deferred_query_event.valid() && st->deferred_write_event.valid() &&
+      st->deferred_op_event.valid() && st->deferred_cleanup_event.valid() &&
+      st->create_reply_done_event.valid());
 
   ScopedWorker pump(timeout_ms);
   RawSessionStopGuard release_guard{
@@ -4519,6 +4790,1006 @@ TEST(FileInfoSuite,
   }
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+void ExpectCachedTargetAllocSize(HANDLE sync_h, HANDLE async_h,
+                                 DWORD expected_alloc, DWORD timeout_ms) {
+  // sys/fscontrol.c checks FsRtlCheckLockForOplockRequest(&Fcb->FileLock,
+  // &AllocationSize): a lock at expected_alloc sits outside
+  // [0, AllocationSize) so a shared Read oplock is granted, while a lock at
+  // expected_alloc - 1 declines it with ERROR_OPLOCK_NOT_GRANTED.
+  ASSERT_GT(expected_alloc, 0u);
+  ASSERT_NE(::LockFile(sync_h, expected_alloc, 0u, 1u, 0u), FALSE)
+      << FormatWin32Error(::GetLastError());
+  {
+    AsyncRequestGuard op_guard;
+    DWORD err = ERROR_SUCCESS;
+    EXPECT_TRUE(StartPendingOplockRequest(async_h, OPLOCK_LEVEL_CACHE_READ,
+                                          &op_guard, &err))
+        << "Expected Read oplock granted with lock at " << expected_alloc
+        << "; err=" << FormatWin32Error(err);
+    if (op_guard.req != nullptr && op_guard.req->pending) {
+      EXPECT_EQ(::WaitForSingleObject(op_guard.req->event.get(), 50u),
+                WAIT_TIMEOUT);
+    }
+    op_guard.CancelAndDrain();
+  }
+  ASSERT_NE(::UnlockFile(sync_h, expected_alloc, 0u, 1u, 0u), FALSE)
+      << FormatWin32Error(::GetLastError());
+
+  ASSERT_NE(::LockFile(sync_h, expected_alloc - 1u, 0u, 1u, 0u), FALSE)
+      << FormatWin32Error(::GetLastError());
+  REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
+  in_buf.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+  in_buf.StructureLength = sizeof(in_buf);
+  in_buf.RequestedOplockLevel = OPLOCK_LEVEL_CACHE_READ;
+  in_buf.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
+  REQUEST_OPLOCK_OUTPUT_BUFFER out_buf{};
+  const IoctlOutcome res =
+      SendIoctlBounded(async_h, FSCTL_REQUEST_OPLOCK, &in_buf, sizeof(in_buf),
+                       &out_buf, sizeof(out_buf), timeout_ms);
+  EXPECT_FALSE(res.timed_out);
+  EXPECT_FALSE(res.succeeded);
+  EXPECT_EQ(res.win32_error, static_cast<DWORD>(ERROR_OPLOCK_NOT_GRANTED))
+      << "Expected Read oplock declined with lock at " << (expected_alloc - 1u)
+      << "; err=" << FormatWin32Error(res.win32_error);
+  ASSERT_NE(::UnlockFile(sync_h, expected_alloc - 1u, 0u, 1u, 0u), FALSE)
+      << FormatWin32Error(::GetLastError());
+}
+
+void ExpectRawCreateOrphan(RawQueryPumpState *st, NTSTATUS expected_reason) {
+  // Wait for the pump thread to record the inline 0x21 frame after
+  // FSCTL_EVENT_PROCESS_N_PULL returns (the IRP completes before that return).
+  ASSERT_EQ(
+      ::WaitForSingleObject(st->create_reply_done_event.get(), st->timeout_ms),
+      WAIT_OBJECT_0);
+  std::lock_guard<std::mutex> lock(st->mu);
+  ASSERT_EQ(st->orphan_frames.size(), 1u);
+  const EVENT_CONTEXT &orphan = st->orphan_frames[0];
+  EXPECT_EQ(orphan.Length, DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  EXPECT_EQ(orphan.HeaderSize, DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  EXPECT_EQ(orphan.MountId, st->mount_id);
+  EXPECT_EQ(orphan.SerialNumber, 0u);
+  EXPECT_EQ(orphan.MajorFunction, DOKAN_IRP_ORPHAN_CREATE);
+  EXPECT_EQ(orphan.Context, kTargetContext);
+  EXPECT_EQ(orphan.Operation.OrphanCreate.OriginalSerialNumber,
+            st->last_planned_create_serial);
+  EXPECT_EQ(orphan.Operation.OrphanCreate.Reason, expected_reason)
+      << FormatNtStatus(orphan.Operation.OrphanCreate.Reason);
+  EXPECT_EQ(orphan.Operation.OrphanCreate.Reserved0, 0u);
+}
+
+TEST(FileInfoSuite, RawCreateReplyHasSizesUpdatesCachedSizesAndRejectsInvalid) {
+  static constexpr ACCESS_MASK kRwAccess =
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  static constexpr ULONG kSyncFile = fstest::nt::kFileNonDirectoryFile |
+                                     fstest::nt::kFileSynchronousIoNonalert;
+
+  // (1) FILE_OPENED with HAS_SIZES(128, 512) replaces the 4096-byte FCB default
+  // without any size query.
+  RunWithRawQuerySession([](RawQueryPumpState *st, const std::wstring &root_dos,
+                            const std::wstring &nt_prefix, DWORD timeout_ms) {
+    st->isolate_filter_probes.store(true, std::memory_order_release);
+    st->suppress_target_size_queries.store(true, std::memory_order_release);
+    const std::wstring target_nt = nt_prefix + L"target.bin";
+    auto sentinel = OpenNtObject(nt_prefix + L"sentinel.bin", kRwAccess,
+                                 kShareAll, kSyncFile);
+    ASSERT_TRUE(sentinel.ok()) << FormatNtStatus(sentinel.status);
+    LONGLONG sentinel_eof = kSeededFileSize;
+
+    InjectedCreatePlan plan{};
+    plan.disposition = fstest::nt::kFileOpen;
+    plan.create_info = static_cast<ULONG>(fstest::nt::kFileOpened);
+    plan.flags = DOKAN_CREATE_REPLY_HAS_SIZES;
+    plan.end_of_file = 128;
+    plan.allocation_size = 512;
+    ArmCreatePlan(st, plan);
+    auto target = fstest::core::NtCreateFilePath(
+        target_nt, kRwAccess, FILE_ATTRIBUTE_NORMAL, kShareAll,
+        fstest::nt::kFileOpen, kSyncFile);
+    ASSERT_TRUE(target.ok()) << FormatNtStatus(target.status);
+    EXPECT_EQ(st->create_plans_consumed.load(std::memory_order_acquire), 1u);
+
+    auto async_h =
+        OpenNtObject(target_nt, FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+                     kShareAll, fstest::nt::kFileNonDirectoryFile);
+    ASSERT_TRUE(async_h.ok()) << FormatNtStatus(async_h.status);
+    ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetAllocSize(
+        target.value->get(), async_h.value->get(), 512u, timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetFileSize(
+        root_dos, target.value->get(), sentinel.value->get(), &sentinel_eof,
+        /*in_place_offset=*/112, /*expected_eof=*/128, timeout_ms));
+  });
+
+  // (2) FILE_CREATED with HAS_SIZES(256, 1024), FILE_OVERWRITTEN with
+  // HAS_SIZES(0, 8192), delayed FILE_OPENED preserving a concurrent extending
+  // write (QuerySizeEpoch), and invalid HAS_SIZES / clear-flag rejections.
+  RunWithRawQuerySession([](RawQueryPumpState *st, const std::wstring &root_dos,
+                            const std::wstring &nt_prefix, DWORD timeout_ms) {
+    st->isolate_filter_probes.store(true, std::memory_order_release);
+    st->suppress_target_size_queries.store(true, std::memory_order_release);
+    const std::wstring target_nt = nt_prefix + L"target.bin";
+    auto sentinel = OpenNtObject(nt_prefix + L"sentinel.bin", kRwAccess,
+                                 kShareAll, kSyncFile);
+    ASSERT_TRUE(sentinel.ok()) << FormatNtStatus(sentinel.status);
+    LONGLONG sentinel_eof = kSeededFileSize;
+
+    InjectedCreatePlan create_plan{};
+    create_plan.disposition = fstest::nt::kFileCreate;
+    create_plan.create_info = static_cast<ULONG>(fstest::nt::kFileCreated);
+    create_plan.flags = DOKAN_CREATE_REPLY_HAS_SIZES;
+    create_plan.end_of_file = 256;
+    create_plan.allocation_size = 1024;
+    ArmCreatePlan(st, create_plan);
+    auto target = fstest::core::NtCreateFilePath(
+        target_nt, kRwAccess, FILE_ATTRIBUTE_NORMAL, kShareAll,
+        fstest::nt::kFileCreate, kSyncFile);
+    ASSERT_TRUE(target.ok()) << FormatNtStatus(target.status);
+    EXPECT_EQ(st->create_plans_consumed.load(std::memory_order_acquire), 1u);
+
+    auto async_h =
+        OpenNtObject(target_nt, FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+                     kShareAll, fstest::nt::kFileNonDirectoryFile);
+    ASSERT_TRUE(async_h.ok()) << FormatNtStatus(async_h.status);
+    ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetAllocSize(
+        target.value->get(), async_h.value->get(), 1024u, timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetFileSize(
+        root_dos, target.value->get(), sentinel.value->get(), &sentinel_eof,
+        /*in_place_offset=*/240, /*expected_eof=*/256, timeout_ms));
+
+    InjectedCreatePlan ow_plan{};
+    ow_plan.disposition = fstest::nt::kFileOverwrite;
+    ow_plan.create_info = static_cast<ULONG>(fstest::nt::kFileOverwritten);
+    ow_plan.flags = DOKAN_CREATE_REPLY_HAS_SIZES;
+    ow_plan.end_of_file = 0;
+    ow_plan.allocation_size = 8192;
+    ArmCreatePlan(st, ow_plan);
+    auto ow = fstest::core::NtCreateFilePath(
+        target_nt, kRwAccess, FILE_ATTRIBUTE_NORMAL, kShareAll,
+        fstest::nt::kFileOverwrite, kSyncFile);
+    ASSERT_TRUE(ow.ok()) << FormatNtStatus(ow.status);
+    ow.value.reset();
+    ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetAllocSize(
+        target.value->get(), async_h.value->get(), 8192u, timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetFileSize(
+        root_dos, target.value->get(), sentinel.value->get(), &sentinel_eof,
+        /*in_place_offset=*/-1, /*expected_eof=*/0, timeout_ms));
+
+    // Deferred FILE_OVERWRITE carrying nonzero HAS_SIZES(512, 8192) with a
+    // concurrent write ending at 200 must adopt max(512, 200) = 512 rather than
+    // falling back to 0 (which would leave EOF at 200).
+    {
+      auto ow_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+      auto ow_info = std::make_shared<std::atomic<ULONG_PTR>>(0u);
+      ScopedWorker ow_worker(timeout_ms);
+      DeferredRawReplyGuard reply_guard{st};
+      ArmDeferredOp(st, DeferredOpKind::kOverwriteCreate);
+      ASSERT_TRUE(ow_worker.Start([target_nt, ow_status, ow_info] {
+        auto res = fstest::core::NtCreateFilePath(
+            target_nt, kRwAccess, FILE_ATTRIBUTE_NORMAL, kShareAll,
+            fstest::nt::kFileOverwrite, kSyncFile);
+        ow_info->store(res.information, std::memory_order_release);
+        ow_status->store(res.status, std::memory_order_release);
+      })) << FormatWin32Error(ow_worker.last_error());
+      const std::array<HANDLE, 2> waits = {
+          {st->deferred_op_event.get(), ow_worker.native_handle()}};
+      const DWORD wait_rc = ::WaitForMultipleObjects(
+          static_cast<DWORD>(waits.size()), waits.data(), /*bWaitAll=*/FALSE,
+          timeout_ms);
+      ASSERT_EQ(wait_rc, WAIT_OBJECT_0)
+          << FormatNtStatus(ow_status->load(std::memory_order_acquire));
+      ASSERT_NO_FATAL_FAILURE(
+          WriteBytesAtOffsetNt(target.value->get(), 184, 16u));
+      ASSERT_TRUE(CompleteDeferredOpWithSizes(
+          st, STATUS_SUCCESS, DOKAN_CREATE_REPLY_HAS_SIZES, 512, 8192));
+      ASSERT_TRUE(ow_worker.Join(timeout_ms))
+          << FormatWin32Error(ow_worker.last_error());
+      EXPECT_EQ(ow_status->load(std::memory_order_acquire), STATUS_SUCCESS);
+      EXPECT_EQ(ow_info->load(std::memory_order_acquire),
+                fstest::nt::kFileOverwritten);
+    }
+    ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetAllocSize(
+        target.value->get(), async_h.value->get(), 8192u, timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetFileSize(
+        root_dos, target.value->get(), sentinel.value->get(), &sentinel_eof,
+        /*in_place_offset=*/496, /*expected_eof=*/512, timeout_ms));
+
+    // Delayed FILE_OPENED carrying stale HAS_SIZES(64, 512) must not roll back
+    // a concurrent extending write to 2016 (which bumped Fcb->SizeEpoch).
+    {
+      auto open_status =
+          std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+      ScopedWorker open_worker(timeout_ms);
+      DeferredRawReplyGuard reply_guard{st};
+      ArmDeferredOp(st, DeferredOpKind::kOpenCreate);
+      ASSERT_TRUE(open_worker.Start([target_nt, open_status] {
+        auto res = fstest::core::NtCreateFilePath(
+            target_nt, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+            kShareAll, fstest::nt::kFileOpen, kSyncFile);
+        open_status->store(res.status, std::memory_order_release);
+      })) << FormatWin32Error(open_worker.last_error());
+      ASSERT_EQ(::WaitForSingleObject(st->deferred_op_event.get(), timeout_ms),
+                WAIT_OBJECT_0);
+      ASSERT_NO_FATAL_FAILURE(
+          WriteBytesAtOffsetNt(target.value->get(), 2000, 16u));
+      ASSERT_TRUE(CompleteDeferredOpWithSizes(
+          st, STATUS_SUCCESS, DOKAN_CREATE_REPLY_HAS_SIZES, 64, 512));
+      ASSERT_TRUE(open_worker.Join(timeout_ms))
+          << FormatWin32Error(open_worker.last_error());
+      EXPECT_EQ(open_status->load(std::memory_order_acquire), STATUS_SUCCESS);
+    }
+    ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetAllocSize(
+        target.value->get(), async_h.value->get(), 8192u, timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetFileSize(
+        root_dos, target.value->get(), sentinel.value->get(), &sentinel_eof,
+        /*in_place_offset=*/2000, /*expected_eof=*/2016, timeout_ms));
+
+    struct BadSizeCase {
+      const char *label;
+      ULONG flags;
+      LONGLONG eof;
+      LONGLONG alloc;
+    };
+    constexpr BadSizeCase kBadCases[] = {
+        {"neg_eof", DOKAN_CREATE_REPLY_HAS_SIZES, -1, 512},
+        {"neg_alloc", DOKAN_CREATE_REPLY_HAS_SIZES, 512, -1},
+        {"clear_nonzero_eof", 0u, 512, 0},
+        {"clear_nonzero_alloc", 0u, 0, 512},
+    };
+    for (const BadSizeCase &tc : kBadCases) {
+      SCOPED_TRACE(tc.label);
+      const size_t before =
+          st->create_plans_consumed.load(std::memory_order_acquire);
+      InjectedCreatePlan bad{};
+      bad.disposition = fstest::nt::kFileOpen;
+      bad.create_info = static_cast<ULONG>(fstest::nt::kFileOpened);
+      bad.flags = tc.flags;
+      bad.end_of_file = tc.eof;
+      bad.allocation_size = tc.alloc;
+      ArmCreatePlan(st, bad);
+      auto res = fstest::core::NtCreateFilePath(
+          target_nt, FILE_READ_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+          kShareAll, fstest::nt::kFileOpen, kSyncFile);
+      EXPECT_EQ(res.status, STATUS_INVALID_PARAMETER)
+          << FormatNtStatus(res.status);
+      EXPECT_FALSE(res.ok());
+      EXPECT_EQ(st->create_plans_consumed.load(std::memory_order_acquire),
+                before + 1u);
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectRawCreateOrphan(st, STATUS_INVALID_PARAMETER));
+    }
+  });
+
+  // (3) Sparse HAS_SIZES(10000, 4096) clamps cached AllocationSize >= EOF.
+  RunWithRawQuerySession([](RawQueryPumpState *st, const std::wstring &root_dos,
+                            const std::wstring &nt_prefix, DWORD timeout_ms) {
+    st->isolate_filter_probes.store(true, std::memory_order_release);
+    st->suppress_target_size_queries.store(true, std::memory_order_release);
+    const std::wstring target_nt = nt_prefix + L"target.bin";
+    auto sentinel = OpenNtObject(nt_prefix + L"sentinel.bin", kRwAccess,
+                                 kShareAll, kSyncFile);
+    ASSERT_TRUE(sentinel.ok()) << FormatNtStatus(sentinel.status);
+    LONGLONG sentinel_eof = kSeededFileSize;
+
+    InjectedCreatePlan plan{};
+    plan.disposition = fstest::nt::kFileOpen;
+    plan.create_info = static_cast<ULONG>(fstest::nt::kFileOpened);
+    plan.flags = DOKAN_CREATE_REPLY_HAS_SIZES;
+    plan.end_of_file = 10000;
+    plan.allocation_size = 4096;
+    ArmCreatePlan(st, plan);
+    auto target = fstest::core::NtCreateFilePath(
+        target_nt, kRwAccess, FILE_ATTRIBUTE_NORMAL, kShareAll,
+        fstest::nt::kFileOpen, kSyncFile);
+    ASSERT_TRUE(target.ok()) << FormatNtStatus(target.status);
+
+    auto async_h =
+        OpenNtObject(target_nt, FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+                     kShareAll, fstest::nt::kFileNonDirectoryFile);
+    ASSERT_TRUE(async_h.ok()) << FormatNtStatus(async_h.status);
+    ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetAllocSize(
+        target.value->get(), async_h.value->get(), 10000u, timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetFileSize(
+        root_dos, target.value->get(), sentinel.value->get(), &sentinel_eof,
+        /*in_place_offset=*/9984, /*expected_eof=*/10000, timeout_ms));
+  });
+}
+
+TEST(FileInfoSuite, RawSetFileReplyHasSizesReconcilesRoundedAndSparseSizes) {
+  RunWithRawQuerySession([](RawQueryPumpState *st, const std::wstring &root_dos,
+                            const std::wstring &nt_prefix, DWORD timeout_ms) {
+    constexpr ACCESS_MASK kRwAccess =
+        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    constexpr ULONG kSyncFile = fstest::nt::kFileNonDirectoryFile |
+                                fstest::nt::kFileSynchronousIoNonalert;
+    st->isolate_filter_probes.store(true, std::memory_order_release);
+    st->suppress_target_size_queries.store(true, std::memory_order_release);
+    const std::wstring target_nt = nt_prefix + L"target.bin";
+
+    auto w1_res = OpenNtObject(target_nt, kRwAccess, kShareAll, kSyncFile);
+    ASSERT_TRUE(w1_res.ok()) << FormatNtStatus(w1_res.status);
+    auto target_w1 = std::make_shared<UniqueHandle>(std::move(*w1_res.value));
+    auto target_w2 = OpenNtObject(target_nt, kRwAccess, kShareAll, kSyncFile);
+    ASSERT_TRUE(target_w2.ok()) << FormatNtStatus(target_w2.status);
+    auto async_h =
+        OpenNtObject(target_nt, FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+                     kShareAll, fstest::nt::kFileNonDirectoryFile);
+    ASSERT_TRUE(async_h.ok()) << FormatNtStatus(async_h.status);
+    auto sentinel = OpenNtObject(nt_prefix + L"sentinel.bin", kRwAccess,
+                                 kShareAll, kSyncFile);
+    ASSERT_TRUE(sentinel.ok()) << FormatNtStatus(sentinel.status);
+    LONGLONG sentinel_eof = kSeededFileSize;
+
+    ASSERT_EQ(SetEndOfFileNt(target_w2.value->get(), 10000).status,
+              STATUS_SUCCESS);
+
+    struct SetSizeCase {
+      const char *label;
+      bool is_alloc;
+      LONGLONG req_size;
+      LONGLONG reply_eof;
+      LONGLONG reply_alloc;
+      DWORD expected_alloc;
+    };
+    constexpr SetSizeCase kCases[] = {
+        {"ntfs_rounded_alloc_4097_to_8192", true, 4097, 8192, 8192, 8192u},
+        {"fat_like_alloc_4097_eof_4097_alloc_8192", true, 4097, 4097, 8192,
+         8192u},
+        {"set_eof_5000_alloc_12288", false, 5000, 5000, 12288, 12288u},
+        {"sparse_alloc_clamped_to_eof", true, 4096, 10000, 4096, 10000u},
+    };
+    for (const SetSizeCase &tc : kCases) {
+      SCOPED_TRACE(tc.label);
+      const size_t before =
+          st->setfile_plans_consumed.load(std::memory_order_acquire);
+      InjectedSetFilePlan plan{};
+      plan.info_class =
+          tc.is_alloc ? kFileAllocationInfoClass : kFileEndOfFileInfoClass;
+      plan.flags = DOKAN_SETFILE_REPLY_HAS_SIZES;
+      plan.end_of_file = tc.reply_eof;
+      plan.allocation_size = tc.reply_alloc;
+      ArmSetFilePlan(st, plan);
+      const auto res =
+          SetFileSizeNt(target_w2.value->get(), tc.req_size, tc.is_alloc);
+      ASSERT_EQ(res.status, STATUS_SUCCESS) << FormatNtStatus(res.status);
+      EXPECT_EQ(st->setfile_plans_consumed.load(std::memory_order_acquire),
+                before + 1u);
+      ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetAllocSize(
+          target_w2.value->get(), async_h.value->get(), tc.expected_alloc,
+          timeout_ms));
+      ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetFileSize(
+          root_dos, target_w2.value->get(), sentinel.value->get(),
+          &sentinel_eof, tc.reply_eof - 16, tc.reply_eof, timeout_ms));
+    }
+
+    // Concurrent write while FileAllocationInformation(4097) is deferred with
+    // HAS_SIZES(8192, 8192) preserves max(reportedEof, concurrentWriteEnd) and
+    // clamps AllocationSize >= reconciledEof.
+    for (const LONGLONG write_end : {LONGLONG{12000}, LONGLONG{6000}}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "concurrent_write_end=" << write_end);
+      const LONGLONG expected_eof = (std::max)(LONGLONG{8192}, write_end);
+      auto set_status = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+      ScopedWorker set_worker(timeout_ms);
+      DeferredRawReplyGuard reply_guard{st};
+      ArmDeferredOp(st, DeferredOpKind::kSetSize);
+      ASSERT_TRUE(set_worker.Start([target_w1, set_status] {
+        const auto res = SetAllocationSizeNt(target_w1->get(), 4097);
+        set_status->store(res.status, std::memory_order_release);
+      })) << FormatWin32Error(set_worker.last_error());
+      ASSERT_EQ(::WaitForSingleObject(st->deferred_op_event.get(), timeout_ms),
+                WAIT_OBJECT_0);
+      ASSERT_NO_FATAL_FAILURE(
+          WriteBytesAtOffsetNt(target_w2.value->get(), write_end - 16, 16u));
+      ASSERT_TRUE(CompleteDeferredOpWithSizes(
+          st, STATUS_SUCCESS, DOKAN_SETFILE_REPLY_HAS_SIZES, 8192, 8192));
+      ASSERT_TRUE(set_worker.Join(timeout_ms))
+          << FormatWin32Error(set_worker.last_error());
+      ASSERT_EQ(set_status->load(std::memory_order_acquire), STATUS_SUCCESS);
+      ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetAllocSize(
+          target_w2.value->get(), async_h.value->get(),
+          static_cast<DWORD>(expected_eof), timeout_ms));
+      ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetFileSize(
+          root_dos, target_w2.value->get(), sentinel.value->get(),
+          &sentinel_eof, expected_eof - 16, expected_eof, timeout_ms));
+    }
+  });
+}
+
+void ArmNameNotify(HANDLE root_dir, AsyncRequestGuard *guard) {
+  guard->req->Reset();
+  DWORD ignored = 0;
+  constexpr DWORD kFilter =
+      FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_FILE_NAME;
+  const BOOL ok = ::ReadDirectoryChangesW(
+      root_dir, guard->req->bytes(), guard->req->size(),
+      /*bWatchSubtree=*/FALSE, kFilter, &ignored, &guard->req->ov, nullptr);
+  ASSERT_TRUE(ok) << FormatWin32Error(::GetLastError());
+  guard->req->pending = true;
+}
+
+void TriggerDirSentinelAndCheckRemoved(HANDLE root_dir,
+                                       AsyncRequestGuard *guard,
+                                       const std::wstring &nt_prefix,
+                                       std::wstring_view watch_name,
+                                       bool expect_removed, DWORD timeout_ms) {
+  constexpr ULONG kDirOpts =
+      fstest::nt::kFileDirectoryFile | fstest::nt::kFileSynchronousIoNonalert;
+  auto barrier = fstest::core::NtCreateFilePath(
+      nt_prefix + L"dir_sentinel", FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      FILE_ATTRIBUTE_DIRECTORY, kShareAll, fstest::nt::kFileOpenIf, kDirOpts);
+  ASSERT_TRUE(barrier.ok()) << FormatNtStatus(barrier.status);
+  barrier.value.reset();
+
+  bool saw_removed = false;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    DWORD err = ERROR_SUCCESS;
+    DWORD bytes = 0;
+    ASSERT_TRUE(WaitOverlappedError(root_dir, guard->req.get(), timeout_ms,
+                                    &err, &bytes));
+    ASSERT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS)) << FormatWin32Error(err);
+    std::vector<NotifyRecord> records;
+    std::string parse_err;
+    ASSERT_TRUE(TryParseNotifyRecords(guard->req->bytes(), bytes, &records,
+                                      &parse_err, EmptyNotifyBehavior::kReject))
+        << parse_err;
+    bool saw_barrier = false;
+    for (const NotifyRecord &rec : records) {
+      if (rec.action == FILE_ACTION_REMOVED &&
+          EqualsIgnoreCase(rec.name, watch_name)) {
+        saw_removed = true;
+      }
+      if (rec.action == FILE_ACTION_ADDED &&
+          EqualsIgnoreCase(rec.name, L"dir_sentinel")) {
+        saw_barrier = true;
+      }
+    }
+    if (saw_barrier) {
+      EXPECT_EQ(saw_removed, expect_removed)
+          << "Unexpected FILE_ACTION_REMOVED state for "
+          << fstest::core::WideToUtf8(watch_name);
+      return;
+    }
+    ASSERT_NO_FATAL_FAILURE(ArmNameNotify(root_dir, guard));
+  }
+  FAIL() << "Did not observe dir_sentinel FILE_ACTION_ADDED barrier";
+}
+
+CleanupObservation CloseWithCleanupPlan(RawQueryPumpState *st, UniqueHandle *h,
+                                        ULONG64 context, NTSTATUS status,
+                                        ULONG flags, ULONG outcome) {
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->cleanup_obs.clear();
+  }
+  const size_t before =
+      st->cleanup_plans_consumed.load(std::memory_order_acquire);
+  InjectedCleanupPlan plan{};
+  plan.context = context;
+  plan.status = status;
+  plan.flags = flags;
+  plan.outcome = outcome;
+  ArmCleanupPlan(st, plan);
+  const HANDLE raw = h->release();
+  EXPECT_NE(::CloseHandle(raw), FALSE) << FormatWin32Error(::GetLastError());
+  EXPECT_EQ(st->cleanup_plans_consumed.load(std::memory_order_acquire),
+            before + 1u);
+  std::lock_guard<std::mutex> lock(st->mu);
+  for (const CleanupObservation &obs : st->cleanup_obs) {
+    if (obs.context == context) {
+      EXPECT_EQ(obs.reserved0, 0u);
+      return obs;
+    }
+  }
+  ADD_FAILURE() << "Missing cleanup observation for context " << context;
+  return CleanupObservation{};
+}
+
+TEST(FileInfoSuite, RawCleanupOutcomeControlsDeletePendingAndRemovalNotify) {
+  static constexpr ACCESS_MASK kDirDocAccess =
+      DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  static constexpr ACCESS_MASK kDirRoAccess =
+      FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  static constexpr ULONG kDirOpts =
+      fstest::nt::kFileDirectoryFile | fstest::nt::kFileSynchronousIoNonalert;
+  static constexpr ULONG kDirDocOpts =
+      kDirOpts | fstest::nt::kFileDeleteOnClose;
+
+  RunWithRawQuerySession([](RawQueryPumpState *st, const std::wstring &root_dos,
+                            const std::wstring &nt_prefix, DWORD timeout_ms) {
+    st->isolate_filter_probes.store(true, std::memory_order_release);
+    const std::wstring subdir_nt = nt_prefix + L"subdir";
+    auto root_dir =
+        CreateWin32File(root_dos, FILE_LIST_DIRECTORY, kShareAll, OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED);
+    ASSERT_TRUE(root_dir.ok()) << FormatWin32Error(root_dir.error);
+    AsyncRequestGuard notify_guard;
+    notify_guard.handle = root_dir.value->get();
+    notify_guard.req = std::make_unique<AsyncRequest>(4096u);
+    ASSERT_TRUE(notify_guard.req->valid());
+
+    // (1) Sole-handle DOC on \subdir -> DECLINED suppresses FILE_ACTION_REMOVED
+    // and leaves \subdir reopenable.
+    {
+      SCOPED_TRACE("sole_doc_declined");
+      auto h = OpenNtObject(subdir_nt, kDirDocAccess, kShareAll, kDirDocOpts);
+      ASSERT_TRUE(h.ok()) << FormatNtStatus(h.status);
+      ASSERT_NO_FATAL_FAILURE(
+          ArmNameNotify(root_dir.value->get(), &notify_guard));
+      const CleanupObservation obs =
+          CloseWithCleanupPlan(st, &*h.value, kDirContext, STATUS_SUCCESS, 0u,
+                               DOKAN_CLEANUP_OUTCOME_DECLINED);
+      EXPECT_EQ(obs.file_flags, DOKAN_DELETE_ON_CLOSE);
+      EXPECT_EQ(obs.cleanup_flags, 0u);
+      ASSERT_NO_FATAL_FAILURE(TriggerDirSentinelAndCheckRemoved(
+          root_dir.value->get(), &notify_guard, nt_prefix, L"subdir",
+          /*expect_removed=*/false, timeout_ms));
+      auto reopen = OpenNtObject(subdir_nt, kDirRoAccess, kShareAll, kDirOpts);
+      ASSERT_TRUE(reopen.ok()) << FormatNtStatus(reopen.status);
+      ExpectDeletePending(reopen.value->get(), false);
+    }
+
+    // (2) Sibling-handle GAP-42: H1 (DOC) + H2 (non-DOC); H1 sees
+    // HANDLE_DELETE_ON_CLOSE and FileFlags == 0, replies DECLINED -> H2 is not
+    // delete-pending, H3 opens cleanly, H2 close emits no FILE_ACTION_REMOVED.
+    {
+      SCOPED_TRACE("sibling_doc_declined");
+      auto h1 = OpenNtObject(subdir_nt, kDirDocAccess, kShareAll, kDirDocOpts);
+      ASSERT_TRUE(h1.ok()) << FormatNtStatus(h1.status);
+      auto h2 = OpenNtObject(subdir_nt, kDirRoAccess, kShareAll, kDirOpts);
+      ASSERT_TRUE(h2.ok()) << FormatNtStatus(h2.status);
+
+      const CleanupObservation obs1 =
+          CloseWithCleanupPlan(st, &*h1.value, kDirContext, STATUS_SUCCESS, 0u,
+                               DOKAN_CLEANUP_OUTCOME_DECLINED);
+      EXPECT_EQ(obs1.file_flags, 0u);
+      EXPECT_EQ(obs1.cleanup_flags, DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE);
+      ExpectDeletePending(h2.value->get(), false);
+
+      auto h3 = OpenNtObject(subdir_nt, kDirRoAccess, kShareAll, kDirOpts);
+      ASSERT_TRUE(h3.ok()) << FormatNtStatus(h3.status);
+      h3.value.reset();
+
+      ASSERT_NO_FATAL_FAILURE(
+          ArmNameNotify(root_dir.value->get(), &notify_guard));
+      const CleanupObservation obs2 =
+          CloseWithCleanupPlan(st, &*h2.value, kDirContext, STATUS_SUCCESS, 0u,
+                               DOKAN_CLEANUP_OUTCOME_UNKNOWN);
+      EXPECT_EQ(obs2.file_flags, 0u);
+      EXPECT_EQ(obs2.cleanup_flags, 0u);
+      ASSERT_NO_FATAL_FAILURE(TriggerDirSentinelAndCheckRemoved(
+          root_dir.value->get(), &notify_guard, nt_prefix, L"subdir",
+          /*expect_removed=*/false, timeout_ms));
+    }
+
+    // (3) Sibling ACCEPTED_PENDING keeps DeletePending == TRUE and blocks new
+    // opens; final REMOVED emits FILE_ACTION_REMOVED.
+    {
+      SCOPED_TRACE("sibling_accepted_then_removed");
+      auto h1 = OpenNtObject(subdir_nt, kDirDocAccess, kShareAll, kDirDocOpts);
+      ASSERT_TRUE(h1.ok()) << FormatNtStatus(h1.status);
+      auto h2 = OpenNtObject(subdir_nt, kDirRoAccess, kShareAll, kDirOpts);
+      ASSERT_TRUE(h2.ok()) << FormatNtStatus(h2.status);
+
+      const CleanupObservation obs1 =
+          CloseWithCleanupPlan(st, &*h1.value, kDirContext, STATUS_SUCCESS, 0u,
+                               DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING);
+      EXPECT_EQ(obs1.file_flags, 0u);
+      EXPECT_EQ(obs1.cleanup_flags, DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE);
+      ExpectDeletePending(h2.value->get(), true);
+      auto blocked = OpenNtObject(subdir_nt, kDirRoAccess, kShareAll, kDirOpts);
+      EXPECT_EQ(blocked.status, STATUS_DELETE_PENDING)
+          << FormatNtStatus(blocked.status);
+
+      ASSERT_NO_FATAL_FAILURE(
+          ArmNameNotify(root_dir.value->get(), &notify_guard));
+      const CleanupObservation obs2 =
+          CloseWithCleanupPlan(st, &*h2.value, kDirContext, STATUS_SUCCESS, 0u,
+                               DOKAN_CLEANUP_OUTCOME_REMOVED);
+      EXPECT_EQ(obs2.file_flags, DOKAN_DELETE_ON_CLOSE);
+      EXPECT_EQ(obs2.cleanup_flags, 0u);
+      ASSERT_NO_FATAL_FAILURE(TriggerDirSentinelAndCheckRemoved(
+          root_dir.value->get(), &notify_guard, nt_prefix, L"subdir",
+          /*expect_removed=*/true, timeout_ms));
+    }
+
+    // (4) Prior SetDisposition(TRUE) is preserved when a second DOC handle (h2)
+    // or a non-DOC handle (h3) replies DECLINED on non-final cleanup.
+    {
+      SCOPED_TRACE("prior_disposition_preserved");
+      auto h1 = OpenNtObject(subdir_nt, kDirDocAccess, kShareAll, kDirOpts);
+      ASSERT_TRUE(h1.ok()) << FormatNtStatus(h1.status);
+      auto h2 = OpenNtObject(subdir_nt, kDirDocAccess, kShareAll, kDirDocOpts);
+      ASSERT_TRUE(h2.ok()) << FormatNtStatus(h2.status);
+      auto h3 = OpenNtObject(subdir_nt, kDirRoAccess, kShareAll, kDirOpts);
+      ASSERT_TRUE(h3.ok()) << FormatNtStatus(h3.status);
+
+      InjectedSetFilePlan disp_plan{};
+      disp_plan.context = kDirContext;
+      disp_plan.info_class = kFileDispositionInfoClass;
+      ArmSetFilePlan(st, disp_plan);
+      ASSERT_EQ(SetDisposition(h1.value->get(), true).status, STATUS_SUCCESS);
+      ExpectDeletePending(h1.value->get(), true);
+
+      static_cast<void>(CloseWithCleanupPlan(st, &*h2.value, kDirContext,
+                                             STATUS_SUCCESS, 0u,
+                                             DOKAN_CLEANUP_OUTCOME_DECLINED));
+      ExpectDeletePending(h1.value->get(), true);
+      static_cast<void>(CloseWithCleanupPlan(st, &*h3.value, kDirContext,
+                                             STATUS_SUCCESS, 0u,
+                                             DOKAN_CLEANUP_OUTCOME_DECLINED));
+      ExpectDeletePending(h1.value->get(), true);
+
+      ASSERT_NO_FATAL_FAILURE(
+          ArmNameNotify(root_dir.value->get(), &notify_guard));
+      static_cast<void>(CloseWithCleanupPlan(st, &*h1.value, kDirContext,
+                                             STATUS_SUCCESS, 0u,
+                                             DOKAN_CLEANUP_OUTCOME_REMOVED));
+      ASSERT_NO_FATAL_FAILURE(TriggerDirSentinelAndCheckRemoved(
+          root_dir.value->get(), &notify_guard, nt_prefix, L"subdir",
+          /*expect_removed=*/true, timeout_ms));
+    }
+
+    // (5) Non-final REMOVED does not latch FinalDeleteCompleted (verified by
+    // declining the subsequent final cleanup).
+    {
+      SCOPED_TRACE("non_final_removed_ignored");
+      auto h1 = OpenNtObject(subdir_nt, kDirDocAccess, kShareAll, kDirDocOpts);
+      ASSERT_TRUE(h1.ok()) << FormatNtStatus(h1.status);
+      auto h2 = OpenNtObject(subdir_nt, kDirRoAccess, kShareAll, kDirOpts);
+      ASSERT_TRUE(h2.ok()) << FormatNtStatus(h2.status);
+
+      ASSERT_NO_FATAL_FAILURE(
+          ArmNameNotify(root_dir.value->get(), &notify_guard));
+      static_cast<void>(CloseWithCleanupPlan(st, &*h1.value, kDirContext,
+                                             STATUS_SUCCESS, 0u,
+                                             DOKAN_CLEANUP_OUTCOME_REMOVED));
+      static_cast<void>(CloseWithCleanupPlan(st, &*h2.value, kDirContext,
+                                             STATUS_SUCCESS, 0u,
+                                             DOKAN_CLEANUP_OUTCOME_DECLINED));
+      ASSERT_NO_FATAL_FAILURE(TriggerDirSentinelAndCheckRemoved(
+          root_dir.value->get(), &notify_guard, nt_prefix, L"subdir",
+          /*expect_removed=*/false, timeout_ms));
+    }
+
+    // (6) Invalid Flags != 0 or Outcome > REMOVED are treated as UNKNOWN
+    // (preserving final-delete FILE_ACTION_REMOVED and outward STATUS_SUCCESS).
+    struct InvalidCleanupCase {
+      const char *label;
+      ULONG flags;
+      ULONG outcome;
+    };
+    constexpr InvalidCleanupCase kInvalid[] = {
+        {"nonzero_flags_with_declined", 1u, DOKAN_CLEANUP_OUTCOME_DECLINED},
+        {"outcome_4", 0u, 4u},
+        {"outcome_max", 0u, 0xFFFFFFFFu},
+    };
+    for (const InvalidCleanupCase &tc : kInvalid) {
+      SCOPED_TRACE(tc.label);
+      auto h = OpenNtObject(subdir_nt, kDirDocAccess, kShareAll, kDirDocOpts);
+      ASSERT_TRUE(h.ok()) << FormatNtStatus(h.status);
+      ASSERT_NO_FATAL_FAILURE(
+          ArmNameNotify(root_dir.value->get(), &notify_guard));
+      static_cast<void>(CloseWithCleanupPlan(
+          st, &*h.value, kDirContext, STATUS_SUCCESS, tc.flags, tc.outcome));
+      ASSERT_NO_FATAL_FAILURE(TriggerDirSentinelAndCheckRemoved(
+          root_dir.value->get(), &notify_guard, nt_prefix, L"subdir",
+          /*expect_removed=*/true, timeout_ms));
+    }
+
+    // (7) Failed cleanup reply status ignores DECLINED (keeps DeletePending)
+    // and REMOVED (suppresses FILE_ACTION_REMOVED) while keeping outward
+    // IRP_MJ_CLEANUP successful.
+    {
+      SCOPED_TRACE("failed_status_ignores_outcome");
+      auto h1 = OpenNtObject(subdir_nt, kDirDocAccess, kShareAll, kDirDocOpts);
+      ASSERT_TRUE(h1.ok()) << FormatNtStatus(h1.status);
+      auto h2 = OpenNtObject(subdir_nt, kDirRoAccess, kShareAll, kDirOpts);
+      ASSERT_TRUE(h2.ok()) << FormatNtStatus(h2.status);
+
+      static_cast<void>(CloseWithCleanupPlan(st, &*h1.value, kDirContext,
+                                             STATUS_INSUFFICIENT_RESOURCES, 0u,
+                                             DOKAN_CLEANUP_OUTCOME_DECLINED));
+      ExpectDeletePending(h2.value->get(), true);
+
+      ASSERT_NO_FATAL_FAILURE(
+          ArmNameNotify(root_dir.value->get(), &notify_guard));
+      static_cast<void>(CloseWithCleanupPlan(st, &*h2.value, kDirContext,
+                                             STATUS_INSUFFICIENT_RESOURCES, 0u,
+                                             DOKAN_CLEANUP_OUTCOME_REMOVED));
+      ASSERT_NO_FATAL_FAILURE(TriggerDirSentinelAndCheckRemoved(
+          root_dir.value->get(), &notify_guard, nt_prefix, L"subdir",
+          /*expect_removed=*/false, timeout_ms));
+    }
+  });
+
+  // (8) On a section-pinned FCB (OpenCount >= 1 after the last handle closes),
+  // final DECLINED clears DELETE_PENDING so reopening succeeds, while final
+  // ACCEPTED_PENDING suppresses FILE_ACTION_REMOVED and keeps DELETE_PENDING.
+  for (const bool accept_pending : {false, true}) {
+    SCOPED_TRACE(accept_pending ? "mapped_final_accepted_pending"
+                                : "mapped_final_declined");
+    RunWithRawQuerySession(
+        [accept_pending](RawQueryPumpState *st, const std::wstring &root_dos,
+                         const std::wstring &nt_prefix, DWORD timeout_ms) {
+          st->isolate_filter_probes.store(true, std::memory_order_release);
+          const std::wstring target_nt = nt_prefix + L"target.bin";
+          constexpr ACCESS_MASK kDocAccess =
+              FILE_READ_DATA | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+          constexpr ULONG kFileOpts = fstest::nt::kFileNonDirectoryFile |
+                                      fstest::nt::kFileSynchronousIoNonalert;
+          auto root_dir = CreateWin32File(
+              root_dos, FILE_LIST_DIRECTORY, kShareAll, OPEN_EXISTING,
+              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED);
+          ASSERT_TRUE(root_dir.ok()) << FormatWin32Error(root_dir.error);
+          AsyncRequestGuard notify_guard;
+          notify_guard.handle = root_dir.value->get();
+          notify_guard.req = std::make_unique<AsyncRequest>(4096u);
+          ASSERT_TRUE(notify_guard.req->valid());
+
+          auto h = OpenNtObject(target_nt, kDocAccess, kShareAll,
+                                kFileOpts | fstest::nt::kFileDeleteOnClose);
+          ASSERT_TRUE(h.ok()) << FormatNtStatus(h.status);
+          UniqueHandle sec(::CreateFileMappingW(
+              h.value->get(), nullptr, PAGE_READONLY, 0, 4096, nullptr));
+          ASSERT_TRUE(sec.valid()) << FormatWin32Error(::GetLastError());
+          UniqueViewOfFile view(
+              ::MapViewOfFile(sec.get(), FILE_MAP_READ, 0, 0, 4096));
+          ASSERT_TRUE(view.valid()) << FormatWin32Error(::GetLastError());
+
+          ASSERT_NO_FATAL_FAILURE(
+              ArmNameNotify(root_dir.value->get(), &notify_guard));
+          const ULONG outcome = accept_pending
+                                    ? DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING
+                                    : DOKAN_CLEANUP_OUTCOME_DECLINED;
+          const CleanupObservation obs = CloseWithCleanupPlan(
+              st, &*h.value, kTargetContext, STATUS_SUCCESS, 0u, outcome);
+          EXPECT_EQ(obs.file_flags, DOKAN_DELETE_ON_CLOSE);
+          EXPECT_EQ(obs.cleanup_flags, 0u);
+          ASSERT_NO_FATAL_FAILURE(TriggerDirSentinelAndCheckRemoved(
+              root_dir.value->get(), &notify_guard, nt_prefix, L"target.bin",
+              /*expect_removed=*/false, timeout_ms));
+
+          auto reopen =
+              OpenNtObject(target_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           kShareAll, kFileOpts);
+          if (accept_pending) {
+            EXPECT_EQ(reopen.status, STATUS_DELETE_PENDING)
+                << FormatNtStatus(reopen.status);
+          } else {
+            ASSERT_TRUE(reopen.ok()) << FormatNtStatus(reopen.status);
+            ExpectDeletePending(reopen.value->get(), false);
+          }
+          reopen.value.reset();
+          view.reset();
+          sec.reset();
+        });
+  }
+}
+
+void StartDeferredDirClose(RawQueryPumpState *st, UniqueHandle *h,
+                           ScopedWorker *worker,
+                           const std::shared_ptr<std::atomic<bool>> &close_ok,
+                           DWORD timeout_ms, ULONG64 *serial_out) {
+  size_t prev_count = 0;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    prev_count = st->deferred_cleanup_serials.size();
+    ::ResetEvent(st->deferred_cleanup_event.get());
+    st->defer_cleanup_context = kDirContext;
+    st->defer_cleanup_remaining = 1u;
+  }
+  const HANDLE raw = h->release();
+  if (!worker->Start([raw, close_ok] {
+        const BOOL ok = ::CloseHandle(raw);
+        close_ok->store(ok != FALSE, std::memory_order_release);
+      })) {
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->defer_cleanup_remaining = 0u;
+    }
+    static_cast<void>(::CloseHandle(raw));
+    FAIL() << FormatWin32Error(worker->last_error());
+  }
+  const std::array<HANDLE, 2> waits = {
+      {st->deferred_cleanup_event.get(), worker->native_handle()}};
+  const DWORD wait_rc =
+      ::WaitForMultipleObjects(static_cast<DWORD>(waits.size()), waits.data(),
+                               /*bWaitAll=*/FALSE, timeout_ms);
+  ASSERT_EQ(wait_rc, WAIT_OBJECT_0);
+  std::lock_guard<std::mutex> lock(st->mu);
+  ASSERT_EQ(st->deferred_cleanup_serials.size(), prev_count + 1u);
+  *serial_out = st->deferred_cleanup_serials.back();
+}
+
+void VerifyFinalDirSiblingState(RawQueryPumpState *st,
+                                const std::wstring &subdir_nt,
+                                UniqueHandle *sibling, bool expect_pending) {
+  constexpr ACCESS_MASK kDirRoAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  constexpr ULONG kDirOpts =
+      fstest::nt::kFileDirectoryFile | fstest::nt::kFileSynchronousIoNonalert;
+  ExpectDeletePending(sibling->get(), expect_pending);
+  auto reopen = OpenNtObject(subdir_nt, kDirRoAccess, kShareAll, kDirOpts);
+  if (expect_pending) {
+    EXPECT_EQ(reopen.status, STATUS_DELETE_PENDING)
+        << FormatNtStatus(reopen.status);
+  } else {
+    EXPECT_TRUE(reopen.ok()) << FormatNtStatus(reopen.status);
+  }
+  reopen.value.reset();
+  const ULONG final_outcome = expect_pending ? DOKAN_CLEANUP_OUTCOME_REMOVED
+                                             : DOKAN_CLEANUP_OUTCOME_UNKNOWN;
+  const CleanupObservation final_obs = CloseWithCleanupPlan(
+      st, sibling, kDirContext, STATUS_SUCCESS, 0u, final_outcome);
+  EXPECT_EQ(final_obs.file_flags, expect_pending ? DOKAN_DELETE_ON_CLOSE : 0u);
+  EXPECT_EQ(final_obs.cleanup_flags, 0u);
+}
+
+void RunTwoDocOrderingCase(RawQueryPumpState *st, const std::wstring &subdir_nt,
+                           DWORD timeout_ms, bool complete_h1_first,
+                           ULONG first_outcome, ULONG second_outcome,
+                           bool cancel_before_replies, bool expect_pending) {
+  constexpr ACCESS_MASK kDirDocAccess =
+      DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  constexpr ULONG kDirOpts =
+      fstest::nt::kFileDirectoryFile | fstest::nt::kFileSynchronousIoNonalert;
+  constexpr ULONG kDirDocOpts = kDirOpts | fstest::nt::kFileDeleteOnClose;
+
+  auto h1 = OpenNtObject(subdir_nt, kDirDocAccess, kShareAll, kDirDocOpts);
+  ASSERT_TRUE(h1.ok()) << FormatNtStatus(h1.status);
+  auto h2 = OpenNtObject(subdir_nt, kDirDocAccess, kShareAll, kDirDocOpts);
+  ASSERT_TRUE(h2.ok()) << FormatNtStatus(h2.status);
+  auto h3 = OpenNtObject(subdir_nt, kDirDocAccess, kShareAll, kDirOpts);
+  ASSERT_TRUE(h3.ok()) << FormatNtStatus(h3.status);
+
+  auto ok1 = std::make_shared<std::atomic<bool>>(false);
+  auto ok2 = std::make_shared<std::atomic<bool>>(false);
+  ScopedWorker w1(timeout_ms);
+  ScopedWorker w2(timeout_ms);
+  DeferredRawReplyGuard reply_guard{st};
+  ULONG64 s1 = 0;
+  ULONG64 s2 = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      StartDeferredDirClose(st, &*h1.value, &w1, ok1, timeout_ms, &s1));
+  ASSERT_NO_FATAL_FAILURE(
+      StartDeferredDirClose(st, &*h2.value, &w2, ok2, timeout_ms, &s2));
+
+  if (cancel_before_replies) {
+    const size_t before =
+        st->setfile_plans_consumed.load(std::memory_order_acquire);
+    InjectedSetFilePlan disp_plan{};
+    disp_plan.context = kDirContext;
+    disp_plan.info_class = kFileDispositionInfoClass;
+    ArmSetFilePlan(st, disp_plan);
+    ASSERT_EQ(SetDisposition(h3.value->get(), false).status, STATUS_SUCCESS);
+    EXPECT_EQ(st->setfile_plans_consumed.load(std::memory_order_acquire),
+              before + 1u);
+    ExpectDeletePending(h3.value->get(), false);
+  }
+
+  const ULONG64 first_serial = complete_h1_first ? s1 : s2;
+  const ULONG64 second_serial = complete_h1_first ? s2 : s1;
+  ScopedWorker &first_worker = complete_h1_first ? w1 : w2;
+  ScopedWorker &second_worker = complete_h1_first ? w2 : w1;
+  ASSERT_TRUE(
+      CompleteDeferredCleanup(st, first_serial, STATUS_SUCCESS, first_outcome));
+  ASSERT_TRUE(first_worker.Join(timeout_ms))
+      << FormatWin32Error(first_worker.last_error());
+  if (!cancel_before_replies) {
+    // While the second provisional DOC cleanup is still in flight (or after the
+    // first committed ACCEPTED_PENDING), h3 must remain delete-pending.
+    ExpectDeletePending(h3.value->get(), true);
+  }
+
+  ASSERT_TRUE(CompleteDeferredCleanup(st, second_serial, STATUS_SUCCESS,
+                                      second_outcome));
+  ASSERT_TRUE(second_worker.Join(timeout_ms))
+      << FormatWin32Error(second_worker.last_error());
+  EXPECT_TRUE(ok1->load(std::memory_order_acquire));
+  EXPECT_TRUE(ok2->load(std::memory_order_acquire));
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyFinalDirSiblingState(st, subdir_nt, &*h3.value, expect_pending));
+}
+
+void RunDocDispositionOrderingCase(RawQueryPumpState *st,
+                                   const std::wstring &subdir_nt,
+                                   DWORD timeout_ms, bool request_delete,
+                                   NTSTATUS disp_status, ULONG h1_outcome,
+                                   bool expect_pending) {
+  constexpr ACCESS_MASK kDirDocAccess =
+      DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  constexpr ULONG kDirOpts =
+      fstest::nt::kFileDirectoryFile | fstest::nt::kFileSynchronousIoNonalert;
+  constexpr ULONG kDirDocOpts = kDirOpts | fstest::nt::kFileDeleteOnClose;
+
+  auto h1 = OpenNtObject(subdir_nt, kDirDocAccess, kShareAll, kDirDocOpts);
+  ASSERT_TRUE(h1.ok()) << FormatNtStatus(h1.status);
+  auto h3 = OpenNtObject(subdir_nt, kDirDocAccess, kShareAll, kDirOpts);
+  ASSERT_TRUE(h3.ok()) << FormatNtStatus(h3.status);
+
+  auto ok1 = std::make_shared<std::atomic<bool>>(false);
+  ScopedWorker w1(timeout_ms);
+  DeferredRawReplyGuard reply_guard{st};
+  ULONG64 s1 = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      StartDeferredDirClose(st, &*h1.value, &w1, ok1, timeout_ms, &s1));
+
+  const size_t before =
+      st->setfile_plans_consumed.load(std::memory_order_acquire);
+  InjectedSetFilePlan disp_plan{};
+  disp_plan.context = kDirContext;
+  disp_plan.info_class = kFileDispositionInfoClass;
+  disp_plan.status = disp_status;
+  ArmSetFilePlan(st, disp_plan);
+  ASSERT_EQ(SetDisposition(h3.value->get(), request_delete).status,
+            disp_status);
+  EXPECT_EQ(st->setfile_plans_consumed.load(std::memory_order_acquire),
+            before + 1u);
+
+  ASSERT_TRUE(CompleteDeferredCleanup(st, s1, STATUS_SUCCESS, h1_outcome));
+  ASSERT_TRUE(w1.Join(timeout_ms)) << FormatWin32Error(w1.last_error());
+  EXPECT_TRUE(ok1->load(std::memory_order_acquire));
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyFinalDirSiblingState(st, subdir_nt, &*h3.value, expect_pending));
+}
+
+TEST(FileInfoSuite, RawCleanupOutcomeConcurrentDocAndDispositionOrdering) {
+  RunWithRawQuerySession([](RawQueryPumpState *st, const std::wstring &,
+                            const std::wstring &nt_prefix, DWORD timeout_ms) {
+    st->isolate_filter_probes.store(true, std::memory_order_release);
+    const std::wstring subdir_nt = nt_prefix + L"subdir";
+
+    {
+      SCOPED_TRACE("h2_accepted_then_h1_declined");
+      ASSERT_NO_FATAL_FAILURE(RunTwoDocOrderingCase(
+          st, subdir_nt, timeout_ms, /*complete_h1_first=*/false,
+          DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING,
+          DOKAN_CLEANUP_OUTCOME_DECLINED, /*cancel_before_replies=*/false,
+          /*expect_pending=*/true));
+    }
+    {
+      SCOPED_TRACE("h1_declined_then_h2_accepted");
+      ASSERT_NO_FATAL_FAILURE(RunTwoDocOrderingCase(
+          st, subdir_nt, timeout_ms, /*complete_h1_first=*/true,
+          DOKAN_CLEANUP_OUTCOME_DECLINED,
+          DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING,
+          /*cancel_before_replies=*/false, /*expect_pending=*/true));
+    }
+    {
+      SCOPED_TRACE("h1_declined_then_h2_declined");
+      ASSERT_NO_FATAL_FAILURE(RunTwoDocOrderingCase(
+          st, subdir_nt, timeout_ms, /*complete_h1_first=*/true,
+          DOKAN_CLEANUP_OUTCOME_DECLINED, DOKAN_CLEANUP_OUTCOME_DECLINED,
+          /*cancel_before_replies=*/false, /*expect_pending=*/false));
+    }
+    {
+      SCOPED_TRACE("set_false_ok_then_two_doc_accepted");
+      ASSERT_NO_FATAL_FAILURE(RunTwoDocOrderingCase(
+          st, subdir_nt, timeout_ms, /*complete_h1_first=*/false,
+          DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING,
+          DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING,
+          /*cancel_before_replies=*/true, /*expect_pending=*/false));
+    }
+    {
+      SCOPED_TRACE("set_true_ok_then_h1_declined");
+      ASSERT_NO_FATAL_FAILURE(RunDocDispositionOrderingCase(
+          st, subdir_nt, timeout_ms, /*request_delete=*/true, STATUS_SUCCESS,
+          DOKAN_CLEANUP_OUTCOME_DECLINED, /*expect_pending=*/true));
+    }
+    {
+      SCOPED_TRACE("set_true_not_empty_then_h1_declined");
+      ASSERT_NO_FATAL_FAILURE(RunDocDispositionOrderingCase(
+          st, subdir_nt, timeout_ms, /*request_delete=*/true,
+          STATUS_DIRECTORY_NOT_EMPTY, DOKAN_CLEANUP_OUTCOME_DECLINED,
+          /*expect_pending=*/false));
+    }
+    {
+      SCOPED_TRACE("set_false_ok_then_h1_accepted");
+      ASSERT_NO_FATAL_FAILURE(RunDocDispositionOrderingCase(
+          st, subdir_nt, timeout_ms, /*request_delete=*/false, STATUS_SUCCESS,
+          DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING, /*expect_pending=*/false));
+    }
+  });
 }
 
 }  // namespace

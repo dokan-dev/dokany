@@ -47,6 +47,27 @@ extern "C" {
   (DOKAN_CORE_FILE_READ_ATTRIBUTES | DOKAN_CORE_FILE_WRITE_ATTRIBUTES | \
    DOKAN_CORE_SYNCHRONIZE)
 
+// Private WDK and sys/public.h mirrors pinned via _Static_assert in
+// sys/create.c.
+#define DOKAN_CORE_FILE_ALL_ACCESS 0x001F01FFu
+#define DOKAN_CORE_ACCESS_SYSTEM_SECURITY 0x01000000u
+#define DOKAN_CORE_MAXIMUM_ALLOWED 0x02000000u
+#define DOKAN_CORE_GENERIC_ALL 0x10000000u
+#define DOKAN_CORE_GENERIC_EXECUTE 0x20000000u
+#define DOKAN_CORE_GENERIC_WRITE 0x40000000u
+#define DOKAN_CORE_GENERIC_READ 0x80000000u
+#define DOKAN_CORE_GENERIC_ACCESS_MASK                  \
+  (DOKAN_CORE_GENERIC_READ | DOKAN_CORE_GENERIC_WRITE | \
+   DOKAN_CORE_GENERIC_EXECUTE | DOKAN_CORE_GENERIC_ALL)
+
+#define DOKAN_CORE_CREATE_REPLY_DIRECTORY 1u
+#define DOKAN_CORE_CREATE_REPLY_HAS_GRANTED_ACCESS (1u << 1)
+#define DOKAN_CORE_CREATE_REPLY_HAS_SIZES (1u << 2)
+#define DOKAN_CORE_CREATE_REPLY_VALID_FLAGS     \
+  (DOKAN_CORE_CREATE_REPLY_DIRECTORY |          \
+   DOKAN_CORE_CREATE_REPLY_HAS_GRANTED_ACCESS | \
+   DOKAN_CORE_CREATE_REPLY_HAS_SIZES)
+
 #define DOKAN_CORE_STATUS_ACCESS_DENIED 0xC0000022u
 #define DOKAN_CORE_STATUS_OBJECT_NAME_NOT_FOUND 0xC0000034u
 #define DOKAN_CORE_STATUS_MEDIA_WRITE_PROTECTED 0xC00000A2u
@@ -109,6 +130,35 @@ bool DokanCoreNormalizeCreateReply(uint32_t reply_status, uint64_t reply_info,
                                    bool is_read_only, uint32_t orig_disposition,
                                    bool open_target_dir, uint32_t *out_status,
                                    uint64_t *out_info);
+
+// Validates EVENT_INFORMATION.Operation.Create.{Flags, Reserved0} and, on
+// NT_SUCCESS replies (`is_success == true`), the reported EndOfFile and
+// AllocationSize pair:
+// - Rejects unknown Flags bits and non-zero Reserved0 on both success and
+//   failure replies.
+// - On success, requires EndOfFile >= 0 and AllocationSize >= 0 when
+//   DOKAN_CORE_CREATE_REPLY_HAS_SIZES is set, and both == 0 when clear.
+bool DokanCoreValidateCreateReplyFlags(uint32_t flags, uint32_t reserved0,
+                                       bool is_success, int64_t end_of_file,
+                                       int64_t allocation_size);
+
+// Validates EVENT_INFORMATION.Operation.Create.GrantedAccess on an NT_SUCCESS
+// IRP_MJ_CREATE reply. Callers must map any GENERIC_* bits in `remaining`
+// beforehand (e.g. via RtlMapGenericMask with IoGetFileObjectGenericMapping).
+// - When `!has_granted_access`: rejects non-zero `granted`, and rejects
+//   `MAXIMUM_ALLOWED` opens when `require_on_max_allowed` is true, with
+//   STATUS_INVALID_PARAMETER.
+// - When `has_granted_access`: restricts strictly to opens where `remaining`
+//   contains `MAXIMUM_ALLOWED`; rejects `MAXIMUM_ALLOWED`, `GENERIC_*`, and any
+//   bit outside `FILE_ALL_ACCESS | ((remaining | prev) &
+//   ACCESS_SYSTEM_SECURITY)` with STATUS_INVALID_PARAMETER; rejects replies
+//   missing any explicit bit of `remaining & ~MAXIMUM_ALLOWED` from
+//   `granted | prev`, or with `(granted | prev) == 0`, with
+//   STATUS_ACCESS_DENIED.
+uint32_t DokanCoreValidateCreateGrantedAccess(bool has_granted_access,
+                                              uint32_t granted,
+                                              uint32_t remaining, uint32_t prev,
+                                              bool require_on_max_allowed);
 
 // Returns true iff a non-destructive create requests a non-empty subset of
 // DOKAN_CORE_ATTRIBUTE_ONLY_ACCESS_MASK (FILE_READ_ATTRIBUTES,

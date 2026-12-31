@@ -1703,12 +1703,24 @@ static NTSTATUS DokanPrepareDispositionDispatch(
         (BOOLEAN)(DokanCCBFlagsIsSet(Ccb, DOKAN_DELETE_ON_CLOSE) != 0);
     const BOOLEAN fcbDeletePending =
         (BOOLEAN)(DokanFCBIsPendingDeletion(Fcb) != 0);
+    const BOOLEAN isProvisionalDelete =
+        (BOOLEAN)(fcbDeletePending &&
+                  DokanHasProvisionalDeletePendingLocked(Fcb));
     const BOOLEAN valid = (BOOLEAN)DokanCoreValidateDisposition(
         isEx != FALSE, rawFlags, ccbDeleteOnClose != FALSE,
         fcbDeletePending != FALSE, &decision);
     status = valid ? (NTSTATUS)decision.status : STATUS_INVALID_PARAMETER;
     if (NT_SUCCESS(status) && !decision.forward_to_usermode && !isOnClose) {
-      fileObject->DeletePending = fcbDeletePending;
+      if (isProvisionalDelete) {
+        // An in-flight FILE_DELETE_ON_CLOSE cleanup set DELETE_PENDING
+        // provisionally and may still reply DECLINED; do not elide an explicit
+        // delete request as a local no-op so user mode validates it and
+        // DokanCompleteDispositionInformation commits it (and checks
+        // MmFlushImageSection).
+        decision.forward_to_usermode = true;
+      } else {
+        fileObject->DeletePending = fcbDeletePending;
+      }
     }
   }
   DokanFCBUnlock(Fcb);
@@ -2413,6 +2425,7 @@ static VOID DokanCompleteDispositionInformation(
   }
 
   if (!requestDelete) {
+    DokanClearProvisionalDeletePendingLocked(Fcb);
     DokanFCBFlagsClearBit(Fcb, DOKAN_FCB_STATE_DELETE_PENDING);
     DOKAN_LOG_FINE_IRP(RequestContext, "FileObject->DeletePending = FALSE");
     fileObject->DeletePending = FALSE;
@@ -2423,6 +2436,7 @@ static VOID DokanCompleteDispositionInformation(
     DOKAN_LOG_FINE_IRP(RequestContext, "Cannot delete user mapped image");
     RequestContext->Irp->IoStatus.Status = STATUS_CANNOT_DELETE;
   } else {
+    DokanClearProvisionalDeletePendingLocked(Fcb);
     DokanFCBFlagsSetBit(Fcb, DOKAN_FCB_STATE_DELETE_PENDING);
     DOKAN_LOG_FINE_IRP(RequestContext, "FileObject->DeletePending = TRUE");
     fileObject->DeletePending = TRUE;
@@ -2439,7 +2453,8 @@ static VOID DokanCompleteDispositionInformation(
 // acquires no ERESOURCE and does not touch NextCCB or OverwriteEventLock, so it
 // is safe on paging completions such as NtCreateSection -> FsRtlSetFileSize.
 static VOID DokanApplyCompletedSetFileSize(
-    __in PREQUEST_CONTEXT RequestContext, __inout PDokanFCB Fcb,
+    __in PREQUEST_CONTEXT RequestContext,
+    __in const EVENT_INFORMATION *EventInfo, __inout PDokanFCB Fcb,
     __in FILE_INFORMATION_CLASS InfoClass, __in BOOLEAN IsPagingIo) {
   if (InfoClass != FileEndOfFileInformation &&
       InfoClass != FileAllocationInformation) {
@@ -2453,7 +2468,17 @@ static VOID DokanApplyCompletedSetFileSize(
     return;
   }
 
-  LONG64 reconciledEof = newSize.QuadPart;
+  // DokanValidateSetFileReply already verified Operation.SetFile (including
+  // non-negative EndOfFile and AllocationSize when HAS_SIZES is set) before
+  // entering either the paging or non-paging completion path.
+  const BOOLEAN hasSizes = BooleanFlagOn(EventInfo->Operation.SetFile.Flags,
+                                         DOKAN_SETFILE_REPLY_HAS_SIZES);
+  const LONG64 reportedEof = EventInfo->Operation.SetFile.EndOfFile.QuadPart;
+  const LONG64 reportedAlloc =
+      EventInfo->Operation.SetFile.AllocationSize.QuadPart;
+  NT_ASSERT(!hasSizes || (reportedEof >= 0 && reportedAlloc >= 0));
+
+  LONG64 reconciledEof = hasSizes ? reportedEof : newSize.QuadPart;
   if (!IsPagingIo) {
     ASSERT(ExIsResourceAcquiredExclusiveLite(Fcb->AdvancedFCBHeader.Resource));
     if (RequestContext->PendingTruncate != NULL) {
@@ -2474,11 +2499,26 @@ static VOID DokanApplyCompletedSetFileSize(
     }
   }
 
+  // Do not call CcSetFileSizes here: dokan3.sys never calls
+  // CcInitializeCacheMap, and completion runs on the pull thread (and on paging
+  // I/O without MainResource). For non-paging requests with a non-NULL
+  // DataSectionObject, DokanPrepareSetSizeSectionLocked already ran
+  // MmCanFileBeTruncated and flush/purge at dispatch.
   FSRTL_ADVANCED_FCB_HEADER *header = &Fcb->AdvancedFCBHeader;
+  LONG64 appliedAlloc = newSize.QuadPart;
   KIRQL oldIrql;
   KeAcquireSpinLock(&Fcb->SizeLock, &oldIrql);
-  if (InfoClass == FileEndOfFileInformation) {
+  if (hasSizes) {
+    // Clamp AllocationSize >= reconciledEof in the FCB header only (e.g. for
+    // sparse files or when a concurrent write raised reconciledEof) so
+    // byte-range lock oplock checks stay active across the full logical EOF.
+    appliedAlloc =
+        (reportedAlloc < reconciledEof) ? reconciledEof : reportedAlloc;
     InterlockedExchange64(&header->FileSize.QuadPart, reconciledEof);
+    InterlockedExchange64(&header->AllocationSize.QuadPart, appliedAlloc);
+  } else if (InfoClass == FileEndOfFileInformation) {
+    InterlockedExchange64(&header->FileSize.QuadPart, reconciledEof);
+    appliedAlloc = header->AllocationSize.QuadPart;
   } else {
     InterlockedExchange64(&header->AllocationSize.QuadPart, newSize.QuadPart);
     if (reconciledEof < header->FileSize.QuadPart) {
@@ -2489,9 +2529,11 @@ static VOID DokanApplyCompletedSetFileSize(
   DokanBumpFcbSizeEpochLocked(Fcb);
   KeReleaseSpinLock(&Fcb->SizeLock, oldIrql);
 
-  DOKAN_LOG_FINE_IRP(RequestContext, "Updated %s to %lld (reconciledEof=%lld)",
-                     DokanGetFileInformationClassStr(InfoClass),
-                     newSize.QuadPart, reconciledEof);
+  DOKAN_LOG_FINE_IRP(
+      RequestContext,
+      "Updated %s req=%lld hasSizes=%u reconciledEof=%lld alloc=%lld",
+      DokanGetFileInformationClassStr(InfoClass), newSize.QuadPart, hasSizes,
+      reconciledEof, appliedAlloc);
 }
 
 typedef enum _DOKAN_RENAME_COMPLETE_PREP {
@@ -2714,7 +2756,7 @@ static BOOLEAN DokanCompleteSetInformationInternal(
     // synchronize cached size under leaf Fcb->SizeLock (for example when
     // CreateFileMappingW extends EOF via paging FileEndOfFileInformation).
     if (BooleanFlagOn(RequestContext->Irp->Flags, IRP_PAGING_IO)) {
-      DokanApplyCompletedSetFileSize(RequestContext, fcb, infoClass,
+      DokanApplyCompletedSetFileSize(RequestContext, EventInfo, fcb, infoClass,
                                      /*IsPagingIo=*/TRUE);
       __leave;
     }
@@ -2742,8 +2784,8 @@ static BOOLEAN DokanCompleteSetInformationInternal(
     switch (infoClass) {
       case FileAllocationInformation:
       case FileEndOfFileInformation:
-        DokanApplyCompletedSetFileSize(RequestContext, fcb, infoClass,
-                                       /*IsPagingIo=*/FALSE);
+        DokanApplyCompletedSetFileSize(RequestContext, EventInfo, fcb,
+                                       infoClass, /*IsPagingIo=*/FALSE);
         break;
       case FileDispositionInformation:
       case FileDispositionInformationEx:

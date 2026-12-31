@@ -260,4 +260,80 @@ VOID DokanRenameFcb(__in PREQUEST_CONTEXT Request, __in PDokanFCB Fcb,
 // must hold no locks.
 VOID DokanPurgeVolumeCachedSections(__in PDokanVCB Vcb);
 
+// Internal CCB->Flags bit marking an in-flight IRP_MJ_CLEANUP whose
+// FILE_DELETE_ON_CLOSE provisionally holds DOKAN_FCB_STATE_DELETE_PENDING
+// pending user-mode Cleanup.Outcome. Never transmitted on the wire (masked out
+// by DOKAN_EVENT_FILE_FLAGS_MASK in sys/notification.c and sys/volume.c).
+//
+// Invariant (guarded by Fcb->MainResource): DOKAN_FCB_STATE_DELETE_PENDING is
+// provisional iff it is set and at least one CCB in Fcb->NextCCB carries this
+// bit (only CCBs with an in-flight IRP_MJ_CLEANUP may carry it, so
+// Fcb->PendingCleanupCount == 0 implies none); it is committed iff it is set
+// and zero CCBs carry this bit. Clearing DOKAN_FCB_STATE_DELETE_PENDING must
+// always clear this bit on all CCBs. Defined here rather than sys/dokan.h to
+// avoid editing sys/dokan.h in this change; hoist into
+// DOKAN_INTERNAL_FILE_FLAGS_MASK when sys/dokan.h is next updated.
+#define DOKAN_CCB_PROVISIONAL_DELETE_PENDING (1u << 13)
+_Static_assert((DOKAN_CCB_PROVISIONAL_DELETE_PENDING &
+                (DOKAN_INTERNAL_FILE_FLAGS_MASK |
+                 DOKAN_EVENT_FILE_FLAGS_MASK)) == 0u,
+               "DOKAN_CCB_PROVISIONAL_DELETE_PENDING overlaps existing "
+               "CCB/FCB or wire file flags");
+
+// Returns TRUE if any in-flight cleanup CCB on Fcb still holds a provisional
+// FILE_DELETE_ON_CLOSE promotion. Caller must hold Fcb->MainResource (shared or
+// exclusive).
+static __inline BOOLEAN DokanHasProvisionalDeletePendingLocked(
+    __in PDokanFCB Fcb) {
+  ASSERT(ExIsResourceAcquiredLite(&Fcb->MainResource) != 0);
+  if (Fcb->PendingCleanupCount == 0) {
+    return FALSE;
+  }
+  for (PLIST_ENTRY entry = Fcb->NextCCB.Flink; entry != &Fcb->NextCCB;
+       entry = entry->Flink) {
+    const DokanCCB *ccb = CONTAINING_RECORD(entry, DokanCCB, NextCCB);
+    if (DokanCCBFlagsIsSet(ccb, DOKAN_CCB_PROVISIONAL_DELETE_PENDING)) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+// Returns TRUE if any in-flight cleanup CCB on Fcb has FinalDeleteCleanup set.
+// Caller must hold Fcb->MainResource exclusively.
+static __inline BOOLEAN DokanHasPendingFinalDeleteCleanupLocked(
+    __in PDokanFCB Fcb) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Fcb->MainResource));
+  if (Fcb->PendingCleanupCount == 0) {
+    return FALSE;
+  }
+  for (PLIST_ENTRY entry = Fcb->NextCCB.Flink; entry != &Fcb->NextCCB;
+       entry = entry->Flink) {
+    const DokanCCB *ccb = CONTAINING_RECORD(entry, DokanCCB, NextCCB);
+    if (ccb->FinalDeleteCleanup) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+// Clears DOKAN_CCB_PROVISIONAL_DELETE_PENDING on every in-flight cleanup CCB of
+// Fcb (either committing an active DOKAN_FCB_STATE_DELETE_PENDING or matching
+// its clear). Caller must hold Fcb->MainResource exclusively, and must clear
+// its own CCB's bit separately if PendingCleanupCount was already decremented.
+static __inline VOID DokanClearProvisionalDeletePendingLocked(
+    __inout PDokanFCB Fcb) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Fcb->MainResource));
+  if (Fcb->PendingCleanupCount == 0) {
+    return;
+  }
+  for (PLIST_ENTRY entry = Fcb->NextCCB.Flink; entry != &Fcb->NextCCB;
+       entry = entry->Flink) {
+    PDokanCCB ccb = CONTAINING_RECORD(entry, DokanCCB, NextCCB);
+    if (DokanCCBFlagsIsSet(ccb, DOKAN_CCB_PROVISIONAL_DELETE_PENDING)) {
+      DokanCCBFlagsClearBit(ccb, DOKAN_CCB_PROVISIONAL_DELETE_PENDING);
+    }
+  }
+}
+
 #endif  // FCB_H_

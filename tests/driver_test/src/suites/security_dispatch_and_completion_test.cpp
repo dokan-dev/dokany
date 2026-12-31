@@ -26,6 +26,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/raw_ioctl.h"
 #include "harness/scoped_mount.h"
 #include "harness/test_config.h"
+#include "harness/token_helpers.h"
 #include "fstest/core/file_ops.h"
 #include "fstest/core/handle.h"
 #include "fstest/core/ntdll.h"
@@ -38,12 +39,14 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1151,21 +1154,27 @@ TEST(SecurityDispatchAndCompletionSuite,
   slot_guard.Disarm();
 }
 
+constexpr ACCESS_MASK kRawCreateSdAccess = FILE_READ_DATA | FILE_WRITE_DATA |
+                                           FILE_READ_ATTRIBUTES | DELETE |
+                                           SYNCHRONIZE;
+
 struct RawCreateSdRequest {
   std::wstring nt_path;
   std::wstring suffix;
   ULONG disposition = 0;
   ULONG create_options = 0;
+  ACCESS_MASK desired_access = kRawCreateSdAccess;
+  ACCESS_MASK match_access = kRawCreateSdAccess;
+  ULONG share_access = kShareAll;
   std::shared_ptr<fstest::core::UniqueLocalMem<void>> sd;
   std::shared_ptr<fstest::core::UniqueHandle> impersonate_token;
+  NTSTATUS reply_status = STATUS_SUCCESS;
   ULONG reply_create_info = 0;
   ULONG reply_create_flags = 0;
+  ACCESS_MASK reply_granted_access = 0;
+  ULONG reply_reserved0 = 0;
   ULONG64 context_id = 0;
 };
-
-constexpr ACCESS_MASK kRawCreateSdAccess = FILE_READ_DATA | FILE_WRITE_DATA |
-                                           FILE_READ_ATTRIBUTES | DELETE |
-                                           SYNCHRONIZE;
 
 struct RawCreateSdOutcome {
   bool impersonate_ok = true;
@@ -1201,9 +1210,9 @@ void ExecuteRawCreateWithSdWorker(
   }
   void *sd_ptr = (ws->req.sd != nullptr) ? ws->req.sd->get() : nullptr;
   auto res = fstest::core::NtCreateFilePath(
-      ws->req.nt_path, kRawCreateSdAccess, FILE_ATTRIBUTE_NORMAL, kShareAll,
-      ws->req.disposition, ws->req.create_options, /*root_directory=*/nullptr,
-      /*ea_buffer=*/nullptr, /*ea_length=*/0u,
+      ws->req.nt_path, ws->req.desired_access, FILE_ATTRIBUTE_NORMAL,
+      ws->req.share_access, ws->req.disposition, ws->req.create_options,
+      /*root_directory=*/nullptr, /*ea_buffer=*/nullptr, /*ea_length=*/0u,
       /*allocation_size=*/nullptr, fstest::nt::kObjCaseInsensitive, sd_ptr);
   ws->status = res.status;
   ws->info = res.information;
@@ -1228,7 +1237,7 @@ bool IsMatchingRawCreateSdEvent(const EVENT_CONTEXT *ev, ULONG ev_len,
   const ACCESS_MASK desired =
       ev->Operation.Create.SecurityContext.DesiredAccess;
   return disposition == req.disposition &&
-         (desired & kRawCreateSdAccess) == kRawCreateSdAccess &&
+         (desired & req.match_access) == req.match_access &&
          (create_opts & kFilterProbeOpts) == 0u;
 }
 
@@ -1260,10 +1269,14 @@ bool DrainRawCreateSdEventsOnce(HANDLE disk, const RawCreateSdRequest &req,
         }
         const auto *raw = reinterpret_cast<const uint8_t *>(ev);
         out->frames.emplace_back(raw, raw + ev_len);
+        const ULONG64 reply_ctx =
+            fstest::nt::NtSuccess(req.reply_status) ? req.context_id : 0u;
         EVENT_INFORMATION reply =
-            MakeSimpleReply(ev->SerialNumber, STATUS_SUCCESS, req.context_id,
+            MakeSimpleReply(ev->SerialNumber, req.reply_status, reply_ctx,
                             req.reply_create_info);
         reply.Operation.Create.Flags = req.reply_create_flags;
+        reply.Operation.Create.GrantedAccess = req.reply_granted_access;
+        reply.Operation.Create.Reserved0 = req.reply_reserved0;
         EVENT_CONTEXT orphan_out{};
         const FsctlOutcome send =
             SendCreateReplyNoPull(disk, reply, timeout_ms, &orphan_out);
@@ -2022,6 +2035,1270 @@ TEST(SecurityDispatchAndCompletionSuite,
 
   fs->ClearHooks();
   EXPECT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+void ExpectOrphanCreateFrame(const EVENT_CONTEXT &orphan, ULONG mount_id,
+                             ULONG64 original_serial, ULONG64 expected_context,
+                             NTSTATUS expected_reason) {
+  EXPECT_EQ(orphan.Length, DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  EXPECT_EQ(orphan.HeaderSize, DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  EXPECT_EQ(orphan.MountId, mount_id);
+  EXPECT_EQ(orphan.SerialNumber, 0u);
+  EXPECT_EQ(orphan.MajorFunction, DOKAN_IRP_ORPHAN_CREATE);
+  EXPECT_EQ(orphan.Context, expected_context);
+  EXPECT_EQ(orphan.Operation.OrphanCreate.OriginalSerialNumber,
+            original_serial);
+  EXPECT_EQ(orphan.Operation.OrphanCreate.Reason, expected_reason)
+      << fstest::core::FormatNtStatus(orphan.Operation.OrphanCreate.Reason);
+  EXPECT_EQ(orphan.Operation.OrphanCreate.Reserved0, 0u);
+}
+
+void ExpectRejectedCreateWithOrphan(const RawCreateSdOutcome &out,
+                                    ULONG mount_id, NTSTATUS expected_status) {
+  EXPECT_EQ(out.client_status, expected_status)
+      << fstest::core::FormatNtStatus(out.client_status);
+  EXPECT_EQ(out.client_info, 0u);
+  EXPECT_FALSE(out.handle.valid());
+  ASSERT_FALSE(out.frames.empty());
+  ASSERT_EQ(out.orphan_frames.size(), out.frames.size());
+  for (size_t i = 0; i < out.frames.size(); ++i) {
+    ASSERT_GE(out.frames[i].size(), sizeof(EVENT_CONTEXT));
+    EVENT_CONTEXT req_ev{};
+    std::memcpy(&req_ev, out.frames[i].data(), sizeof(req_ev));
+    ExpectOrphanCreateFrame(out.orphan_frames[i], mount_id, req_ev.SerialNumber,
+                            out.context_id, expected_status);
+  }
+}
+
+void ExpectHandleGrantedAccess(HANDLE handle, ACCESS_MASK expected) {
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
+  fstest::nt::IoStatusBlock iosb{};
+  fstest::nt::FileAccessInfo info{};
+  const NTSTATUS st = ntdll.NtQueryInformationFile(
+      handle, &iosb, &info, static_cast<ULONG>(sizeof(info)),
+      fstest::nt::FileInfoClass::FileAccessInformation);
+  ASSERT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
+  EXPECT_EQ(info.access_flags, expected);
+
+  const auto obj_access = QueryObjectGrantedAccess(handle);
+  ASSERT_TRUE(obj_access.ok())
+      << fstest::core::FormatNtStatus(obj_access.status);
+  EXPECT_EQ(*obj_access.value, expected);
+}
+
+RawCreateSdRequest MakeGrantedAccessCreateReq(
+    const std::wstring &prefix, std::wstring_view suffix,
+    ACCESS_MASK desired_access, ULONG share_access, ULONG reply_flags,
+    ACCESS_MASK reply_granted, ULONG64 context_id) {
+  RawCreateSdRequest req;
+  req.nt_path = prefix + std::wstring(suffix);
+  req.suffix = std::wstring(suffix);
+  req.disposition = fstest::nt::kFileOpen;
+  // Omit FILE_SYNCHRONOUS_IO_NONALERT so pure MAXIMUM_ALLOWED opens do not
+  // require an explicit SYNCHRONIZE bit in DesiredAccess.
+  req.create_options = fstest::nt::kFileNonDirectoryFile;
+  req.desired_access = desired_access;
+  req.match_access = desired_access;
+  req.share_access = share_access;
+  req.reply_status = STATUS_SUCCESS;
+  req.reply_create_info = static_cast<ULONG>(fstest::nt::kFileOpened);
+  req.reply_create_flags = reply_flags;
+  req.reply_granted_access = reply_granted;
+  req.context_id = context_id;
+  return req;
+}
+
+TEST(SecurityDispatchAndCompletionSuite,
+     CreateGrantedAccessNarrowsHandleAndReconcilesShareAccess) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  ASSERT_TRUE(ArmRawSession(session.disk_handle(), timeout_ms).ok());
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, slot.mount_point()[0]) + L":";
+  const ULONG mount_id = session.info().mount_id;
+  constexpr ULONG kHasGranted = DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS;
+  constexpr ACCESS_MASK kFileGenericRead = FILE_GENERIC_READ;
+
+  {
+    RawSessionStopGuard stop_guard(&session, nullptr, timeout_ms);
+    ULONG64 next_ctx = 0x500u;
+
+    // (1) MAXIMUM_ALLOWED narrowed to FILE_GENERIC_READ narrows the handle,
+    // rejects writable NtCreateSection, allows a peer reader without
+    // FILE_SHARE_WRITE, and blocks a peer reader with share == 0.
+    {
+      constexpr wchar_t kPath[] = L"\\ga_narrow.bin";
+      RawCreateSdOutcome main_out;
+      RawCreateSdOutcome peer_ok;
+      RawCreateSdOutcome peer_excl;
+      ReleaseSessionOnAbort abort_guard{&stop_guard};
+      ASSERT_TRUE(RunRawCreateWithSd(
+          session.disk_handle(), &stop_guard,
+          MakeGrantedAccessCreateReq(prefix, kPath, MAXIMUM_ALLOWED, kShareAll,
+                                     kHasGranted, kFileGenericRead, ++next_ctx),
+          timeout_ms, &main_out));
+      ASSERT_EQ(main_out.client_status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(main_out.client_status);
+      ASSERT_TRUE(main_out.handle.valid());
+      EXPECT_TRUE(main_out.orphan_frames.empty());
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectHandleGrantedAccess(main_out.handle.get(), kFileGenericRead));
+
+      const auto &ntdll = fstest::core::Ntdll();
+      ASSERT_NE(ntdll.NtCreateSection, nullptr);
+      auto sec_status = std::make_shared<NTSTATUS>(STATUS_UNSUCCESSFUL);
+      const HANDLE main_h = main_out.handle.get();
+      {
+        ScopedWorker sec_worker(timeout_ms);
+        ReleaseSessionOnAbort sec_abort{&stop_guard};
+        ASSERT_TRUE(sec_worker.Start([main_h, sec_status, &ntdll] {
+          HANDLE raw_sec = nullptr;
+          *sec_status = ntdll.NtCreateSection(&raw_sec, SECTION_MAP_WRITE,
+                                              nullptr, nullptr, PAGE_READWRITE,
+                                              SEC_COMMIT, main_h);
+          if (raw_sec != nullptr) {
+            ::CloseHandle(raw_sec);
+          }
+        }));
+        ASSERT_TRUE(
+            JoinWhilePumping(session.disk_handle(), &sec_worker, timeout_ms));
+        sec_abort.armed = false;
+      }
+      EXPECT_EQ(*sec_status, STATUS_ACCESS_DENIED)
+          << fstest::core::FormatNtStatus(*sec_status);
+
+      ASSERT_TRUE(RunRawCreateWithSd(
+          session.disk_handle(), &stop_guard,
+          MakeGrantedAccessCreateReq(prefix, kPath, FILE_READ_DATA,
+                                     FILE_SHARE_READ | FILE_SHARE_DELETE, 0u,
+                                     0u, ++next_ctx),
+          timeout_ms, &peer_ok));
+      EXPECT_EQ(peer_ok.client_status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(peer_ok.client_status);
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard,
+                              &peer_ok.handle, timeout_ms);
+
+      ASSERT_TRUE(RunRawCreateWithSd(
+          session.disk_handle(), &stop_guard,
+          MakeGrantedAccessCreateReq(prefix, kPath, FILE_READ_DATA, 0u, 0u, 0u,
+                                     ++next_ctx),
+          timeout_ms, &peer_excl));
+      EXPECT_EQ(peer_excl.client_status, STATUS_SHARING_VIOLATION)
+          << fstest::core::FormatNtStatus(peer_excl.client_status);
+      EXPECT_FALSE(peer_excl.handle.valid());
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard,
+                              &peer_excl.handle, timeout_ms);
+
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard,
+                              &main_out.handle, timeout_ms);
+      abort_guard.armed = false;
+    }
+
+    // (2) MAXIMUM_ALLOWED completing with FILE_GENERIC_READ against an existing
+    // share == 0 reader fails STATUS_SHARING_VIOLATION + 0x21 without leaving
+    // stale ShareAccess counts (anchored on the same live FCB via a
+    // metadata-only handle). Metadata-only GrantedAccess succeeds.
+    {
+      constexpr wchar_t kPath[] = L"\\ga_share_conflict.bin";
+      RawCreateSdOutcome anchor;
+      RawCreateSdOutcome excl;
+      RawCreateSdOutcome conflict;
+      RawCreateSdOutcome meta;
+      RawCreateSdOutcome reopen_excl;
+      ReleaseSessionOnAbort abort_guard{&stop_guard};
+      ASSERT_TRUE(RunRawCreateWithSd(
+          session.disk_handle(), &stop_guard,
+          MakeGrantedAccessCreateReq(prefix, kPath, FILE_READ_ATTRIBUTES,
+                                     kShareAll, 0u, 0u, ++next_ctx),
+          timeout_ms, &anchor));
+      ASSERT_EQ(anchor.client_status, STATUS_SUCCESS);
+
+      ASSERT_TRUE(RunRawCreateWithSd(
+          session.disk_handle(), &stop_guard,
+          MakeGrantedAccessCreateReq(prefix, kPath, FILE_READ_DATA, 0u, 0u, 0u,
+                                     ++next_ctx),
+          timeout_ms, &excl));
+      ASSERT_EQ(excl.client_status, STATUS_SUCCESS);
+
+      ASSERT_TRUE(RunRawCreateWithSd(
+          session.disk_handle(), &stop_guard,
+          MakeGrantedAccessCreateReq(prefix, kPath, MAXIMUM_ALLOWED, kShareAll,
+                                     kHasGranted, kFileGenericRead, ++next_ctx),
+          timeout_ms, &conflict));
+      ASSERT_NO_FATAL_FAILURE(ExpectRejectedCreateWithOrphan(
+          conflict, mount_id, STATUS_SHARING_VIOLATION));
+
+      constexpr ACCESS_MASK kMetaAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+      ASSERT_TRUE(RunRawCreateWithSd(
+          session.disk_handle(), &stop_guard,
+          MakeGrantedAccessCreateReq(prefix, kPath, MAXIMUM_ALLOWED, kShareAll,
+                                     kHasGranted, kMetaAccess, ++next_ctx),
+          timeout_ms, &meta));
+      ASSERT_EQ(meta.client_status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(meta.client_status);
+      EXPECT_TRUE(meta.orphan_frames.empty());
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectHandleGrantedAccess(meta.handle.get(), kMetaAccess));
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &meta.handle,
+                              timeout_ms);
+
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &excl.handle,
+                              timeout_ms);
+
+      ASSERT_TRUE(RunRawCreateWithSd(
+          session.disk_handle(), &stop_guard,
+          MakeGrantedAccessCreateReq(prefix, kPath, FILE_READ_DATA, 0u, 0u, 0u,
+                                     ++next_ctx),
+          timeout_ms, &reopen_excl));
+      EXPECT_EQ(reopen_excl.client_status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(reopen_excl.client_status);
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard,
+                              &reopen_excl.handle, timeout_ms);
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard,
+                              &anchor.handle, timeout_ms);
+      abort_guard.armed = false;
+    }
+
+    // (3) Mixed MAXIMUM_ALLOWED | FILE_WRITE_DATA missing FILE_WRITE_DATA fails
+    // STATUS_ACCESS_DENIED + 0x21 without leaving stale ShareAccess.Writers;
+    // MAXIMUM_ALLOWED | FILE_READ_DATA returning FILE_GENERIC_READ succeeds
+    // without double-counting ShareAccess.Readers.
+    {
+      constexpr wchar_t kPath[] = L"\\ga_mixed.bin";
+      RawCreateSdOutcome anchor;
+      RawCreateSdOutcome missing_write;
+      RawCreateSdOutcome no_write_share;
+      RawCreateSdOutcome mixed_ok;
+      RawCreateSdOutcome excl_after;
+      ReleaseSessionOnAbort abort_guard{&stop_guard};
+      ASSERT_TRUE(RunRawCreateWithSd(
+          session.disk_handle(), &stop_guard,
+          MakeGrantedAccessCreateReq(prefix, kPath, FILE_READ_ATTRIBUTES,
+                                     kShareAll, 0u, 0u, ++next_ctx),
+          timeout_ms, &anchor));
+      ASSERT_EQ(anchor.client_status, STATUS_SUCCESS);
+
+      ASSERT_TRUE(RunRawCreateWithSd(
+          session.disk_handle(), &stop_guard,
+          MakeGrantedAccessCreateReq(
+              prefix, kPath, MAXIMUM_ALLOWED | FILE_WRITE_DATA, kShareAll,
+              kHasGranted, kFileGenericRead, ++next_ctx),
+          timeout_ms, &missing_write));
+      ASSERT_NO_FATAL_FAILURE(ExpectRejectedCreateWithOrphan(
+          missing_write, mount_id, STATUS_ACCESS_DENIED));
+
+      ASSERT_TRUE(RunRawCreateWithSd(
+          session.disk_handle(), &stop_guard,
+          MakeGrantedAccessCreateReq(prefix, kPath, FILE_READ_DATA,
+                                     FILE_SHARE_READ | FILE_SHARE_DELETE, 0u,
+                                     0u, ++next_ctx),
+          timeout_ms, &no_write_share));
+      EXPECT_EQ(no_write_share.client_status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(no_write_share.client_status);
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard,
+                              &no_write_share.handle, timeout_ms);
+
+      ASSERT_TRUE(RunRawCreateWithSd(
+          session.disk_handle(), &stop_guard,
+          MakeGrantedAccessCreateReq(
+              prefix, kPath, MAXIMUM_ALLOWED | FILE_READ_DATA, kShareAll,
+              kHasGranted, kFileGenericRead, ++next_ctx),
+          timeout_ms, &mixed_ok));
+      ASSERT_EQ(mixed_ok.client_status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(mixed_ok.client_status);
+      EXPECT_TRUE(mixed_ok.orphan_frames.empty());
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectHandleGrantedAccess(mixed_ok.handle.get(), kFileGenericRead));
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard,
+                              &mixed_ok.handle, timeout_ms);
+
+      ASSERT_TRUE(RunRawCreateWithSd(
+          session.disk_handle(), &stop_guard,
+          MakeGrantedAccessCreateReq(prefix, kPath, FILE_READ_DATA, 0u, 0u, 0u,
+                                     ++next_ctx),
+          timeout_ms, &excl_after));
+      EXPECT_EQ(excl_after.client_status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(excl_after.client_status);
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard,
+                              &excl_after.handle, timeout_ms);
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard,
+                              &anchor.handle, timeout_ms);
+      abort_guard.armed = false;
+    }
+
+    stop_guard.ReleaseNow();
+    EXPECT_TRUE(stop_guard.released);
+  }
+
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
+TEST(SecurityDispatchAndCompletionSuite,
+     CreateGrantedAccessValidationFlagsAndSecurityPrivilege) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  ASSERT_TRUE(ArmRawSession(session.disk_handle(), timeout_ms).ok());
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, slot.mount_point()[0]) + L":";
+  const ULONG mount_id = session.info().mount_id;
+  constexpr ULONG kHasGranted = DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS;
+
+  struct RejectCase {
+    const char *label;
+    ACCESS_MASK desired;
+    ULONG flags;
+    ACCESS_MASK granted;
+    ULONG reserved0;
+    NTSTATUS expected;
+  };
+  constexpr RejectCase kRejectCases[] = {
+      {"non_max_widen_all", FILE_READ_DATA, kHasGranted, FILE_ALL_ACCESS, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"non_max_exact_read", FILE_READ_DATA, kHasGranted, FILE_READ_DATA, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"flag_clear_nonzero_explicit", FILE_READ_DATA, 0u, FILE_READ_DATA, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"flag_clear_nonzero_max", MAXIMUM_ALLOWED, 0u, FILE_GENERIC_READ, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"generic_all", MAXIMUM_ALLOWED, kHasGranted, GENERIC_ALL, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"generic_read", MAXIMUM_ALLOWED, kHasGranted, GENERIC_READ, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"max_allowed_echo", MAXIMUM_ALLOWED, kHasGranted, MAXIMUM_ALLOWED, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"unrequested_sacl", MAXIMUM_ALLOWED, kHasGranted,
+       FILE_GENERIC_READ | ACCESS_SYSTEM_SECURITY, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"out_of_mask_bit9", MAXIMUM_ALLOWED, kHasGranted,
+       FILE_READ_DATA | 0x00000200u, 0u, STATUS_INVALID_PARAMETER},
+      {"zero_granted", MAXIMUM_ALLOWED, kHasGranted, 0u, 0u,
+       STATUS_ACCESS_DENIED},
+      {"unknown_flag_bit3", FILE_READ_DATA, 0x8u, 0u, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"reserved0_nonzero", FILE_READ_DATA, 0u, 0u, 1u,
+       STATUS_INVALID_PARAMETER},
+  };
+
+  {
+    RawSessionStopGuard stop_guard(&session, nullptr, timeout_ms);
+    ULONG64 next_ctx = 0x700u;
+
+    for (const RejectCase &tc : kRejectCases) {
+      SCOPED_TRACE(tc.label);
+      RawCreateSdRequest req = MakeGrantedAccessCreateReq(
+          prefix, L"\\ga_reject.bin", tc.desired, kShareAll, tc.flags,
+          tc.granted, ++next_ctx);
+      req.reply_reserved0 = tc.reserved0;
+      RawCreateSdOutcome out;
+      ReleaseSessionOnAbort abort_guard{&stop_guard};
+      ASSERT_TRUE(RunRawCreateWithSd(session.disk_handle(), &stop_guard, req,
+                                     timeout_ms, &out));
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectRejectedCreateWithOrphan(out, mount_id, tc.expected));
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &out.handle,
+                              timeout_ms);
+      abort_guard.armed = false;
+    }
+
+    // While require_on_max_allowed remains false (until dokan3.dll populates
+    // GrantedAccess in #1424), MAXIMUM_ALLOWED with flag clear and
+    // GrantedAccess == 0 still succeeds.
+    {
+      RawCreateSdOutcome out;
+      ReleaseSessionOnAbort abort_guard{&stop_guard};
+      ASSERT_TRUE(RunRawCreateWithSd(
+          session.disk_handle(), &stop_guard,
+          MakeGrantedAccessCreateReq(prefix, L"\\ga_legacy_max.bin",
+                                     MAXIMUM_ALLOWED, kShareAll, 0u, 0u,
+                                     ++next_ctx),
+          timeout_ms, &out));
+      EXPECT_EQ(out.client_status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(out.client_status);
+      EXPECT_TRUE(out.orphan_frames.empty());
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &out.handle,
+                              timeout_ms);
+      abort_guard.armed = false;
+    }
+
+    // Unknown Flags and non-zero Reserved0 are also rejected on failure replies
+    // (rewritten to STATUS_INVALID_PARAMETER without emitting 0x21).
+    for (const bool bad_reserved : {false, true}) {
+      SCOPED_TRACE(bad_reserved ? "fail_reserved0" : "fail_unknown_flag");
+      RawCreateSdRequest req = MakeGrantedAccessCreateReq(
+          prefix, L"\\ga_fail_hdr.bin", FILE_READ_DATA, kShareAll,
+          bad_reserved ? 0u : 0x8u, 0u, 0u);
+      req.reply_status = STATUS_OBJECT_NAME_NOT_FOUND;
+      req.reply_create_info = 0u;
+      req.reply_reserved0 = bad_reserved ? 1u : 0u;
+      RawCreateSdOutcome out;
+      ReleaseSessionOnAbort abort_guard{&stop_guard};
+      ASSERT_TRUE(RunRawCreateWithSd(session.disk_handle(), &stop_guard, req,
+                                     timeout_ms, &out));
+      EXPECT_EQ(out.client_status, STATUS_INVALID_PARAMETER)
+          << fstest::core::FormatNtStatus(out.client_status);
+      EXPECT_EQ(out.client_info, 0u);
+      EXPECT_FALSE(out.handle.valid());
+      EXPECT_FALSE(out.frames.empty());
+      EXPECT_TRUE(out.orphan_frames.empty());
+      abort_guard.armed = false;
+    }
+
+    // MAXIMUM_ALLOWED | ACCESS_SYSTEM_SECURITY without SeSecurityPrivilege must
+    // fail with STATUS_PRIVILEGE_NOT_HELD. On Windows, IopParseDevice /
+    // SeCreateAccessState may reject the user-mode open before IRP_MJ_CREATE
+    // reaches the FSD; when it does reach dokan3.sys, verify the 0x21 orphan
+    // frame carries STATUS_PRIVILEGE_NOT_HELD.
+    {
+      auto no_sec_res =
+          fstest::core::CreateTokenWithoutPrivilege(SE_SECURITY_NAME);
+      ASSERT_TRUE(no_sec_res.ok())
+          << fstest::core::FormatWin32Error(no_sec_res.error);
+      auto no_sec = std::make_shared<fstest::core::UniqueHandle>(
+          std::move(*no_sec_res.value));
+
+      RawCreateSdRequest req = MakeGrantedAccessCreateReq(
+          prefix, L"\\ga_sacl_unpriv.bin",
+          MAXIMUM_ALLOWED | ACCESS_SYSTEM_SECURITY, kShareAll, kHasGranted,
+          FILE_GENERIC_READ | ACCESS_SYSTEM_SECURITY, ++next_ctx);
+      req.match_access = MAXIMUM_ALLOWED;
+      req.impersonate_token = no_sec;
+      RawCreateSdOutcome out;
+      ReleaseSessionOnAbort abort_guard{&stop_guard};
+      ASSERT_TRUE(RunRawCreateWithSd(session.disk_handle(), &stop_guard, req,
+                                     timeout_ms, &out));
+      ASSERT_TRUE(out.impersonate_ok)
+          << fstest::core::FormatWin32Error(out.impersonate_err);
+      ::testing::Test::RecordProperty("unpriv_sacl_reached_driver",
+                                      out.frames.empty() ? "false" : "true");
+      if (out.frames.empty()) {
+        EXPECT_EQ(out.client_status, STATUS_PRIVILEGE_NOT_HELD)
+            << fstest::core::FormatNtStatus(out.client_status);
+        EXPECT_FALSE(out.handle.valid());
+        EXPECT_TRUE(out.orphan_frames.empty());
+      } else {
+        ASSERT_NO_FATAL_FAILURE(ExpectRejectedCreateWithOrphan(
+            out, mount_id, STATUS_PRIVILEGE_NOT_HELD));
+      }
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &out.handle,
+                              timeout_ms);
+      abort_guard.armed = false;
+    }
+
+    // With SeSecurityPrivilege enabled, MAXIMUM_ALLOWED |
+    // ACCESS_SYSTEM_SECURITY succeeds when GrantedAccess retains
+    // ACCESS_SYSTEM_SECURITY (matching only MAXIMUM_ALLOWED because the I/O
+    // manager may move ACCESS_SYSTEM_SECURITY into PreviouslyGrantedAccess).
+    const auto has_sec = fstest::core::HasPrivilegeInToken(SE_SECURITY_NAME);
+    ASSERT_TRUE(has_sec.ok()) << fstest::core::FormatWin32Error(has_sec.error);
+    if (*has_sec.value) {
+      auto with_sec_res =
+          fstest::core::CreateTokenWithPrivilege(SE_SECURITY_NAME);
+      ASSERT_TRUE(with_sec_res.ok())
+          << fstest::core::FormatWin32Error(with_sec_res.error);
+      auto with_sec = std::make_shared<fstest::core::UniqueHandle>(
+          std::move(*with_sec_res.value));
+
+      constexpr ACCESS_MASK kExpected =
+          FILE_GENERIC_READ | ACCESS_SYSTEM_SECURITY;
+      RawCreateSdRequest req = MakeGrantedAccessCreateReq(
+          prefix, L"\\ga_sacl_priv.bin",
+          MAXIMUM_ALLOWED | ACCESS_SYSTEM_SECURITY, kShareAll, kHasGranted,
+          kExpected, ++next_ctx);
+      req.match_access = MAXIMUM_ALLOWED;
+      req.impersonate_token = with_sec;
+      RawCreateSdOutcome out;
+      ReleaseSessionOnAbort abort_guard{&stop_guard};
+      ASSERT_TRUE(RunRawCreateWithSd(session.disk_handle(), &stop_guard, req,
+                                     timeout_ms, &out));
+      ASSERT_TRUE(out.impersonate_ok)
+          << fstest::core::FormatWin32Error(out.impersonate_err);
+      ASSERT_EQ(out.client_status, STATUS_SUCCESS)
+          << fstest::core::FormatNtStatus(out.client_status);
+      ASSERT_TRUE(out.handle.valid());
+      EXPECT_TRUE(out.orphan_frames.empty());
+      if (!out.frames.empty() &&
+          out.frames[0].size() >= sizeof(EVENT_CONTEXT)) {
+        EVENT_CONTEXT ev{};
+        std::memcpy(&ev, out.frames[0].data(), sizeof(ev));
+        const bool in_prev = (ev.Operation.Create.SecurityContext.AccessState
+                                  .PreviouslyGrantedAccess &
+                              ACCESS_SYSTEM_SECURITY) != 0u;
+        ::testing::Test::RecordProperty("priv_sacl_in_prev",
+                                        in_prev ? "true" : "false");
+      }
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectHandleGrantedAccess(out.handle.get(), kExpected));
+      CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &out.handle,
+                              timeout_ms);
+      abort_guard.armed = false;
+    }
+
+    stop_guard.ReleaseNow();
+    EXPECT_TRUE(stop_guard.released);
+  }
+
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
+bool LoadSystemVersionDllBytes(std::vector<uint8_t> *out, std::string *error) {
+  std::array<wchar_t, MAX_PATH> sys_dir{};
+  const UINT dir_len =
+      ::GetSystemDirectoryW(sys_dir.data(), static_cast<UINT>(sys_dir.size()));
+  if (dir_len == 0u || dir_len >= sys_dir.size()) {
+    *error = "GetSystemDirectoryW failed: " +
+             fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  const std::wstring dll_path =
+      std::wstring(sys_dir.data(), dir_len) + L"\\version.dll";
+  fstest::core::UniqueHandle file(::CreateFileW(
+      dll_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (!file.valid()) {
+    *error = "CreateFileW(version.dll) failed: " +
+             fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  LARGE_INTEGER size{};
+  constexpr LONGLONG kMaxDllBytes = 4LL * 1024LL * 1024LL;
+  if (::GetFileSizeEx(file.get(), &size) == FALSE || size.QuadPart <= 0 ||
+      size.QuadPart > kMaxDllBytes) {
+    *error = "Unexpected version.dll size";
+    return false;
+  }
+  out->resize(static_cast<size_t>(size.QuadPart));
+  size_t off = 0;
+  while (off < out->size()) {
+    DWORD got = 0;
+    const DWORD chunk = static_cast<DWORD>(out->size() - off);
+    if (::ReadFile(file.get(), out->data() + off, chunk, &got, nullptr) ==
+            FALSE ||
+        got == 0u) {
+      *error = "ReadFile(version.dll) failed: " +
+               fstest::core::FormatWin32Error(::GetLastError());
+      return false;
+    }
+    off += got;
+  }
+  return true;
+}
+
+struct SectionCreatePlan {
+  bool armed = false;
+  bool defer = false;
+  std::wstring suffix;
+  ACCESS_MASK match_access = 0;
+  ULONG reply_flags = 0;
+  ACCESS_MASK reply_granted = 0;
+  ULONG64 context_id = 0;
+};
+
+struct RawSectionPumpState {
+  static constexpr ULONG64 kRootCtx = 1u;
+  static constexpr ULONG64 kImageCtx = 2u;
+  static constexpr ULONG64 kRwCtx = 3u;
+  static constexpr LONGLONG kRwFileSize = 8192;
+
+  fstest::core::UniqueHandle disk;
+  fstest::core::UniqueHandle reply_disk;
+  fstest::core::UniqueHandle deferred_event;
+  fstest::core::UniqueHandle reply_done_event;
+  std::vector<uint8_t> image_bytes;
+  DWORD self_pid = 0;
+  DWORD timeout_ms = 15000;
+  std::atomic<bool> stop{false};
+  std::atomic<NTSTATUS> last_status{STATUS_SUCCESS};
+  std::mutex mu;
+  SectionCreatePlan plan{};
+  bool deferred_captured = false;
+  ULONG64 deferred_serial = 0;
+  ULONG64 deferred_ctx = 0;
+  ULONG64 last_matched_serial = 0;
+  std::vector<EVENT_CONTEXT> orphans;
+};
+
+std::vector<uint64_t> MakeAlignedSectionReply(ULONG64 serial, NTSTATUS status,
+                                              ULONG64 context,
+                                              const void *payload,
+                                              ULONG payload_len,
+                                              ULONG *byte_size_out) {
+  constexpr size_t kBufOff = offsetof(EVENT_INFORMATION, Buffer);
+  const size_t total = (std::max)(sizeof(EVENT_INFORMATION),
+                                  kBufOff + static_cast<size_t>(payload_len));
+  const size_t words = (total + sizeof(uint64_t) - 1u) / sizeof(uint64_t);
+  std::vector<uint64_t> buf(words, 0u);
+  auto *hdr = reinterpret_cast<EVENT_INFORMATION *>(buf.data());
+  hdr->Length = static_cast<ULONG>(total);
+  hdr->Flags = DOKAN_EVENT_INFO_NO_PULL;
+  hdr->SerialNumber = serial;
+  hdr->Status = status;
+  hdr->Context = context;
+  hdr->BufferLength = payload_len;
+  if (payload != nullptr && payload_len > 0u) {
+    std::memcpy(reinterpret_cast<uint8_t *>(buf.data()) + kBufOff, payload,
+                payload_len);
+  }
+  *byte_size_out = static_cast<ULONG>(total);
+  return buf;
+}
+
+bool TryMatchSectionCreatePlan(RawSectionPumpState *st, const EVENT_CONTEXT *ev,
+                               ULONG ev_len, SectionCreatePlan *matched_out,
+                               bool *deferred_out) {
+  *deferred_out = false;
+  constexpr ULONG kFilterProbeOpts = fstest::nt::kFileCompleteIfOplocked |
+                                     fstest::nt::kFileOpenForBackupIntent;
+  const ULONG opts = ev->Operation.Create.CreateOptions;
+  if (ev->ProcessId != st->self_pid || (opts & kFilterProbeOpts) != 0u) {
+    return false;
+  }
+  const ACCESS_MASK desired =
+      ev->Operation.Create.SecurityContext.DesiredAccess;
+  std::lock_guard<std::mutex> lock(st->mu);
+  if (!st->plan.armed ||
+      !CreateEventMatchesSuffix(ev, ev_len, st->plan.suffix) ||
+      (desired & st->plan.match_access) != st->plan.match_access) {
+    return false;
+  }
+  *matched_out = st->plan;
+  st->plan = SectionCreatePlan{};
+  st->last_matched_serial = ev->SerialNumber;
+  if (matched_out->defer) {
+    st->deferred_captured = true;
+    st->deferred_serial = ev->SerialNumber;
+    st->deferred_ctx = matched_out->context_id;
+    ::SetEvent(st->deferred_event.get());
+    *deferred_out = true;
+  }
+  return true;
+}
+
+bool HandleSectionCreateEvent(RawSectionPumpState *st, const EVENT_CONTEXT *ev,
+                              ULONG ev_len) {
+  const bool is_root = ev->Operation.Create.FileNameLength == 0u ||
+                       (ev->Operation.Create.FileNameLength == sizeof(WCHAR) &&
+                        CreateEventMatchesSuffix(ev, ev_len, L"\\"));
+  const bool is_img = CreateEventMatchesSuffix(ev, ev_len, L"\\image.dll");
+  const bool is_rw = CreateEventMatchesSuffix(ev, ev_len, L"\\rw_map.bin");
+  if (!is_root && !is_img && !is_rw) {
+    const EVENT_INFORMATION reply =
+        MakeSimpleReply(ev->SerialNumber, STATUS_OBJECT_NAME_NOT_FOUND);
+    return SendCreateReplyNoPull(st->disk.get(), reply, st->timeout_ms).ok();
+  }
+  // Reject external-PID opens on tracked files so background scanners cannot
+  // block the single-threaded pump on cleanup while CreateFileMappingW holds
+  // Fcb->MainResource RW, or perturb ShareAccess.OpenCount == 0 / share == 0.
+  if ((is_img || is_rw) && ev->ProcessId != st->self_pid) {
+    const EVENT_INFORMATION reply =
+        MakeSimpleReply(ev->SerialNumber, STATUS_ACCESS_DENIED);
+    return SendCreateReplyNoPull(st->disk.get(), reply, st->timeout_ms).ok();
+  }
+
+  SectionCreatePlan matched{};
+  bool deferred = false;
+  const bool has_match =
+      TryMatchSectionCreatePlan(st, ev, ev_len, &matched, &deferred);
+  if (deferred) {
+    return true;
+  }
+
+  ULONG64 ctx = RawSectionPumpState::kRootCtx;
+  if (is_img) {
+    ctx = RawSectionPumpState::kImageCtx;
+  } else if (is_rw) {
+    ctx = RawSectionPumpState::kRwCtx;
+  }
+  if (has_match && matched.context_id != 0u) {
+    ctx = matched.context_id;
+  }
+
+  EVENT_INFORMATION reply =
+      MakeSimpleReply(ev->SerialNumber, STATUS_SUCCESS, ctx, kFileOpened);
+  if (is_root) {
+    reply.Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
+  } else if (has_match) {
+    reply.Operation.Create.Flags = matched.reply_flags;
+    reply.Operation.Create.GrantedAccess = matched.reply_granted;
+  }
+  EVENT_CONTEXT orphan{};
+  const FsctlOutcome res =
+      SendCreateReplyNoPull(st->disk.get(), reply, st->timeout_ms, &orphan);
+  const bool ok = res.succeeded_strict() &&
+                  (res.information == 0u ||
+                   res.information == DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  if (ok && has_match && res.information == DOKAN_EVENT_CONTEXT_V3_0_SIZE) {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->orphans.push_back(orphan);
+  }
+  if (has_match) {
+    ::SetEvent(st->reply_done_event.get());
+  }
+  return ok;
+}
+
+bool SendSectionPayloadReply(const RawSectionPumpState *st, ULONG64 serial,
+                             NTSTATUS status, const void *payload,
+                             ULONG payload_len) {
+  ULONG byte_size = 0;
+  const auto buf = MakeAlignedSectionReply(serial, status, 0u, payload,
+                                           payload_len, &byte_size);
+  return SendFsctlBounded(st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL,
+                          buf.data(), byte_size, nullptr, 0u, st->timeout_ms)
+      .ok();
+}
+
+bool HandleSectionQueryInfo(const RawSectionPumpState *st,
+                            const EVENT_CONTEXT *ev) {
+  namespace nt = fstest::nt;
+  const bool is_dir = (ev->Context == RawSectionPumpState::kRootCtx);
+  const ULONG attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+  const ULONG cls = ev->Operation.File.FileInformationClass;
+  const ULONG cap = ev->Operation.File.BufferLength;
+  if (cls == static_cast<ULONG>(nt::FileInfoClass::FileBasicInformation)) {
+    nt::FileBasicInfo info{};
+    info.file_attributes = attrs;
+    if (cap < sizeof(info)) {
+      return SendSectionPayloadReply(st, ev->SerialNumber,
+                                     STATUS_INFO_LENGTH_MISMATCH, nullptr, 0u);
+    }
+    return SendSectionPayloadReply(st, ev->SerialNumber, STATUS_SUCCESS, &info,
+                                   static_cast<ULONG>(sizeof(info)));
+  }
+  if (cls == static_cast<ULONG>(nt::FileInfoClass::FileStandardInformation)) {
+    nt::FileStandardInfo info{};
+    info.number_of_links = 1;
+    info.directory = static_cast<BOOLEAN>(is_dir);
+    if (!is_dir) {
+      const LONGLONG sz = (ev->Context == RawSectionPumpState::kRwCtx)
+                              ? RawSectionPumpState::kRwFileSize
+                              : static_cast<LONGLONG>(st->image_bytes.size());
+      info.end_of_file.QuadPart = sz;
+      info.allocation_size.QuadPart = (sz + 4095LL) & ~4095LL;
+    }
+    if (cap < sizeof(info)) {
+      return SendSectionPayloadReply(st, ev->SerialNumber,
+                                     STATUS_INFO_LENGTH_MISMATCH, nullptr, 0u);
+    }
+    return SendSectionPayloadReply(st, ev->SerialNumber, STATUS_SUCCESS, &info,
+                                   static_cast<ULONG>(sizeof(info)));
+  }
+  if (cls ==
+      static_cast<ULONG>(nt::FileInfoClass::FileAttributeTagInformation)) {
+    nt::FileAttributeTagInfo info{};
+    info.file_attributes = attrs;
+    if (cap < sizeof(info)) {
+      return SendSectionPayloadReply(st, ev->SerialNumber,
+                                     STATUS_INFO_LENGTH_MISMATCH, nullptr, 0u);
+    }
+    return SendSectionPayloadReply(st, ev->SerialNumber, STATUS_SUCCESS, &info,
+                                   static_cast<ULONG>(sizeof(info)));
+  }
+  return SendSectionPayloadReply(st, ev->SerialNumber, STATUS_NOT_IMPLEMENTED,
+                                 nullptr, 0u);
+}
+
+bool HandleSectionQueryVolume(const RawSectionPumpState *st,
+                              const EVENT_CONTEXT *ev) {
+  namespace nt = fstest::nt;
+  if (ev->Operation.Volume.FsInformationClass !=
+      static_cast<ULONG>(nt::FsInfoClass::FileFsAttributeInformation)) {
+    return SendSectionPayloadReply(st, ev->SerialNumber, STATUS_NOT_IMPLEMENTED,
+                                   nullptr, 0u);
+  }
+  constexpr wchar_t kFsName[] = L"NTFS";
+  constexpr ULONG kNameBytes =
+      static_cast<ULONG>((std::size(kFsName) - 1u) * sizeof(wchar_t));
+  constexpr size_t kNameOff =
+      offsetof(nt::FileFsAttributeInfo, file_system_name);
+  constexpr ULONG kReq = static_cast<ULONG>(kNameOff + kNameBytes);
+  if (ev->Operation.Volume.BufferLength < kReq) {
+    return SendSectionPayloadReply(st, ev->SerialNumber,
+                                   STATUS_BUFFER_TOO_SMALL, nullptr, 0u);
+  }
+  std::array<uint8_t, kNameOff + kNameBytes> raw{};
+  nt::FileFsAttributeInfo hdr{};
+  hdr.file_system_attributes =
+      FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES;
+  hdr.maximum_component_name_length = 255;
+  hdr.file_system_name_length = kNameBytes;
+  std::memcpy(raw.data(), &hdr, kNameOff);
+  std::memcpy(raw.data() + kNameOff, kFsName, kNameBytes);
+  return SendSectionPayloadReply(st, ev->SerialNumber, STATUS_SUCCESS,
+                                 raw.data(), kReq);
+}
+
+bool HandleSectionRead(const RawSectionPumpState *st, const EVENT_CONTEXT *ev) {
+  const bool is_rw = (ev->Context == RawSectionPumpState::kRwCtx);
+  const LONGLONG file_size =
+      is_rw ? RawSectionPumpState::kRwFileSize
+            : static_cast<LONGLONG>(st->image_bytes.size());
+  const LONGLONG off = ev->Operation.Read.ByteOffset.QuadPart;
+  if (off < 0 || off >= file_size) {
+    return SendSectionPayloadReply(st, ev->SerialNumber, STATUS_END_OF_FILE,
+                                   nullptr, 0u);
+  }
+  const LONGLONG avail = file_size - off;
+  ULONG to_read = ev->Operation.Read.BufferLength;
+  if (static_cast<LONGLONG>(to_read) > avail) {
+    to_read = static_cast<ULONG>(avail);
+  }
+  if (is_rw) {
+    // MakeAlignedSectionReply zero-initializes the payload when payload==null.
+    return SendSectionPayloadReply(st, ev->SerialNumber, STATUS_SUCCESS,
+                                   nullptr, to_read);
+  }
+  return SendSectionPayloadReply(
+      st, ev->SerialNumber, STATUS_SUCCESS,
+      st->image_bytes.data() + static_cast<size_t>(off), to_read);
+}
+
+bool DispatchSectionEvent(RawSectionPumpState *st, const EVENT_CONTEXT *ev,
+                          ULONG ev_len) {
+  constexpr UCHAR kIrpMjRead = 0x03;
+  constexpr UCHAR kIrpMjWrite = 0x04;
+  constexpr UCHAR kIrpMjQueryInfo = 0x05;
+  constexpr UCHAR kIrpMjQueryVol = 0x0A;
+  if (ev->MajorFunction == kIrpMjCreate) {
+    return HandleSectionCreateEvent(st, ev, ev_len);
+  }
+  if (ev->MajorFunction == kIrpMjCleanup) {
+    return SendSectionPayloadReply(st, ev->SerialNumber, STATUS_SUCCESS,
+                                   nullptr, 0u);
+  }
+  if (ev->MajorFunction == kIrpMjQueryInfo) {
+    return HandleSectionQueryInfo(st, ev);
+  }
+  if (ev->MajorFunction == kIrpMjQueryVol) {
+    return HandleSectionQueryVolume(st, ev);
+  }
+  if (ev->MajorFunction == kIrpMjRead) {
+    return HandleSectionRead(st, ev);
+  }
+  if (ev->MajorFunction == kIrpMjWrite) {
+    EVENT_INFORMATION reply = MakeSimpleReply(ev->SerialNumber, STATUS_SUCCESS);
+    reply.Flags = DOKAN_EVENT_INFO_NO_PULL;
+    reply.Operation.Write.BytesWritten = ev->Operation.Write.BufferLength;
+    return SendFsctlBounded(st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &reply,
+                            sizeof(reply), nullptr, 0u, st->timeout_ms)
+        .ok();
+  }
+  return SendSectionPayloadReply(st, ev->SerialNumber, STATUS_NOT_IMPLEMENTED,
+                                 nullptr, 0u);
+}
+
+bool ProcessSectionBatch(RawSectionPumpState *st, const uint8_t *raw,
+                         ULONG_PTR bytes, std::vector<uint64_t> *aligned) {
+  size_t off = 0;
+  while (off < bytes && bytes - off >= sizeof(EVENT_CONTEXT)) {
+    ULONG ev_len = 0;
+    std::memcpy(&ev_len, raw + off + offsetof(EVENT_CONTEXT, Length),
+                sizeof(ev_len));
+    if (ev_len < sizeof(EVENT_CONTEXT) || ev_len > bytes - off) {
+      break;
+    }
+    aligned->resize((static_cast<size_t>(ev_len) + sizeof(uint64_t) - 1u) /
+                    sizeof(uint64_t));
+    std::memcpy(aligned->data(), raw + off, ev_len);
+    off += ev_len;
+    const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(aligned->data());
+    if (ev->SerialNumber == 0u || ev->MajorFunction == kIrpMjClose ||
+        ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
+      continue;
+    }
+    if (!DispatchSectionEvent(st, ev, ev_len)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void RunRawSectionPump(const std::shared_ptr<RawSectionPumpState> &st) {
+  constexpr size_t kOutWords = (EVENT_CONTEXT_MAX_SIZE * 2u) / sizeof(uint64_t);
+  std::vector<uint64_t> out_words(kOutWords, 0u);
+  std::vector<uint64_t> aligned;
+  const EVENT_INFORMATION probe = MakeNonBlockingProbe();
+  while (!st->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome res = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &probe, sizeof(probe),
+        out_words.data(),
+        static_cast<ULONG>(out_words.size() * sizeof(uint64_t)),
+        st->timeout_ms);
+    if (!res.ok()) {
+      if (!st->stop.load(std::memory_order_acquire)) {
+        st->last_status.store(res.status, std::memory_order_release);
+      }
+      return;
+    }
+    if (res.information == 0u) {
+      ::Sleep(2);
+      continue;
+    }
+    const auto *raw = reinterpret_cast<const uint8_t *>(out_words.data());
+    if (!ProcessSectionBatch(st.get(), raw, res.information, &aligned)) {
+      if (!st->stop.load(std::memory_order_acquire)) {
+        st->last_status.store(STATUS_UNSUCCESSFUL, std::memory_order_release);
+      }
+      return;
+    }
+  }
+}
+
+bool CompleteDeferredSectionCreate(RawSectionPumpState *st, NTSTATUS status,
+                                   ULONG reply_flags, ACCESS_MASK granted,
+                                   ULONG64 *serial_out,
+                                   EVENT_CONTEXT *orphan_out,
+                                   bool *got_orphan) {
+  ULONG64 serial = 0;
+  ULONG64 ctx = 0;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    if (!st->deferred_captured) {
+      st->plan = SectionCreatePlan{};
+      return false;
+    }
+    serial = st->deferred_serial;
+    ctx = st->deferred_ctx;
+    st->deferred_captured = false;
+    st->deferred_serial = 0;
+    st->deferred_ctx = 0;
+  }
+  const ULONG64 reply_ctx = fstest::nt::NtSuccess(status) ? ctx : 0u;
+  EVENT_INFORMATION reply =
+      MakeSimpleReply(serial, status, reply_ctx, kFileOpened);
+  reply.Operation.Create.Flags = reply_flags;
+  reply.Operation.Create.GrantedAccess = granted;
+  EVENT_CONTEXT local_orphan{};
+  const FsctlOutcome res = SendCreateReplyNoPull(st->reply_disk.get(), reply,
+                                                 st->timeout_ms, &local_orphan);
+  if (serial_out != nullptr) {
+    *serial_out = serial;
+  }
+  if (got_orphan != nullptr) {
+    *got_orphan = (res.information == DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  }
+  if (orphan_out != nullptr) {
+    *orphan_out = local_orphan;
+  }
+  return res.succeeded_strict();
+}
+
+struct DeferredSectionCreateGuard {
+  RawSectionPumpState *st = nullptr;
+  ~DeferredSectionCreateGuard() {
+    if (st != nullptr) {
+      static_cast<void>(CompleteDeferredSectionCreate(
+          st, STATUS_CANCELLED, 0u, 0u, nullptr, nullptr, nullptr));
+    }
+  }
+};
+
+void RunImageSectionMaxAllowedCase(RawSectionPumpState *st,
+                                   const std::wstring &img_nt, ULONG mount_id,
+                                   ULONG reply_flags, ACCESS_MASK granted,
+                                   ULONG64 ctx_id, NTSTATUS expected_status) {
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->orphans.clear();
+    st->last_matched_serial = 0;
+    ::ResetEvent(st->reply_done_event.get());
+    st->plan = SectionCreatePlan{/*armed=*/true,
+                                 /*defer=*/false, L"\\image.dll",
+                                 MAXIMUM_ALLOWED, reply_flags,
+                                 granted,         ctx_id};
+  }
+  auto res = fstest::core::NtCreateFilePath(
+      img_nt, MAXIMUM_ALLOWED, FILE_ATTRIBUTE_NORMAL, kShareAll,
+      fstest::nt::kFileOpen, fstest::nt::kFileNonDirectoryFile);
+  EXPECT_EQ(res.status, expected_status)
+      << fstest::core::FormatNtStatus(res.status);
+  // Wait for the pump thread to finish recording any inline 0x21 frame after
+  // FSCTL_EVENT_PROCESS_N_PULL returns (the IRP itself completes before that).
+  ASSERT_EQ(::WaitForSingleObject(st->reply_done_event.get(), st->timeout_ms),
+            WAIT_OBJECT_0);
+  std::lock_guard<std::mutex> lock(st->mu);
+  EXPECT_FALSE(st->plan.armed);
+  if (expected_status == STATUS_SUCCESS) {
+    EXPECT_TRUE(res.ok());
+    EXPECT_TRUE(st->orphans.empty());
+    return;
+  }
+  EXPECT_FALSE(res.ok());
+  ASSERT_EQ(st->orphans.size(), 1u);
+  ExpectOrphanCreateFrame(st->orphans[0], mount_id, st->last_matched_serial,
+                          ctx_id, expected_status);
+}
+
+TEST(SecurityDispatchAndCompletionSuite,
+     CreateGrantedAccessRejectsActiveImageAndWritableUserSections) {
+  namespace nt = fstest::nt;
+  std::vector<uint8_t> pe_bytes;
+  std::string error;
+  ASSERT_TRUE(LoadSystemVersionDllBytes(&pe_bytes, &error)) << error;
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  const std::wstring disk_nt = KernelDeviceToNtPath(session.info().device_name);
+  auto disk =
+      OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+  auto reply_disk =
+      OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(reply_disk.ok())
+      << fstest::core::FormatNtStatus(reply_disk.status);
+  ASSERT_TRUE(ArmRawSession(disk.value->get(), timeout_ms).ok());
+
+  auto st = std::make_shared<RawSectionPumpState>();
+  st->disk = std::move(*disk.value);
+  st->reply_disk = std::move(*reply_disk.value);
+  st->deferred_event.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  st->reply_done_event.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(st->deferred_event.valid() && st->reply_done_event.valid());
+  st->image_bytes = std::move(pe_bytes);
+  st->self_pid = ::GetCurrentProcessId();
+  st->timeout_ms = timeout_ms;
+
+  ScopedWorker pump(timeout_ms);
+  RawSessionStopGuard stop_guard(
+      &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms);
+  ASSERT_TRUE(pump.Start([st] { RunRawSectionPump(st); }))
+      << fstest::core::FormatWin32Error(pump.last_error());
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, slot.mount_point()[0]) + L":";
+  const std::wstring img_nt = prefix + L"\\image.dll";
+  const std::wstring rw_nt = prefix + L"\\rw_map.bin";
+  const ULONG mount_id = session.info().mount_id;
+  constexpr ULONG kHasGranted = DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS;
+  constexpr ULONG kSyncFile =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+
+  // (1) Active SEC_IMAGE mapping rejects MAXIMUM_ALLOWED replies granting
+  // FILE_WRITE_DATA, FILE_APPEND_DATA, or FILE_WRITE_DATA with a spoofed
+  // DOKAN_CREATE_REPLY_DIRECTORY flag, emitting 0x21 without leaking
+  // ShareAccess.Writers or DOKAN_FILE_DIRECTORY.
+  {
+    auto h_img = fstest::core::NtCreateFilePath(
+        img_nt,
+        FILE_READ_DATA | FILE_EXECUTE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, kShareAll, nt::kFileOpen, kSyncFile);
+    ASSERT_TRUE(h_img.ok()) << fstest::core::FormatNtStatus(h_img.status);
+
+    fstest::core::UniqueHandle sec(::CreateFileMappingW(
+        h_img.value->get(), nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr));
+    ASSERT_TRUE(sec.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    fstest::core::UniqueViewOfFile view(
+        ::MapViewOfFile(sec.get(), FILE_MAP_READ, 0, 0, 0));
+    ASSERT_TRUE(view.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    EXPECT_EQ(static_cast<const uint8_t *>(view.get())[0],
+              static_cast<uint8_t>('M'));
+
+    {
+      SCOPED_TRACE("sec_image_write_data");
+      ASSERT_NO_FATAL_FAILURE(RunImageSectionMaxAllowedCase(
+          st.get(), img_nt, mount_id, kHasGranted, FILE_WRITE_DATA, 0x901u,
+          STATUS_SHARING_VIOLATION));
+    }
+    {
+      SCOPED_TRACE("sec_image_append_data");
+      ASSERT_NO_FATAL_FAILURE(RunImageSectionMaxAllowedCase(
+          st.get(), img_nt, mount_id, kHasGranted, FILE_APPEND_DATA, 0x902u,
+          STATUS_SHARING_VIOLATION));
+    }
+    {
+      SCOPED_TRACE("sec_image_spoofed_directory");
+      ASSERT_NO_FATAL_FAILURE(RunImageSectionMaxAllowedCase(
+          st.get(), img_nt, mount_id,
+          kHasGranted | DOKAN_CREATE_REPLY_DIRECTORY, FILE_WRITE_DATA, 0x903u,
+          STATUS_SHARING_VIOLATION));
+    }
+
+    if (fstest::core::Ntdll().NtQueryDirectoryFile != nullptr) {
+      nt::IoStatusBlock iosb{};
+      std::vector<uint64_t> buf(32u, 0u);
+      const NTSTATUS qst = fstest::core::Ntdll().NtQueryDirectoryFile(
+          h_img.value->get(), nullptr, nullptr, nullptr, &iosb, buf.data(),
+          static_cast<ULONG>(buf.size() * sizeof(uint64_t)),
+          nt::FileInfoClass::FileBothDirectoryInformation, TRUE, nullptr, TRUE);
+      EXPECT_EQ(qst, STATUS_INVALID_PARAMETER)
+          << fstest::core::FormatNtStatus(qst);
+    }
+
+    {
+      SCOPED_TRACE("sec_image_read_ok");
+      ASSERT_NO_FATAL_FAILURE(RunImageSectionMaxAllowedCase(
+          st.get(), img_nt, mount_id, kHasGranted, FILE_GENERIC_READ, 0x904u,
+          STATUS_SUCCESS));
+    }
+
+    // No stale ShareAccess.Writers while h_img and SEC_IMAGE are active.
+    auto peer_no_write = fstest::core::NtCreateFilePath(
+        img_nt, FILE_READ_DATA, FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_DELETE, nt::kFileOpen,
+        nt::kFileNonDirectoryFile);
+    EXPECT_TRUE(peer_no_write.ok())
+        << fstest::core::FormatNtStatus(peer_no_write.status);
+    peer_no_write.value.reset();
+
+    // Anchor the FCB with a metadata-only handle (leaving
+    // ShareAccess.OpenCount == 0 while keeping Fcb->OpenCount >= 1) so
+    // post-rejection and post-unmap opens always run DokanCheckShareAccess.
+    auto img_anchor = fstest::core::NtCreateFilePath(
+        img_nt, FILE_READ_ATTRIBUTES, FILE_ATTRIBUTE_NORMAL, kShareAll,
+        nt::kFileOpen, nt::kFileNonDirectoryFile);
+    ASSERT_TRUE(img_anchor.ok())
+        << fstest::core::FormatNtStatus(img_anchor.status);
+
+    // Even with h_img closed (ShareAccess.OpenCount == 0), the active
+    // SEC_IMAGE view alone still blocks FILE_WRITE_DATA.
+    h_img.value.reset();
+    {
+      SCOPED_TRACE("sec_image_no_open_handle");
+      ASSERT_NO_FATAL_FAILURE(RunImageSectionMaxAllowedCase(
+          st.get(), img_nt, mount_id, kHasGranted, FILE_WRITE_DATA, 0x905u,
+          STATUS_SHARING_VIOLATION));
+    }
+
+    // Probe for stale ShareAccess.Writers before unmapping so closing
+    // after_no_write does not flush the standby ImageSectionObject ahead of
+    // sec_image_unmapped_write_ok (which exercises MmFlushImageSection ==
+    // TRUE).
+    auto after_no_write = fstest::core::NtCreateFilePath(
+        img_nt, FILE_READ_DATA, FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_DELETE, nt::kFileOpen,
+        nt::kFileNonDirectoryFile);
+    EXPECT_TRUE(after_no_write.ok())
+        << fstest::core::FormatNtStatus(after_no_write.status);
+    after_no_write.value.reset();
+
+    view.reset();
+    sec.reset();
+
+    {
+      SCOPED_TRACE("sec_image_unmapped_write_ok");
+      ASSERT_NO_FATAL_FAILURE(RunImageSectionMaxAllowedCase(
+          st.get(), img_nt, mount_id, kHasGranted, FILE_WRITE_DATA, 0x906u,
+          STATUS_SUCCESS));
+    }
+    img_anchor.value.reset();
+  }
+
+  // (2) Completion-time writable-user-section guard: hold a MAXIMUM_ALLOWED
+  // open without FILE_SHARE_WRITE pending while a peer creates a PAGE_READWRITE
+  // mapping and closes its handle, then complete with FILE_GENERIC_READ.
+  {
+    auto create_status =
+        std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+    ScopedWorker create_worker(timeout_ms);
+    DeferredSectionCreateGuard defer_guard{st.get()};
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      ::ResetEvent(st->deferred_event.get());
+      st->plan = SectionCreatePlan{
+          /*armed=*/true,
+          /*defer=*/true, L"\\rw_map.bin", MAXIMUM_ALLOWED, 0u, 0u,
+          0x910u};
+    }
+    ASSERT_TRUE(create_worker.Start([rw_nt, create_status] {
+      auto res = fstest::core::NtCreateFilePath(
+          rw_nt, MAXIMUM_ALLOWED, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+          nt::kFileOpen, nt::kFileNonDirectoryFile);
+      create_status->store(res.status, std::memory_order_release);
+    })) << fstest::core::FormatWin32Error(create_worker.last_error());
+    ASSERT_EQ(::WaitForSingleObject(st->deferred_event.get(), timeout_ms),
+              WAIT_OBJECT_0);
+
+    auto h_rw = fstest::core::NtCreateFilePath(
+        rw_nt,
+        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, kShareAll, nt::kFileOpen, kSyncFile);
+    ASSERT_TRUE(h_rw.ok()) << fstest::core::FormatNtStatus(h_rw.status);
+    fstest::core::UniqueHandle rw_sec(::CreateFileMappingW(
+        h_rw.value->get(), nullptr, PAGE_READWRITE, 0, 4096, nullptr));
+    ASSERT_TRUE(rw_sec.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    fstest::core::UniqueViewOfFile rw_view(
+        ::MapViewOfFile(rw_sec.get(), FILE_MAP_WRITE, 0, 0, 4096));
+    ASSERT_TRUE(rw_view.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    h_rw.value.reset();
+
+    ULONG64 serial = 0;
+    EVENT_CONTEXT orphan{};
+    bool got_orphan = false;
+    ASSERT_TRUE(CompleteDeferredSectionCreate(st.get(), STATUS_SUCCESS,
+                                              kHasGranted, FILE_GENERIC_READ,
+                                              &serial, &orphan, &got_orphan));
+    ASSERT_TRUE(create_worker.Join(timeout_ms))
+        << fstest::core::FormatWin32Error(create_worker.last_error());
+    EXPECT_EQ(create_status->load(std::memory_order_acquire),
+              STATUS_SHARING_VIOLATION)
+        << fstest::core::FormatNtStatus(
+               create_status->load(std::memory_order_acquire));
+    ASSERT_TRUE(got_orphan);
+    ExpectOrphanCreateFrame(orphan, mount_id, serial, 0x910u,
+                            STATUS_SHARING_VIOLATION);
+
+    // Keep a metadata-only anchor open across unmap so Fcb->OpenCount stays
+    // >= 1 and excl exercises DokanCheckShareAccess instead of
+    // IoSetShareAccess.
+    auto rw_anchor = fstest::core::NtCreateFilePath(
+        rw_nt, FILE_READ_ATTRIBUTES, FILE_ATTRIBUTE_NORMAL, kShareAll,
+        nt::kFileOpen, nt::kFileNonDirectoryFile);
+    ASSERT_TRUE(rw_anchor.ok())
+        << fstest::core::FormatNtStatus(rw_anchor.status);
+    rw_view.reset();
+    rw_sec.reset();
+    auto excl = fstest::core::NtCreateFilePath(
+        rw_nt, FILE_READ_DATA, FILE_ATTRIBUTE_NORMAL, 0u, nt::kFileOpen,
+        nt::kFileNonDirectoryFile);
+    EXPECT_TRUE(excl.ok()) << fstest::core::FormatNtStatus(excl.status);
+    excl.value.reset();
+    rw_anchor.value.reset();
+  }
+
+  stop_guard.ReleaseNow();
+  ASSERT_TRUE(pump.Join(timeout_ms))
+      << fstest::core::FormatWin32Error(pump.last_error());
+  EXPECT_EQ(st->last_status.load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             st->last_status.load(std::memory_order_acquire));
+  EXPECT_TRUE(stop_guard.released);
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
 }
 
 }  // namespace
