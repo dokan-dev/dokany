@@ -22,6 +22,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/controllable_fs.h"
 #include "harness/dokan_headers.h"
 #include "harness/dokan_loader.h"
+#include "harness/gate.h"
 #include "harness/mount_allocator.h"
 #include "harness/raw_ioctl.h"
 #include "harness/scoped_mount.h"
@@ -33,11 +34,14 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cwctype>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -78,8 +82,8 @@ std::wstring ToUpperAscii(std::wstring_view text) {
   return out;
 }
 
-// Keeps UNC names well below DOKAN_CONTROL::UNCName[64] and distinct per
-// subcase to avoid MUP's prefix cache retaining prior mount entries.
+// Keeps default UNC names short and distinct per subcase to avoid MUP's prefix
+// cache retaining prior mount entries.
 std::wstring MakeUniqueUncServer(const wchar_t *tag) {
   static std::atomic<uint64_t> counter{0};
   const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -956,6 +960,425 @@ TEST(UncRoutingSuite, DirectDeviceRelativeUncOpenStillStrips) {
   dev_data.value.reset();
   dev_direct.value.reset();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+constexpr UCHAR kIrpMjCreate = 0x00;
+constexpr UCHAR kIrpMjClose = 0x02;
+constexpr UCHAR kIrpMjCleanup = 0x12;
+constexpr uint8_t kWirePoisonByte = 0xCCu;
+
+std::wstring ExtractDriverInfoDeviceName(const EVENT_DRIVER_INFO &info) {
+  size_t len = 0u;
+  while (len < std::size(info.DeviceName) && info.DeviceName[len] != L'\0') {
+    ++len;
+  }
+  return std::wstring(info.DeviceName, len);
+}
+
+bool FindRawMountByDeviceName(HANDLE global, const std::wstring &expected_dev,
+                              DWORD timeout_ms, bool *found_out,
+                              RawMountPointEntry *out) {
+  return FindDecodedMountPointRaw(
+      global, timeout_ms,
+      [&expected_dev](const RawMountPointEntry &entry) {
+        return entry.device_name == expected_dev;
+      },
+      found_out, out);
+}
+
+bool WaitUntilRawDeviceAbsent(HANDLE global, const std::wstring &expected_dev,
+                              DWORD timeout_ms) {
+  return WaitUntilRawMountAbsent(
+      global, timeout_ms, [&expected_dev](const RawMountPointEntry &entry) {
+        return entry.device_name == expected_dev;
+      });
+}
+
+struct RawNetworkMountGuard {
+  HANDLE global = nullptr;
+  std::wstring device_nt;
+  std::wstring mount_point;
+  DWORD timeout_ms = 0;
+  bool released = false;
+
+  void ReleaseNow() {
+    if (released) {
+      return;
+    }
+    released = true;
+    if (!device_nt.empty()) {
+      auto dev = OpenNtObject(device_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                              kShareAll, 0u);
+      if (dev.ok()) {
+        static_cast<void>(SendFsctlBounded(dev.value->get(),
+                                           FSCTL_EVENT_RELEASE, nullptr, 0,
+                                           nullptr, 0, timeout_ms));
+      }
+    }
+    if (!WaitUntilRawDeviceAbsent(global, device_nt, timeout_ms) &&
+        !mount_point.empty()) {
+      static_cast<void>(ReleaseMountByNameRaw(global, mount_point, timeout_ms));
+      static_cast<void>(
+          WaitUntilRawDeviceAbsent(global, device_nt, timeout_ms));
+    }
+  }
+
+  ~RawNetworkMountGuard() { ReleaseNow(); }
+};
+
+bool DecodeCreateFileName(const uint8_t *frame, const EVENT_CONTEXT &ev,
+                          std::wstring *name_out) {
+  name_out->clear();
+  const ULONG len = ev.Operation.Create.FileNameLength;
+  const ULONG off = ev.Operation.Create.FileNameOffset;
+  if (len == 0u) {
+    return off == 0u;
+  }
+  if ((len % sizeof(WCHAR)) != 0u || off < ev.HeaderSize || off > ev.Length ||
+      len > ev.Length - off) {
+    return false;
+  }
+  name_out->assign(len / sizeof(WCHAR), L'\0');
+  std::memcpy(name_out->data(), frame + off, len);
+  return true;
+}
+
+void ReplyToRawUncEvent(HANDLE dev, const uint8_t *frame,
+                        const EVENT_CONTEXT &ev, DWORD timeout_ms,
+                        PathRecorder *recorder) {
+  if (ev.SerialNumber == 0u || ev.MajorFunction == kIrpMjClose ||
+      ev.MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
+    return;
+  }
+  EVENT_INFORMATION reply{};
+  reply.Length = sizeof(reply);
+  reply.SerialNumber = ev.SerialNumber;
+  reply.Flags = DOKAN_EVENT_INFO_NO_PULL;
+
+  if (ev.MajorFunction == kIrpMjCreate) {
+    std::wstring file_name;
+    const bool decoded = DecodeCreateFileName(frame, ev, &file_name);
+    if (decoded) {
+      recorder->Record(file_name);
+    }
+    reply.Flags |= DOKAN_EVENT_INFO_CREATE_REPLY;
+    if (decoded && (file_name.empty() || file_name == L"\\")) {
+      reply.Status = STATUS_SUCCESS;
+      reply.Context = 1u;
+      reply.Operation.Create.Information =
+          static_cast<ULONG>(fstest::nt::kFileOpened);
+      reply.Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
+      std::vector<uint8_t> orphan_buf(DOKAN_EVENT_CONTEXT_V3_0_SIZE, 0u);
+      static_cast<void>(
+          SendFsctlBounded(dev, FSCTL_EVENT_PROCESS_N_PULL, &reply,
+                           static_cast<ULONG>(sizeof(reply)), orphan_buf.data(),
+                           static_cast<ULONG>(orphan_buf.size()), timeout_ms));
+      return;
+    }
+    reply.Status = STATUS_OBJECT_NAME_NOT_FOUND;
+    reply.Context = 0u;
+    static_cast<void>(SendFsctlBounded(dev, FSCTL_EVENT_PROCESS_N_PULL, &reply,
+                                       static_cast<ULONG>(sizeof(reply)),
+                                       nullptr, 0u, timeout_ms));
+    return;
+  }
+
+  reply.Status = (ev.MajorFunction == kIrpMjCleanup) ? STATUS_SUCCESS
+                                                     : STATUS_NOT_IMPLEMENTED;
+  static_cast<void>(SendFsctlBounded(dev, FSCTL_EVENT_PROCESS_N_PULL, &reply,
+                                     static_cast<ULONG>(sizeof(reply)), nullptr,
+                                     0u, timeout_ms));
+}
+
+void PumpRawUncEventsUntilDone(HANDLE dev, const std::atomic<bool> *done,
+                               DWORD timeout_ms, PathRecorder *recorder) {
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0u);
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  while (!done->load(std::memory_order_acquire) &&
+         ::GetTickCount64() < deadline) {
+    EVENT_INFORMATION pull{};
+    pull.Length = sizeof(pull);
+    pull.SerialNumber = 0u;
+    pull.PullEventTimeoutMs = 100u;
+    const FsctlOutcome res =
+        SendFsctlBounded(dev, FSCTL_EVENT_PROCESS_N_PULL, &pull,
+                         static_cast<ULONG>(sizeof(pull)), out_buf.data(),
+                         static_cast<ULONG>(out_buf.size()), timeout_ms);
+    if (res.timed_out) {
+      break;
+    }
+    if (res.status == STATUS_TIMEOUT ||
+        (res.status == STATUS_SUCCESS && res.information == 0u)) {
+      continue;
+    }
+    if (res.status != STATUS_SUCCESS || res.information > out_buf.size()) {
+      break;
+    }
+    size_t off = 0u;
+    while (res.information - off >= DOKAN_EVENT_CONTEXT_V3_0_SIZE) {
+      EVENT_CONTEXT ev{};
+      std::memcpy(&ev, out_buf.data() + off, DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+      if (ev.HeaderSize < DOKAN_EVENT_CONTEXT_V3_0_SIZE ||
+          ev.HeaderSize > ev.Length || ev.Length > res.information - off) {
+        break;
+      }
+      ReplyToRawUncEvent(dev, out_buf.data() + off, ev, timeout_ms, recorder);
+      off += ev.Length;
+    }
+  }
+}
+
+struct UncProbeState {
+  std::wstring path;
+  std::atomic<bool> done{false};
+  std::atomic<bool> opened{false};
+  std::atomic<DWORD> win32_error{ERROR_SUCCESS};
+};
+
+// Verifies raw FSCTL_EVENT_START and FSCTL_EVENT_MOUNTPOINT_LIST support
+// UNCName values beyond the legacy 64-WCHAR DOKAN_CONTROL cap up to 32766
+// WCHARs (65532 bytes), route and strip a 120-WCHAR UNC prefix through MUP, and
+// reject 32767-WCHAR UNCName with STATUS_NAME_TOO_LONG.
+TEST(UncRoutingSuite, RawLongUncNameRoundTripsAndRoutesThroughMup) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(GENERIC_READ | GENERIC_WRITE);
+  ASSERT_TRUE(global.ok()) << FormatWin32Error(global.error);
+
+  auto expected_drive_mp = [](const MountSlot &slot) {
+    return std::wstring(L"\\DosDevices\\") +
+           static_cast<wchar_t>(std::towupper(slot.mount_point()[0])) + L":";
+  };
+
+  // Subcase 1: 120-WCHAR UNCName (server <= 63, share <= 80) round-trips and
+  // routes through MUP with its full prefix stripped before IRP_MJ_CREATE.
+  {
+    SCOPED_TRACE("unc_120_mup_routing");
+    MountSlot slot;
+    std::string error;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    SlotAbandonGuard slot_guard(&slot);
+
+    const std::wstring srv_base = MakeUniqueUncServer(L"k");
+    ASSERT_LT(srv_base.size(), 40u);
+    const std::wstring srv =
+        srv_base + std::wstring(50u - srv_base.size(), L'v');
+    const std::wstring long_unc =
+        srv + L"\\" + std::wstring(120u - srv.size() - 4u, L's') + L"END";
+    ASSERT_EQ(long_unc.size(), 120u);
+
+    RawEventStartParams params;
+    params.device_type = DOKAN_NETWORK_FILE_SYSTEM;
+    params.flags = DOKAN_EVENT_CURRENT_SESSION;
+    params.mount_point = slot.mount_point();
+    params.unc_name = long_unc;
+    const std::vector<uint8_t> packed = PackEventStart(params);
+    EVENT_DRIVER_INFO info{};
+    const FsctlOutcome start_out = SendFsctlBounded(
+        global.value->get(), FSCTL_EVENT_START, packed.data(),
+        static_cast<ULONG>(packed.size()), &info, sizeof(info), timeout_ms);
+    ASSERT_FALSE(start_out.timed_out);
+    ASSERT_EQ(start_out.status, STATUS_SUCCESS)
+        << FormatNtStatus(start_out.status);
+    ASSERT_EQ(info.Status, static_cast<ULONG>(DOKAN_MOUNTED))
+        << "detail=" << FormatNtStatus(info.DetailStatus);
+    const std::wstring device_nt =
+        KernelDeviceToNtPath(ExtractDriverInfoDeviceName(info));
+
+    // Declare worker before mount_guard so early ASSERT returns release the
+    // mount and unblock any in-flight UNC open before ~ScopedWorker joins.
+    ScopedWorker worker(timeout_ms);
+    RawNetworkMountGuard mount_guard{global.value->get(), device_nt,
+                                     slot.mount_point(), timeout_ms, false};
+    ASSERT_EQ(info.Flags & DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED, 0u);
+
+    bool found = false;
+    RawMountPointEntry decoded;
+    ASSERT_TRUE(FindRawMountByDeviceName(global.value->get(), device_nt,
+                                         timeout_ms, &found, &decoded));
+    ASSERT_TRUE(found);
+    EXPECT_EQ(decoded.struct_size, DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE);
+    EXPECT_EQ(decoded.type, DOKAN_NETWORK_FILE_SYSTEM);
+    EXPECT_EQ(decoded.unc_name_length,
+              static_cast<ULONG>(long_unc.size() * sizeof(WCHAR)));
+    EXPECT_EQ(decoded.mount_point, expected_drive_mp(slot));
+    EXPECT_EQ(decoded.unc_name, long_unc);
+    EXPECT_EQ(decoded.device_name, device_nt);
+
+    auto dev = OpenNtObject(device_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                            kShareAll, 0u);
+    ASSERT_TRUE(dev.ok()) << FormatNtStatus(dev.status);
+    ExpectUserModeQueryPathIoctlsRejected(dev.value->get(), long_unc,
+                                          timeout_ms);
+
+    EVENT_INFORMATION probe{};
+    probe.Length = sizeof(probe);
+    probe.SerialNumber = 0u;
+    probe.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
+    const FsctlOutcome armed = SendFsctlBounded(
+        dev.value->get(), FSCTL_EVENT_PROCESS_N_PULL, &probe,
+        static_cast<ULONG>(sizeof(probe)), nullptr, 0u, timeout_ms);
+    ASSERT_FALSE(armed.timed_out);
+    ASSERT_EQ(armed.status, STATUS_SUCCESS) << FormatNtStatus(armed.status);
+
+    auto state = std::make_shared<UncProbeState>();
+    state->path = L"\\" + long_unc + L"\\probe.txt";
+    ASSERT_TRUE(worker.Start([state]() {
+      {
+        auto res = CreateWin32File(state->path, FILE_READ_ATTRIBUTES, kShareAll,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+        state->opened.store(res.ok(), std::memory_order_relaxed);
+        state->win32_error.store(res.ok() ? ERROR_SUCCESS : res.error,
+                                 std::memory_order_relaxed);
+      }
+      state->done.store(true, std::memory_order_release);
+    })) << FormatWin32Error(worker.last_error());
+
+    PathRecorder recorder;
+    PumpRawUncEventsUntilDone(dev.value->get(), &state->done, timeout_ms,
+                              &recorder);
+    const bool finished_before_release =
+        state->done.load(std::memory_order_acquire);
+    dev.value.reset();
+    if (!finished_before_release) {
+      mount_guard.ReleaseNow();
+    }
+    EXPECT_TRUE(worker.Join(timeout_ms));
+    mount_guard.ReleaseNow();
+    ASSERT_TRUE(
+        WaitUntilRawDeviceAbsent(global.value->get(), device_nt, timeout_ms));
+    ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+    slot_guard.Disarm();
+
+    EXPECT_TRUE(finished_before_release) << "seen=" << recorder.Format();
+    EXPECT_FALSE(state->opened.load(std::memory_order_relaxed));
+    EXPECT_EQ(state->win32_error.load(std::memory_order_relaxed),
+              static_cast<DWORD>(ERROR_FILE_NOT_FOUND))
+        << FormatWin32Error(state->win32_error.load(std::memory_order_relaxed))
+        << " seen=" << recorder.Format();
+    bool saw_probe = false;
+    for (const std::wstring &seen : recorder.Snapshot()) {
+      if (EqualsIgnoreCase(seen, L"\\probe.txt")) {
+        saw_probe = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(saw_probe) << "seen=" << recorder.Format();
+  }
+
+  // Subcase 2: exact maximum 32766-WCHAR UNCName (65532 bytes) round-trips
+  // without truncation and overflows 16 KiB / 64 KiB list buffers.
+  {
+    SCOPED_TRACE("unc_32766_max_round_trip");
+    MountSlot slot;
+    std::string error;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    SlotAbandonGuard slot_guard(&slot);
+
+    const std::wstring srv = MakeUniqueUncServer(L"m");
+    const std::wstring max_unc =
+        srv + L"\\" + std::wstring(32766u - srv.size() - 4u, L'u') + L"END";
+    ASSERT_EQ(max_unc.size(), 32766u);
+
+    RawEventStartParams params;
+    params.device_type = DOKAN_NETWORK_FILE_SYSTEM;
+    params.flags = DOKAN_EVENT_CURRENT_SESSION;
+    params.mount_point = slot.mount_point();
+    params.unc_name = max_unc;
+    const std::vector<uint8_t> packed = PackEventStart(params);
+    EVENT_DRIVER_INFO info{};
+    const FsctlOutcome start_out = SendFsctlBounded(
+        global.value->get(), FSCTL_EVENT_START, packed.data(),
+        static_cast<ULONG>(packed.size()), &info, sizeof(info), timeout_ms);
+    ASSERT_FALSE(start_out.timed_out);
+    ASSERT_EQ(start_out.status, STATUS_SUCCESS)
+        << FormatNtStatus(start_out.status);
+    ASSERT_EQ(info.Status, static_cast<ULONG>(DOKAN_MOUNTED))
+        << "detail=" << FormatNtStatus(info.DetailStatus);
+    const std::wstring device_nt =
+        KernelDeviceToNtPath(ExtractDriverInfoDeviceName(info));
+    RawNetworkMountGuard mount_guard{global.value->get(), device_nt,
+                                     slot.mount_point(), timeout_ms, false};
+    EXPECT_EQ(info.Flags & DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED, 0u);
+
+    for (const ULONG small_cap : {ULONG{16u * 1024u}, ULONG{64u * 1024u}}) {
+      std::vector<uint8_t> small_buf(small_cap, kWirePoisonByte);
+      const FsctlOutcome overflow_out =
+          SendFsctlBounded(global.value->get(), FSCTL_EVENT_MOUNTPOINT_LIST,
+                           nullptr, 0, small_buf.data(), small_cap, timeout_ms);
+      EXPECT_FALSE(overflow_out.timed_out);
+      EXPECT_EQ(overflow_out.status, STATUS_BUFFER_OVERFLOW)
+          << "cap=" << small_cap << " " << FormatNtStatus(overflow_out.status);
+      EXPECT_LE(overflow_out.information, small_cap);
+      if (overflow_out.information <= small_cap) {
+        EXPECT_TRUE(std::all_of(
+            small_buf.begin() +
+                static_cast<std::ptrdiff_t>(overflow_out.information),
+            small_buf.end(), [](uint8_t b) { return b == kWirePoisonByte; }));
+      }
+    }
+
+    bool found = false;
+    RawMountPointEntry decoded;
+    ASSERT_TRUE(FindRawMountByDeviceName(global.value->get(), device_nt,
+                                         timeout_ms, &found, &decoded));
+    ASSERT_TRUE(found);
+    EXPECT_EQ(decoded.struct_size, DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE);
+    EXPECT_EQ(decoded.type, DOKAN_NETWORK_FILE_SYSTEM);
+    EXPECT_EQ(decoded.unc_name_length, 65532u);
+    EXPECT_EQ(decoded.mount_point, expected_drive_mp(slot));
+    EXPECT_EQ(decoded.unc_name, max_unc);
+    EXPECT_EQ(decoded.device_name, device_nt);
+
+    mount_guard.ReleaseNow();
+    ASSERT_TRUE(
+        WaitUntilRawDeviceAbsent(global.value->get(), device_nt, timeout_ms));
+    ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+    slot_guard.Disarm();
+  }
+
+  // Subcase 3: 32767-WCHAR UNCName exceeds USHORT NUL-terminated storage and
+  // fails with DOKAN_START_FAILED + STATUS_NAME_TOO_LONG.
+  {
+    SCOPED_TRACE("unc_32767_rejected");
+    MountSlot slot;
+    std::string error;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    SlotAbandonGuard slot_guard(&slot);
+
+    const std::wstring srv = MakeUniqueUncServer(L"x");
+    const std::wstring over_unc =
+        srv + L"\\" + std::wstring(32767u - srv.size() - 4u, L'u') + L"END";
+    ASSERT_EQ(over_unc.size(), 32767u);
+
+    RawEventStartParams params;
+    params.device_type = DOKAN_NETWORK_FILE_SYSTEM;
+    params.flags = DOKAN_EVENT_CURRENT_SESSION;
+    params.mount_point = slot.mount_point();
+    params.unc_name = over_unc;
+    const std::vector<uint8_t> packed = PackEventStart(params);
+    EVENT_DRIVER_INFO info{};
+    const FsctlOutcome start_out = SendFsctlBounded(
+        global.value->get(), FSCTL_EVENT_START, packed.data(),
+        static_cast<ULONG>(packed.size()), &info, sizeof(info), timeout_ms);
+    if (start_out.ok() &&
+        start_out.information >= DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE &&
+        info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+      RawNetworkMountGuard cleanup{
+          global.value->get(),
+          KernelDeviceToNtPath(ExtractDriverInfoDeviceName(info)),
+          slot.mount_point(), timeout_ms, false};
+      cleanup.ReleaseNow();
+    }
+    ASSERT_FALSE(start_out.timed_out);
+    ASSERT_EQ(start_out.status, STATUS_SUCCESS)
+        << FormatNtStatus(start_out.status);
+    ASSERT_EQ(start_out.information, DOKAN_EVENT_DRIVER_INFO_V3_0_SIZE);
+    EXPECT_EQ(info.Status, static_cast<ULONG>(DOKAN_START_FAILED));
+    EXPECT_EQ(info.DetailStatus, STATUS_NAME_TOO_LONG)
+        << FormatNtStatus(info.DetailStatus);
+    ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+    slot_guard.Disarm();
+  }
 }
 
 }  // namespace

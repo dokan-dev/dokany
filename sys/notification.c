@@ -1491,44 +1491,123 @@ DokanAuthorizeDiskControlCaller(__in PREQUEST_CONTEXT RequestContext) {
   return STATUS_SUCCESS;
 }
 
-NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
-  PDOKAN_UNICODE_STRING_INTERMEDIATE szMountPoint;
-  DOKAN_CONTROL dokanControl;
-  PMOUNT_ENTRY mountEntry;
+// Normalizes a global FSCTL_EVENT_RELEASE mount point into StackBuffer when it
+// fits (keeping drive-letter and directory mount-point releases up to
+// MAX_PATH - 1 normalized WCHARs, i.e. 247 raw WCHARs plus NUL, OOM-safe under
+// low memory), falling back to a DokanAllocZero buffer returned in
+// *OutHeapBuffer for longer directory mount points up to 32766 normalized
+// WCHARs + NUL.
+static NTSTATUS NormalizeGlobalReleaseMountPoint(
+    _In_ const DOKAN_UNICODE_STRING_INTERMEDIATE *RawMountPoint,
+    _Out_writes_z_(StackChars) PWCHAR StackBuffer,
+    _In_ _In_range_(>=, 1) SIZE_T StackChars,
+    _Out_ PUNICODE_STRING OutMountPoint,
+    _Outptr_result_maybenull_ PWCHAR *OutHeapBuffer) {
+  StackBuffer[0] = L'\0';
+  RtlZeroMemory(OutMountPoint, sizeof(*OutMountPoint));
+  *OutHeapBuffer = NULL;
 
-  GET_IRP_UNICODE_STRING_INTERMEDIATE_OR_RETURN(RequestContext->Irp,
-                                                szMountPoint);
-
-  RtlZeroMemory(&dokanControl, sizeof(DOKAN_CONTROL));
-  if (!DokanCoreValidateCountedUtf16LE((const uint8_t *)szMountPoint->Buffer,
-                                       szMountPoint->Length,
-                                       /*allow_empty=*/false) ||
-      !DokanCoreNormalizeMountPoint(
-          (const uint16_t *)szMountPoint->Buffer, szMountPoint->Length,
-          /*allow_empty=*/false, /*strict_dir_syntax=*/true,
-          (uint16_t *)dokanControl.MountPoint, MAXIMUM_FILENAME_LENGTH, NULL,
-          NULL)) {
-    DOKAN_LOG_FINE_IRP(RequestContext,
-                       "Mount point is malformed or exceeds maximum length");
+  size_t normUnits = 0;
+  if (!DokanCorePlanNormalizeMountPoint(
+          (const uint16_t *)RawMountPoint->Buffer, RawMountPoint->Length,
+          /*allow_empty=*/false,
+          /*strict_dir_syntax=*/true, &normUnits, NULL)) {
     return STATUS_BUFFER_OVERFLOW;
   }
 
-  // FindMountEntry enforces session scoping for session-scoped mounts
-  // (matching the caller's session or global DOKAN_GLOBAL_SESSION_ID).
+  const SIZE_T capUnits = normUnits + 1u;
+  PWCHAR target = StackBuffer;
+  SIZE_T targetCap = StackChars;
+  if (capUnits > StackChars) {
+    PWCHAR heapBuf = DokanAllocZero(capUnits * sizeof(WCHAR));
+    if (heapBuf == NULL) {
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    *OutHeapBuffer = heapBuf;
+    target = heapBuf;
+    targetCap = capUnits;
+  }
+
+  size_t writtenUnits = 0;
+  if (!DokanCoreNormalizeMountPoint(
+          (const uint16_t *)RawMountPoint->Buffer, RawMountPoint->Length,
+          /*allow_empty=*/false,
+          /*strict_dir_syntax=*/true, (uint16_t *)target, targetCap,
+          &writtenUnits, NULL)) {
+    if (*OutHeapBuffer != NULL) {
+      DokanFree(*OutHeapBuffer);
+      *OutHeapBuffer = NULL;
+    }
+    return STATUS_BUFFER_OVERFLOW;
+  }
+
+  OutMountPoint->Buffer = target;
+  OutMountPoint->Length = (USHORT)(writtenUnits * sizeof(WCHAR));
+  OutMountPoint->MaximumLength = (USHORT)((writtenUnits + 1u) * sizeof(WCHAR));
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS DispatchGlobalMountRelease(
+    _In_ PREQUEST_CONTEXT RequestContext, _In_opt_ PDokanDCB Dcb,
+    _In_opt_ PDEVICE_OBJECT VolumeDeviceObject,
+    _In_ const UNICODE_STRING *MountPoint) {
+  if (!DokanIsCallerAuthorizedForRelease(RequestContext, Dcb)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Caller is not authorized to release mount point %wZ",
+                       MountPoint);
+    return STATUS_ACCESS_DENIED;
+  }
+  if (VolumeDeviceObject == NULL) {
+    if (Dcb != NULL && ReadAcquire(&Dcb->MountState) != DcbMountFailed &&
+        ReadAcquire(&Dcb->Condition) < DcbDismounting) {
+      DOKAN_LOG_FINE_IRP(RequestContext, "Device is still mounting");
+      return STATUS_DEVICE_BUSY;
+    }
+    DOKAN_LOG_FINE_IRP(RequestContext, "Device is deleted");
+    return STATUS_DEVICE_REMOVED;
+  }
+
+  PDokanVCB vcb = (PDokanVCB)VolumeDeviceObject->DeviceExtension;
+  LONG condition = (vcb != NULL && GetIdentifierType(vcb) == VCB)
+                       ? ReadAcquire(&vcb->Condition)
+                       : VcbDeleted;
+  if (condition == VcbNotMounted) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Device is still not mounted, so an unmount is not possible at this "
+        "point");
+    return STATUS_DEVICE_BUSY;
+  }
+  if (condition == VcbDismountInProgress) {
+    return STATUS_SUCCESS;
+  }
+  if (condition == VcbDismounted || condition == VcbDeleted) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Device is deleted");
+    return STATUS_DEVICE_REMOVED;
+  }
+  return DokanEventRelease(RequestContext, VolumeDeviceObject);
+}
+
+static NTSTATUS ReleaseGlobalMountByMountPoint(
+    _In_ PREQUEST_CONTEXT RequestContext,
+    _In_ const UNICODE_STRING *MountPoint) {
+  // FindMountEntryByMountPoint enforces session scoping for session-scoped
+  // mounts (matching the caller's session or global DOKAN_GLOBAL_SESSION_ID).
   ULONG sessionId = GetCurrentSessionId(RequestContext);
   if (RequestContext->Irp->RequestorMode != KernelMode &&
       sessionId == DOKAN_GLOBAL_SESSION_ID) {
     DOKAN_LOG_FINE_IRP(RequestContext,
-                       "Unable to resolve requestor session ID for %ws",
-                       dokanControl.MountPoint);
+                       "Unable to resolve requestor session ID for %wZ",
+                       MountPoint);
     return STATUS_ACCESS_DENIED;
   }
-  dokanControl.SessionId = sessionId;
-  mountEntry = FindMountEntry(RequestContext->DokanGlobal, &dokanControl,
-                              /*ExclusiveLock=*/FALSE);
+  PMOUNT_ENTRY mountEntry = FindMountEntryByMountPoint(
+      RequestContext->DokanGlobal, MountPoint, sessionId,
+      /*ExclusiveLock=*/FALSE);
   if (mountEntry == NULL) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "Cannot found device associated to mount point %ws",
-                  dokanControl.MountPoint);
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Cannot found device associated to mount point %wZ",
+                       MountPoint);
     return STATUS_BUFFER_TOO_SMALL;
   }
 
@@ -1550,47 +1629,41 @@ NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
        GetIdentifierType(diskDeviceObject->DeviceExtension) == DCB)
           ? (PDokanDCB)diskDeviceObject->DeviceExtension
           : NULL;
-  NTSTATUS status;
-  if (!DokanIsCallerAuthorizedForRelease(RequestContext, dcb)) {
-    DOKAN_LOG_FINE_IRP(RequestContext,
-                       "Caller is not authorized to release mount point %ws",
-                       dokanControl.MountPoint);
-    status = STATUS_ACCESS_DENIED;
-  } else if (volumeDeviceObject == NULL) {
-    if (dcb != NULL && ReadAcquire(&dcb->MountState) != DcbMountFailed &&
-        ReadAcquire(&dcb->Condition) < DcbDismounting) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "Device is still mounting");
-      status = STATUS_DEVICE_BUSY;
-    } else {
-      DOKAN_LOG_FINE_IRP(RequestContext, "Device is deleted");
-      status = STATUS_DEVICE_REMOVED;
-    }
-  } else {
-    PDokanVCB vcb = (PDokanVCB)volumeDeviceObject->DeviceExtension;
-    LONG condition = (vcb != NULL && GetIdentifierType(vcb) == VCB)
-                         ? ReadAcquire(&vcb->Condition)
-                         : VcbDeleted;
-    if (condition == VcbNotMounted) {
-      DOKAN_LOG_FINE_IRP(
-          RequestContext,
-          "Device is still not mounted, so an unmount is not possible at this "
-          "point");
-      status = STATUS_DEVICE_BUSY;
-    } else if (condition == VcbDismountInProgress) {
-      status = STATUS_SUCCESS;
-    } else if (condition == VcbDismounted || condition == VcbDeleted) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "Device is deleted");
-      status = STATUS_DEVICE_REMOVED;
-    } else {
-      status = DokanEventRelease(RequestContext, volumeDeviceObject);
-    }
-  }
+  NTSTATUS status = DispatchGlobalMountRelease(RequestContext, dcb,
+                                               volumeDeviceObject, MountPoint);
 
   if (diskDeviceObject != NULL && diskDeviceObject != volumeDeviceObject) {
     ObDereferenceObject(diskDeviceObject);
   }
   if (volumeDeviceObject != NULL) {
     ObDereferenceObject(volumeDeviceObject);
+  }
+  return status;
+}
+
+NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
+  PDOKAN_UNICODE_STRING_INTERMEDIATE szMountPoint;
+  UNICODE_STRING mountPoint;
+  WCHAR stackMountPoint[MAX_PATH];
+  PWCHAR heapMountPoint = NULL;
+
+  GET_IRP_UNICODE_STRING_INTERMEDIATE_OR_RETURN(RequestContext->Irp,
+                                                szMountPoint);
+
+  NTSTATUS status = NormalizeGlobalReleaseMountPoint(
+      szMountPoint, stackMountPoint, RTL_NUMBER_OF(stackMountPoint),
+      &mountPoint, &heapMountPoint);
+  if (!NT_SUCCESS(status)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Mount point is malformed, exceeds maximum length, or "
+                       "could not be allocated (0x%lx)",
+                       (ULONG)status);
+    return status;
+  }
+
+  status = ReleaseGlobalMountByMountPoint(RequestContext, &mountPoint);
+  if (heapMountPoint != NULL) {
+    DokanFree(heapMountPoint);
   }
   return status;
 }

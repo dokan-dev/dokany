@@ -20,6 +20,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "core/path_rules.h"
 #include "dokan.h"
 #include "network.h"
 #include "util/irp_buffer_helper.h"
@@ -90,23 +91,66 @@ VOID DokanInitIrpList(__in PIRP_LIST IrpList, __in BOOLEAN EventEnabled) {
   IrpList->EventEnabled = EventEnabled;
 }
 
+VOID DokanFreeControlStrings(__inout_opt PDOKAN_CONTROL DokanControl) {
+  if (DokanControl == NULL) {
+    return;
+  }
+  DokanResetUnicodeString(&DokanControl->MountPoint);
+  DokanResetUnicodeString(&DokanControl->UNCName);
+  DokanResetUnicodeString(&DokanControl->DeviceName);
+}
+
+// Deep-copies Src (scalars and owned NUL-terminated UNICODE_STRING fields) into
+// an uninitialized/empty Dest distinct from Src. On failure, zeroes Dest (when
+// non-NULL and distinct from Src) and returns FALSE.
+_Success_(return != FALSE) static BOOLEAN
+    DokanDuplicateControl(__out PDOKAN_CONTROL Dest,
+                          __in const DOKAN_CONTROL *Src) {
+  if (Dest == NULL || Dest == Src) {
+    return FALSE;
+  }
+  RtlZeroMemory(Dest, sizeof(*Dest));
+  if (Src == NULL) {
+    return FALSE;
+  }
+  Dest->Type = Src->Type;
+  Dest->Dcb = Src->Dcb;
+  Dest->DiskDeviceObject = Src->DiskDeviceObject;
+  Dest->VolumeDeviceObject = Src->VolumeDeviceObject;
+  Dest->SessionId = Src->SessionId;
+  Dest->MountOptions = Src->MountOptions;
+  if (!DokanDuplicateUnicodeString(&Dest->MountPoint, &Src->MountPoint) ||
+      !DokanDuplicateUnicodeString(&Dest->UNCName, &Src->UNCName) ||
+      !DokanDuplicateUnicodeString(&Dest->DeviceName, &Src->DeviceName)) {
+    DokanFreeControlStrings(Dest);
+    RtlZeroMemory(Dest, sizeof(*Dest));
+    return FALSE;
+  }
+  return TRUE;
+}
+
 BOOLEAN
 InsertMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
-                 __in PDOKAN_CONTROL DokanControl) {
+                 __in const DOKAN_CONTROL *DokanControl) {
   PMOUNT_ENTRY mountEntry = DokanAllocZero(sizeof(MOUNT_ENTRY));
   if (mountEntry == NULL) {
     DOKAN_LOG("Allocation failed");
+    return FALSE;
+  }
+  if (!DokanDuplicateControl(&mountEntry->MountControl, DokanControl)) {
+    DOKAN_LOG("Failed to duplicate mount control strings");
+    DokanFree(mountEntry);
     return FALSE;
   }
   NTSTATUS status = ExInitializeResourceLite(&mountEntry->Resource);
   if (!NT_SUCCESS(status)) {
     DOKAN_LOG_("Failed to initialize mount entry resource: 0x%X %s", status,
                DokanGetNTSTATUSStr(status));
+    DokanFreeControlStrings(&mountEntry->MountControl);
     DokanFree(mountEntry);
     return FALSE;
   }
   InitializeListHead(&mountEntry->ListEntry);
-  RtlCopyMemory(&mountEntry->MountControl, DokanControl, sizeof(DOKAN_CONTROL));
   KeEnterCriticalRegion();
   ExAcquireResourceExclusiveLite(&DokanGlobal->MountPointListLock, TRUE);
   InsertTailList(&DokanGlobal->MountPointList, &mountEntry->ListEntry);
@@ -115,10 +159,16 @@ InsertMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
   return TRUE;
 }
 
-static BOOLEAN IsValidSymbolicLinkString(__in_opt const UNICODE_STRING *Str) {
+static BOOLEAN IsValidLookupUnicodeString(__in_opt const UNICODE_STRING *Str) {
   return (BOOLEAN)(Str != NULL && Str->Buffer != NULL && Str->Length > 0 &&
                    Str->Length <= Str->MaximumLength &&
-                   (Str->Length % sizeof(WCHAR)) == 0 &&
+                   (Str->Length % sizeof(WCHAR)) == 0);
+}
+
+static BOOLEAN IsValidSymbolicLinkString(__in_opt const UNICODE_STRING *Str) {
+  // Keep explicit Str != NULL before IsValidLookupUnicodeString for PREfast
+  // C6011 (nullness is not propagated interprocedurally without SAL).
+  return (BOOLEAN)(Str != NULL && IsValidLookupUnicodeString(Str) &&
                    Str->Length <= MAXUSHORT - sizeof(WCHAR));
 }
 
@@ -168,8 +218,7 @@ static BOOLEAN DeleteVerifiedSymbolicLink(__in PUNICODE_STRING MountPoint,
   // Use stack storage for standard Dokan device names so teardown stays
   // OOM-safe under Low Resources Simulation; fall back to pool only for
   // unexpectedly long targets.
-  WCHAR
-  stackTargetBuf[RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) / sizeof(WCHAR) + 1];
+  WCHAR stackTargetBuf[DOKAN_DEVICE_NAME_STACK_CHARS];
   PWSTR heapTargetBuf = NULL;
   PWSTR targetBuffer = stackTargetBuf;
   if (targetBufferBytes <= sizeof(stackTargetBuf)) {
@@ -882,33 +931,43 @@ VOID DokanScanForDismountedVcb(__in_opt PDOKAN_GLOBAL DokanGlobal) {
   }
 }
 
-// Caller must hold DokanGlobal->MountPointListLock exclusively inside a
-// critical region. A non-empty MountPoint matches together with SessionId; an
-// empty MountPoint matches by DeviceName and ignores SessionId.
+// Caller must hold DokanGlobal->MountPointListLock exclusively at
+// PASSIVE_LEVEL inside a critical region (RtlEqualUnicodeString requires
+// PASSIVE_LEVEL). A non-empty MountPoint matches together with SessionId; a
+// NULL or empty MountPoint matches by DeviceName and ignores SessionId.
 // clang-format off
 _Ret_maybenull_
 _When_(return != NULL && ExclusiveLock,
        _Acquires_exclusive_lock_(return->Resource))
 _When_(return != NULL && !ExclusiveLock,
        _Acquires_shared_lock_(return->Resource))
-static PMOUNT_ENTRY FindMountEntryLocked(__in PDOKAN_GLOBAL DokanGlobal,
-                                         __in PCWSTR MountPoint,
-                                         __in ULONG SessionId,
-                                         __in PCWSTR DeviceName,
-                                         __in BOOLEAN ExclusiveLock) {
+static PMOUNT_ENTRY FindMountEntryLocked(
+    __in PDOKAN_GLOBAL DokanGlobal,
+    __in_opt const UNICODE_STRING *MountPoint,
+    __in ULONG SessionId,
+    __in_opt const UNICODE_STRING *DeviceName,
+    __in BOOLEAN ExclusiveLock) {
   // clang-format on
   PMOUNT_ENTRY mountEntry = NULL;
   PLIST_ENTRY listEntry;
   PMOUNT_ENTRY mountEntryLookup = NULL;
   PDOKAN_CONTROL dokanControlLookup = NULL;
-  BOOLEAN useMountPoint = (MountPoint[0] != L'\0');
+  BOOLEAN useMountPoint =
+      (BOOLEAN)(MountPoint != NULL && MountPoint->Length > 0);
   BOOLEAN isSessionIdMatch = FALSE;
   DOKAN_INIT_LOGGER(logger, DokanGlobal->DeviceObject->DriverObject, 0);
 
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
   ASSERT(KeAreApcsDisabled());
   ASSERT(ExIsResourceAcquiredExclusiveLite(&DokanGlobal->MountPointListLock));
 
-  DokanLogInfo(&logger, L"Finding mount entry; mount point = %s.", MountPoint);
+  const UNICODE_STRING *lookupKey = useMountPoint ? MountPoint : DeviceName;
+  if (lookupKey == NULL || !IsValidLookupUnicodeString(lookupKey)) {
+    return NULL;
+  }
+
+  DokanLogInfo(&logger, L"Finding mount entry; mount point = %wZ.",
+               DokanSafeLogUnicodeString(MountPoint));
 
   for (listEntry = DokanGlobal->MountPointList.Flink;
        listEntry != &DokanGlobal->MountPointList;
@@ -922,16 +981,19 @@ static PMOUNT_ENTRY FindMountEntryLocked(__in PDOKAN_GLOBAL DokanGlobal,
           (dokanControlLookup->SessionId == DOKAN_GLOBAL_SESSION_ID) ||
           (SessionId == dokanControlLookup->SessionId);
       if (isSessionIdMatch &&
-          (wcscmp(MountPoint, dokanControlLookup->MountPoint) == 0)) {
+          RtlEqualUnicodeString(lookupKey, &dokanControlLookup->MountPoint,
+                                /*CaseInSensitive=*/FALSE)) {
         DokanLogInfo(&logger, L"Found entry with matching mount point.");
         mountEntry = mountEntryLookup;
         break;
       }
-      DokanLogInfo(&logger, L"Skipping entry with non-matching mount point: %s",
-                   dokanControlLookup->MountPoint);
-    } else if (wcscmp(DeviceName, dokanControlLookup->DeviceName) == 0) {
-      DokanLogInfo(&logger, L"Found entry with matching device name: %s",
-                   dokanControlLookup->DeviceName);
+      DokanLogInfo(&logger,
+                   L"Skipping entry with non-matching mount point: %wZ",
+                   DokanSafeLogUnicodeString(&dokanControlLookup->MountPoint));
+    } else if (RtlEqualUnicodeString(lookupKey, &dokanControlLookup->DeviceName,
+                                     /*CaseInSensitive=*/FALSE)) {
+      DokanLogInfo(&logger, L"Found entry with matching device name: %wZ",
+                   DokanSafeLogUnicodeString(&dokanControlLookup->DeviceName));
       mountEntry = mountEntryLookup;
       break;
     }
@@ -945,9 +1007,10 @@ static PMOUNT_ENTRY FindMountEntryLocked(__in PDOKAN_GLOBAL DokanGlobal,
       ExReleaseResourceLite(&mountEntry->Resource);
       ExAcquireResourceExclusiveLite(&mountEntry->Resource, TRUE);
     }
-    DokanLogInfo(&logger, L"Mount entry found: %s -> %s",
-                 mountEntry->MountControl.MountPoint,
-                 mountEntry->MountControl.DeviceName);
+    DokanLogInfo(
+        &logger, L"Mount entry found: %wZ -> %wZ",
+        DokanSafeLogUnicodeString(&mountEntry->MountControl.MountPoint),
+        DokanSafeLogUnicodeString(&mountEntry->MountControl.DeviceName));
   } else {
     DokanLogInfo(&logger, L"No mount entry found.");
   }
@@ -955,28 +1018,10 @@ static PMOUNT_ENTRY FindMountEntryLocked(__in PDOKAN_GLOBAL DokanGlobal,
   return mountEntry;
 }
 
-static BOOLEAN CopyDiskDeviceNameToBuffer(
-    __in_opt PUNICODE_STRING DiskDeviceName,
-    _Out_writes_z_(RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) / sizeof(WCHAR))
-        PWCHAR OutBuffer) {
-  RtlZeroMemory(OutBuffer, RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName));
-  if (DiskDeviceName == NULL || DiskDeviceName->Buffer == NULL ||
-      DiskDeviceName->Length == 0 ||
-      (DiskDeviceName->Length % sizeof(WCHAR)) != 0 ||
-      DiskDeviceName->Length >
-          RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) - sizeof(WCHAR)) {
-    OutBuffer[0] = L'\0';
-    return FALSE;
-  }
-  RtlCopyMemory(OutBuffer, DiskDeviceName->Buffer, DiskDeviceName->Length);
-  OutBuffer[DiskDeviceName->Length / sizeof(WCHAR)] = L'\0';
-  return TRUE;
-}
-
-VOID DokanRemoveMountEntryByDeviceName(__in PDOKAN_GLOBAL DokanGlobal,
-                                       __in PUNICODE_STRING DiskDeviceName) {
-  WCHAR deviceName[RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) / sizeof(WCHAR)];
-  if (!CopyDiskDeviceNameToBuffer(DiskDeviceName, deviceName)) {
+VOID DokanRemoveMountEntryByDeviceName(
+    __in PDOKAN_GLOBAL DokanGlobal,
+    __in_opt const UNICODE_STRING *DiskDeviceName) {
+  if (!IsValidLookupUnicodeString(DiskDeviceName)) {
     return;
   }
 
@@ -987,7 +1032,7 @@ VOID DokanRemoveMountEntryByDeviceName(__in PDOKAN_GLOBAL DokanGlobal,
   // canonical MountPointListLock -> MOUNT_ENTRY.Resource lock order without
   // racing a concurrent FindMountEntry caller.
   PMOUNT_ENTRY mountEntry = FindMountEntryLocked(
-      DokanGlobal, L"", DOKAN_GLOBAL_SESSION_ID, deviceName,
+      DokanGlobal, NULL, DOKAN_GLOBAL_SESSION_ID, DiskDeviceName,
       /*ExclusiveLock=*/TRUE);
   if (mountEntry == NULL) {
     // Already removed
@@ -999,6 +1044,7 @@ VOID DokanRemoveMountEntryByDeviceName(__in PDOKAN_GLOBAL DokanGlobal,
   InitializeListHead(&mountEntry->ListEntry);
   ExReleaseResourceLite(&mountEntry->Resource);
   ExDeleteResourceLite(&mountEntry->Resource);
+  DokanFreeControlStrings(&mountEntry->MountControl);
   DokanFree(mountEntry);
 
   ExReleaseResourceLite(&DokanGlobal->MountPointListLock);
@@ -1104,14 +1150,37 @@ _When_(return != NULL && ExclusiveLock,
 _When_(return != NULL && !ExclusiveLock,
        _Acquires_shared_lock_(return->Resource))
 PMOUNT_ENTRY FindMountEntry(__in PDOKAN_GLOBAL DokanGlobal,
-                            __in PDOKAN_CONTROL DokanControl,
+                            __in const DOKAN_CONTROL *DokanControl,
                             __in BOOLEAN ExclusiveLock) {
   // clang-format on
   ASSERT(KeAreApcsDisabled());
   ExAcquireResourceExclusiveLite(&DokanGlobal->MountPointListLock, TRUE);
   PMOUNT_ENTRY mountEntry = FindMountEntryLocked(
-      DokanGlobal, DokanControl->MountPoint, DokanControl->SessionId,
-      DokanControl->DeviceName, ExclusiveLock);
+      DokanGlobal, &DokanControl->MountPoint, DokanControl->SessionId,
+      &DokanControl->DeviceName, ExclusiveLock);
+  ExReleaseResourceLite(&DokanGlobal->MountPointListLock);
+  return mountEntry;
+}
+
+// clang-format off
+_Ret_maybenull_
+_When_(return != NULL && ExclusiveLock,
+       _Acquires_exclusive_lock_(return->Resource))
+_When_(return != NULL && !ExclusiveLock,
+       _Acquires_shared_lock_(return->Resource))
+PMOUNT_ENTRY FindMountEntryByMountPoint(
+    __in PDOKAN_GLOBAL DokanGlobal,
+    __in_opt const UNICODE_STRING *MountPoint,
+    __in ULONG SessionId,
+    __in BOOLEAN ExclusiveLock) {
+  // clang-format on
+  ASSERT(KeAreApcsDisabled());
+  if (!IsValidLookupUnicodeString(MountPoint)) {
+    return NULL;
+  }
+  ExAcquireResourceExclusiveLite(&DokanGlobal->MountPointListLock, TRUE);
+  PMOUNT_ENTRY mountEntry = FindMountEntryLocked(
+      DokanGlobal, MountPoint, SessionId, NULL, ExclusiveLock);
   ExReleaseResourceLite(&DokanGlobal->MountPointListLock);
   return mountEntry;
 }
@@ -1123,29 +1192,28 @@ _When_(return != NULL && ExclusiveLock,
 _When_(return != NULL && !ExclusiveLock,
        _Acquires_shared_lock_(return->Resource))
 PMOUNT_ENTRY FindMountEntryByName(__in PDOKAN_GLOBAL DokanGlobal,
-                                  __in PUNICODE_STRING DiskDeviceName,
+                                  __in_opt const UNICODE_STRING *DiskDeviceName,
                                   __in BOOLEAN ExclusiveLock) {
   // clang-format on
   ASSERT(KeAreApcsDisabled());
-  WCHAR deviceName[RTL_FIELD_SIZE(DOKAN_CONTROL, DeviceName) / sizeof(WCHAR)];
-  if (!CopyDiskDeviceNameToBuffer(DiskDeviceName, deviceName)) {
+  if (!IsValidLookupUnicodeString(DiskDeviceName)) {
     return NULL;
   }
   ExAcquireResourceExclusiveLite(&DokanGlobal->MountPointListLock, TRUE);
-  PMOUNT_ENTRY mountEntry = FindMountEntryLocked(
-      DokanGlobal, L"", DOKAN_GLOBAL_SESSION_ID, deviceName, ExclusiveLock);
+  PMOUNT_ENTRY mountEntry =
+      FindMountEntryLocked(DokanGlobal, NULL, DOKAN_GLOBAL_SESSION_ID,
+                           DiskDeviceName, ExclusiveLock);
   ExReleaseResourceLite(&DokanGlobal->MountPointListLock);
   return mountEntry;
 }
 
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
-static ULONG BoundedWideByteLength(__in PCWSTR Str, __in SIZE_T MaxChars) {
-  SIZE_T chars = 0;
-  if (!NT_SUCCESS(RtlStringCchLengthW(Str, MaxChars, &chars))) {
-    chars = MaxChars;
-  }
-  return (ULONG)(chars * sizeof(WCHAR));
-}
+// Three USHORT-bounded UNICODE_STRING slices plus NUL terminators and 8-byte
+// alignment cannot overflow a ULONG entry stride.
+_Static_assert(sizeof(EVENT_MOUNT_POINT_INFO) <=
+                   MAXULONG - 3u * ((ULONG)MAXUSHORT + (ULONG)sizeof(WCHAR)) -
+                       7u,
+               "EVENT_MOUNT_POINT_INFO stride could overflow ULONG");
 
 static ULONG AppendMountPointSlice(__inout PULONG Cursor, __in ULONG Bytes) {
   if (Bytes == 0) {
@@ -1160,12 +1228,12 @@ static BOOLEAN AppendMountPointEntry(__in PIRP Irp,
                                      __in const DOKAN_CONTROL *Control,
                                      __inout PEVENT_MOUNT_POINT_INFO *PrevEntry,
                                      __inout PULONG PrevStride) {
-  ULONG mpBytes = BoundedWideByteLength(Control->MountPoint,
-                                        RTL_NUMBER_OF(Control->MountPoint));
+  ULONG mpBytes =
+      (Control->MountPoint.Buffer != NULL) ? Control->MountPoint.Length : 0u;
   ULONG uncBytes =
-      BoundedWideByteLength(Control->UNCName, RTL_NUMBER_OF(Control->UNCName));
-  ULONG devBytes = BoundedWideByteLength(Control->DeviceName,
-                                         RTL_NUMBER_OF(Control->DeviceName));
+      (Control->UNCName.Buffer != NULL) ? Control->UNCName.Length : 0u;
+  ULONG devBytes =
+      (Control->DeviceName.Buffer != NULL) ? Control->DeviceName.Length : 0u;
 
   ULONG cursor = sizeof(EVENT_MOUNT_POINT_INFO);
   ULONG mpOffset = AppendMountPointSlice(&cursor, mpBytes);
@@ -1198,13 +1266,13 @@ static BOOLEAN AppendMountPointEntry(__in PIRP Irp,
   entry->DeviceNameOffset = devOffset;
   entry->DeviceNameLength = devBytes;
   if (mpBytes > 0) {
-    RtlCopyMemory(entryBase + mpOffset, Control->MountPoint, mpBytes);
+    RtlCopyMemory(entryBase + mpOffset, Control->MountPoint.Buffer, mpBytes);
   }
   if (uncBytes > 0) {
-    RtlCopyMemory(entryBase + uncOffset, Control->UNCName, uncBytes);
+    RtlCopyMemory(entryBase + uncOffset, Control->UNCName.Buffer, uncBytes);
   }
   if (devBytes > 0) {
-    RtlCopyMemory(entryBase + devOffset, Control->DeviceName, devBytes);
+    RtlCopyMemory(entryBase + devOffset, Control->DeviceName.Buffer, devBytes);
   }
   *PrevEntry = entry;
   *PrevStride = stride;
@@ -1731,44 +1799,70 @@ DokanSetVolumeSecurity(__in PDEVICE_OBJECT DeviceObject,
   return status;
 }
 
-_When_(Status < 0, _Post_satisfies_(return < 0)) static NTSTATUS
-    MapStringCopyStatus(_In_ NTSTATUS Status) {
-  return (Status == STATUS_BUFFER_OVERFLOW) ? STATUS_NAME_TOO_LONG : Status;
+static NTSTATUS AllocConcatWideString(
+    _In_z_ PCWSTR Prefix, _In_opt_z_ PCWSTR Suffix,
+    _Outptr_result_nullonfailure_ PWCHAR *OutBuffer) {
+  *OutBuffer = NULL;
+  SIZE_T prefixChars = 0;
+  if (!NT_SUCCESS(RtlStringCchLengthW(Prefix, NTSTRSAFE_UNICODE_STRING_MAX_CCH,
+                                      &prefixChars))) {
+    return STATUS_NAME_TOO_LONG;
+  }
+  SIZE_T suffixChars = 0;
+  if (Suffix != NULL &&
+      !NT_SUCCESS(RtlStringCchLengthW(Suffix, NTSTRSAFE_UNICODE_STRING_MAX_CCH,
+                                      &suffixChars))) {
+    return STATUS_NAME_TOO_LONG;
+  }
+  if (suffixChars > DOKAN_CORE_MAX_NUL_TERM_UTF16_CHARS - prefixChars) {
+    return STATUS_NAME_TOO_LONG;
+  }
+
+  const SIZE_T totalChars = prefixChars + suffixChars + 1u;
+  PWCHAR buf = DokanAllocZero(totalChars * sizeof(WCHAR));
+  if (buf == NULL) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  if (prefixChars > 0) {
+    RtlCopyMemory(buf, Prefix, prefixChars * sizeof(WCHAR));
+  }
+  if (suffixChars > 0) {
+    RtlCopyMemory(buf + prefixChars, Suffix, suffixChars * sizeof(WCHAR));
+  }
+  *OutBuffer = buf;
+  return STATUS_SUCCESS;
 }
 
-static NTSTATUS BuildDiskDeviceNames(_In_ BOOLEAN IsNetworkFileSystem,
-                                     _In_z_ PCWSTR BaseGuid,
-                                     _Out_writes_z_(BufChars)
-                                         PWCHAR DiskDeviceNameBuf,
-                                     _Out_writes_z_(BufChars)
-                                         PWCHAR SymbolicLinkNameBuf,
-                                     _In_ _In_range_(>=, 1) SIZE_T BufChars) {
-  DiskDeviceNameBuf[0] = L'\0';
-  SymbolicLinkNameBuf[0] = L'\0';
+static NTSTATUS BuildDiskDeviceNames(
+    _In_ BOOLEAN IsNetworkFileSystem, _In_z_ PCWSTR BaseGuid,
+    _Outptr_result_nullonfailure_ PWCHAR *OutDiskDeviceName,
+    _Outptr_result_nullonfailure_ PWCHAR *OutSymbolicLinkName) {
+  *OutDiskDeviceName = NULL;
+  *OutSymbolicLinkName = NULL;
   PCWSTR devicePrefix =
       IsNetworkFileSystem ? DOKAN_NET_DEVICE_NAME : DOKAN_DISK_DEVICE_NAME;
   PCWSTR linkPrefix = IsNetworkFileSystem ? DOKAN_NET_SYMBOLIC_LINK_NAME
                                           : DOKAN_SYMBOLIC_LINK_NAME;
-  NTSTATUS status =
-      RtlStringCchCopyW(DiskDeviceNameBuf, BufChars, devicePrefix);
-  if (!NT_SUCCESS(status)) {
-    return MapStringCopyStatus(status);
-  }
-  status = RtlStringCchCopyW(SymbolicLinkNameBuf, BufChars, linkPrefix);
-  if (!NT_SUCCESS(status)) {
-    return MapStringCopyStatus(status);
-  }
+  PCWSTR suffix = BaseGuid;
 #ifdef DOKAN_NET_PROVIDER
   if (IsNetworkFileSystem) {
-    return STATUS_SUCCESS;
+    suffix = NULL;
   }
 #endif
-  status = RtlStringCchCatW(DiskDeviceNameBuf, BufChars, BaseGuid);
+  PWCHAR diskBuf = NULL;
+  NTSTATUS status = AllocConcatWideString(devicePrefix, suffix, &diskBuf);
   if (!NT_SUCCESS(status)) {
-    return MapStringCopyStatus(status);
+    return status;
   }
-  status = RtlStringCchCatW(SymbolicLinkNameBuf, BufChars, BaseGuid);
-  return MapStringCopyStatus(status);
+  PWCHAR linkBuf = NULL;
+  status = AllocConcatWideString(linkPrefix, suffix, &linkBuf);
+  if (!NT_SUCCESS(status)) {
+    DokanFree(diskBuf);
+    return status;
+  }
+  *OutDiskDeviceName = diskBuf;
+  *OutSymbolicLinkName = linkBuf;
+  return STATUS_SUCCESS;
 }
 
 static NTSTATUS PopulateDokanControlNames(_Out_ PDOKAN_CONTROL DokanControl,
@@ -1776,23 +1870,21 @@ static NTSTATUS PopulateDokanControlNames(_Out_ PDOKAN_CONTROL DokanControl,
                                           _In_z_ PCWSTR MountPoint,
                                           _In_opt_z_ PCWSTR UNCName) {
   RtlZeroMemory(DokanControl, sizeof(DOKAN_CONTROL));
-  NTSTATUS status = RtlStringCchCopyW(DokanControl->DeviceName,
-                                      RTL_NUMBER_OF(DokanControl->DeviceName),
-                                      DiskDeviceName);
+  NTSTATUS status = DokanCopyWideStringToUnicodeString(
+      &DokanControl->DeviceName, DiskDeviceName);
   if (NT_SUCCESS(status)) {
-    status =
-        RtlStringCchCopyW(DokanControl->MountPoint,
-                          RTL_NUMBER_OF(DokanControl->MountPoint), MountPoint);
+    status = DokanCopyWideStringToUnicodeString(&DokanControl->MountPoint,
+                                                MountPoint);
   }
   if (NT_SUCCESS(status) && UNCName != NULL) {
-    status = RtlStringCchCopyW(DokanControl->UNCName,
-                               RTL_NUMBER_OF(DokanControl->UNCName), UNCName);
+    status =
+        DokanCopyWideStringToUnicodeString(&DokanControl->UNCName, UNCName);
   }
   if (!NT_SUCCESS(status)) {
+    DokanFreeControlStrings(DokanControl);
     RtlZeroMemory(DokanControl, sizeof(DOKAN_CONTROL));
-    return MapStringCopyStatus(status);
   }
-  return STATUS_SUCCESS;
+  return status;
 }
 
 NTSTATUS
@@ -1817,53 +1909,42 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
   NTSTATUS status = STATUS_SUCCESS;
   DOKAN_INIT_LOGGER(logger, DriverObject, 0);
 
+  RtlZeroMemory(DokanControl, sizeof(DOKAN_CONTROL));
   isNetworkFileSystem = DokanIsNetworkFileSystem(DeviceType);
   __try {
     DokanLogInfo(&logger,
                  L"Creating disk device; mount point = %s; mount ID = %ul",
                  MountPoint, MountId);
-    diskDeviceNameBuf = DokanAllocZero(MAXIMUM_FILENAME_LENGTH * sizeof(WCHAR));
-    symbolicLinkNameBuf =
-        DokanAllocZero(MAXIMUM_FILENAME_LENGTH * sizeof(WCHAR));
-    mountPointBuf = DokanAllocZero(MAXIMUM_FILENAME_LENGTH * sizeof(WCHAR));
-    if (diskDeviceNameBuf == NULL || symbolicLinkNameBuf == NULL ||
-        mountPointBuf == NULL) {
-      status = DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
-          L"Could not allocate buffers while creating disk device.");
-      __leave;
-    }
-    if (!DokanNormalizeMountPoint(MountPoint, mountPointBuf,
-                                  MAXIMUM_FILENAME_LENGTH)) {
-      status =
-          DokanLogError(&logger, STATUS_INVALID_PARAMETER,
-                        L"Invalid mount point while creating disk device.");
-      __leave;
-    }
-
-    // Build DeviceName and SymbolicLinkName and verify they fit without
-    // truncation before creating the device object or symbolic link.
-    status =
-        BuildDiskDeviceNames(isNetworkFileSystem, BaseGuid, diskDeviceNameBuf,
-                             symbolicLinkNameBuf, MAXIMUM_FILENAME_LENGTH);
+    status = DokanAllocNormalizedMountPoint(MountPoint, &mountPointBuf, NULL);
     if (!NT_SUCCESS(status)) {
       DokanLogError(&logger, status,
-                    L"Device or symbolic link name exceeded buffer capacity.");
+                    L"Could not normalize mount point while creating disk "
+                    L"device.");
       __leave;
     }
 
-    // Populate and bounds-check DOKAN_CONTROL strings (notably DeviceName[64],
-    // which custom DOKAN_DEVICE_PREFIX_NAME overrides of 7+ WCHARs can exceed
-    // on network mounts) before IoCreateSymbolicLink, created = TRUE, and
-    // ActiveDiskDevices++ so a truncated name can never strand a MOUNT_ENTRY.
+    // Build DeviceName and SymbolicLinkName dynamically without truncation
+    // before creating the device object or symbolic link.
+    status = BuildDiskDeviceNames(isNetworkFileSystem, BaseGuid,
+                                  &diskDeviceNameBuf, &symbolicLinkNameBuf);
+    if (!NT_SUCCESS(status)) {
+      DokanLogError(&logger, status,
+                    L"Could not build device or symbolic link name.");
+      __leave;
+    }
+
+    // Allocate and populate DOKAN_CONTROL strings before IoCreateSymbolicLink,
+    // created = TRUE, and ActiveDiskDevices++ so a failure cannot strand a
+    // MOUNT_ENTRY.
     status = PopulateDokanControlNames(DokanControl, diskDeviceNameBuf,
                                        mountPointBuf, UNCName);
     if (!NT_SUCCESS(status)) {
       DokanLogError(&logger, status,
-                    L"Mount control name exceeded DOKAN_CONTROL capacity.");
+                    L"Could not populate DOKAN_CONTROL strings.");
       __leave;
     }
 
-    RtlInitUnicodeString(&diskDeviceName, diskDeviceNameBuf);
+    diskDeviceName = DokanControl->DeviceName;
 
     //
     // Create DeviceObject for the Disk Device
@@ -2024,14 +2105,16 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
     // mount entry, starting the event notification thread, acquiring
     // RemoveLock, and expanding the kernel stack.
 
-    // Finish the DOKAN_CONTROL struct (strings were already zero-initialized
-    // and bounds-checked by PopulateDokanControlNames above).
+    // Finish the DOKAN_CONTROL struct (strings were already allocated and
+    // populated by PopulateDokanControlNames above).
     DokanControl->Dcb = dcb;
     DokanControl->DiskDeviceObject = diskDeviceObject;
     DokanControl->Type = DeviceType;
     DokanControl->SessionId = dcb->SessionId;
   } __finally {
     if (!created) {
+      DokanFreeControlStrings(DokanControl);
+      RtlZeroMemory(DokanControl, sizeof(DOKAN_CONTROL));
       if (dcb != NULL) {
         if (dcb->DeferredReleaseWorkItem != NULL) {
           IoFreeWorkItem(dcb->DeferredReleaseWorkItem);

@@ -28,6 +28,13 @@ static const size_t kDosDevicesPrefixBytes = sizeof(kDosDevicesPrefix);
 static const size_t kDosDevicesPrefixChars =
     sizeof(kDosDevicesPrefix) / sizeof(kDosDevicesPrefix[0]);
 
+_Static_assert(sizeof(kDosDevicesPrefix) / sizeof(kDosDevicesPrefix[0]) ==
+                   DOKAN_CORE_DOS_DEVICES_PREFIX_CHARS,
+               "kDosDevicesPrefix length drift");
+_Static_assert((DOKAN_CORE_MAX_NUL_TERM_UTF16_CHARS + 1u) * sizeof(uint16_t) ==
+                   UINT16_MAX - 1u,
+               "DOKAN_CORE_MAX_NUL_TERM_UTF16_CHARS must fit NUL in uint16_t");
+
 bool DokanCoreStartsWithUtf16(const uint16_t *str, size_t str_bytes,
                               const uint16_t *prefix, size_t prefix_bytes) {
   if ((str_bytes % sizeof(uint16_t)) != 0 ||
@@ -106,29 +113,65 @@ static bool IsStrictDirectoryMountSyntax(const uint16_t *raw_units,
   return has_non_sep;
 }
 
-static bool NormalizeDriveLetterMountPoint(
-    const uint16_t *raw_units, size_t raw_chars, uint16_t *dest_units,
-    size_t dest_capacity_units, size_t *out_units, bool *out_is_drive_letter) {
-  if (!IsAsciiAlpha(raw_units[0]) ||
-      (raw_chars >= 2u && raw_units[1] != (uint16_t)':') ||
-      (raw_chars == 3u && raw_units[2] != (uint16_t)'\\')) {
-    return false;
+static bool HasEmbeddedNul(const uint16_t *str, size_t chars) {
+  for (size_t i = 0u; i < chars; ++i) {
+    if (str[i] == 0u) {
+      return true;
+    }
   }
-  if (dest_capacity_units <= kDosDevicesPrefixChars + 2u) {
-    return false;
-  }
-  for (size_t i = 0u; i < kDosDevicesPrefixChars; ++i) {
-    dest_units[i] = kDosDevicesPrefix[i];
-  }
-  dest_units[kDosDevicesPrefixChars] = ToUpperAscii(raw_units[0]);
-  dest_units[kDosDevicesPrefixChars + 1u] = (uint16_t)':';
-  dest_units[kDosDevicesPrefixChars + 2u] = 0u;
+  return false;
+}
+
+static bool IsDriveLetterMountSyntax(const uint16_t *raw_units,
+                                     size_t raw_chars) {
+  return IsAsciiAlpha(raw_units[0]) &&
+         (raw_chars < 2u || raw_units[1] == (uint16_t)':') &&
+         (raw_chars < 3u || raw_units[2] == (uint16_t)'\\');
+}
+
+bool DokanCorePlanNormalizeMountPoint(const uint16_t *raw_units,
+                                      size_t raw_bytes, bool allow_empty,
+                                      bool strict_dir_syntax, size_t *out_units,
+                                      bool *out_is_drive_letter) {
   if (out_units != NULL) {
-    *out_units = kDosDevicesPrefixChars + 2u;
+    *out_units = 0u;
   }
   if (out_is_drive_letter != NULL) {
-    *out_is_drive_letter = true;
+    *out_is_drive_letter = false;
   }
+  if (out_units == NULL || (raw_bytes % sizeof(uint16_t)) != 0u) {
+    return false;
+  }
+  if (raw_bytes == 0u) {
+    return allow_empty;
+  }
+  if (raw_units == NULL) {
+    return false;
+  }
+
+  const size_t raw_chars = raw_bytes / sizeof(uint16_t);
+  // Bound before scanning raw_units so overflow-sized lengths fail in O(1).
+  if (raw_chars > DOKAN_CORE_MAX_RAW_MOUNT_POINT_CHARS ||
+      HasEmbeddedNul(raw_units, raw_chars)) {
+    return false;
+  }
+
+  if (raw_chars < 4u) {
+    if (!IsDriveLetterMountSyntax(raw_units, raw_chars)) {
+      return false;
+    }
+    *out_units = kDosDevicesPrefixChars + 2u;
+    if (out_is_drive_letter != NULL) {
+      *out_is_drive_letter = true;
+    }
+    return true;
+  }
+
+  if (strict_dir_syntax &&
+      !IsStrictDirectoryMountSyntax(raw_units, raw_chars)) {
+    return false;
+  }
+  *out_units = kDosDevicesPrefixChars + raw_chars;
   return true;
 }
 
@@ -148,46 +191,36 @@ bool DokanCoreNormalizeMountPoint(const uint16_t *raw_units, size_t raw_bytes,
   }
   dest_units[0] = 0u;
 
-  if ((raw_bytes % sizeof(uint16_t)) != 0u) {
-    return false;
-  }
-  if (raw_bytes == 0u) {
-    return allow_empty;
-  }
-  if (raw_units == NULL) {
+  size_t needed_units = 0u;
+  bool is_drive = false;
+  if (!DokanCorePlanNormalizeMountPoint(raw_units, raw_bytes, allow_empty,
+                                        strict_dir_syntax, &needed_units,
+                                        &is_drive) ||
+      needed_units >= dest_capacity_units) {
     return false;
   }
 
-  const size_t raw_chars = raw_bytes / sizeof(uint16_t);
-  for (size_t i = 0u; i < raw_chars; ++i) {
-    if (raw_units[i] == 0u) {
-      return false;
+  if (needed_units > 0u) {
+    for (size_t i = 0u; i < kDosDevicesPrefixChars; ++i) {
+      dest_units[i] = kDosDevicesPrefix[i];
     }
+    if (is_drive) {
+      dest_units[kDosDevicesPrefixChars] = ToUpperAscii(raw_units[0]);
+      dest_units[kDosDevicesPrefixChars + 1u] = (uint16_t)':';
+    } else {
+      const size_t raw_chars = raw_bytes / sizeof(uint16_t);
+      for (size_t i = 0u; i < raw_chars; ++i) {
+        dest_units[kDosDevicesPrefixChars + i] = raw_units[i];
+      }
+    }
+    dest_units[needed_units] = 0u;
   }
 
-  if (raw_chars < 4u) {
-    return NormalizeDriveLetterMountPoint(raw_units, raw_chars, dest_units,
-                                          dest_capacity_units, out_units,
-                                          out_is_drive_letter);
-  }
-
-  if (strict_dir_syntax &&
-      !IsStrictDirectoryMountSyntax(raw_units, raw_chars)) {
-    return false;
-  }
-  if (dest_capacity_units <= kDosDevicesPrefixChars ||
-      raw_chars > dest_capacity_units - kDosDevicesPrefixChars - 1u) {
-    return false;
-  }
-  for (size_t i = 0u; i < kDosDevicesPrefixChars; ++i) {
-    dest_units[i] = kDosDevicesPrefix[i];
-  }
-  for (size_t i = 0u; i < raw_chars; ++i) {
-    dest_units[kDosDevicesPrefixChars + i] = raw_units[i];
-  }
-  dest_units[kDosDevicesPrefixChars + raw_chars] = 0u;
   if (out_units != NULL) {
-    *out_units = kDosDevicesPrefixChars + raw_chars;
+    *out_units = needed_units;
+  }
+  if (out_is_drive_letter != NULL) {
+    *out_is_drive_letter = is_drive;
   }
   return true;
 }
@@ -442,15 +475,6 @@ bool DokanCoreIsVolumeRootPath(const uint16_t *path, size_t path_bytes) {
                                     sizeof(kUnnamedIndex) - 1u) ||
          EqualsAsciiCaseInsensitive(path + 1u, chars - 1u, kI30Index,
                                     sizeof(kI30Index) - 1u);
-}
-
-static bool HasEmbeddedNul(const uint16_t *str, size_t chars) {
-  for (size_t i = 0u; i < chars; ++i) {
-    if (str[i] == 0u) {
-      return true;
-    }
-  }
-  return false;
 }
 
 static bool HasUtf16CharInRange(const uint16_t *str, size_t start, size_t end,

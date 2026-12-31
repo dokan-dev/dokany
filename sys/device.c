@@ -20,6 +20,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "core/path_rules.h"
 #include "dokan.h"
 #include "network.h"
 #include "util/irp_buffer_helper.h"
@@ -139,6 +140,46 @@ static NTSTATUS HandleMountDevQuerySuggestedLinkName(
   return status;
 }
 
+// Caller must hold Dcb->Resource exclusively at PASSIVE_LEVEL in a critical
+// region. Updates mountEntry->MountControl.MountPoint (following the documented
+// Dcb->Resource -> MountPointListLock -> MOUNT_ENTRY.Resource lock order in
+// dokan.h) before committing Dcb->MountPoint so an allocation failure leaves
+// both unchanged and in sync.
+static NTSTATUS UpdateDcbAndMountEntryMountPointLocked(
+    _Inout_ PDokanDCB Dcb, _In_ const UNICODE_STRING *MountDevName,
+    _Outptr_result_maybenull_ PUNICODE_STRING *OldMountPoint,
+    _Out_ PBOOLEAN UpdatedMountEntry) {
+  *OldMountPoint = NULL;
+  *UpdatedMountEntry = FALSE;
+
+  PUNICODE_STRING newMountPoint = DokanAllocDuplicateString(MountDevName);
+  if (newMountPoint == NULL) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  PMOUNT_ENTRY mountEntry = FindMountEntryByName(
+      Dcb->Global, Dcb->DiskDeviceName, /*ExclusiveLock=*/TRUE);
+  if (mountEntry != NULL) {
+    if (!DokanDuplicateUnicodeString(&mountEntry->MountControl.MountPoint,
+                                     newMountPoint)) {
+      ExReleaseResourceLite(&mountEntry->Resource);
+      DokanFreeUnicodeString(newMountPoint);
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    *OldMountPoint = Dcb->MountPoint;
+    Dcb->MountPoint = newMountPoint;
+    Dcb->MountPointDetermined = TRUE;
+    ExReleaseResourceLite(&mountEntry->Resource);
+    *UpdatedMountEntry = TRUE;
+    return STATUS_SUCCESS;
+  }
+
+  *OldMountPoint = Dcb->MountPoint;
+  Dcb->MountPoint = newMountPoint;
+  Dcb->MountPointDetermined = TRUE;
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS HandleMountDevLinkCreated(__in PDEVICE_OBJECT DeviceObject,
                                           __in PDokanDCB Dcb,
                                           __in PUNICODE_STRING MountDevName,
@@ -181,6 +222,12 @@ static NTSTATUS HandleMountDevLinkCreated(__in PDEVICE_OBJECT DeviceObject,
     DokanLogInfo(Logger, L"Link name is not under DosDevices; ignoring.");
     return STATUS_SUCCESS;
   }
+  if (MountDevName->Length > DOKAN_CORE_MAX_NUL_TERM_UTF16_BYTES) {
+    return DokanLogError(
+        Logger, STATUS_NAME_TOO_LONG,
+        L"Mount point link name length %hu exceeds capacity; rejecting.",
+        MountDevName->Length);
+  }
 
   NTSTATUS status = STATUS_SUCCESS;
   BOOLEAN matched = FALSE;
@@ -195,30 +242,8 @@ static NTSTATUS HandleMountDevLinkCreated(__in PDEVICE_OBJECT DeviceObject,
     Dcb->MountPointDetermined = TRUE;
     matched = TRUE;
   } else {
-    // Allocate before swapping so allocation failure preserves the current
-    // MountPoint instead of leaving it NULL.
-    PUNICODE_STRING newMountPoint = DokanAllocDuplicateString(MountDevName);
-    if (newMountPoint == NULL) {
-      status = STATUS_INSUFFICIENT_RESOURCES;
-    } else {
-      oldMountPoint = Dcb->MountPoint;
-      Dcb->MountPoint = newMountPoint;
-      Dcb->MountPointDetermined = TRUE;
-
-      // Update the mount point in dokan's global list while holding
-      // Dcb->Resource exclusively (following the documented Dcb->Resource ->
-      // MountPointListLock -> MOUNT_ENTRY.Resource lock order in dokan.h) so
-      // concurrent updates cannot leave MountEntry out of sync with
-      // Dcb->MountPoint.
-      PMOUNT_ENTRY mountEntry = FindMountEntryByName(
-          Dcb->Global, Dcb->DiskDeviceName, /*ExclusiveLock=*/TRUE);
-      if (mountEntry != NULL) {
-        RtlStringCchCopyUnicodeString(mountEntry->MountControl.MountPoint,
-                                      MAXIMUM_FILENAME_LENGTH, Dcb->MountPoint);
-        ExReleaseResourceLite(&mountEntry->Resource);
-        updatedMountEntry = TRUE;
-      }
-    }
+    status = UpdateDcbAndMountEntryMountPointLocked(
+        Dcb, MountDevName, &oldMountPoint, &updatedMountEntry);
   }
   ExReleaseResourceLite(&Dcb->Resource);
   KeLeaveCriticalRegion();

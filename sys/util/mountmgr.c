@@ -98,10 +98,10 @@ NTSTATUS DokanSendVolumeMountPoint(__in PDokanDCB Dcb,
       Dcb->PersistentSymbolicLinkName == NULL ||
       Dcb->PersistentSymbolicLinkName->Buffer == NULL) {
     status = STATUS_INVALID_PARAMETER;
-  } else if (sourceMountPoint->Length >
+  } else if (Dcb->PersistentSymbolicLinkName->Length >
              MAXUSHORT - sizeof(MOUNTMGR_VOLUME_MOUNT_POINT)) {
     DOKAN_LOG(
-        "SourceVolumeName exceeds MOUNTMGR_VOLUME_MOUNT_POINT offset limit");
+        "TargetVolumeName exceeds MOUNTMGR_VOLUME_MOUNT_POINT offset limit");
     status = STATUS_INTEGER_OVERFLOW;
   } else {
     length = sizeof(MOUNTMGR_VOLUME_MOUNT_POINT) + sourceMountPoint->Length +
@@ -112,24 +112,29 @@ NTSTATUS DokanSendVolumeMountPoint(__in PDokanDCB Dcb,
       status = STATUS_INSUFFICIENT_RESOURCES;
     } else {
       // IOCTL_MOUNTMGR_VOLUME_MOUNT_POINT_*
-      // SourceVolumeName: \DosDevices\C:\foo
       // TargetVolumeName (PersistentSymbolicLinkName):
       // \??\Volume{71c74232-886a-11ea-870b-5cf37092b67e}
-      volumMountPoint->SourceVolumeNameOffset =
-          sizeof(MOUNTMGR_VOLUME_MOUNT_POINT);
-      volumMountPoint->SourceVolumeNameLength = sourceMountPoint->Length;
-      RtlCopyMemory(
-          (PCHAR)volumMountPoint + volumMountPoint->SourceVolumeNameOffset,
-          sourceMountPoint->Buffer, volumMountPoint->SourceVolumeNameLength);
+      // SourceVolumeName: \DosDevices\C:\foo
+      // Pack TargetVolumeName first (matching DokanSendVolumeCreatePoint): it
+      // is even-length and capped at MAXIMUM_REPARSE_DATA_BUFFER_SIZE, whereas
+      // a normalized SourceVolumeName can reach 65532 bytes (32754 raw WCHARs,
+      // openable on NTFS via \??\C:\...) and would overflow the second USHORT
+      // offset at 65528..65532 bytes if placed first.
       volumMountPoint->TargetVolumeNameOffset =
-          (USHORT)(volumMountPoint->SourceVolumeNameOffset +
-                   volumMountPoint->SourceVolumeNameLength);
+          sizeof(MOUNTMGR_VOLUME_MOUNT_POINT);
       volumMountPoint->TargetVolumeNameLength =
           Dcb->PersistentSymbolicLinkName->Length;
       RtlCopyMemory(
           (PCHAR)volumMountPoint + volumMountPoint->TargetVolumeNameOffset,
           Dcb->PersistentSymbolicLinkName->Buffer,
           volumMountPoint->TargetVolumeNameLength);
+      volumMountPoint->SourceVolumeNameOffset =
+          (USHORT)(volumMountPoint->TargetVolumeNameOffset +
+                   volumMountPoint->TargetVolumeNameLength);
+      volumMountPoint->SourceVolumeNameLength = sourceMountPoint->Length;
+      RtlCopyMemory(
+          (PCHAR)volumMountPoint + volumMountPoint->SourceVolumeNameOffset,
+          sourceMountPoint->Buffer, volumMountPoint->SourceVolumeNameLength);
     }
   }
   ExReleaseResourceLite(&Dcb->Resource);

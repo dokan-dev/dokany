@@ -22,6 +22,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/raw_ioctl.h"
 
 #include "harness/dokan_loader.h"
+#include "harness/gate.h"
 #include "harness/mount_allocator.h"
 #include "harness/test_config.h"
 #include "fstest/core/nt_types.h"
@@ -380,6 +381,166 @@ bool QueryVolumeMetricsRaw(std::wstring_view kernel_device_name,
   metrics_out->large_irp_canceled = raw.LargeIRPRegistrationCanceled;
   metrics_out->fsctl_volume_label_count = raw.FsctlVolumeLabelCount;
   return true;
+}
+
+namespace {
+
+constexpr uint8_t kMountListPoisonByte = 0xCCu;
+
+bool DecodeMountPointWireSlice(const uint8_t *entry_base, size_t struct_size,
+                               size_t limit, ULONG slice_offset,
+                               ULONG slice_length, std::wstring *out) {
+  out->clear();
+  if (slice_length == 0u) {
+    return slice_offset == 0u;
+  }
+  if ((slice_length % sizeof(WCHAR)) != 0u || slice_offset < struct_size ||
+      slice_offset > limit || slice_length > limit - slice_offset ||
+      sizeof(WCHAR) > limit - slice_offset - slice_length) {
+    return false;
+  }
+  WCHAR trailing_nul = L'X';
+  std::memcpy(&trailing_nul, entry_base + slice_offset + slice_length,
+              sizeof(trailing_nul));
+  if (trailing_nul != L'\0') {
+    return false;
+  }
+  out->assign(slice_length / sizeof(WCHAR), L'\0');
+  std::memcpy(out->data(), entry_base + slice_offset, slice_length);
+  return true;
+}
+
+bool FetchRawMountPointListBytes(HANDLE global_handle, DWORD timeout_ms,
+                                 std::vector<uint8_t> *raw_out,
+                                 size_t *bytes_out) {
+  ULONG cap = 16u * 1024u;
+  for (;;) {
+    raw_out->assign(cap, kMountListPoisonByte);
+    const FsctlOutcome res =
+        SendFsctlBounded(global_handle, FSCTL_EVENT_MOUNTPOINT_LIST, nullptr, 0,
+                         raw_out->data(), cap, timeout_ms);
+    if (res.timed_out) {
+      return false;
+    }
+    if (res.status == STATUS_SUCCESS) {
+      if (res.information > raw_out->size()) {
+        return false;
+      }
+      *bytes_out = res.information;
+      return true;
+    }
+    if (res.status != STATUS_BUFFER_OVERFLOW || cap >= (4u * 1024u * 1024u)) {
+      return false;
+    }
+    cap *= 2u;
+  }
+}
+
+}  // namespace
+
+bool QueryDecodedMountPointListRaw(
+    HANDLE global_handle, DWORD timeout_ms,
+    std::vector<RawMountPointEntry> *entries_out) {
+  entries_out->clear();
+  std::vector<uint8_t> raw;
+  size_t total = 0u;
+  if (!FetchRawMountPointListBytes(global_handle, timeout_ms, &raw, &total)) {
+    return false;
+  }
+  std::vector<RawMountPointEntry> decoded;
+  size_t offset = 0u;
+  while (offset < total) {
+    const size_t remaining = total - offset;
+    if (remaining < DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE) {
+      return false;
+    }
+    const uint8_t *entry_base = raw.data() + offset;
+    EVENT_MOUNT_POINT_INFO hdr{};
+    std::memcpy(&hdr, entry_base, DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE);
+    if (hdr.NextEntryOffset != 0u &&
+        ((hdr.NextEntryOffset & 7u) != 0u ||
+         hdr.NextEntryOffset >
+             remaining - DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE)) {
+      return false;
+    }
+    const size_t limit =
+        hdr.NextEntryOffset != 0u ? hdr.NextEntryOffset : remaining;
+    if (limit > remaining ||
+        hdr.StructSize < DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE ||
+        hdr.StructSize > limit) {
+      return false;
+    }
+    RawMountPointEntry entry;
+    entry.struct_size = hdr.StructSize;
+    entry.type = hdr.Type;
+    entry.session_id = hdr.SessionId;
+    entry.mount_options = hdr.MountOptions;
+    entry.mount_point_length = hdr.MountPointLength;
+    entry.unc_name_length = hdr.UNCNameLength;
+    entry.device_name_length = hdr.DeviceNameLength;
+    if (!DecodeMountPointWireSlice(entry_base, hdr.StructSize, limit,
+                                   hdr.MountPointOffset, hdr.MountPointLength,
+                                   &entry.mount_point) ||
+        !DecodeMountPointWireSlice(entry_base, hdr.StructSize, limit,
+                                   hdr.UNCNameOffset, hdr.UNCNameLength,
+                                   &entry.unc_name) ||
+        !DecodeMountPointWireSlice(entry_base, hdr.StructSize, limit,
+                                   hdr.DeviceNameOffset, hdr.DeviceNameLength,
+                                   &entry.device_name)) {
+      return false;
+    }
+    decoded.push_back(std::move(entry));
+    if (hdr.NextEntryOffset == 0u) {
+      break;
+    }
+    offset += hdr.NextEntryOffset;
+  }
+  *entries_out = std::move(decoded);
+  return true;
+}
+
+bool FindDecodedMountPointRaw(
+    HANDLE global_handle, DWORD timeout_ms,
+    const std::function<bool(const RawMountPointEntry &)> &matches,
+    bool *found_out, RawMountPointEntry *entry_out) {
+  *found_out = false;
+  std::vector<RawMountPointEntry> entries;
+  if (!QueryDecodedMountPointListRaw(global_handle, timeout_ms, &entries)) {
+    return false;
+  }
+  for (RawMountPointEntry &entry : entries) {
+    if (matches(entry)) {
+      *found_out = true;
+      if (entry_out != nullptr) {
+        *entry_out = std::move(entry);
+      }
+      return true;
+    }
+  }
+  return true;
+}
+
+bool WaitUntilRawMountAbsent(
+    HANDLE global_handle, DWORD timeout_ms,
+    const std::function<bool(const RawMountPointEntry &)> &matches) {
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  for (;;) {
+    const ULONGLONG now = ::GetTickCount64();
+    const DWORD step_timeout =
+        (now < deadline) ? static_cast<DWORD>(deadline - now) : 1u;
+    bool found = true;
+    if (FindDecodedMountPointRaw(global_handle, step_timeout, matches, &found,
+                                 nullptr) &&
+        !found) {
+      return true;
+    }
+    const ULONGLONG after = ::GetTickCount64();
+    if (after >= deadline) {
+      return false;
+    }
+    const ULONGLONG rem = deadline - after;
+    WaitBoundedMs(rem < 25u ? static_cast<DWORD>(rem) : 25u);
+  }
 }
 
 FsctlOutcome ReleaseMountByNameRaw(HANDLE global_handle,
