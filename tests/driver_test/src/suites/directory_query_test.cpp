@@ -2211,5 +2211,389 @@ TEST(DirectoryQuerySuite, SearchPatternOffsetsAndEightByteMultiplePatterns) {
   ASSERT_NO_FATAL_FAILURE(VerifyConcurrentBatchedEightBytePatterns(timeout_ms));
 }
 
+// ---------------------------------------------------------------------------
+// PFillFindData StructSize, Flags, ReservedPtr, and tail validation contract
+// ---------------------------------------------------------------------------
+
+enum class DirFillCase : int {
+  kIdle = 0,
+  kNullFindDataIgnoreError,
+  kNullFileInfoAndZeroCtx,
+  kStructSizeZero,
+  kStructSizeShort,
+  kStructSizeMisaligned4,
+  kStructSizeMisaligned1,
+  kNonZeroTailFirstByte,
+  kNonZeroTailLastByte,
+  kNonZeroFlags,
+  kNonNullReservedPtr,
+  kNullFileName,
+  kEmptyFileName,
+  kNameTooLongAndLatch,
+  kZeroedExtendedTail,
+};
+
+constexpr size_t kFindDataExtTailBytes = 16u;
+
+struct DirFillState {
+  DOKAN_OPERATIONS orig{};
+  DWORD self_pid = ::GetCurrentProcessId();
+  std::atomic<DirFillCase> mode{DirFillCase::kIdle};
+  std::atomic<PFillFindData> saved_fill{nullptr};
+  std::atomic<bool> probe_fill_in_gfi{false};
+  std::atomic<NTSTATUS> gfi_fill_rc{STATUS_SUCCESS};
+  std::mutex mu;
+  std::vector<NTSTATUS> fill_rcs;
+};
+
+NTSTATUS InvokeExtendedFindFill(PFillFindData fill,
+                                const DOKAN_FIND_DATA &entry,
+                                size_t dirty_tail_offset, uint8_t dirty_byte,
+                                const DOKAN_FILE_INFO *info) {
+  constexpr size_t kTotal = sizeof(DOKAN_FIND_DATA) + kFindDataExtTailBytes;
+  static_assert((kTotal % sizeof(uint64_t)) == 0u);
+  std::vector<uint64_t> words(kTotal / sizeof(uint64_t), 0u);
+  auto *raw = reinterpret_cast<uint8_t *>(words.data());
+  std::memcpy(raw, &entry, sizeof(entry));
+  if (dirty_byte != 0u && dirty_tail_offset < kFindDataExtTailBytes) {
+    raw[sizeof(DOKAN_FIND_DATA) + dirty_tail_offset] = dirty_byte;
+  }
+  return fill(reinterpret_cast<const DOKAN_FIND_DATA *>(raw), info);
+}
+
+NTSTATUS RunSingleInvalidDirFillCase(DirFillCase mode, PFillFindData fill,
+                                     const DOKAN_FILE_INFO *info,
+                                     std::vector<NTSTATUS> *rcs) {
+  int sentinel = 0;
+  DOKAN_FIND_DATA entry{};
+  entry.StructSize = static_cast<ULONG>(sizeof(entry));
+  entry.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+  entry.FileName = L"bad.txt";
+  size_t dirty_off = 0u;
+  uint8_t dirty_byte = 0u;
+
+  switch (mode) {
+    case DirFillCase::kStructSizeZero:
+      entry.StructSize = 0u;
+      break;
+    case DirFillCase::kStructSizeShort:
+      entry.StructSize = DOKAN_FIND_DATA_V3_0_SIZE - 8u;
+      break;
+    case DirFillCase::kStructSizeMisaligned4:
+      entry.StructSize = DOKAN_FIND_DATA_V3_0_SIZE + 4u;
+      break;
+    case DirFillCase::kStructSizeMisaligned1:
+      entry.StructSize = DOKAN_FIND_DATA_V3_0_SIZE + 1u;
+      break;
+    case DirFillCase::kNonZeroTailFirstByte:
+      entry.StructSize =
+          static_cast<ULONG>(sizeof(entry) + kFindDataExtTailBytes);
+      dirty_byte = 0x01u;
+      break;
+    case DirFillCase::kNonZeroTailLastByte:
+      entry.StructSize =
+          static_cast<ULONG>(sizeof(entry) + kFindDataExtTailBytes);
+      dirty_off = kFindDataExtTailBytes - 1u;
+      dirty_byte = 0x80u;
+      break;
+    case DirFillCase::kNonZeroFlags:
+      entry.Flags = 1u;
+      break;
+    case DirFillCase::kNonNullReservedPtr:
+      entry.ReservedPtr = &sentinel;
+      break;
+    case DirFillCase::kNullFileName:
+      entry.FileName = nullptr;
+      break;
+    case DirFillCase::kEmptyFileName:
+      entry.FileName = L"";
+      break;
+    default:
+      return STATUS_INTERNAL_ERROR;
+  }
+  const NTSTATUS rc =
+      InvokeExtendedFindFill(fill, entry, dirty_off, dirty_byte, info);
+  rcs->push_back(rc);
+  return rc;
+}
+
+NTSTATUS RunDirFillCase(DirFillCase mode, PFillFindData fill,
+                        const DOKAN_FILE_INFO *info,
+                        std::vector<NTSTATUS> *rcs) {
+  DOKAN_FIND_DATA valid{};
+  valid.StructSize = static_cast<ULONG>(sizeof(valid));
+  valid.FileAttributes = FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY;
+  valid.CreationTime.QuadPart = 0x01D9000100000011LL;
+  valid.LastAccessTime.QuadPart = 0x01D9000200000022LL;
+  valid.LastWriteTime.QuadPart = 0x01D9000300000033LL;
+  valid.ChangeTime.QuadPart = 0x01D9000400000044LL;
+  valid.AllocationSize.QuadPart = DOKAN_ALLOCATION_SIZE_ZERO;
+  valid.EndOfFile.QuadPart = 12345;
+  valid.FileIndex = 0x1122334455667788ULL;
+  valid.FileName = L"ext_ok.txt";
+
+  if (mode == DirFillCase::kNullFindDataIgnoreError) {
+    rcs->push_back(fill(nullptr, info));
+    return STATUS_SUCCESS;
+  }
+  if (mode == DirFillCase::kNullFileInfoAndZeroCtx) {
+    DOKAN_FILE_INFO zero_ctx = *info;
+    zero_ctx.DokanContext = 0u;
+    rcs->push_back(fill(&valid, nullptr));
+    rcs->push_back(fill(&valid, &zero_ctx));
+    const NTSTATUS ok_rc = fill(&valid, info);
+    rcs->push_back(ok_rc);
+    return ok_rc;
+  }
+  if (mode == DirFillCase::kNameTooLongAndLatch) {
+    const std::wstring long_name(32768u, L'b');
+    DOKAN_FIND_DATA too_long = valid;
+    too_long.FileName = long_name.c_str();
+    rcs->push_back(fill(&too_long, info));
+    rcs->push_back(fill(&valid, info));
+    return STATUS_SUCCESS;
+  }
+  if (mode == DirFillCase::kZeroedExtendedTail) {
+    valid.StructSize =
+        static_cast<ULONG>(sizeof(valid) + kFindDataExtTailBytes);
+    const NTSTATUS rc = InvokeExtendedFindFill(fill, valid, 0u, 0u, info);
+    rcs->push_back(rc);
+    return rc;
+  }
+  return RunSingleInvalidDirFillCase(mode, fill, info, rcs);
+}
+
+NTSTATUS DOKAN_CALLBACK ContractFindFiles(LPCWSTR path, PFillFindData fill,
+                                          ULONG flags,
+                                          const DOKAN_FILE_INFO *info) {
+  auto st = std::static_pointer_cast<DirFillState>(
+      ControllableFs::UserDataFromInfo(info));
+  st->saved_fill.store(fill, std::memory_order_release);
+  if (info->ProcessId != st->self_pid ||
+      ControllableFs::NormalizeKey(path) != L"\\FILL_DIR") {
+    return st->orig.FindFiles(path, fill, flags, info);
+  }
+  const DirFillCase mode = st->mode.load(std::memory_order_acquire);
+  if (mode == DirFillCase::kIdle) {
+    return st->orig.FindFiles(path, fill, flags, info);
+  }
+  std::vector<NTSTATUS> rcs;
+  const NTSTATUS ret = RunDirFillCase(mode, fill, info, &rcs);
+  std::lock_guard<std::mutex> lock(st->mu);
+  st->fill_rcs = std::move(rcs);
+  return ret;
+}
+
+NTSTATUS DOKAN_CALLBACK DirProbeGetFileInfo(LPCWSTR path,
+                                            PDOKAN_FILE_INFORMATION buf,
+                                            const DOKAN_FILE_INFO *info) {
+  auto st = std::static_pointer_cast<DirFillState>(
+      ControllableFs::UserDataFromInfo(info));
+  if (st->probe_fill_in_gfi.load(std::memory_order_acquire) &&
+      info->ProcessId == st->self_pid &&
+      ControllableFs::NormalizeKey(path) == L"\\FILL_DIR") {
+    const PFillFindData fill = st->saved_fill.load(std::memory_order_acquire);
+    if (fill != nullptr) {
+      DOKAN_FIND_DATA entry{};
+      entry.StructSize = static_cast<ULONG>(sizeof(entry));
+      entry.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+      entry.FileName = L"outside.txt";
+      st->gfi_fill_rc.store(fill(&entry, info), std::memory_order_release);
+    }
+  }
+  return st->orig.GetFileInformation(path, buf, info);
+}
+
+bool FindBothDirEntry(const uint8_t *raw, size_t valid_bytes,
+                      std::wstring_view target, nt::FileBothDirInfo *out) {
+  constexpr size_t kHeaderBytes = offsetof(nt::FileBothDirInfo, file_name);
+  size_t offset = 0u;
+  while (offset < valid_bytes && valid_bytes - offset >= kHeaderBytes) {
+    nt::FileBothDirInfo entry{};
+    std::memcpy(&entry, raw + offset, kHeaderBytes);
+    const size_t rem = valid_bytes - offset - kHeaderBytes;
+    if (entry.file_name_length > rem ||
+        (entry.file_name_length % sizeof(wchar_t)) != 0u) {
+      return false;
+    }
+    std::wstring name(entry.file_name_length / sizeof(wchar_t), L'\0');
+    if (!name.empty()) {
+      std::memcpy(name.data(), raw + offset + kHeaderBytes,
+                  entry.file_name_length);
+    }
+    if (name == target) {
+      *out = entry;
+      return true;
+    }
+    if (entry.next_entry_offset == 0u ||
+        entry.next_entry_offset > valid_bytes - offset) {
+      return false;
+    }
+    offset += entry.next_entry_offset;
+  }
+  return false;
+}
+
+OverlappedDirQueryResult QueryFreshDirFillCase(const std::wstring &nt_dir,
+                                               DirFillState *st,
+                                               DirFillCase mode,
+                                               DWORD timeout_ms,
+                                               std::vector<uint8_t> *buf_out,
+                                               std::vector<NTSTATUS> *rcs_out) {
+  // Fresh handle per case ensures openInfo->DirList is empty and prior latched
+  // FillError / cached entries cannot mask the case under test.
+  rcs_out->clear();
+  auto h = OpenNtObject(nt_dir, FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll,
+                        FILE_DIRECTORY_FILE);
+  if (!h.ok()) {
+    OverlappedDirQueryResult failed;
+    failed.status = h.status;
+    return failed;
+  }
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->fill_rcs.clear();
+  }
+  buf_out->assign(kQueryBufBytes, 0u);
+  OverlappedDirQueryOptions opts;
+  opts.restart_scan = TRUE;
+  opts.timeout_ms = timeout_ms;
+  st->mode.store(mode, std::memory_order_release);
+  const OverlappedDirQueryResult res =
+      RunOverlappedQueryDirectory(h.value->get(), buf_out->data(),
+                                  static_cast<ULONG>(buf_out->size()), opts);
+  st->mode.store(DirFillCase::kIdle, std::memory_order_release);
+  std::lock_guard<std::mutex> lock(st->mu);
+  *rcs_out = st->fill_rcs;
+  return res;
+}
+
+TEST(DirectoryQuerySuite, FillFindDataValidationAndExtendedTailContract) {
+  ASSERT_NE(Ntdll().NtQueryDirectoryFile, nullptr);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"DirFillAbiVol");
+  fs->SeedDirectory(L"\\fill_dir");
+
+  auto st = std::make_shared<DirFillState>();
+  fs->SetUserData(st);
+
+  MountConfig cfg;
+  cfg.customize_ops = [st](DOKAN_OPERATIONS *ops) {
+    st->orig = *ops;
+    ops->FindFiles = ContractFindFiles;
+    ops->GetFileInformation = DirProbeGetFileInfo;
+  };
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring nt_dir = L"\\??\\" + mount.mount_point();
+  while (!nt_dir.empty() && nt_dir.back() == L'\\') {
+    nt_dir.pop_back();
+  }
+  nt_dir += L"\\fill_dir";
+
+  std::vector<uint8_t> buf;
+  std::vector<NTSTATUS> rcs;
+
+  const DirFillCase kInvalidCases[] = {
+      DirFillCase::kNullFindDataIgnoreError,
+      DirFillCase::kStructSizeZero,
+      DirFillCase::kStructSizeShort,
+      DirFillCase::kStructSizeMisaligned4,
+      DirFillCase::kStructSizeMisaligned1,
+      DirFillCase::kNonZeroTailFirstByte,
+      DirFillCase::kNonZeroTailLastByte,
+      DirFillCase::kNonZeroFlags,
+      DirFillCase::kNonNullReservedPtr,
+      DirFillCase::kNullFileName,
+      DirFillCase::kEmptyFileName,
+  };
+  for (const DirFillCase mode : kInvalidCases) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    const auto res =
+        QueryFreshDirFillCase(nt_dir, st.get(), mode, timeout_ms, &buf, &rcs);
+    EXPECT_EQ(res.status, STATUS_INVALID_PARAMETER)
+        << FormatNtStatus(res.status);
+    ASSERT_EQ(rcs.size(), 1u);
+    EXPECT_EQ(rcs[0], STATUS_INVALID_PARAMETER);
+  }
+
+  // NULL DokanFileInfo and DokanContext == 0 return STATUS_INVALID_PARAMETER
+  // without poisoning the active dispatch's FillFindContext.
+  {
+    const auto res = QueryFreshDirFillCase(nt_dir, st.get(),
+                                           DirFillCase::kNullFileInfoAndZeroCtx,
+                                           timeout_ms, &buf, &rcs);
+    ASSERT_EQ(res.status, STATUS_SUCCESS) << FormatNtStatus(res.status);
+    ASSERT_EQ(rcs.size(), 3u);
+    EXPECT_EQ(rcs[0], STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(rcs[1], STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(rcs[2], STATUS_SUCCESS);
+    ASSERT_LE(static_cast<size_t>(res.information), buf.size());
+    std::vector<std::wstring> names;
+    ASSERT_TRUE(ParseBothDirNames(buf.data(), res.information, &names, &error))
+        << error;
+    const std::set<std::wstring> got(names.begin(), names.end());
+    const std::set<std::wstring> expected = {L".", L"..", L"ext_ok.txt"};
+    EXPECT_EQ(got, expected);
+  }
+
+  // Overlong FileName latches STATUS_NAME_TOO_LONG for subsequent calls and
+  // overrides a STATUS_SUCCESS return from FindFiles.
+  {
+    const auto res = QueryFreshDirFillCase(nt_dir, st.get(),
+                                           DirFillCase::kNameTooLongAndLatch,
+                                           timeout_ms, &buf, &rcs);
+    EXPECT_EQ(res.status, STATUS_NAME_TOO_LONG) << FormatNtStatus(res.status);
+    ASSERT_EQ(rcs.size(), 2u);
+    EXPECT_EQ(rcs[0], STATUS_NAME_TOO_LONG);
+    EXPECT_EQ(rcs[1], STATUS_NAME_TOO_LONG);
+  }
+
+  // Zeroed extended 3.x tail is accepted and preserves all DOKAN_FIND_DATA
+  // fields mapped into FileBothDirectoryInformation.
+  {
+    const auto res = QueryFreshDirFillCase(nt_dir, st.get(),
+                                           DirFillCase::kZeroedExtendedTail,
+                                           timeout_ms, &buf, &rcs);
+    ASSERT_EQ(res.status, STATUS_SUCCESS) << FormatNtStatus(res.status);
+    ASSERT_EQ(rcs.size(), 1u);
+    EXPECT_EQ(rcs[0], STATUS_SUCCESS);
+    ASSERT_LE(static_cast<size_t>(res.information), buf.size());
+    nt::FileBothDirInfo entry{};
+    ASSERT_TRUE(
+        FindBothDirEntry(buf.data(), res.information, L"ext_ok.txt", &entry));
+    EXPECT_EQ(
+        entry.file_attributes,
+        static_cast<ULONG>(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY));
+    EXPECT_EQ(entry.creation_time.QuadPart, 0x01D9000100000011LL);
+    EXPECT_EQ(entry.last_access_time.QuadPart, 0x01D9000200000022LL);
+    EXPECT_EQ(entry.last_write_time.QuadPart, 0x01D9000300000033LL);
+    EXPECT_EQ(entry.change_time.QuadPart, 0x01D9000400000044LL);
+    EXPECT_EQ(entry.allocation_size.QuadPart, 0);
+    EXPECT_EQ(entry.end_of_file.QuadPart, 12345);
+  }
+
+  // Calling PFillFindData with a live non-FindFiles DOKAN_FILE_INFO
+  // (FillFindContext == NULL) returns STATUS_INVALID_PARAMETER.
+  ASSERT_NE(st->saved_fill.load(std::memory_order_acquire), nullptr);
+  auto h_attr =
+      OpenNtObject(nt_dir, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                   FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(h_attr.ok()) << FormatNtStatus(h_attr.status);
+  st->probe_fill_in_gfi.store(true, std::memory_order_release);
+  const auto gfi = fstest::core::QueryFixedFileInfo<nt::FileBasicInfo>(
+      h_attr.value->get(), nt::FileInfoClass::FileBasicInformation);
+  st->probe_fill_in_gfi.store(false, std::memory_order_release);
+  EXPECT_EQ(gfi.status, STATUS_SUCCESS) << FormatNtStatus(gfi.status);
+  EXPECT_EQ(st->gfi_fill_rc.load(std::memory_order_acquire),
+            STATUS_INVALID_PARAMETER);
+  h_attr.value->reset();
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

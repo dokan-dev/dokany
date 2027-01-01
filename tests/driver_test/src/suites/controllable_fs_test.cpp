@@ -178,8 +178,8 @@ struct FileInfoAuditState {
   std::atomic<int> mounted_calls{0};
   std::atomic<int> unmounted_calls{0};
   std::atomic<bool> tested_fill_reject{false};
-  std::atomic<int> fill_null_rc{-1};
-  std::atomic<int> fill_zero_ctx_rc{-1};
+  std::atomic<NTSTATUS> fill_null_rc{STATUS_SUCCESS};
+  std::atomic<NTSTATUS> fill_zero_ctx_rc{STATUS_SUCCESS};
   std::atomic<bool> saw_handleless_vol_info{false};
   std::atomic<bool> record_same_creates{false};
   std::atomic<bool> record_doc_cleanups{false};
@@ -203,6 +203,10 @@ struct FileInfoAuditState {
   DOKAN_FILE_INFO unmounted_info{};
   DOKAN_FILE_INFO nested_vol_info{};
   DOKAN_FILE_INFO nested_gfi_info{};
+  ULONG nested_gfi_buf_struct_size = 0u;
+  bool nested_gfi_buf_body_zero = false;
+  bool saw_same_basic_info = false;
+  DOKAN_BASIC_INFORMATION same_basic_info{};
   DOKAN_FILE_INFO moved_set_disp_info{};
   DOKAN_FILE_INFO close_check_close_info{};
   DOKAN_FILE_INFO subdir_close_info{};
@@ -350,15 +354,36 @@ NTSTATUS DOKAN_CALLBACK AuditFlush(LPCWSTR path, const DOKAN_FILE_INFO *info) {
   return st->orig.FlushFileBuffers(path, info);
 }
 
+bool IsFileInformationBodyZero(const DOKAN_FILE_INFORMATION &info) noexcept {
+  const auto *raw = reinterpret_cast<const uint8_t *>(&info);
+  for (size_t i = sizeof(info.StructSize); i < sizeof(info); ++i) {
+    if (raw[i] != 0u) {
+      return false;
+    }
+  }
+  return true;
+}
+
 NTSTATUS DOKAN_CALLBACK AuditGetFileInfo(LPCWSTR path,
                                          PDOKAN_FILE_INFORMATION buf,
                                          const DOKAN_FILE_INFO *info) {
   auto st = AuditFromInfo(info);
   st->CheckCommon("GetFileInformation", kCbGetFileInfo, info);
+  if (buf == nullptr) {
+    st->errors.Add("GetFileInformation: null DOKAN_FILE_INFORMATION");
+    return STATUS_INVALID_PARAMETER;
+  }
+  const bool body_zero = IsFileInformationBodyZero(*buf);
+  if (buf->StructSize != DOKAN_FILE_INFORMATION_V3_0_SIZE || !body_zero) {
+    st->errors.Add(
+        "GetFileInformation: invalid initial DOKAN_FILE_INFORMATION");
+  }
   if ((info->Flags & DOKAN_FILE_INFO_FLAG_NESTED) != 0u &&
       ControllableFs::NormalizeKey(path) == L"\\MOVED.BIN") {
     std::lock_guard<std::mutex> lock(st->mu);
     st->nested_gfi_info = *info;
+    st->nested_gfi_buf_struct_size = buf->StructSize;
+    st->nested_gfi_buf_body_zero = body_zero;
     st->nested_gfi_calls.fetch_add(1, std::memory_order_release);
   }
   return st->orig.GetFileInformation(path, buf, info);
@@ -374,6 +399,7 @@ NTSTATUS DOKAN_CALLBACK AuditFindFiles(LPCWSTR path, PFillFindData fill,
   }
   if (!st->tested_fill_reject.exchange(true, std::memory_order_acq_rel)) {
     DOKAN_FIND_DATA dummy{};
+    dummy.StructSize = sizeof(dummy);
     dummy.FileAttributes = FILE_ATTRIBUTE_NORMAL;
     dummy.FileName = L"should_not_appear.txt";
     DOKAN_FILE_INFO zero_ctx = *info;
@@ -390,6 +416,19 @@ NTSTATUS DOKAN_CALLBACK AuditSetBasicInfo(LPCWSTR path,
                                           const DOKAN_FILE_INFO *info) {
   auto st = AuditFromInfo(info);
   st->CheckCommon("SetFileBasicInformation", kCbSetBasicInfo, info);
+  if (basic == nullptr) {
+    st->errors.Add("SetFileBasicInformation: null DOKAN_BASIC_INFORMATION");
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (basic->StructSize != DOKAN_BASIC_INFORMATION_V3_0_SIZE) {
+    st->errors.Add("SetFileBasicInformation: bad DOKAN_BASIC_INFORMATION");
+  } else if (info->ProcessId == st->self_pid &&
+             ControllableFs::NormalizeKey(path) == L"\\SAME.BIN" &&
+             basic->CreationTime.QuadPart != 0) {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->same_basic_info = *basic;
+    st->saw_same_basic_info = true;
+  }
   return st->orig.SetFileBasicInformation(path, basic, info);
 }
 
@@ -527,7 +566,11 @@ void ExerciseAuditFileAndVolumeOps(const ScopedMount &mount,
   EXPECT_NE(::GetFileInformationByHandle(h1.get(), &bhfi), FALSE)
       << FormatWin32Error(::GetLastError());
   FILE_BASIC_INFO basic{};
-  basic.FileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+  basic.CreationTime.QuadPart = 0x01D9010102020303LL;
+  basic.LastAccessTime.QuadPart = 0x01D9040405050606LL;
+  basic.LastWriteTime.QuadPart = 0x01D9070708080909LL;
+  basic.ChangeTime.QuadPart = 0x01D90A0A0B0B0C0CLL;
+  basic.FileAttributes = FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN;
   EXPECT_NE(::SetFileInformationByHandle(h1.get(), FileBasicInfo, &basic,
                                          sizeof(basic)),
             FALSE)
@@ -699,8 +742,10 @@ TEST(ControllableFsSuite, FileInfoStructSizeAndFcbIdAcrossCallbacks) {
       << (kCbAll & ~st->seen_mask.load(std::memory_order_acquire));
   EXPECT_EQ(st->mounted_calls.load(std::memory_order_acquire), 1);
   EXPECT_EQ(st->unmounted_calls.load(std::memory_order_acquire), 1);
-  EXPECT_EQ(st->fill_null_rc.load(std::memory_order_acquire), 1);
-  EXPECT_EQ(st->fill_zero_ctx_rc.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(st->fill_null_rc.load(std::memory_order_acquire),
+            STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(st->fill_zero_ctx_rc.load(std::memory_order_acquire),
+            STATUS_INVALID_PARAMETER);
   EXPECT_TRUE(st->saw_handleless_vol_info.load(std::memory_order_acquire));
 
   const ULONG64 other_fcb = st->other_fcb_id.load(std::memory_order_acquire);
@@ -738,6 +783,16 @@ TEST(ControllableFsSuite, FileInfoStructSizeAndFcbIdAcrossCallbacks) {
   EXPECT_EQ(st->subdir_close_info.CaseSensitive, 0u);
 
   EXPECT_GE(st->nested_gfi_calls.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(st->nested_gfi_buf_struct_size, 80u);
+  EXPECT_TRUE(st->nested_gfi_buf_body_zero);
+  EXPECT_TRUE(st->saw_same_basic_info);
+  EXPECT_EQ(st->same_basic_info.StructSize, 40u);
+  EXPECT_EQ(st->same_basic_info.FileAttributes,
+            static_cast<ULONG>(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN));
+  EXPECT_EQ(st->same_basic_info.CreationTime.QuadPart, 0x01D9010102020303LL);
+  EXPECT_EQ(st->same_basic_info.LastAccessTime.QuadPart, 0x01D9040405050606LL);
+  EXPECT_EQ(st->same_basic_info.LastWriteTime.QuadPart, 0x01D9070708080909LL);
+  EXPECT_EQ(st->same_basic_info.ChangeTime.QuadPart, 0x01D90A0A0B0B0C0CLL);
   EXPECT_EQ(st->nested_gfi_info.Flags, DOKAN_FILE_INFO_FLAG_NESTED);
   EXPECT_NE(st->nested_gfi_info.Context, 0u);
   EXPECT_NE(st->nested_gfi_info.FcbId, 0u);

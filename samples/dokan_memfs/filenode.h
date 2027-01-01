@@ -205,7 +205,6 @@ struct filenode {
   void touch_renamed(const std::atomic<uint8_t> &frozen_times_mask);
   void touch_directory_modified();
   NTSTATUS fill_file_information(const file_stream &stream, HANDLE opener_token,
-                                 ACCESS_MASK granted_access,
                                  PDOKAN_FILE_INFORMATION out) const;
   NTSTATUS set_basic_information(const DOKAN_BASIC_INFORMATION &basic_info,
                                  std::atomic<uint8_t> &frozen_times_mask);

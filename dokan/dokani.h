@@ -303,6 +303,12 @@ typedef struct _DOKAN_IO_EVENT {
    */
   PVOID FillFindContext;
   /**
+   * Per-dispatch stream enumeration fill context (DOKAN_FIND_STREAM_CONTEXT),
+   * non-NULL only while FindStreams is executing for this event. Resolved by
+   * DokanFillFindStreamData via DOKAN_FILE_INFO.DokanContext.
+   */
+  PVOID FillStreamContext;
+  /**
    * TRUE when allocating EventResult failed and SendAndPullEventInformation
    * must send a stack-allocated fallback reply carrying FallbackStatus. Remains
    * FALSE for events that expect no kernel reply (such as IRP_MJ_CLOSE,
@@ -427,7 +433,18 @@ LARGE_INTEGER DokanResolveAllocationSize(LARGE_INTEGER AllocationSize,
                                          LARGE_INTEGER EndOfFile,
                                          PDOKAN_OPTIONS DokanOptions);
 
-ACCESS_MASK DokanResolveEffectiveAccess(ACCESS_MASK EffectiveAccess);
+// Returns TRUE when every byte in Bytes[Start, End) is zero (including when
+// Start >= End). Callers must ensure Bytes is readable through End.
+BOOL DokanIsZeroByteRange(const UCHAR *Bytes, size_t Start, size_t End);
+
+// Validates a DOKAN_FILE_INFORMATION populated by a successful
+// GetFileInformation call: rejects unknown Flags bits and rejects a non-zero
+// EffectiveAccess when DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS is clear.
+BOOL DokanValidateFileInformation(
+    _In_opt_ const DOKAN_FILE_INFORMATION *FileInfo);
+
+ACCESS_MASK DokanResolveEffectiveAccess(ULONG Flags,
+                                        ACCESS_MASK EffectiveAccess);
 
 VOID DokanFillFileId128(ULONG64 FileIndex, FILE_ID_128 *FileId);
 

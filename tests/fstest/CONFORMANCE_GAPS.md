@@ -558,8 +558,7 @@ filling the final odd byte.
   [#1333](https://github.com/dokan-dev/dokany/issues/1333),
   [#1411](https://github.com/dokan-dev/dokany/issues/1411),
   [#1555](https://github.com/dokan-dev/dokany/issues/1555)
-  (related: [#899](https://github.com/dokan-dev/dokany/issues/899); see also
-  `GAP-15` in `tests/driver_test/KNOWN_ISSUES.md`)
+  (see also `GAP-15` in `tests/driver_test/KNOWN_ISSUES.md`)
 
 **NTFS Specification (Microsoft proof):**
 Per [MS-FSA 2.1.5.12.30 (`FileNormalizedNameInformation`)][ms-fsa-normname],
@@ -576,10 +575,8 @@ alternate data stream handles). In addition, no-op size sets emit no
 `FILE_NOTIFY_CHANGE_LAST_WRITE`, same-directory renames on case-insensitive
 volumes emit `RENAMED_OLD_NAME`/`RENAMED_NEW_NAME` regardless of parent-path
 casing (with canonical on-disk casing in `RENAMED_OLD_NAME` even when renamed
-via a non-canonical source path), alternate-stream growth emits
-`FILE_NOTIFY_CHANGE_STREAM_SIZE`, and `FileStatInformation` /
-`FileStatLxInformation` report `EffectiveAccess` from the current security
-descriptor (including `0` when a non-owner has all access denied).
+via a non-canonical source path), and alternate-stream growth emits
+`FILE_NOTIFY_CHANGE_STREAM_SIZE`.
 
 **Observed Dokan Behavior:**
 `DokanDispatchQueryInformation` (`sys/fileinfo.c`) routes
@@ -589,7 +586,7 @@ canonical on-disk casing (including for alternate data streams), and
 `DokanCompleteQueryInformation` (`sys/fileinfo.c`) omits
 `FileStandardLinkInformation` (class 54) from
 its `DokanFCBIsPendingDeletion(fcb)` overwrite while
-`DokanFillFileStandardLinkInfo` (`dokan/fileinfo.c:314`) hardcodes
+`DokanFillFileStandardLinkInfo` (`dokan/fileinfo.c`) hardcodes
 `DeletePending = FALSE` (tracked in #1411). `dokan3.sys` does not complete
 pending `ReadDirectoryChangesW` watches when the watched directory becomes
 delete-pending, `DokanInitializeFcb` (`sys/util/fcb.c:62`) initializes
@@ -631,14 +628,7 @@ on the host file and `FILE_ACTION_MODIFIED_STREAM` (`STREAM_WRITE`) on the
 renamed stream. For case-only renames opened with a differently cased
 source path, `DokanCompleteSetInformation` (`sys/fileinfo.c`) passes
 caller-cased `fcb->FileName` into `FILE_ACTION_RENAMED_OLD_NAME` instead of the
-canonical on-disk name. For `FileStatInformation` / `FileStatLxInformation`,
-`DokanResolveEffectiveAccess` (`dokan/fileinfo.c`) treats `EffectiveAccess == 0`
-as an unpopulated sentinel and substitutes `FILE_ALL_ACCESS`, while `memfs`
-(`samples/dokan_memfs/filenode.cpp`) ORs the handle's open-time `granted_access`
-into `EffectiveAccess`, keeping stale rights after a DACL downgrade and
-preventing a `0` mask on a non-owner deny-all file (related to #899, which
-tracks remaining `FileStatInformation` query-by-name and
-`GUID_ECP_QUERY_ON_CREATE` support). Finally,
+canonical on-disk name. Finally,
 non-Mount-Manager mounts (`/o` omitted) do not register with Mount Manager,
 failing `GetFinalPathNameByHandleW(VOLUME_NAME_DOS)` on both base files and
 alternate data streams (passing on `mirror_mntmgr` and
@@ -652,10 +642,6 @@ alternate data streams (passing on `mirror_mntmgr` and
 - `InfoQueriesTest.NtQueryFileNormalizedNameInfo`
   (`memfs`, `mirror` without `mirror_unc`; `mirror_unc`, `os_min_build: 17763`)
 - `InfoQueriesTest.NtQueryFileStandardLinkInfoDeletePending` (`memfs`, `mirror`)
-- `InfoQueriesTest.NtQueryFileStatEffectiveAccessOpenHandleAfterDaclDowngrade`
-  (`memfs`)
-- `InfoQueriesTest.NtQueryFileStatEffectiveAccessZeroOnNonOwnerDenyDacl`
-  (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesBasicInfoFilterIsolation`
   (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesCaseOnlyRenameWrongSourceCase`
@@ -1188,10 +1174,10 @@ is clear in `FileBasicInformation.FileAttributes` and
 `FileStandardInformation.Directory` is `FALSE`.
 
 **Observed Dokan Behavior:**
-`filenode::fill_file_information` (`samples/dokan_memfs/filenode.cpp:569`)
+`filenode::fill_file_information` (`samples/dokan_memfs/filenode.cpp`)
 copies the owning directory's `attributes` (including
 `FILE_ATTRIBUTE_DIRECTORY`) verbatim onto named `$DATA` stream queries, and
-`DokanFillFileStandardInfo` (`dokan/fileinfo.c:133-134`) derives
+`DokanFillFileStandardInfo` (`dokan/fileinfo.c`) derives
 `StandardInfo->Directory` directly from `FILE_ATTRIBUTE_DIRECTORY`. `mirror`
 passes because the backing NTFS volume clears `FILE_ATTRIBUTE_DIRECTORY` on the
 directory's named stream handle.
@@ -1216,7 +1202,7 @@ on an already-open named `$DATA` stream handle of that file to report `TRUE`.
 `DokanCompleteSetInformation` (`sys/fileinfo.c:949`) sets
 `DOKAN_FCB_STATE_DELETE_PENDING` only on the base file's `DokanFCB`, leaving
 open sibling named-stream FCBs unchanged. Because `DokanFillFileStandardInfo`
-(`dokan/fileinfo.c:132`) initializes `StandardInfo->DeletePending` to `FALSE`
+(`dokan/fileinfo.c`) initializes `StandardInfo->DeletePending` to `FALSE`
 and `DokanCompleteQueryInformation` (`sys/fileinfo.c`) overwrites it
 from the queried handle's own `DokanFCB`, querying `FileStandardInformation` on
 an open named `$DATA` stream continues to report `FALSE`.

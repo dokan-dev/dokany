@@ -129,15 +129,17 @@ ordinary non-delete cleanups operate directly on the pinned `open_handle`
   auto-align `EndOfFile`.
 - **Directory Enumeration (`FindFiles`) & Persistent Security (`FILE_PERSISTENT_ACLS`):**
   With `FindFilesWithPattern = nullptr`, `memfs_findfiles` snapshots `.`, `..`
-  (on non-root directories), and all children in one pass and aborts with
-  `STATUS_NO_MEMORY` if `FillFindData` returns non-zero.
+  (on non-root directories), and all children in one pass and stops with
+  `FillFindData`'s `NTSTATUS` if it returns anything other than
+  `STATUS_SUCCESS`.
   `memfs_getvolumeinformation` advertises `FILE_PERSISTENT_ACLS`, every
   `filenode` owns a persistent self-relative security descriptor shared across
   all of its alternate data streams, `memfs_getfilesecurity` queries it
   directly via `GetPrivateObjectSecurity` (returning `STATUS_BUFFER_OVERFLOW`
   with `*LengthNeeded` when the buffer is too small), and
   `memfs_getfileinformation` populates `DOKAN_FILE_INFORMATION::EffectiveAccess`
-  via `AccessCheck(..., MAXIMUM_ALLOWED, ...)`.
+  via `AccessCheck(..., MAXIMUM_ALLOWED, ...)` with
+  `DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS` set (preserving literal `0`).
 - **Public SDK Header Surface:**
   The sample sources compile strictly against the public `<dokan/dokan.h>`
   header, standard Win32/C++17 headers, and `spdlog`, without internal headers
@@ -343,7 +345,7 @@ Access enforcement rules (`[MS-FSA]` 2.1.5.1, 2.1.5.14, 2.1.5.15.12, 2.1.5.17):
 | Delete Disposition (`SetFileDisposition`) | Handle must hold `DELETE` in `granted_access`. | `STATUS_ACCESS_DENIED` |
 | Node / Stream Rename (`MoveFile`) | Source handle must hold `DELETE`. Non-in-place node moves require `FILE_ADD_FILE` / `FILE_ADD_SUBDIRECTORY` on destination parent, and replacing an existing file requires `DELETE` on the target or `FILE_DELETE_CHILD` on the destination parent; replacing a read-only target with `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE` also requires `FILE_WRITE_ATTRIBUTES` on the target (each bypassed by `SeRestorePrivilege` + backup intent). Stream renames do not re-traverse ancestor directories (`[MS-FSA]` 2.1.5.15.12.1). | `STATUS_ACCESS_DENIED` |
 | `GetFileSecurity` / `SetFileSecurity` | Enforces handle `granted_access` (`READ_CONTROL` for owner/group/DACL/label/attribute/scope queries; `WRITE_DAC` for DACL/attribute/scope updates; `WRITE_OWNER` for owner/group/label updates; `ACCESS_SYSTEM_SECURITY` for SACL). `OWNER_SECURITY_INFORMATION` additionally requires the new owner SID to match `TokenUser`, an enabled `SE_GROUP_OWNER` group in `TokenGroups`, or enabled `SeRestorePrivilege`; `LABEL_SECURITY_INFORMATION` enforces `SeRelabelPrivilege` for labels above the caller's integrity level. | `STATUS_ACCESS_DENIED` / `STATUS_INVALID_OWNER` / `STATUS_INVALID_LABEL` |
-| `GetFileInformation` | Populates `DOKAN_FILE_INFORMATION::EffectiveAccess` via `AccessCheck(..., MAXIMUM_ALLOWED, ...) \| handle->granted_access` against a duplicated handle to `open_handle::opener_token` (ORing `granted_access` avoids reporting `0`, which `dokan3.dll` maps to `FILE_ALL_ACCESS`). | *(reported in `FileStat*`)* |
+| `GetFileInformation` | Populates `DOKAN_FILE_INFORMATION::EffectiveAccess` via `AccessCheck(..., MAXIMUM_ALLOWED, ...)` against a duplicated handle to `open_handle::opener_token` and sets `DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS` so `dokan3.dll` preserves literal `0` on deny-all DACLs instead of defaulting to `FILE_ALL_ACCESS`. | *(reported in `FileStat*`)* |
 
 <!-- markdownlint-enable MD013 -->
 

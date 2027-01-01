@@ -57,8 +57,9 @@ only for the duration of that call, carrying the open's shared fields alongside
 flags for the current operation; the library may reuse the same descriptor
 across sequential callbacks dispatched for a single request. Only
 DOKAN_OPERATIONS.ZwCreateFile receives a mutable `PDOKAN_FILE_INFO`; all other
-callbacks (as well as \ref PFillFindData, \ref DokanResetTimeout, and
-\ref DokanOpenRequestorToken) receive `const DOKAN_FILE_INFO *`.
+callbacks (as well as \ref PFillFindData, \ref PFillFindStreamData,
+\ref DokanResetTimeout, and \ref DokanOpenRequestorToken) receive
+`const DOKAN_FILE_INFO *`.
 
 DOKAN_FILE_INFO.Context is a write-once value assigned by the file system
 application in DOKAN_OPERATIONS.ZwCreateFile. The stored per-open value remains
@@ -98,7 +99,8 @@ directory listing requests. One of the two functions should be implemented.
 
 For each directory entry, file system applications should call the function FillFindData (passed as a
 function pointer to FindFiles, FindFilesWithPattern) with the
-\ref DOKAN_FIND_DATA structure filled with directory information:
+\ref DOKAN_FIND_DATA structure (zero-initialized with `StructSize` set to
+`sizeof(DOKAN_FIND_DATA)`) filled with directory information:
 \c FillFindData( &dokanFindData, DokanFileInfo ).  \ref DOKAN_FIND_DATA.FileName
 (and \ref DOKAN_STREAM_DATA.StreamName for \ref DOKAN_OPERATIONS.FindStreams) is
 a pointer to a NUL-terminated string copied by the fill callback before

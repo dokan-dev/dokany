@@ -22,13 +22,19 @@
   reinterpret_cast<impl_fuse_context *>(                                       \
       DokanFileInfo->DokanOptions->GlobalContext)
 
-static_assert(sizeof(DOKAN_FILE_INFORMATION) == 72,
+static_assert(sizeof(DOKAN_FILE_INFORMATION) == 80u &&
+                  sizeof(DOKAN_FILE_INFORMATION) ==
+                      DOKAN_FILE_INFORMATION_V3_0_SIZE,
               "DOKAN_FILE_INFORMATION ABI size mismatch");
-static_assert(sizeof(DOKAN_FIND_DATA) == 72,
+static_assert(sizeof(DOKAN_FIND_DATA) == (sizeof(void *) == 8 ? 88u : 80u) &&
+                  sizeof(DOKAN_FIND_DATA) == DOKAN_FIND_DATA_V3_0_SIZE,
               "DOKAN_FIND_DATA ABI size mismatch");
-static_assert(sizeof(DOKAN_BASIC_INFORMATION) == 40,
+static_assert(sizeof(DOKAN_BASIC_INFORMATION) == 40u &&
+                  sizeof(DOKAN_BASIC_INFORMATION) ==
+                      DOKAN_BASIC_INFORMATION_V3_0_SIZE,
               "DOKAN_BASIC_INFORMATION ABI size mismatch");
-static_assert(sizeof(DOKAN_STREAM_DATA) == 24,
+static_assert(sizeof(DOKAN_STREAM_DATA) == (sizeof(void *) == 8 ? 40u : 32u) &&
+                  sizeof(DOKAN_STREAM_DATA) == DOKAN_STREAM_DATA_V3_0_SIZE,
               "DOKAN_STREAM_DATA ABI size mismatch");
 
 HINSTANCE hFuseDllInstance;
@@ -358,6 +364,7 @@ FuseSetAllocationSize(LPCWSTR FileName, LONGLONG ByteOffset,
 
   DOKAN_FILE_INFORMATION dokanFileInfo;
   ZeroMemory(&dokanFileInfo, sizeof(DOKAN_FILE_INFORMATION));
+  dokanFileInfo.StructSize = sizeof(DOKAN_FILE_INFORMATION);
 
   NTSTATUS ret = errno_to_ntstatus_error(
       impl->get_file_information(FileName, &dokanFileInfo, DokanFileInfo));

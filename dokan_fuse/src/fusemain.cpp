@@ -415,6 +415,7 @@ int impl_fuse_context::walk_directory(void *buf, const char *name,
   walk_data *wd = static_cast<walk_data *>(buf);
   DOKAN_FIND_DATA find_data;
   ZeroMemory(&find_data, sizeof(DOKAN_FIND_DATA));
+  find_data.StructSize = sizeof(DOKAN_FIND_DATA);
 
   fuse_context* context = fuse_get_context();
   if(context == nullptr && wd->delegateSetFuseContext != nullptr)
@@ -468,7 +469,11 @@ int impl_fuse_context::walk_directory(void *buf, const char *name,
   if (attrs != 0xFFFFFFFFu)
     find_data.FileAttributes = attrs;
 
-  return p_fill_find_data(&find_data, DokanFileInfo);
+  // fuse_fill_dir_t returns 0 to continue and 1 to stop; dokan3.dll latches
+  // any NT_ERROR from PFillFindData for the active dispatch (avoid returning a
+  // raw negative NTSTATUS that callers could treat as -errno).
+  const NTSTATUS fill_status = p_fill_find_data(&find_data, DokanFileInfo);
+  return fill_status == STATUS_SUCCESS ? 0 : 1;
 }
 
 int impl_fuse_context::walk_directory_getdir(fuse_dirh_t hndl, const char *name,
@@ -523,8 +528,15 @@ int impl_fuse_context::find_files(
     // callback.
     // See: cache.c file, function cache_dirfill() in SSHFS 2.2
     for (std::vector<std::string>::const_iterator f = wd.getdir_data.begin();
-         f != wd.getdir_data.end(); ++f)
-      CHECKED(walk_directory(&wd, f->c_str(), nullptr, 0));
+         f != wd.getdir_data.end(); ++f) {
+      const int rc = walk_directory(&wd, f->c_str(), nullptr, 0);
+      if (rc < 0) {
+        return rc;
+      }
+      if (rc != 0) {
+        break;
+      }
+    }
   }
 
   return 0;

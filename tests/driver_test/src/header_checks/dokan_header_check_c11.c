@@ -446,6 +446,216 @@ _Static_assert(_Generic(((DOKAN_FILE_INFO *)0)->ReservedPtr,
                        default: 0) == 1,
                "DOKAN_FILE_INFO.ReservedPtr must be PVOID");
 
+// Metadata struct layouts (0 implicit padding even under ambient pack(1)) and
+// unified NTSTATUS fill-callback signatures.
+_Static_assert(DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS == (1u << 0),
+               "DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS");
+#if DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS != 1u || \
+    DOKAN_BASIC_INFORMATION_V3_0_SIZE != 40u ||   \
+    DOKAN_FILE_INFORMATION_V3_0_SIZE != 80u
+#error "Metadata ABI macros must evaluate cleanly in #if expressions"
+#endif
+#if defined(_WIN64) || defined(__LP64__)
+#if DOKAN_FIND_DATA_V3_0_SIZE != 88u || DOKAN_STREAM_DATA_V3_0_SIZE != 40u
+#error "64-bit FIND_DATA/STREAM_DATA V3_0_SIZE mismatch in #if"
+#endif
+#else
+#if DOKAN_FIND_DATA_V3_0_SIZE != 80u || DOKAN_STREAM_DATA_V3_0_SIZE != 32u
+#error "32-bit FIND_DATA/STREAM_DATA V3_0_SIZE mismatch in #if"
+#endif
+#endif
+
+_Static_assert(sizeof(DOKAN_BASIC_INFORMATION) == 40u,
+               "DOKAN_BASIC_INFORMATION size");
+_Static_assert((sizeof(DOKAN_BASIC_INFORMATION) & 7u) == 0u,
+               "DOKAN_BASIC_INFORMATION size must be a multiple of 8");
+_Static_assert(DOKAN_BASIC_INFORMATION_V3_0_SIZE ==
+                   sizeof(DOKAN_BASIC_INFORMATION),
+               "DOKAN_BASIC_INFORMATION_V3_0_SIZE");
+_Static_assert(offsetof(DOKAN_BASIC_INFORMATION, StructSize) == 0u,
+               "DOKAN_BASIC_INFORMATION.StructSize offset");
+_Static_assert(offsetof(DOKAN_BASIC_INFORMATION, FileAttributes) == 4u,
+               "DOKAN_BASIC_INFORMATION.FileAttributes offset");
+_Static_assert(offsetof(DOKAN_BASIC_INFORMATION, CreationTime) == 8u,
+               "DOKAN_BASIC_INFORMATION.CreationTime offset");
+_Static_assert(offsetof(DOKAN_BASIC_INFORMATION, LastAccessTime) == 16u,
+               "DOKAN_BASIC_INFORMATION.LastAccessTime offset");
+_Static_assert(offsetof(DOKAN_BASIC_INFORMATION, LastWriteTime) == 24u,
+               "DOKAN_BASIC_INFORMATION.LastWriteTime offset");
+_Static_assert(offsetof(DOKAN_BASIC_INFORMATION, ChangeTime) == 32u,
+               "DOKAN_BASIC_INFORMATION.ChangeTime offset");
+_Static_assert(offsetof(DOKAN_BASIC_INFORMATION, ChangeTime) +
+                       sizeof(LARGE_INTEGER) ==
+                   sizeof(DOKAN_BASIC_INFORMATION),
+               "DOKAN_BASIC_INFORMATION zero tail padding");
+_Static_assert(_Generic(((DOKAN_BASIC_INFORMATION *)0)->StructSize,
+                       ULONG: 1,
+                       default: 0) == 1,
+               "DOKAN_BASIC_INFORMATION.StructSize must be ULONG");
+_Static_assert(_Generic(((DOKAN_BASIC_INFORMATION *)0)->FileAttributes,
+                       ULONG: 1,
+                       default: 0) == 1,
+               "DOKAN_BASIC_INFORMATION.FileAttributes must be ULONG");
+
+_Static_assert(sizeof(DOKAN_FILE_INFORMATION) == 80u,
+               "DOKAN_FILE_INFORMATION size");
+_Static_assert((sizeof(DOKAN_FILE_INFORMATION) & 7u) == 0u,
+               "DOKAN_FILE_INFORMATION size must be a multiple of 8");
+_Static_assert(DOKAN_FILE_INFORMATION_V3_0_SIZE ==
+                   sizeof(DOKAN_FILE_INFORMATION),
+               "DOKAN_FILE_INFORMATION_V3_0_SIZE");
+_Static_assert(offsetof(DOKAN_FILE_INFORMATION, StructSize) == 0u,
+               "DOKAN_FILE_INFORMATION.StructSize offset");
+_Static_assert(offsetof(DOKAN_FILE_INFORMATION, Flags) == 4u,
+               "DOKAN_FILE_INFORMATION.Flags offset");
+_Static_assert(offsetof(DOKAN_FILE_INFORMATION, FileAttributes) == 8u,
+               "DOKAN_FILE_INFORMATION.FileAttributes offset");
+_Static_assert(offsetof(DOKAN_FILE_INFORMATION, NumberOfLinks) == 12u,
+               "DOKAN_FILE_INFORMATION.NumberOfLinks offset");
+_Static_assert(offsetof(DOKAN_FILE_INFORMATION, CreationTime) == 16u,
+               "DOKAN_FILE_INFORMATION.CreationTime offset");
+_Static_assert(offsetof(DOKAN_FILE_INFORMATION, LastAccessTime) == 24u,
+               "DOKAN_FILE_INFORMATION.LastAccessTime offset");
+_Static_assert(offsetof(DOKAN_FILE_INFORMATION, LastWriteTime) == 32u,
+               "DOKAN_FILE_INFORMATION.LastWriteTime offset");
+_Static_assert(offsetof(DOKAN_FILE_INFORMATION, ChangeTime) == 40u,
+               "DOKAN_FILE_INFORMATION.ChangeTime offset");
+_Static_assert(offsetof(DOKAN_FILE_INFORMATION, AllocationSize) == 48u,
+               "DOKAN_FILE_INFORMATION.AllocationSize offset");
+_Static_assert(offsetof(DOKAN_FILE_INFORMATION, EndOfFile) == 56u,
+               "DOKAN_FILE_INFORMATION.EndOfFile offset");
+_Static_assert(offsetof(DOKAN_FILE_INFORMATION, FileIndex) == 64u,
+               "DOKAN_FILE_INFORMATION.FileIndex offset");
+_Static_assert(offsetof(DOKAN_FILE_INFORMATION, ReparseTag) == 72u,
+               "DOKAN_FILE_INFORMATION.ReparseTag offset");
+_Static_assert(offsetof(DOKAN_FILE_INFORMATION, EffectiveAccess) == 76u,
+               "DOKAN_FILE_INFORMATION.EffectiveAccess offset");
+_Static_assert(offsetof(DOKAN_FILE_INFORMATION, EffectiveAccess) +
+                       sizeof(ACCESS_MASK) ==
+                   sizeof(DOKAN_FILE_INFORMATION),
+               "DOKAN_FILE_INFORMATION zero tail padding");
+_Static_assert(_Generic(((DOKAN_FILE_INFORMATION *)0)->StructSize,
+                       ULONG: 1,
+                       default: 0) == 1,
+               "DOKAN_FILE_INFORMATION.StructSize must be ULONG");
+_Static_assert(_Generic(((DOKAN_FILE_INFORMATION *)0)->Flags,
+                       ULONG: 1,
+                       default: 0) == 1,
+               "DOKAN_FILE_INFORMATION.Flags must be ULONG");
+_Static_assert(_Generic(((DOKAN_FILE_INFORMATION *)0)->EffectiveAccess,
+                       ACCESS_MASK: 1,
+                       default: 0) == 1,
+               "DOKAN_FILE_INFORMATION.EffectiveAccess must be ACCESS_MASK");
+
+_Static_assert(sizeof(DOKAN_FIND_DATA) == (sizeof(void *) == 8 ? 88u : 80u),
+               "DOKAN_FIND_DATA size");
+_Static_assert(sizeof(DOKAN_FIND_DATA) == 72u + 2u * sizeof(PVOID),
+               "DOKAN_FIND_DATA scalar + even pointer size");
+_Static_assert((sizeof(DOKAN_FIND_DATA) & 7u) == 0u,
+               "DOKAN_FIND_DATA size must be a multiple of 8");
+_Static_assert(DOKAN_FIND_DATA_V3_0_SIZE == sizeof(DOKAN_FIND_DATA),
+               "DOKAN_FIND_DATA_V3_0_SIZE");
+_Static_assert(offsetof(DOKAN_FIND_DATA, StructSize) == 0u,
+               "DOKAN_FIND_DATA.StructSize offset");
+_Static_assert(offsetof(DOKAN_FIND_DATA, Flags) == 4u,
+               "DOKAN_FIND_DATA.Flags offset");
+_Static_assert(offsetof(DOKAN_FIND_DATA, FileAttributes) == 8u,
+               "DOKAN_FIND_DATA.FileAttributes offset");
+_Static_assert(offsetof(DOKAN_FIND_DATA, ReparseTag) == 12u,
+               "DOKAN_FIND_DATA.ReparseTag offset");
+_Static_assert(offsetof(DOKAN_FIND_DATA, CreationTime) == 16u,
+               "DOKAN_FIND_DATA.CreationTime offset");
+_Static_assert(offsetof(DOKAN_FIND_DATA, LastAccessTime) == 24u,
+               "DOKAN_FIND_DATA.LastAccessTime offset");
+_Static_assert(offsetof(DOKAN_FIND_DATA, LastWriteTime) == 32u,
+               "DOKAN_FIND_DATA.LastWriteTime offset");
+_Static_assert(offsetof(DOKAN_FIND_DATA, ChangeTime) == 40u,
+               "DOKAN_FIND_DATA.ChangeTime offset");
+_Static_assert(offsetof(DOKAN_FIND_DATA, AllocationSize) == 48u,
+               "DOKAN_FIND_DATA.AllocationSize offset");
+_Static_assert(offsetof(DOKAN_FIND_DATA, EndOfFile) == 56u,
+               "DOKAN_FIND_DATA.EndOfFile offset");
+_Static_assert(offsetof(DOKAN_FIND_DATA, FileIndex) == 64u,
+               "DOKAN_FIND_DATA.FileIndex offset");
+_Static_assert(offsetof(DOKAN_FIND_DATA, FileName) == 72u,
+               "DOKAN_FIND_DATA.FileName offset");
+_Static_assert(offsetof(DOKAN_FIND_DATA, ReservedPtr) == 72u + sizeof(void *),
+               "DOKAN_FIND_DATA.ReservedPtr offset");
+_Static_assert(offsetof(DOKAN_FIND_DATA, ReservedPtr) + sizeof(PVOID) ==
+                   sizeof(DOKAN_FIND_DATA),
+               "DOKAN_FIND_DATA zero tail padding");
+_Static_assert(_Generic(((DOKAN_FIND_DATA *)0)->StructSize,
+                       ULONG: 1,
+                       default: 0) == 1,
+               "DOKAN_FIND_DATA.StructSize must be ULONG");
+_Static_assert(_Generic(((DOKAN_FIND_DATA *)0)->Flags, ULONG: 1, default: 0) ==
+                   1,
+               "DOKAN_FIND_DATA.Flags must be ULONG");
+_Static_assert(_Generic(((DOKAN_FIND_DATA *)0)->FileName,
+                       LPCWSTR: 1,
+                       default: 0) == 1,
+               "DOKAN_FIND_DATA.FileName must be LPCWSTR");
+_Static_assert(_Generic(((DOKAN_FIND_DATA *)0)->ReservedPtr,
+                       PVOID: 1,
+                       default: 0) == 1,
+               "DOKAN_FIND_DATA.ReservedPtr must be PVOID");
+
+_Static_assert(sizeof(DOKAN_STREAM_DATA) == (sizeof(void *) == 8 ? 40u : 32u),
+               "DOKAN_STREAM_DATA size");
+_Static_assert(sizeof(DOKAN_STREAM_DATA) == 24u + 2u * sizeof(PVOID),
+               "DOKAN_STREAM_DATA scalar + even pointer size");
+_Static_assert((sizeof(DOKAN_STREAM_DATA) & 7u) == 0u,
+               "DOKAN_STREAM_DATA size must be a multiple of 8");
+_Static_assert(DOKAN_STREAM_DATA_V3_0_SIZE == sizeof(DOKAN_STREAM_DATA),
+               "DOKAN_STREAM_DATA_V3_0_SIZE");
+_Static_assert(offsetof(DOKAN_STREAM_DATA, StructSize) == 0u,
+               "DOKAN_STREAM_DATA.StructSize offset");
+_Static_assert(offsetof(DOKAN_STREAM_DATA, Flags) == 4u,
+               "DOKAN_STREAM_DATA.Flags offset");
+_Static_assert(offsetof(DOKAN_STREAM_DATA, StreamSize) == 8u,
+               "DOKAN_STREAM_DATA.StreamSize offset");
+_Static_assert(offsetof(DOKAN_STREAM_DATA, StreamAllocationSize) == 16u,
+               "DOKAN_STREAM_DATA.StreamAllocationSize offset");
+_Static_assert(offsetof(DOKAN_STREAM_DATA, StreamName) == 24u,
+               "DOKAN_STREAM_DATA.StreamName offset");
+_Static_assert(offsetof(DOKAN_STREAM_DATA, ReservedPtr) == 24u + sizeof(void *),
+               "DOKAN_STREAM_DATA.ReservedPtr offset");
+_Static_assert(offsetof(DOKAN_STREAM_DATA, ReservedPtr) + sizeof(PVOID) ==
+                   sizeof(DOKAN_STREAM_DATA),
+               "DOKAN_STREAM_DATA zero tail padding");
+_Static_assert(_Generic(((DOKAN_STREAM_DATA *)0)->StructSize,
+                       ULONG: 1,
+                       default: 0) == 1,
+               "DOKAN_STREAM_DATA.StructSize must be ULONG");
+_Static_assert(_Generic(((DOKAN_STREAM_DATA *)0)->Flags,
+                       ULONG: 1,
+                       default: 0) == 1,
+               "DOKAN_STREAM_DATA.Flags must be ULONG");
+_Static_assert(_Generic(((DOKAN_STREAM_DATA *)0)->StreamName,
+                       LPCWSTR: 1,
+                       default: 0) == 1,
+               "DOKAN_STREAM_DATA.StreamName must be LPCWSTR");
+_Static_assert(_Generic(((DOKAN_STREAM_DATA *)0)->ReservedPtr,
+                       PVOID: 1,
+                       default: 0) == 1,
+               "DOKAN_STREAM_DATA.ReservedPtr must be PVOID");
+
+_Static_assert(_Generic((PFillFindData)0,
+                       NTSTATUS(__stdcall *)(const DOKAN_FIND_DATA *,
+                                             const DOKAN_FILE_INFO *): 1,
+                       default: 0) == 1,
+               "PFillFindData signature");
+_Static_assert(_Generic((PFillFindStreamData)0,
+                       NTSTATUS(__stdcall *)(const DOKAN_STREAM_DATA *,
+                                             const DOKAN_FILE_INFO *): 1,
+                       default: 0) == 1,
+               "PFillFindStreamData signature");
+_Static_assert(_Generic(((DOKAN_OPERATIONS *)0)->FindStreams,
+                       NTSTATUS(__stdcall *)(LPCWSTR, PFillFindStreamData,
+                                             const DOKAN_FILE_INFO *): 1,
+                       default: 0) == 1,
+               "DOKAN_OPERATIONS.FindStreams signature");
+
 // DOKAN_OPERATIONS layout (104 B on Win32, 200 B on x64/ARM64, 0 tail padding).
 _Static_assert(sizeof(DOKAN_OPERATIONS) == (sizeof(void *) == 8 ? 200u : 104u),
                "DOKAN_OPERATIONS size");

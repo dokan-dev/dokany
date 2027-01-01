@@ -1204,11 +1204,13 @@ TEST(DokanEventResultSuite, SetupIoEventForProcessingAndRejectInvalidOpenId) {
     DOKAN_IO_EVENT io_event{};
     std::memset(&io_event.DokanFileInfo, 0xA5, sizeof(io_event.DokanFileInfo));
     io_event.FillFindContext = &options;
+    io_event.FillStreamContext = &options;
     io_event.DokanInstance = &instance;
     io_event.EventContext = &context;
     EXPECT_NE(DokanSetupIoEventForProcessing(&io_event), FALSE);
     EXPECT_EQ(io_event.DokanOpenInfo, nullptr);
     EXPECT_EQ(io_event.FillFindContext, nullptr);
+    EXPECT_EQ(io_event.FillStreamContext, nullptr);
     EXPECT_EQ(io_event.DokanFileInfo.StructSize, sizeof(DOKAN_FILE_INFO));
     EXPECT_EQ(io_event.DokanFileInfo.Flags, 0u);
     EXPECT_EQ(io_event.DokanFileInfo.Context, 0u);
@@ -1233,11 +1235,13 @@ TEST(DokanEventResultSuite, SetupIoEventForProcessingAndRejectInvalidOpenId) {
     DOKAN_IO_EVENT io_event{};
     std::memset(&io_event.DokanFileInfo, 0xA5, sizeof(io_event.DokanFileInfo));
     io_event.FillFindContext = &options;
+    io_event.FillStreamContext = &options;
     io_event.DokanInstance = &instance;
     io_event.EventContext = &context;
     EXPECT_NE(DokanSetupIoEventForProcessing(&io_event), FALSE);
     EXPECT_EQ(io_event.DokanOpenInfo, nullptr);
     EXPECT_EQ(io_event.FillFindContext, nullptr);
+    EXPECT_EQ(io_event.FillStreamContext, nullptr);
     EXPECT_EQ(io_event.DokanFileInfo.StructSize, sizeof(DOKAN_FILE_INFO));
     EXPECT_EQ(io_event.DokanFileInfo.Flags, 0u);
     EXPECT_EQ(io_event.DokanFileInfo.FcbId, 0u);
@@ -1296,11 +1300,13 @@ TEST(DokanEventResultSuite, SetupIoEventForProcessingAndRejectInvalidOpenId) {
     DOKAN_IO_EVENT io_event{};
     std::memset(&io_event.DokanFileInfo, 0xA5, sizeof(io_event.DokanFileInfo));
     io_event.FillFindContext = &options;
+    io_event.FillStreamContext = &options;
     io_event.DokanInstance = &instance;
     io_event.EventContext = &context;
     ASSERT_NE(DokanSetupIoEventForProcessing(&io_event), FALSE);
     EXPECT_EQ(io_event.DokanOpenInfo, &open_info);
     EXPECT_EQ(io_event.FillFindContext, nullptr);
+    EXPECT_EQ(io_event.FillStreamContext, nullptr);
     EXPECT_EQ(io_event.DokanFileInfo.StructSize, sizeof(DOKAN_FILE_INFO));
     EXPECT_EQ(io_event.DokanFileInfo.Flags, 0u);
     EXPECT_EQ(io_event.DokanFileInfo.Context, 0x1122334455667788ULL);
@@ -3650,12 +3656,18 @@ TEST(DokanEventResultSuite, DokanReleaseOpenInfoOrphanCallbacksAndLifecycle) {
 struct FileInfoDispatchSpy {
   int cleanup_calls = 0;
   int get_file_info_calls = 0;
+  int set_basic_info_calls = 0;
   int set_disp_calls = 0;
   int get_vol_info_calls = 0;
   DWORD file_attributes = FILE_ATTRIBUTE_NORMAL;
+  ULONG file_info_flags = 0u;
+  ACCESS_MASK effective_access = 0u;
+  ULONG get_file_info_buf_struct_size = 0u;
+  bool get_file_info_buf_body_zero = false;
   DWORD volume_serial = 0x20261231u;
   DOKAN_FILE_INFO cleanup_info{};
   DOKAN_FILE_INFO get_file_info{};
+  DOKAN_BASIC_INFORMATION set_basic_info{};
   DOKAN_FILE_INFO set_disp_info{};
   DOKAN_FILE_INFO get_vol_info{};
 };
@@ -3681,7 +3693,24 @@ NTSTATUS DOKAN_CALLBACK SpyNestedGetFileInfo(LPCWSTR,
   if (auto *spy = SpyFromOptions(info); spy != nullptr) {
     ++spy->get_file_info_calls;
     spy->get_file_info = *info;
+    spy->get_file_info_buf_struct_size = buf->StructSize;
+    const auto *raw = reinterpret_cast<const UCHAR *>(buf);
+    spy->get_file_info_buf_body_zero =
+        DokanIsZeroByteRange(raw, sizeof(buf->StructSize), sizeof(*buf)) !=
+        FALSE;
+    buf->Flags = spy->file_info_flags;
     buf->FileAttributes = spy->file_attributes;
+    buf->EffectiveAccess = spy->effective_access;
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS DOKAN_CALLBACK SpySetBasicInfo(LPCWSTR,
+                                        const DOKAN_BASIC_INFORMATION *basic,
+                                        const DOKAN_FILE_INFO *info) {
+  if (auto *spy = SpyFromOptions(info); spy != nullptr) {
+    ++spy->set_basic_info_calls;
+    spy->set_basic_info = *basic;
   }
   return STATUS_SUCCESS;
 }
@@ -3913,6 +3942,8 @@ TEST(DokanEventResultSuite, NestedVolumeAndSetFileCallbacksIsolateFileInfo) {
              sizeof(disp), FILE_ATTRIBUTE_NORMAL, &spy, &status);
     EXPECT_EQ(status, STATUS_SUCCESS);
     ASSERT_EQ(spy.get_file_info_calls, 1);
+    EXPECT_EQ(spy.get_file_info_buf_struct_size, 80u);
+    EXPECT_TRUE(spy.get_file_info_buf_body_zero);
     EXPECT_EQ(spy.get_file_info.StructSize, sizeof(DOKAN_FILE_INFO));
     EXPECT_EQ(spy.get_file_info.Flags, DOKAN_FILE_INFO_FLAG_NESTED);
     EXPECT_EQ(spy.get_file_info.Context, 0xBEEFULL);
@@ -3952,6 +3983,143 @@ TEST(DokanEventResultSuite, NestedVolumeAndSetFileCallbacksIsolateFileInfo) {
     EXPECT_EQ(spy.set_disp_info.Flags, 0u);
     EXPECT_EQ(spy.set_disp_info.DeletePending, TRUE);
   }
+  // Nested GetFileInformation enforces DOKAN_FILE_INFORMATION.Flags and
+  // EffectiveAccess invariants on STATUS_SUCCESS before SetFileDisposition.
+  {
+    FILE_DISPOSITION_INFORMATION disp{};
+    disp.DeleteFile = TRUE;
+    FileInfoDispatchSpy spy;
+    spy.file_info_flags = DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS;
+    spy.effective_access = 0u;
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    run_disp(static_cast<ULONG>(FileDispositionInformation), &disp,
+             sizeof(disp), FILE_ATTRIBUTE_NORMAL, &spy, &status);
+    EXPECT_EQ(status, STATUS_SUCCESS);
+    EXPECT_EQ(spy.get_file_info_buf_struct_size, 80u);
+    EXPECT_EQ(spy.set_disp_calls, 1);
+  }
+  for (const auto &[flags, access] :
+       std::array<std::pair<ULONG, ACCESS_MASK>, 3>{{
+           {0u, FILE_READ_DATA},
+           {1u << 1, 0u},
+           {DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS | (1u << 31), 0u},
+       }}) {
+    SCOPED_TRACE(flags);
+    FILE_DISPOSITION_INFORMATION disp{};
+    disp.DeleteFile = TRUE;
+    FileInfoDispatchSpy spy;
+    spy.file_info_flags = flags;
+    spy.effective_access = access;
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    run_disp(static_cast<ULONG>(FileDispositionInformation), &disp,
+             sizeof(disp), FILE_ATTRIBUTE_NORMAL, &spy, &status);
+    EXPECT_EQ(status, STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(spy.get_file_info_calls, 1);
+    EXPECT_EQ(spy.set_disp_calls, 0);
+  }
+}
+
+TEST(DokanEventResultSuite,
+     MetadataValidationHelpersAndSetBasicInfoFieldMapping) {
+  const UCHAR kBuf[8] = {0xFFu, 0u, 0u, 0u, 0u, 0x01u, 0u, 0u};
+  EXPECT_NE(DokanIsZeroByteRange(kBuf, 4u, 4u), FALSE);
+  EXPECT_NE(DokanIsZeroByteRange(kBuf, 6u, 4u), FALSE);
+  EXPECT_NE(DokanIsZeroByteRange(kBuf, 1u, 5u), FALSE);
+  EXPECT_EQ(DokanIsZeroByteRange(kBuf, 0u, 5u), FALSE);
+  EXPECT_EQ(DokanIsZeroByteRange(kBuf, 1u, 6u), FALSE);
+  EXPECT_NE(DokanIsZeroByteRange(kBuf, 6u, 8u), FALSE);
+
+  EXPECT_EQ(DokanValidateFileInformation(nullptr), FALSE);
+  DOKAN_FILE_INFORMATION fi{};
+  fi.StructSize = sizeof(fi);
+  EXPECT_NE(DokanValidateFileInformation(&fi), FALSE);
+  fi.EffectiveAccess = FILE_READ_ATTRIBUTES;
+  EXPECT_EQ(DokanValidateFileInformation(&fi), FALSE);
+  fi.Flags = DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS;
+  EXPECT_NE(DokanValidateFileInformation(&fi), FALSE);
+  fi.EffectiveAccess = 0u;
+  EXPECT_NE(DokanValidateFileInformation(&fi), FALSE);
+  fi.Flags = 1u << 1;
+  EXPECT_EQ(DokanValidateFileInformation(&fi), FALSE);
+  fi.Flags = DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS | (1u << 31);
+  EXPECT_EQ(DokanValidateFileInformation(&fi), FALSE);
+
+  auto run_basic = [](const FILE_BASIC_INFORMATION &in,
+                      FileInfoDispatchSpy *spy_out) -> NTSTATUS {
+    constexpr ULONG kHdr = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+    constexpr ULONG kPayloadLen =
+        static_cast<ULONG>(sizeof(FILE_BASIC_INFORMATION));
+    constexpr ULONG kTotal = (kHdr + kPayloadLen + 7u) & ~7u;
+    std::vector<uint64_t> words(kTotal / sizeof(uint64_t), 0u);
+    auto *raw = reinterpret_cast<uint8_t *>(words.data());
+    auto *ctx = reinterpret_cast<EVENT_CONTEXT *>(raw);
+    ctx->HeaderSize = static_cast<USHORT>(kHdr);
+    ctx->Length = kTotal;
+    ctx->MajorFunction = IRP_MJ_SET_INFORMATION;
+    ctx->SerialNumber = 88u;
+    ctx->ProcessId = 555u;
+    ctx->Operation.SetFile.FileInformationClass =
+        static_cast<ULONG>(FileBasicInformation);
+    ctx->Operation.SetFile.BufferOffset = kHdr;
+    ctx->Operation.SetFile.BufferLength = kPayloadLen;
+    std::memcpy(raw + kHdr, &in, sizeof(in));
+
+    ScopedStubState stub_guard;
+    ScopedSetFileHarness harness(L"\\basic.bin");
+    DOKAN_OPTIONS options{};
+    options.StructSize = sizeof(options);
+    options.GlobalContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(spy_out));
+    harness.instance().DokanOptions = &options;
+    harness.ops().SetFileBasicInformation = SpySetBasicInfo;
+
+    DOKAN_IO_EVENT &ev = harness.io_event();
+    ev.EventContext = ctx;
+    ev.DokanFileInfo.StructSize = sizeof(DOKAN_FILE_INFO);
+    ev.DokanFileInfo.DokanContext =
+        static_cast<ULONG64>(reinterpret_cast<UINT_PTR>(&ev));
+    ev.DokanFileInfo.DokanOptions = &options;
+
+    DispatchSetInformation(&ev);
+    return g_stub.completed_status;
+  };
+
+  // Poison FILE_BASIC_INFORMATION's 4-byte trailing pad to confirm
+  // DokanSetBasicInformation copies field by field rather than via memcpy.
+  FILE_BASIC_INFORMATION in{};
+  std::memset(&in, 0xCC, sizeof(in));
+  in.CreationTime.QuadPart = 0x01D9000100020003LL;
+  in.LastAccessTime.QuadPart = 0x01D9000400050006LL;
+  in.LastWriteTime.QuadPart = 0x01D9000700080009LL;
+  in.ChangeTime.QuadPart = 0x01D9000A000B000CLL;
+  in.FileAttributes = FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN;
+
+  FileInfoDispatchSpy spy;
+  EXPECT_EQ(run_basic(in, &spy), STATUS_SUCCESS);
+  ASSERT_EQ(spy.set_basic_info_calls, 1);
+  EXPECT_EQ(spy.set_basic_info.StructSize, 40u);
+  EXPECT_EQ(spy.set_basic_info.FileAttributes,
+            static_cast<ULONG>(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN));
+  EXPECT_EQ(spy.set_basic_info.CreationTime.QuadPart, 0x01D9000100020003LL);
+  EXPECT_EQ(spy.set_basic_info.LastAccessTime.QuadPart, 0x01D9000400050006LL);
+  EXPECT_EQ(spy.set_basic_info.LastWriteTime.QuadPart, 0x01D9000700080009LL);
+  EXPECT_EQ(spy.set_basic_info.ChangeTime.QuadPart, 0x01D9000A000B000CLL);
+
+  FILE_BASIC_INFORMATION sentinels{};
+  sentinels.CreationTime.QuadPart = -1;
+  sentinels.LastAccessTime.QuadPart = -2;
+  sentinels.LastWriteTime.QuadPart = 0;
+  sentinels.ChangeTime.QuadPart = -1;
+  sentinels.FileAttributes = 0u;
+  FileInfoDispatchSpy sentinel_spy;
+  EXPECT_EQ(run_basic(sentinels, &sentinel_spy), STATUS_SUCCESS);
+  ASSERT_EQ(sentinel_spy.set_basic_info_calls, 1);
+  EXPECT_EQ(sentinel_spy.set_basic_info.StructSize, 40u);
+  EXPECT_EQ(sentinel_spy.set_basic_info.FileAttributes, 0u);
+  EXPECT_EQ(sentinel_spy.set_basic_info.CreationTime.QuadPart, -1);
+  EXPECT_EQ(sentinel_spy.set_basic_info.LastAccessTime.QuadPart, -2);
+  EXPECT_EQ(sentinel_spy.set_basic_info.LastWriteTime.QuadPart, 0);
+  EXPECT_EQ(sentinel_spy.set_basic_info.ChangeTime.QuadPart, -1);
 }
 
 // ---------------------------------------------------------------------------

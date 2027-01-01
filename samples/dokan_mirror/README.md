@@ -112,8 +112,9 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
 - **Directory Enumeration (`FindFiles`):**
   With `FindFilesWithPattern = NULL`, `MirrorFindFiles` enumerates every entry
   in one call (skipping `.` and `..` on `L"\\"` and its `$INDEX_ALLOCATION`
-  aliases) and stops immediately with `STATUS_NO_MEMORY` if `FillFindData`
-  returns non-zero.
+  aliases) and stops immediately, returning `FillFindData`'s `NTSTATUS`, if
+  `FillFindData` returns anything other than `STATUS_SUCCESS` (such as
+  `STATUS_BUFFER_OVERFLOW` or an `NT_ERROR` status).
 - **Mount-Root Delete Protection:**
   `SetFileDisposition` on `L"\\"` (and its `$INDEX_ALLOCATION` aliases) never
   marks the backing root directory delete-pending; it probes emptiness
@@ -129,10 +130,11 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   on subdirectory-backed mounts (`\??\C:\data:ads`) while preserving it on
   volume/share roots (`\??\C:\:ads`), matching NTFS path grammar. `FindStreams`
   returns `STATUS_SUCCESS` with zero entries for directories without named
-  streams (and `STATUS_BUFFER_OVERFLOW` if `FillFindStreamData` returns
-  `FALSE`). `MoveFile` detects same-base-file stream renames and passes only
-  the `:stream` suffix to NTFS `FileRenameInformationEx` (or legacy
-  `FileRenameInformation` fallback).
+  streams, and stops to return `FillFindStreamData`'s `NTSTATUS` whenever it
+  returns anything other than `STATUS_SUCCESS` (such as `STATUS_BUFFER_OVERFLOW`
+  when the output buffer is full, or an `NT_ERROR` status). `MoveFile` detects
+  same-base-file stream renames and passes only the `:stream` suffix to NTFS
+  `FileRenameInformationEx` (or legacy `FileRenameInformation` fallback).
 - **Extended Rename Flags (`FileRenameInformationEx`):**
   `mirror.c` opts into `DOKAN_OPTION_POSIX_UNLINK_RENAME`, and `MirrorMoveFile`
   issues `FileRenameInformationEx` (class 65) with an explicit
@@ -164,7 +166,8 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   other logon or terminal sessions, or higher-privilege callers receive
   `SecurityIdentification` tokens and fail closed with `STATUS_ACCESS_DENIED`.
   `MirrorCreateFile`, `MirrorSetFileSecurity`, `MirrorMoveFile`,
-  `MirrorGetFileInformation` (`FileStatInformation.EffectiveAccess`), and all
+  `MirrorGetFileInformation` (`FileStatInformation.EffectiveAccess`, setting
+  `DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS` so literal `0` is preserved), and all
   transient opens wrap backing operations in scoped `MirrorBeginImpersonation` /
   `MirrorEndImpersonation`, failing closed with `STATUS_ACCESS_DENIED` on any
   token error and terminating the process if both `SetThreadToken(NULL, NULL)`

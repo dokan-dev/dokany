@@ -316,10 +316,6 @@
           "reason": "dokan3.sys DokanCompleteQueryInformation (sys/fileinfo.c) omits FileStandardLinkInformation (class 54) from its DokanFCBIsPendingDeletion(fcb) overwrite while DokanFillFileStandardLinkInfo (dokan/fileinfo.c) hardcodes DeletePending = FALSE (#1411)",
           "gap": "GAP-13"
         },
-        "InfoQueriesTest.NtQueryFileStatEffectiveAccessZeroOnNonOwnerDenyDacl": {
-          "reason": "dokan3.dll DokanResolveEffectiveAccess (dokan/fileinfo.c) treats EffectiveAccess == 0 as an unpopulated sentinel and replaces it with FILE_ALL_ACCESS instead of reporting 0 on a non-owner deny-all file",
-          "gap": "GAP-13"
-        },
         "InfoQueriesTest.NtQueryVolumeFsControlInformation": {
           "reason": "dokan3.sys DokanDispatchQueryVolumeInformation (sys/volume.c) does not handle FileFsControlInformation (returns STATUS_INVALID_PARAMETER)",
           "gap": "GAP-28"

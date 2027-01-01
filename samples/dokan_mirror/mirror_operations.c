@@ -676,9 +676,22 @@ MirrorFlushFileBuffers(LPCWSTR FileName, const DOKAN_FILE_INFO *DokanFileInfo) {
   return DokanNtStatusFromWin32(error);
 }
 
+// Clears DLL-allocated DOKAN_FILE_INFORMATION fields while preserving
+// StructSize and never writing past a smaller buffer supplied by an older 3.x
+// dokan3.dll.
+static void MirrorResetFileInfo(_Inout_ PDOKAN_FILE_INFORMATION OutInfo) {
+  const ULONG structSize = OutInfo->StructSize;
+  const size_t clearBytes =
+      structSize < sizeof(*OutInfo) ? (size_t)structSize : sizeof(*OutInfo);
+  if (clearBytes > sizeof(OutInfo->StructSize)) {
+    ZeroMemory((PUCHAR)OutInfo + sizeof(OutInfo->StructSize),
+               clearBytes - sizeof(OutInfo->StructSize));
+  }
+}
+
 static NTSTATUS MirrorQueryFileInfoOnHandle(
-    _In_ HANDLE Handle, _Out_ PDOKAN_FILE_INFORMATION OutInfo) {
-  ZeroMemory(OutInfo, sizeof(*OutInfo));
+    _In_ HANDLE Handle, _Inout_ PDOKAN_FILE_INFORMATION OutInfo) {
+  MirrorResetFileInfo(OutInfo);
   IO_STATUS_BLOCK iosb;
   MIRROR_NT_FILE_STAT_INFORMATION statInfo;
   ZeroMemory(&statInfo, sizeof(statInfo));
@@ -699,6 +712,7 @@ static NTSTATUS MirrorQueryFileInfoOnHandle(
       OutInfo->ReparseTag = statInfo.ReparseTag;
     }
     OutInfo->EffectiveAccess = statInfo.EffectiveAccess;
+    OutInfo->Flags |= DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS;
     return STATUS_SUCCESS;
   }
 
@@ -730,6 +744,8 @@ static NTSTATUS MirrorQueryFileInfoOnHandle(
   OutInfo->FileIndex =
       (ULONG64)allInfo.InternalInformation.IndexNumber.QuadPart;
   OutInfo->ReparseTag = 0;
+  // FileAllInformation does not report EffectiveAccess; leave
+  // DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS clear and EffectiveAccess at 0.
   OutInfo->EffectiveAccess = 0;
 
   if ((OutInfo->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
@@ -750,14 +766,15 @@ static NTSTATUS MirrorQueryFileInfoOnHandle(
 // (FileStandardInformation and FileInternalInformation) on Ctx->Handle under
 // shared HandleLock, returning ClosedStatus if MirrorCleanup already closed
 // the backing handle. Timestamps, non-directory FileAttributes (left 0),
-// ReparseTag, and EffectiveAccess intentionally stay zero because the Windows
-// I/O Manager rejects user-mode queries for classes requiring
-// FILE_READ_ATTRIBUTES before reaching Dokan.
+// ReparseTag, and EffectiveAccess (with DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS
+// clear) intentionally stay zero because the Windows I/O Manager rejects
+// user-mode queries for classes requiring FILE_READ_ATTRIBUTES before reaching
+// Dokan.
 static NTSTATUS MirrorQueryZeroAccessInfoForContext(
     _In_ PMIRROR_HANDLE_CONTEXT Ctx, _In_ NTSTATUS ClosedStatus,
-    _Out_ PDOKAN_FILE_INFORMATION OutInfo,
+    _Inout_ PDOKAN_FILE_INFORMATION OutInfo,
     _Out_opt_ PBOOL OutUnlinkedOrDeletePending) {
-  ZeroMemory(OutInfo, sizeof(*OutInfo));
+  MirrorResetFileInfo(OutInfo);
   if (OutUnlinkedOrDeletePending != NULL) {
     *OutUnlinkedOrDeletePending = FALSE;
   }
@@ -810,7 +827,7 @@ static _Success_(NT_SUCCESS(return)) NTSTATUS
                                 _In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
                                 _In_ BOOL TriedLive,
                                 _In_ const MIRROR_IMPERSONATION *Imp,
-                                _Out_ PDOKAN_FILE_INFORMATION OutInfo) {
+                                _Inout_ PDOKAN_FILE_INFORMATION OutInfo) {
   HANDLE transient = INVALID_HANDLE_VALUE;
   NTSTATUS openStatus = MirrorOpenAttrHandleInScope(FileName, Imp, &transient);
   if (NT_SUCCESS(openStatus)) {
@@ -848,19 +865,21 @@ static _Success_(NT_SUCCESS(return)) NTSTATUS
     if (NT_SUCCESS(zeroStatus) && unlinkedOrDeletePending) {
       return zeroStatus;
     }
-    ZeroMemory(OutInfo, sizeof(*OutInfo));
+    MirrorResetFileInfo(OutInfo);
   }
   return openStatus;
 }
 
 // Dokan contract (GetFileInformation):
-// Populate DOKAN_FILE_INFORMATION including independent ChangeTime, FileIndex,
-// ReparseTag, and AllocationSize (encoding true zero allocation on non-empty
-// files via DOKAN_ALLOCATION_SIZE_ZERO). Falls back to a caller-impersonated
-// transient attribute handle when the caller's handle was opened without
-// FILE_READ_ATTRIBUTES; for a live handle, if that path-based open cannot be
-// positively matched by FileIdInformation (missing or mismatched after POSIX
-// rename displacement), fails with STATUS_DELETE_PENDING,
+// Populate DOKAN_FILE_INFORMATION (preserving DLL-initialized StructSize)
+// including independent ChangeTime, FileIndex, ReparseTag, EffectiveAccess
+// (with DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS when FileStatInformation
+// succeeds, including literal 0), and AllocationSize (encoding true zero
+// allocation on non-empty files via DOKAN_ALLOCATION_SIZE_ZERO). Falls back to
+// a caller-impersonated transient attribute handle when the caller's handle was
+// opened without FILE_READ_ATTRIBUTES; for a live handle, if that path-based
+// open cannot be positively matched by FileIdInformation (missing or mismatched
+// after POSIX rename displacement), fails with STATUS_DELETE_PENDING,
 // STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, or
 // STATUS_NOT_A_DIRECTORY, or fails with STATUS_ACCESS_DENIED when the live
 // handle is already unlinked or delete-pending, falls back to zero-access
@@ -869,6 +888,10 @@ static _Success_(NT_SUCCESS(return)) NTSTATUS
 static NTSTATUS DOKAN_CALLBACK MirrorGetFileInformation(
     LPCWSTR FileName, PDOKAN_FILE_INFORMATION HandleFileInformation,
     const DOKAN_FILE_INFO *DokanFileInfo) {
+  if (HandleFileInformation == NULL ||
+      HandleFileInformation->StructSize < DOKAN_FILE_INFORMATION_V3_0_SIZE) {
+    return STATUS_INVALID_PARAMETER;
+  }
   PMIRROR_HANDLE_CONTEXT ctx = MirrorGetContext(DokanFileInfo);
   HANDLE openerToken = MirrorGetOpenerToken(ctx);
   BOOL triedLive = FALSE;
@@ -920,6 +943,7 @@ static void MirrorUnpackDirEntry(_In_ ULONG InfoClass,
                                  _Out_ PULONG OutNameLen,
                                  _Out_ const WCHAR **OutNamePtr) {
   ZeroMemory(OutFindData, sizeof(*OutFindData));
+  OutFindData->StructSize = (ULONG)sizeof(*OutFindData);
   if (InfoClass == MIRROR_FILE_ID_EXTD_BOTH_DIR_INFORMATION) {
     const MIRROR_NT_FILE_ID_EXTD_BOTH_DIR_INFORMATION *entry =
         (const MIRROR_NT_FILE_ID_EXTD_BOTH_DIR_INFORMATION *)EntryPtr;
@@ -958,6 +982,27 @@ static void MirrorUnpackDirEntry(_In_ ULONG InfoClass,
     OutFindData->EndOfFile = entry->EndOfFile;
     OutFindData->FileIndex = (ULONG64)entry->FileId.QuadPart;
   }
+}
+
+static NTSTATUS MirrorEmitDirEntry(_In_ BOOL RootFolder, _In_ LPCWSTR EntryName,
+                                   _Inout_ PDOKAN_FIND_DATA FindData,
+                                   _In_ PFillFindData FillFindData,
+                                   _In_ const DOKAN_FILE_INFO *DokanFileInfo,
+                                   _Inout_ int *Count) {
+  // Volume root directory does not expose "." and ".." entries.
+  if (RootFolder &&
+      (wcscmp(EntryName, L".") == 0 || wcscmp(EntryName, L"..") == 0)) {
+    return STATUS_SUCCESS;
+  }
+  FindData->FileName = EntryName;
+  // Stop immediately if Dokan's entry collector returns anything other than
+  // STATUS_SUCCESS (such as STATUS_BUFFER_OVERFLOW or an NT_ERROR status).
+  NTSTATUS fillStatus = FillFindData(FindData, DokanFileInfo);
+  if (fillStatus != STATUS_SUCCESS) {
+    return fillStatus;
+  }
+  (*Count)++;
+  return STATUS_SUCCESS;
 }
 
 static NTSTATUS MirrorEnumDirectoryOnHandle(
@@ -1040,17 +1085,10 @@ static NTSTATUS MirrorEnumDirectoryOnHandle(
         goto cleanup;
       }
 
-      // Volume root directory does not expose "." and ".." entries.
-      if (!rootFolder ||
-          (wcscmp(entryName, L".") != 0 && wcscmp(entryName, L"..") != 0)) {
-        dokanFindData.FileName = entryName;
-        // Stop immediately if Dokan's entry collector signals allocation
-        // failure (non-zero return).
-        if (FillFindData(&dokanFindData, DokanFileInfo) != 0) {
-          status = STATUS_NO_MEMORY;
-          goto cleanup;
-        }
-        count++;
+      status = MirrorEmitDirEntry(rootFolder, entryName, &dokanFindData,
+                                  FillFindData, DokanFileInfo, &count);
+      if (status != STATUS_SUCCESS) {
+        goto cleanup;
       }
 
       if (nextEntryOffset == 0) {
@@ -1076,7 +1114,8 @@ cleanup:
 // Dokan contract (FindFiles):
 // Enumerate all entries in a single call and return STATUS_SUCCESS (Dokan
 // caches and filters wildcard patterns centrally when FindFilesWithPattern is
-// NULL). Stop immediately and return STATUS_NO_MEMORY if FillFindData != 0.
+// NULL). Stop immediately and return FillFindData's status when it is not
+// STATUS_SUCCESS (such as STATUS_BUFFER_OVERFLOW or an NT_ERROR status).
 static NTSTATUS DOKAN_CALLBACK
 MirrorFindFiles(LPCWSTR FileName, PFillFindData FillFindData, ULONG FindFlags,
                 const DOKAN_FILE_INFO *DokanFileInfo) {
@@ -1980,11 +2019,12 @@ static NTSTATUS MirrorQueryStreamsOnHandle(_In_ HANDLE Handle,
 // Dokan contract (FindStreams):
 // Enumerate alternate data streams for FileStreamInformation. Directories
 // without named streams return STATUS_SUCCESS with zero entries (never
-// STATUS_END_OF_FILE). Return STATUS_BUFFER_OVERFLOW if FillFindStreamData
-// returns FALSE so Dokan relays the caller's output-buffer overflow.
-static NTSTATUS DOKAN_CALLBACK MirrorFindStreams(
-    LPCWSTR FileName, PFillFindStreamData FillFindStreamData,
-    PVOID FindStreamContext, const DOKAN_FILE_INFO *DokanFileInfo) {
+// STATUS_END_OF_FILE). Stop immediately and return FillFindStreamData's status
+// when it is not STATUS_SUCCESS (such as STATUS_BUFFER_OVERFLOW or an NT_ERROR
+// status).
+static NTSTATUS DOKAN_CALLBACK
+MirrorFindStreams(LPCWSTR FileName, PFillFindStreamData FillFindStreamData,
+                  const DOKAN_FILE_INFO *DokanFileInfo) {
   PMIRROR_HANDLE_CONTEXT ctx = MirrorGetContext(DokanFileInfo);
   ULONG bufSize = MIRROR_STREAM_INITIAL_BUFFER_SIZE;
   PUCHAR streamBuf = (PUCHAR)malloc(bufSize);
@@ -2066,17 +2106,18 @@ static NTSTATUS DOKAN_CALLBACK MirrorFindStreams(
 
     DOKAN_STREAM_DATA streamData;
     ZeroMemory(&streamData, sizeof(streamData));
+    streamData.StructSize = (ULONG)sizeof(streamData);
     streamData.StreamSize = entry->StreamSize;
     streamData.StreamAllocationSize = MirrorEncodeAllocationSize(
         entry->StreamAllocationSize, entry->StreamSize);
     streamData.StreamName = streamName;
 
-    if (!FillFindStreamData(&streamData, FindStreamContext)) {
+    NTSTATUS fillStatus = FillFindStreamData(&streamData, DokanFileInfo);
+    if (fillStatus != STATUS_SUCCESS) {
       MirrorDbgPrint(
-          L"\tFindStreams returned %d entries in %ls with "
-          L"STATUS_BUFFER_OVERFLOW\n\n",
-          count, FileName);
-      status = STATUS_BUFFER_OVERFLOW;
+          L"\tFindStreams stopped after %d entries in %ls with 0x%08lx\n\n",
+          count, FileName, (unsigned long)fillStatus);
+      status = fillStatus;
       goto cleanup;
     }
     count++;

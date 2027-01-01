@@ -1257,15 +1257,6 @@ static int ValidateCreateFileSystemMountOptions(
   return DOKAN_SUCCESS;
 }
 
-static BOOL IsZeroByteRange(const UCHAR *Bytes, size_t Start, size_t End) {
-  for (size_t i = Start; i < End; ++i) {
-    if (Bytes[i] != 0u) {
-      return FALSE;
-    }
-  }
-  return TRUE;
-}
-
 // Resolve ntdll.dll exports dynamically (dokan3.dll does not link ntdll.lib),
 // matching DokanGetUpcaseUnicodeCharFn in directory.c.
 static FARPROC ResolveNtdllProc(_Inout_ PINIT_ONCE InitOnce,
@@ -1321,8 +1312,8 @@ static int ValidateAndCopyOptions(_In_ const DOKAN_OPTIONS *Options,
         Snapshot->Version, (ULONG)DOKAN_MINIMUM_COMPATIBLE_VERSION);
     return DOKAN_VERSION_ERROR;
   }
-  if (!IsZeroByteRange((const UCHAR *)Options, sizeof(DOKAN_OPTIONS),
-                       (size_t)structSize)) {
+  if (!DokanIsZeroByteRange((const UCHAR *)Options, sizeof(DOKAN_OPTIONS),
+                            (size_t)structSize)) {
     SetLastError(ERROR_INVALID_PARAMETER);
     return DOKAN_INVALID_PARAMETER_ERROR;
   }
@@ -2585,8 +2576,8 @@ static BOOL ValidateAndCopyInitOptions(
   if ((Snapshot->Flags & ~DOKAN_INIT_FLAG_VALID_MASK) != 0u) {
     return FALSE;
   }
-  if (!IsZeroByteRange((const UCHAR *)Options, sizeof(DOKAN_INIT_OPTIONS),
-                       (size_t)structSize)) {
+  if (!DokanIsZeroByteRange((const UCHAR *)Options, sizeof(DOKAN_INIT_OPTIONS),
+                            (size_t)structSize)) {
     return FALSE;
   }
   Snapshot->StructSize = (ULONG)sizeof(*Snapshot);
