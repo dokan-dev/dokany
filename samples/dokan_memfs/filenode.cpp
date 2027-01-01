@@ -551,7 +551,6 @@ void filenode::touch_directory_modified() {
 
 NTSTATUS filenode::fill_file_information(const file_stream &stream,
                                          HANDLE opener_token,
-                                         ACCESS_MASK granted_access,
                                          PDOKAN_FILE_INFORMATION out) const {
   if (out == nullptr) {
     return STATUS_INVALID_PARAMETER;
@@ -571,11 +570,11 @@ NTSTATUS filenode::fill_file_information(const file_stream &stream,
   out->ChangeTime.QuadPart = times.change;
   out->FileIndex = file_index;
   out->NumberOfLinks = unlinked ? 0 : 1;
-  // OR in granted_access so backup/restore/parent-derived handles never report
-  // 0 (which dokan3.dll treats as an unpopulated sentinel and maps to
-  // FILE_ALL_ACCESS).
-  out->EffectiveAccess =
-      security.compute_effective_access(imp_token.get()) | granted_access;
+  // Report effective access from the current security descriptor (including
+  // literal 0 on a deny-all DACL) and set DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS
+  // so dokan3.dll does not substitute FILE_ALL_ACCESS.
+  out->EffectiveAccess = security.compute_effective_access(imp_token.get());
+  out->Flags |= DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS;
 
   if (!is_directory_index_stream(stream)) {
     stream.get_sizes(&out->EndOfFile.QuadPart, &out->AllocationSize.QuadPart);

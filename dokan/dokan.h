@@ -948,14 +948,33 @@ typedef const DOKAN_MOUNT_POINT_INFO *PCDOKAN_MOUNT_POINT_INFO;
 
 /**
  * \struct DOKAN_BASIC_INFORMATION
- * \brief NT-native timestamps and file attributes passed to
+ * \brief Extensible NT-native timestamps and file attributes passed to
  *        \ref DOKAN_OPERATIONS.SetFileBasicInformation.
+ *
+ * Populated by the Dokan library (40 bytes on Win32, x64, and ARM64, zero
+ * implicit padding) with \ref DOKAN_BASIC_INFORMATION.StructSize set to
+ * \c sizeof(DOKAN_BASIC_INFORMATION). Unlike WDK \c FILE_BASIC_INFORMATION,
+ * \ref DOKAN_BASIC_INFORMATION.FileAttributes sits at offset 4 immediately
+ * after \ref DOKAN_BASIC_INFORMATION.StructSize; always copy field by field
+ * rather than via \c memcpy.
  *
  * Per [MS-FSCC], a timestamp value of 0 leaves that timestamp unchanged, -1
  * freezes automatic updates on the handle, and -2 restores automatic updates.
  * A \ref FileAttributes value of 0 leaves file attributes unchanged.
  */
 typedef struct _DOKAN_BASIC_INFORMATION {
+  /**
+   * Size of this structure, in bytes (at least
+   * \ref DOKAN_BASIC_INFORMATION_V3_0_SIZE; set to
+   * \c sizeof(DOKAN_BASIC_INFORMATION) by the loaded library). Callbacks
+   * compiled against a newer 3.x header must check
+   * \ref DOKAN_BASIC_INFORMATION.StructSize before reading any future 3.x tail
+   * field.
+   */
+  ULONG StructSize;
+  /** Bitmask of \c FILE_ATTRIBUTE_* flags, or 0 to leave attributes unchanged.
+   */
+  ULONG FileAttributes;
   /** File creation time (100-nanosecond intervals since January 1, 1601 UTC), or 0 / -1 / -2. */
   LARGE_INTEGER CreationTime;
   /** File last access time (100-nanosecond intervals since January 1, 1601 UTC), or 0 / -1 / -2. */
@@ -964,9 +983,13 @@ typedef struct _DOKAN_BASIC_INFORMATION {
   LARGE_INTEGER LastWriteTime;
   /** File metadata change time (100-nanosecond intervals since January 1, 1601 UTC), or 0 / -1 / -2. */
   LARGE_INTEGER ChangeTime;
-  /** Bitmask of \c FILE_ATTRIBUTE_* flags, or 0 to leave attributes unchanged. */
-  ULONG FileAttributes;
 } DOKAN_BASIC_INFORMATION, *PDOKAN_BASIC_INFORMATION;
+
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_BASIC_INFORMATION layout
+ * (40 bytes on Win32, x64, and ARM64).
+ */
+#define DOKAN_BASIC_INFORMATION_V3_0_SIZE 40u
 
 /** Opaque handle to a running Dokan file system instance. */
 typedef struct DOKAN_HANDLE__ *DOKAN_HANDLE;
@@ -1544,10 +1567,55 @@ typedef struct _DOKAN_FILE_INFO {
 /** @} */
 
 /**
+ * \defgroup DOKAN_FILE_INFORMATION_FLAG DOKAN_FILE_INFORMATION_FLAG
+ * \brief Validity flags set in \ref DOKAN_FILE_INFORMATION.Flags (distinct from
+ *        \ref DOKAN_FILE_INFO_FLAG, which applies to
+ *        \ref DOKAN_FILE_INFO.Flags).
+ */
+/** @{ */
+
+/**
+ * Indicates that \ref DOKAN_FILE_INFORMATION.EffectiveAccess was populated by
+ * the file system, including when its value is literal \c 0 (deny-all). When
+ * clear, \ref DOKAN_FILE_INFORMATION.EffectiveAccess must remain \c 0 and
+ * \c dokan3.dll reports \c FILE_ALL_ACCESS for \c FileStatInformation and
+ * \c FileStatLxInformation. ACL-aware file systems must set this flag whenever
+ * they compute effective access, including when the resulting mask is \c 0.
+ */
+#define DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS (1u << 0)
+
+/** @} */
+
+/**
  * \struct DOKAN_FILE_INFORMATION
- * \brief NT-native file metadata returned by \ref DOKAN_OPERATIONS.GetFileInformation.
+ * \brief Extensible NT-native file metadata returned by
+ *        \ref DOKAN_OPERATIONS.GetFileInformation.
+ *
+ * The Dokan library zero-initializes this structure (80 bytes on Win32, x64,
+ * and ARM64, zero implicit padding) and sets
+ * \ref DOKAN_FILE_INFORMATION.StructSize to \c sizeof(DOKAN_FILE_INFORMATION)
+ * before calling \ref DOKAN_OPERATIONS.GetFileInformation (including the nested
+ * \c FILE_ATTRIBUTE_READONLY check before
+ * \ref DOKAN_OPERATIONS.SetFileDisposition). Callbacks must preserve
+ * \ref DOKAN_FILE_INFORMATION.StructSize and must not unconditionally call
+ * `ZeroMemory(Buffer, sizeof(*Buffer))`, which clears \c StructSize and would
+ * write past the buffer supplied by an older 3.x library; callbacks compiled
+ * against a newer 3.x header must check \ref DOKAN_FILE_INFORMATION.StructSize
+ * before reading or writing any future 3.x tail field.
  */
 typedef struct _DOKAN_FILE_INFORMATION {
+  /**
+   * Size of this structure, in bytes (at least
+   * \ref DOKAN_FILE_INFORMATION_V3_0_SIZE; initialized to
+   * \c sizeof(DOKAN_FILE_INFORMATION) by the loaded library).
+   */
+  ULONG StructSize;
+  /**
+   * Bitmask of \ref DOKAN_FILE_INFORMATION_FLAG values. Unknown bits are
+   * rejected with \c STATUS_INVALID_PARAMETER when
+   * \ref DOKAN_OPERATIONS.GetFileInformation returns \c STATUS_SUCCESS.
+   */
+  ULONG Flags;
   /** Bitmask of FILE_ATTRIBUTE_* flags. */
   ULONG FileAttributes;
   /** Number of hard links to the file. */
@@ -1573,17 +1641,45 @@ typedef struct _DOKAN_FILE_INFORMATION {
   /** Reparse point tag for FileAttributeTagInformation, FileStatInformation, and FileStatLxInformation. */
   ULONG ReparseTag;
   /**
-   * Effective access mask for FileStatInformation and FileStatLxInformation.
-   * If 0, Dokan defaults to \c FILE_ALL_ACCESS.
+   * Effective access mask for \c FileStatInformation and
+   * \c FileStatLxInformation. When \ref DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS is
+   * set in \ref DOKAN_FILE_INFORMATION.Flags, this value is reported verbatim
+   * (preserving literal \c 0 for deny-all). When
+   * \ref DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS is clear, this field must be \c 0
+   * (a non-zero value is rejected with \c STATUS_INVALID_PARAMETER on
+   * \c STATUS_SUCCESS) and \c dokan3.dll reports \c FILE_ALL_ACCESS. ACL-aware
+   * file systems must set \ref DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS, including
+   * when \c EffectiveAccess is \c 0.
    */
   ACCESS_MASK EffectiveAccess;
 } DOKAN_FILE_INFORMATION, *PDOKAN_FILE_INFORMATION;
 
 /**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_FILE_INFORMATION layout
+ * (80 bytes on Win32, x64, and ARM64).
+ */
+#define DOKAN_FILE_INFORMATION_V3_0_SIZE 80u
+
+/**
  * \struct DOKAN_FIND_DATA
- * \brief NT-native directory entry passed to \ref PFillFindData during directory enumeration.
+ * \brief Extensible NT-native directory entry passed to \ref PFillFindData
+ *        during directory enumeration.
+ *
+ * Zero-initialize this structure (80 bytes on Win32, 88 bytes on x64 and ARM64,
+ * zero implicit padding) and set \ref DOKAN_FIND_DATA.StructSize to
+ * \c sizeof(DOKAN_FIND_DATA). Callers compiled against a newer 3.x header may
+ * pass a larger \ref DOKAN_FIND_DATA.StructSize that is a multiple of 8 bytes
+ * provided every trailing byte in `[sizeof(DOKAN_FIND_DATA), StructSize)` is
+ * zero.
  */
 typedef struct _DOKAN_FIND_DATA {
+  /**
+   * Size of this structure, in bytes. Must be at least
+   * \ref DOKAN_FIND_DATA_V3_0_SIZE and a multiple of 8.
+   */
+  ULONG StructSize;
+  /** Reserved for future 3.x use. Must be \c 0. */
+  ULONG Flags;
   /** Bitmask of FILE_ATTRIBUTE_* flags. */
   ULONG FileAttributes;
   /** Reparse point tag for FileIdExtd* directory queries. */
@@ -1614,23 +1710,81 @@ typedef struct _DOKAN_FIND_DATA {
    * exceeding 32767 WCHARs fails with \c STATUS_NAME_TOO_LONG.
    */
   LPCWSTR FileName;
+  /**
+   * Reserved pointer for future 3.x use (keeps an even pointer count). Must be
+   * \c NULL.
+   */
+  PVOID ReservedPtr;
 } DOKAN_FIND_DATA, *PDOKAN_FIND_DATA;
 
+#if defined(_WIN64) || defined(__LP64__)
 /**
- * \brief FillFindData Used to add an entry in FindFiles / FindFilesWithPattern operations.
- * \param FindData Directory entry metadata to append.
- * \param DokanFileInfo Information about the directory handle being enumerated.
- * \return 1 if memory allocation failed or the entry is invalid, otherwise 0.
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_FIND_DATA layout
+ * (80 bytes on 32-bit targets, 88 bytes on 64-bit targets).
  */
-typedef int(WINAPI *PFillFindData)(_In_ const DOKAN_FIND_DATA *FindData,
-                                   _In_ const DOKAN_FILE_INFO *DokanFileInfo);
+#define DOKAN_FIND_DATA_V3_0_SIZE 88u
+#else
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_FIND_DATA layout
+ * (80 bytes on 32-bit targets, 88 bytes on 64-bit targets).
+ */
+#define DOKAN_FIND_DATA_V3_0_SIZE 80u
+#endif
+
+/**
+ * \brief Callback used to add an entry in \ref DOKAN_OPERATIONS.FindFiles and
+ *        \ref DOKAN_OPERATIONS.FindFilesWithPattern operations.
+ *
+ * Valid only while the enclosing \c FindFiles or \c FindFilesWithPattern
+ * callback is executing for \a DokanFileInfo; passing a \a DokanFileInfo after
+ * its callback returns (or with a fabricated non-zero
+ * \ref DOKAN_FILE_INFO.DokanContext) is undefined behavior. Once an entry error
+ * occurs on an active dispatch, it is latched and returned on subsequent calls
+ * during that dispatch, and overrides a \c STATUS_SUCCESS,
+ * \c STATUS_MORE_ENTRIES, \c STATUS_NO_MEMORY, or
+ * \c STATUS_INSUFFICIENT_RESOURCES return from the callback.
+ *
+ * \param FindData Directory entry metadata to append (with
+ *        \ref DOKAN_FIND_DATA.StructSize initialized).
+ * \param DokanFileInfo Information about the directory handle being enumerated,
+ *        as passed to \c FindFiles or \c FindFilesWithPattern.
+ * \return \c STATUS_SUCCESS if the entry was accepted (continue enumerating);
+ *         \c STATUS_BUFFER_OVERFLOW if the output buffer is full (stop
+ *         enumerating; in Dokan 3.0.0 directory entries are collected into a
+ *         growable list so this code is not currently emitted); or an
+ *         \c NT_ERROR status: \c STATUS_INVALID_PARAMETER (on \c NULL
+ *         arguments, \ref DOKAN_FILE_INFO.DokanContext equal to \c 0, a live
+ *         \a DokanFileInfo from a currently executing callback other than
+ *         \c FindFiles or \c FindFilesWithPattern, undersized or
+ *         non-8-byte-aligned \c StructSize, non-zero unknown trailing bytes,
+ *         non-zero \c Flags, non-\c NULL \c ReservedPtr, or \c NULL / empty
+ *         \c FileName), \c STATUS_NAME_TOO_LONG (if \c FileName exceeds 32767
+ *         WCHARs), or \c STATUS_INSUFFICIENT_RESOURCES (on allocation failure).
+ */
+typedef NTSTATUS(DOKAN_CALLBACK *PFillFindData)(
+    _In_ const DOKAN_FIND_DATA *FindData,
+    _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
 /**
  * \struct DOKAN_STREAM_DATA
- * \brief NT-native stream entry passed to \ref PFillFindStreamData during
- *        \ref DOKAN_OPERATIONS.FindStreams enumeration.
+ * \brief Extensible NT-native stream entry passed to \ref PFillFindStreamData
+ *        during \ref DOKAN_OPERATIONS.FindStreams enumeration.
+ *
+ * Zero-initialize this structure (32 bytes on Win32, 40 bytes on x64 and ARM64,
+ * zero implicit padding) and set \ref DOKAN_STREAM_DATA.StructSize to
+ * \c sizeof(DOKAN_STREAM_DATA). Callers compiled against a newer 3.x header may
+ * pass a larger \ref DOKAN_STREAM_DATA.StructSize that is a multiple of 8 bytes
+ * provided every trailing byte in `[sizeof(DOKAN_STREAM_DATA), StructSize)` is
+ * zero.
  */
 typedef struct _DOKAN_STREAM_DATA {
+  /**
+   * Size of this structure, in bytes. Must be at least
+   * \ref DOKAN_STREAM_DATA_V3_0_SIZE and a multiple of 8.
+   */
+  ULONG StructSize;
+  /** Reserved for future 3.x use. Must be \c 0. */
+  ULONG Flags;
   /** Logical stream size in bytes. */
   LARGE_INTEGER StreamSize;
   /**
@@ -1647,16 +1801,60 @@ typedef struct _DOKAN_STREAM_DATA {
    * \c STATUS_NAME_TOO_LONG.
    */
   LPCWSTR StreamName;
+  /**
+   * Reserved pointer for future 3.x use (keeps an even pointer count). Must be
+   * \c NULL.
+   */
+  PVOID ReservedPtr;
 } DOKAN_STREAM_DATA, *PDOKAN_STREAM_DATA;
 
+#if defined(_WIN64) || defined(__LP64__)
 /**
- * \brief FillFindStreamData Used to add an entry in FindStreams.
- * \param FindStreamData Stream metadata entry to append.
- * \param FindStreamContext Opaque context passed to \ref DOKAN_OPERATIONS.FindStreams.
- * \return FALSE if the buffer is full or the entry is invalid, otherwise TRUE.
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_STREAM_DATA layout
+ * (32 bytes on 32-bit targets, 40 bytes on 64-bit targets).
  */
-typedef BOOL(WINAPI *PFillFindStreamData)(
-    _In_ const DOKAN_STREAM_DATA *FindStreamData, _In_ PVOID FindStreamContext);
+#define DOKAN_STREAM_DATA_V3_0_SIZE 40u
+#else
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_STREAM_DATA layout
+ * (32 bytes on 32-bit targets, 40 bytes on 64-bit targets).
+ */
+#define DOKAN_STREAM_DATA_V3_0_SIZE 32u
+#endif
+
+/**
+ * \brief Callback used to add an entry in \ref DOKAN_OPERATIONS.FindStreams.
+ *
+ * Valid only while the enclosing \ref DOKAN_OPERATIONS.FindStreams callback is
+ * executing for \a DokanFileInfo; passing a \a DokanFileInfo after its callback
+ * returns (or with a fabricated non-zero \ref DOKAN_FILE_INFO.DokanContext) is
+ * undefined behavior. Once an entry error or buffer overflow occurs on an
+ * active dispatch, it is latched and returned on subsequent calls during that
+ * dispatch; a latched error overrides \c STATUS_SUCCESS or
+ * \c STATUS_BUFFER_OVERFLOW returned by \c FindStreams (discarding partial
+ * entries), while a latched overflow promotes \c STATUS_SUCCESS to
+ * \c STATUS_BUFFER_OVERFLOW (preserving complete entries already written).
+ *
+ * \param FindStreamData Stream metadata entry to append (with
+ *        \ref DOKAN_STREAM_DATA.StructSize initialized).
+ * \param DokanFileInfo Information about the file or directory being queried,
+ *        as passed to \ref DOKAN_OPERATIONS.FindStreams.
+ * \return \c STATUS_SUCCESS if the entry was accepted (continue enumerating);
+ *         \c STATUS_BUFFER_OVERFLOW if the output buffer is full (stop
+ *         enumerating); or an \c NT_ERROR status: \c STATUS_INVALID_PARAMETER
+ *         (on \c NULL arguments, \ref DOKAN_FILE_INFO.DokanContext equal to
+ *         \c 0, a live \a DokanFileInfo from a currently executing callback
+ *         other than \c FindStreams, undersized or non-8-byte-aligned
+ *         \c StructSize, non-zero unknown trailing bytes, non-zero \c Flags,
+ *         non-\c NULL \c ReservedPtr, or \c NULL / empty \c StreamName),
+ *         \c STATUS_NAME_TOO_LONG (if \c StreamName exceeds 32767 WCHARs), or
+ *         \c STATUS_INSUFFICIENT_RESOURCES (on allocation failure; in Dokan
+ *         3.0.0 entries are written into a pre-allocated buffer so this code is
+ *         not currently emitted).
+ */
+typedef NTSTATUS(DOKAN_CALLBACK *PFillFindStreamData)(
+    _In_ const DOKAN_STREAM_DATA *FindStreamData,
+    _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
 // clang-format off
 
@@ -1977,13 +2175,20 @@ typedef struct _DOKAN_OPERATIONS {
   * \c Context and \c FcbId); that nested call must complete synchronously.
   *
   * \param FileName File path requested by the Kernel on the FileSystem.
-  * \param Buffer \ref DOKAN_FILE_INFORMATION struct to fill (zero-initialized by Dokan before the call).
+  * \param Buffer \ref DOKAN_FILE_INFORMATION struct to fill. Zero-initialized
+  *        by Dokan with \ref DOKAN_FILE_INFORMATION.StructSize set to
+  *        \c sizeof(DOKAN_FILE_INFORMATION) before the call; preserve
+  *        \c StructSize and check it before accessing any future 3.x tail
+  *        field. On \c STATUS_SUCCESS, unknown \c Flags bits or a non-zero
+  *        \c EffectiveAccess without \ref DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS
+  *        are rejected with \c STATUS_INVALID_PARAMETER (including on the
+  *        nested \ref SetFileDisposition check).
   * \param DokanFileInfo Information about the file or directory.
   * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result.
   */
   NTSTATUS(DOKAN_CALLBACK *GetFileInformation)(
       _In_ LPCWSTR FileName,
-      _Out_ PDOKAN_FILE_INFORMATION Buffer,
+      _Inout_ PDOKAN_FILE_INFORMATION Buffer,
       _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
@@ -2014,7 +2219,10 @@ typedef struct _DOKAN_OPERATIONS {
   * \c STATUS_SUCCESS.
   *
   * \param FileName File path requested by the Kernel on the FileSystem.
-  * \param FillFindData Callback invoked with each \ref DOKAN_FIND_DATA entry.
+  * \param FillFindData Callback invoked with each \ref DOKAN_FIND_DATA entry
+  *        (returns \c STATUS_SUCCESS to continue, \c STATUS_BUFFER_OVERFLOW to
+  *        stop, or an \c NT_ERROR status on failure; stop and return that
+  *        status when it is not \c STATUS_SUCCESS).
   * \param FindFlags Bitmask of \ref DOKAN_FIND flags (\c DOKAN_FIND_RESTART_SCAN,
   *        \c DOKAN_FIND_SINGLE_ENTRY).
   * \param DokanFileInfo Information about the directory handle.
@@ -2054,7 +2262,11 @@ typedef struct _DOKAN_OPERATIONS {
   *
   * \param PathName Path requested by the Kernel on the FileSystem.
   * \param SearchPattern Search pattern.
-  * \param FillFindData Callback invoked with each matching \ref DOKAN_FIND_DATA entry.
+  * \param FillFindData Callback invoked with each matching \ref DOKAN_FIND_DATA
+  *        entry (returns \c STATUS_SUCCESS to continue,
+  *        \c STATUS_BUFFER_OVERFLOW to stop, or an \c NT_ERROR status on
+  *        failure; stop and return that status when it is not
+  *        \c STATUS_SUCCESS).
   * \param FindFlags Bitmask of \ref DOKAN_FIND flags (\c DOKAN_FIND_RESTART_SCAN,
   *        \c DOKAN_FIND_SINGLE_ENTRY).
   * \param DokanFileInfo Information about the directory handle.
@@ -2079,7 +2291,9 @@ typedef struct _DOKAN_OPERATIONS {
   * means do not modify attributes.
   *
   * \param FileName File path requested by the Kernel on the FileSystem.
-  * \param BasicInfo Pointer to \ref DOKAN_BASIC_INFORMATION containing timestamps and attributes.
+  * \param BasicInfo Pointer to \ref DOKAN_BASIC_INFORMATION containing
+  *        \c StructSize (set to \c sizeof(DOKAN_BASIC_INFORMATION) by Dokan),
+  *        attributes, and timestamps.
   * \param DokanFileInfo Information about the file or directory.
   * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result.
   */
@@ -2491,15 +2705,20 @@ typedef struct _DOKAN_OPERATIONS {
   *
   * \since Supported since version 0.8.0. The version must be specified in \ref DOKAN_OPTIONS.Version.
   * \param FileName File path requested by the Kernel on the FileSystem.
-  * \param FillFindStreamData Callback invoked with each \ref DOKAN_STREAM_DATA entry.
-  * \param FindStreamContext Context for the event to pass to the callback FillFindStreamData.
-  * \param DokanFileInfo Information about the file or directory.
-  * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result.
+  * \param FillFindStreamData Callback invoked with each \ref DOKAN_STREAM_DATA
+  *        entry and \a DokanFileInfo (returns \c STATUS_SUCCESS to continue,
+  *        \c STATUS_BUFFER_OVERFLOW to stop, or an \c NT_ERROR status on
+  *        failure; stop and return that status when it is not
+  *        \c STATUS_SUCCESS).
+  * \param DokanFileInfo Information about the file or directory; also passed to
+  *        \a FillFindStreamData.
+  * \return \c STATUS_SUCCESS on success, \c STATUS_BUFFER_OVERFLOW if the
+  *         output buffer filled, or an NTSTATUS appropriate to the request
+  *         result.
   */
   NTSTATUS(DOKAN_CALLBACK *FindStreams)(
       _In_ LPCWSTR FileName,
       _In_ PFillFindStreamData FillFindStreamData,
-      _In_ PVOID FindStreamContext,
       _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
 } DOKAN_OPERATIONS, *PDOKAN_OPERATIONS;

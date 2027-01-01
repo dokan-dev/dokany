@@ -95,13 +95,16 @@ DokanSetBasicInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
     return STATUS_NOT_IMPLEMENTED;
   }
 
+  // Copy field by field: DOKAN_BASIC_INFORMATION places StructSize at offset 0
+  // and FileAttributes at offset 4, unlike WDK FILE_BASIC_INFORMATION.
   DOKAN_BASIC_INFORMATION dokanBasicInfo;
   ZeroMemory(&dokanBasicInfo, sizeof(dokanBasicInfo));
+  dokanBasicInfo.StructSize = (ULONG)sizeof(dokanBasicInfo);
+  dokanBasicInfo.FileAttributes = basicInfo->FileAttributes;
   dokanBasicInfo.CreationTime = basicInfo->CreationTime;
   dokanBasicInfo.LastAccessTime = basicInfo->LastAccessTime;
   dokanBasicInfo.LastWriteTime = basicInfo->LastWriteTime;
   dokanBasicInfo.ChangeTime = basicInfo->ChangeTime;
-  dokanBasicInfo.FileAttributes = basicInfo->FileAttributes;
 
   return DokanOperations->SetFileBasicInformation(FileName, &dokanBasicInfo,
                                                   FileInfo);
@@ -149,10 +152,15 @@ DokanSetDispositionInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
     DOKAN_FILE_INFORMATION dokanFileInfo;
     DOKAN_FILE_INFO nestedFileInfo = *FileInfo;
     ZeroMemory(&dokanFileInfo, sizeof(DOKAN_FILE_INFORMATION));
+    dokanFileInfo.StructSize = (ULONG)sizeof(DOKAN_FILE_INFORMATION);
     nestedFileInfo.Flags |= DOKAN_FILE_INFO_FLAG_NESTED;
     result = DokanOperations->GetFileInformation(FileName, &dokanFileInfo,
                                                  &nestedFileInfo);
 
+    if (result == STATUS_SUCCESS &&
+        !DokanValidateFileInformation(&dokanFileInfo)) {
+      return STATUS_INVALID_PARAMETER;
+    }
     if (result == STATUS_SUCCESS &&
         (dokanFileInfo.FileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
       return STATUS_CANNOT_DELETE;

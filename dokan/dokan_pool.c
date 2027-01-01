@@ -396,6 +396,7 @@ PDOKAN_IO_EVENT PopIoEventBuffer() {
 VOID PushIoEventBuffer(PDOKAN_IO_EVENT IoEvent) {
   assert(IoEvent);
   assert(IoEvent->FillFindContext == NULL);
+  assert(IoEvent->FillStreamContext == NULL);
   EnterCriticalSection(&g_IoEventBufferCriticalSection);
   {
     if (DokanVector_GetCount(g_IoEventBufferPool) < DOKAN_IO_EVENT_POOL_SIZE) {

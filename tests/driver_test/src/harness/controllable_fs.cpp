@@ -994,6 +994,7 @@ NTSTATUS ControllableFs::HandleFindFiles(LPCWSTR file_name,
       const Node &child = nodes_.at(entry.second);
       SnapshotEntry item;
       item.name = LeafName(child.display_path);
+      item.data.StructSize = sizeof(item.data);
       item.data.FileAttributes = child.attributes;
       item.data.CreationTime = child.creation_time;
       item.data.LastAccessTime = child.last_access_time;
@@ -1009,8 +1010,9 @@ NTSTATUS ControllableFs::HandleFindFiles(LPCWSTR file_name,
   }
   for (auto &item : entries) {
     item.data.FileName = item.name.c_str();
-    if (fill_find_data(&item.data, info) != 0) {
-      return STATUS_INSUFFICIENT_RESOURCES;
+    const NTSTATUS fill_status = fill_find_data(&item.data, info);
+    if (fill_status != STATUS_SUCCESS) {
+      return fill_status;
     }
   }
   return STATUS_SUCCESS;

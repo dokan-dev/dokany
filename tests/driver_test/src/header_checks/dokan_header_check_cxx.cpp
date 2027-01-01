@@ -328,6 +328,119 @@ template <typename T>
 concept HasProcessingContext = requires(const T &v) { v.ProcessingContext; };
 static_assert(!HasProcessingContext<DOKAN_FILE_INFO>);
 
+// Metadata struct layouts (0 implicit padding even under ambient pack(1)) and
+// unified NTSTATUS fill-callback signatures.
+static_assert(DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS == (1u << 0));
+#if DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS != 1u || \
+    DOKAN_BASIC_INFORMATION_V3_0_SIZE != 40u ||   \
+    DOKAN_FILE_INFORMATION_V3_0_SIZE != 80u
+#error "Metadata ABI macros must evaluate cleanly in #if expressions"
+#endif
+#if defined(_WIN64) || defined(__LP64__)
+#if DOKAN_FIND_DATA_V3_0_SIZE != 88u || DOKAN_STREAM_DATA_V3_0_SIZE != 40u
+#error "64-bit FIND_DATA/STREAM_DATA V3_0_SIZE mismatch in #if"
+#endif
+#else
+#if DOKAN_FIND_DATA_V3_0_SIZE != 80u || DOKAN_STREAM_DATA_V3_0_SIZE != 32u
+#error "32-bit FIND_DATA/STREAM_DATA V3_0_SIZE mismatch in #if"
+#endif
+#endif
+
+static_assert(sizeof(DOKAN_BASIC_INFORMATION) == 40u);
+static_assert((sizeof(DOKAN_BASIC_INFORMATION) & 7u) == 0u);
+static_assert(DOKAN_BASIC_INFORMATION_V3_0_SIZE ==
+              sizeof(DOKAN_BASIC_INFORMATION));
+static_assert(offsetof(DOKAN_BASIC_INFORMATION, StructSize) == 0u);
+static_assert(offsetof(DOKAN_BASIC_INFORMATION, FileAttributes) == 4u);
+static_assert(offsetof(DOKAN_BASIC_INFORMATION, CreationTime) == 8u);
+static_assert(offsetof(DOKAN_BASIC_INFORMATION, LastAccessTime) == 16u);
+static_assert(offsetof(DOKAN_BASIC_INFORMATION, LastWriteTime) == 24u);
+static_assert(offsetof(DOKAN_BASIC_INFORMATION, ChangeTime) == 32u);
+static_assert(offsetof(DOKAN_BASIC_INFORMATION, ChangeTime) +
+                  sizeof(LARGE_INTEGER) ==
+              sizeof(DOKAN_BASIC_INFORMATION));
+static_assert(
+    std::is_same_v<decltype(DOKAN_BASIC_INFORMATION::StructSize), ULONG>);
+static_assert(
+    std::is_same_v<decltype(DOKAN_BASIC_INFORMATION::FileAttributes), ULONG>);
+
+static_assert(sizeof(DOKAN_FILE_INFORMATION) == 80u);
+static_assert((sizeof(DOKAN_FILE_INFORMATION) & 7u) == 0u);
+static_assert(DOKAN_FILE_INFORMATION_V3_0_SIZE ==
+              sizeof(DOKAN_FILE_INFORMATION));
+static_assert(offsetof(DOKAN_FILE_INFORMATION, StructSize) == 0u);
+static_assert(offsetof(DOKAN_FILE_INFORMATION, Flags) == 4u);
+static_assert(offsetof(DOKAN_FILE_INFORMATION, FileAttributes) == 8u);
+static_assert(offsetof(DOKAN_FILE_INFORMATION, NumberOfLinks) == 12u);
+static_assert(offsetof(DOKAN_FILE_INFORMATION, CreationTime) == 16u);
+static_assert(offsetof(DOKAN_FILE_INFORMATION, LastAccessTime) == 24u);
+static_assert(offsetof(DOKAN_FILE_INFORMATION, LastWriteTime) == 32u);
+static_assert(offsetof(DOKAN_FILE_INFORMATION, ChangeTime) == 40u);
+static_assert(offsetof(DOKAN_FILE_INFORMATION, AllocationSize) == 48u);
+static_assert(offsetof(DOKAN_FILE_INFORMATION, EndOfFile) == 56u);
+static_assert(offsetof(DOKAN_FILE_INFORMATION, FileIndex) == 64u);
+static_assert(offsetof(DOKAN_FILE_INFORMATION, ReparseTag) == 72u);
+static_assert(offsetof(DOKAN_FILE_INFORMATION, EffectiveAccess) == 76u);
+static_assert(offsetof(DOKAN_FILE_INFORMATION, EffectiveAccess) +
+                  sizeof(ACCESS_MASK) ==
+              sizeof(DOKAN_FILE_INFORMATION));
+static_assert(
+    std::is_same_v<decltype(DOKAN_FILE_INFORMATION::StructSize), ULONG>);
+static_assert(std::is_same_v<decltype(DOKAN_FILE_INFORMATION::Flags), ULONG>);
+static_assert(std::is_same_v<decltype(DOKAN_FILE_INFORMATION::EffectiveAccess),
+                             ACCESS_MASK>);
+
+static_assert(sizeof(DOKAN_FIND_DATA) == (sizeof(void *) == 8 ? 88u : 80u));
+static_assert(sizeof(DOKAN_FIND_DATA) == 72u + 2u * sizeof(PVOID));
+static_assert((sizeof(DOKAN_FIND_DATA) & 7u) == 0u);
+static_assert(DOKAN_FIND_DATA_V3_0_SIZE == sizeof(DOKAN_FIND_DATA));
+static_assert(offsetof(DOKAN_FIND_DATA, StructSize) == 0u);
+static_assert(offsetof(DOKAN_FIND_DATA, Flags) == 4u);
+static_assert(offsetof(DOKAN_FIND_DATA, FileAttributes) == 8u);
+static_assert(offsetof(DOKAN_FIND_DATA, ReparseTag) == 12u);
+static_assert(offsetof(DOKAN_FIND_DATA, CreationTime) == 16u);
+static_assert(offsetof(DOKAN_FIND_DATA, LastAccessTime) == 24u);
+static_assert(offsetof(DOKAN_FIND_DATA, LastWriteTime) == 32u);
+static_assert(offsetof(DOKAN_FIND_DATA, ChangeTime) == 40u);
+static_assert(offsetof(DOKAN_FIND_DATA, AllocationSize) == 48u);
+static_assert(offsetof(DOKAN_FIND_DATA, EndOfFile) == 56u);
+static_assert(offsetof(DOKAN_FIND_DATA, FileIndex) == 64u);
+static_assert(offsetof(DOKAN_FIND_DATA, FileName) == 72u);
+static_assert(offsetof(DOKAN_FIND_DATA, ReservedPtr) == 72u + sizeof(void *));
+static_assert(offsetof(DOKAN_FIND_DATA, ReservedPtr) + sizeof(PVOID) ==
+              sizeof(DOKAN_FIND_DATA));
+static_assert(std::is_same_v<decltype(DOKAN_FIND_DATA::StructSize), ULONG>);
+static_assert(std::is_same_v<decltype(DOKAN_FIND_DATA::Flags), ULONG>);
+static_assert(std::is_same_v<decltype(DOKAN_FIND_DATA::FileName), LPCWSTR>);
+static_assert(std::is_same_v<decltype(DOKAN_FIND_DATA::ReservedPtr), PVOID>);
+
+static_assert(sizeof(DOKAN_STREAM_DATA) == (sizeof(void *) == 8 ? 40u : 32u));
+static_assert(sizeof(DOKAN_STREAM_DATA) == 24u + 2u * sizeof(PVOID));
+static_assert((sizeof(DOKAN_STREAM_DATA) & 7u) == 0u);
+static_assert(DOKAN_STREAM_DATA_V3_0_SIZE == sizeof(DOKAN_STREAM_DATA));
+static_assert(offsetof(DOKAN_STREAM_DATA, StructSize) == 0u);
+static_assert(offsetof(DOKAN_STREAM_DATA, Flags) == 4u);
+static_assert(offsetof(DOKAN_STREAM_DATA, StreamSize) == 8u);
+static_assert(offsetof(DOKAN_STREAM_DATA, StreamAllocationSize) == 16u);
+static_assert(offsetof(DOKAN_STREAM_DATA, StreamName) == 24u);
+static_assert(offsetof(DOKAN_STREAM_DATA, ReservedPtr) == 24u + sizeof(void *));
+static_assert(offsetof(DOKAN_STREAM_DATA, ReservedPtr) + sizeof(PVOID) ==
+              sizeof(DOKAN_STREAM_DATA));
+static_assert(std::is_same_v<decltype(DOKAN_STREAM_DATA::StructSize), ULONG>);
+static_assert(std::is_same_v<decltype(DOKAN_STREAM_DATA::Flags), ULONG>);
+static_assert(std::is_same_v<decltype(DOKAN_STREAM_DATA::StreamName), LPCWSTR>);
+static_assert(std::is_same_v<decltype(DOKAN_STREAM_DATA::ReservedPtr), PVOID>);
+
+static_assert(std::is_same_v<PFillFindData,
+                             NTSTATUS(__stdcall *)(const DOKAN_FIND_DATA *,
+                                                   const DOKAN_FILE_INFO *)>);
+static_assert(std::is_same_v<PFillFindStreamData,
+                             NTSTATUS(__stdcall *)(const DOKAN_STREAM_DATA *,
+                                                   const DOKAN_FILE_INFO *)>);
+static_assert(std::is_same_v<decltype(DOKAN_OPERATIONS::FindStreams),
+                             NTSTATUS(__stdcall *)(LPCWSTR, PFillFindStreamData,
+                                                   const DOKAN_FILE_INFO *)>);
+
 // DOKAN_OPERATIONS layout (104 B on Win32, 200 B on x64/ARM64, 0 tail padding).
 static_assert(sizeof(DOKAN_OPERATIONS) == (sizeof(void *) == 8 ? 200u : 104u));
 static_assert(DOKAN_OPERATIONS_V3_0_SIZE == sizeof(DOKAN_OPERATIONS));

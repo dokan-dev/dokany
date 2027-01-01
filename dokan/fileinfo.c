@@ -28,6 +28,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <assert.h>
 #include <limits.h>
 #include <stddef.h>
+#include <string.h>
 #include <wchar.h>
 
 #define DOKAN_MAX_STREAM_NAME_CHARS (USHRT_MAX / sizeof(WCHAR))
@@ -35,10 +36,78 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 C_ASSERT(sizeof(DOKAN_NT_FILE_STANDARD_LINK_INFORMATION) == 12);
 C_ASSERT(sizeof(DOKAN_NT_FILE_STAT_INFORMATION) == 72);
 C_ASSERT(sizeof(DOKAN_NT_FILE_STAT_LX_INFORMATION) == 96);
-C_ASSERT(sizeof(DOKAN_FILE_INFORMATION) == 72);
-C_ASSERT(sizeof(DOKAN_FIND_DATA) == 72);
-C_ASSERT(sizeof(DOKAN_BASIC_INFORMATION) == 40);
-C_ASSERT(sizeof(DOKAN_STREAM_DATA) == 24);
+C_ASSERT(sizeof(DOKAN_BASIC_INFORMATION) == DOKAN_BASIC_INFORMATION_V3_0_SIZE);
+C_ASSERT(sizeof(DOKAN_BASIC_INFORMATION) == 40u);
+C_ASSERT((sizeof(DOKAN_BASIC_INFORMATION) & 7u) == 0u);
+_Static_assert(_Alignof(DOKAN_BASIC_INFORMATION) == 8u,
+               "DOKAN_BASIC_INFORMATION must be 8-byte aligned");
+C_ASSERT(offsetof(DOKAN_BASIC_INFORMATION, StructSize) == 0u);
+C_ASSERT(offsetof(DOKAN_BASIC_INFORMATION, FileAttributes) == 4u);
+C_ASSERT(offsetof(DOKAN_BASIC_INFORMATION, CreationTime) == 8u);
+C_ASSERT(offsetof(DOKAN_BASIC_INFORMATION, LastAccessTime) == 16u);
+C_ASSERT(offsetof(DOKAN_BASIC_INFORMATION, LastWriteTime) == 24u);
+C_ASSERT(offsetof(DOKAN_BASIC_INFORMATION, ChangeTime) == 32u);
+C_ASSERT(offsetof(DOKAN_BASIC_INFORMATION, ChangeTime) +
+             sizeof(LARGE_INTEGER) ==
+         sizeof(DOKAN_BASIC_INFORMATION));
+
+C_ASSERT(DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS == (1u << 0));
+C_ASSERT(sizeof(DOKAN_FILE_INFORMATION) == DOKAN_FILE_INFORMATION_V3_0_SIZE);
+C_ASSERT(sizeof(DOKAN_FILE_INFORMATION) == 80u);
+C_ASSERT((sizeof(DOKAN_FILE_INFORMATION) & 7u) == 0u);
+_Static_assert(_Alignof(DOKAN_FILE_INFORMATION) == 8u,
+               "DOKAN_FILE_INFORMATION must be 8-byte aligned");
+C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, StructSize) == 0u);
+C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, Flags) == 4u);
+C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, FileAttributes) == 8u);
+C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, NumberOfLinks) == 12u);
+C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, CreationTime) == 16u);
+C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, LastAccessTime) == 24u);
+C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, LastWriteTime) == 32u);
+C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, ChangeTime) == 40u);
+C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, AllocationSize) == 48u);
+C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, EndOfFile) == 56u);
+C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, FileIndex) == 64u);
+C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, ReparseTag) == 72u);
+C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, EffectiveAccess) == 76u);
+C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, EffectiveAccess) +
+             sizeof(ACCESS_MASK) ==
+         sizeof(DOKAN_FILE_INFORMATION));
+
+C_ASSERT(sizeof(DOKAN_FIND_DATA) == DOKAN_FIND_DATA_V3_0_SIZE);
+C_ASSERT(sizeof(DOKAN_FIND_DATA) == 72u + 2u * sizeof(PVOID));
+C_ASSERT((sizeof(DOKAN_FIND_DATA) & 7u) == 0u);
+_Static_assert(_Alignof(DOKAN_FIND_DATA) == 8u,
+               "DOKAN_FIND_DATA must be 8-byte aligned");
+C_ASSERT(offsetof(DOKAN_FIND_DATA, StructSize) == 0u);
+C_ASSERT(offsetof(DOKAN_FIND_DATA, Flags) == 4u);
+C_ASSERT(offsetof(DOKAN_FIND_DATA, FileAttributes) == 8u);
+C_ASSERT(offsetof(DOKAN_FIND_DATA, ReparseTag) == 12u);
+C_ASSERT(offsetof(DOKAN_FIND_DATA, CreationTime) == 16u);
+C_ASSERT(offsetof(DOKAN_FIND_DATA, LastAccessTime) == 24u);
+C_ASSERT(offsetof(DOKAN_FIND_DATA, LastWriteTime) == 32u);
+C_ASSERT(offsetof(DOKAN_FIND_DATA, ChangeTime) == 40u);
+C_ASSERT(offsetof(DOKAN_FIND_DATA, AllocationSize) == 48u);
+C_ASSERT(offsetof(DOKAN_FIND_DATA, EndOfFile) == 56u);
+C_ASSERT(offsetof(DOKAN_FIND_DATA, FileIndex) == 64u);
+C_ASSERT(offsetof(DOKAN_FIND_DATA, FileName) == 72u);
+C_ASSERT(offsetof(DOKAN_FIND_DATA, ReservedPtr) == 72u + sizeof(PVOID));
+C_ASSERT(offsetof(DOKAN_FIND_DATA, ReservedPtr) + sizeof(PVOID) ==
+         sizeof(DOKAN_FIND_DATA));
+
+C_ASSERT(sizeof(DOKAN_STREAM_DATA) == DOKAN_STREAM_DATA_V3_0_SIZE);
+C_ASSERT(sizeof(DOKAN_STREAM_DATA) == 24u + 2u * sizeof(PVOID));
+C_ASSERT((sizeof(DOKAN_STREAM_DATA) & 7u) == 0u);
+_Static_assert(_Alignof(DOKAN_STREAM_DATA) == 8u,
+               "DOKAN_STREAM_DATA must be 8-byte aligned");
+C_ASSERT(offsetof(DOKAN_STREAM_DATA, StructSize) == 0u);
+C_ASSERT(offsetof(DOKAN_STREAM_DATA, Flags) == 4u);
+C_ASSERT(offsetof(DOKAN_STREAM_DATA, StreamSize) == 8u);
+C_ASSERT(offsetof(DOKAN_STREAM_DATA, StreamAllocationSize) == 16u);
+C_ASSERT(offsetof(DOKAN_STREAM_DATA, StreamName) == 24u);
+C_ASSERT(offsetof(DOKAN_STREAM_DATA, ReservedPtr) == 24u + sizeof(PVOID));
+C_ASSERT(offsetof(DOKAN_STREAM_DATA, ReservedPtr) + sizeof(PVOID) ==
+         sizeof(DOKAN_STREAM_DATA));
 // Bounded by DOKAN_MAX_STREAM_NAME_CHARS, so header + StreamNameLength and its
 // 8-byte QuadAlign cannot overflow ULONG.
 C_ASSERT(FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamName) +
@@ -83,8 +152,12 @@ LARGE_INTEGER DokanResolveAllocationSize(LARGE_INTEGER AllocationSize,
   return resolved;
 }
 
-ACCESS_MASK DokanResolveEffectiveAccess(ACCESS_MASK EffectiveAccess) {
-  return EffectiveAccess != 0 ? EffectiveAccess : FILE_ALL_ACCESS;
+ACCESS_MASK DokanResolveEffectiveAccess(ULONG Flags,
+                                        ACCESS_MASK EffectiveAccess) {
+  if ((Flags & DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS) == 0u) {
+    return FILE_ALL_ACCESS;
+  }
+  return EffectiveAccess;
 }
 
 VOID DokanFillFileId128(ULONG64 FileIndex, FILE_ID_128 *FileId) {
@@ -321,22 +394,22 @@ DokanFillFileStandardLinkInfo(PDOKAN_NT_FILE_STANDARD_LINK_INFORMATION LinkInfo,
   return STATUS_SUCCESS;
 }
 
-#define DOKAN_FILL_STAT_COMMON(Dest, FileInfo, DokanOptions)                   \
-  do {                                                                         \
-    (Dest)->FileId.QuadPart = (LONGLONG)(FileInfo)->FileIndex;                 \
-    (Dest)->CreationTime = (FileInfo)->CreationTime;                           \
-    (Dest)->LastAccessTime = (FileInfo)->LastAccessTime;                       \
-    (Dest)->LastWriteTime = (FileInfo)->LastWriteTime;                         \
-    (Dest)->ChangeTime = DokanResolveChangeTime((FileInfo)->ChangeTime,        \
-                                                (FileInfo)->LastWriteTime);    \
-    (Dest)->AllocationSize = DokanResolveAllocationSize(                       \
-        (FileInfo)->AllocationSize, (FileInfo)->EndOfFile, (DokanOptions));    \
-    (Dest)->EndOfFile = (FileInfo)->EndOfFile;                                 \
-    (Dest)->FileAttributes = (FileInfo)->FileAttributes;                       \
-    (Dest)->ReparseTag = (FileInfo)->ReparseTag;                               \
-    (Dest)->NumberOfLinks = (FileInfo)->NumberOfLinks;                         \
-    (Dest)->EffectiveAccess =                                                  \
-        DokanResolveEffectiveAccess((FileInfo)->EffectiveAccess);              \
+#define DOKAN_FILL_STAT_COMMON(Dest, FileInfo, DokanOptions)                \
+  do {                                                                      \
+    (Dest)->FileId.QuadPart = (LONGLONG)(FileInfo)->FileIndex;              \
+    (Dest)->CreationTime = (FileInfo)->CreationTime;                        \
+    (Dest)->LastAccessTime = (FileInfo)->LastAccessTime;                    \
+    (Dest)->LastWriteTime = (FileInfo)->LastWriteTime;                      \
+    (Dest)->ChangeTime = DokanResolveChangeTime((FileInfo)->ChangeTime,     \
+                                                (FileInfo)->LastWriteTime); \
+    (Dest)->AllocationSize = DokanResolveAllocationSize(                    \
+        (FileInfo)->AllocationSize, (FileInfo)->EndOfFile, (DokanOptions)); \
+    (Dest)->EndOfFile = (FileInfo)->EndOfFile;                              \
+    (Dest)->FileAttributes = (FileInfo)->FileAttributes;                    \
+    (Dest)->ReparseTag = (FileInfo)->ReparseTag;                            \
+    (Dest)->NumberOfLinks = (FileInfo)->NumberOfLinks;                      \
+    (Dest)->EffectiveAccess = DokanResolveEffectiveAccess(                  \
+        (FileInfo)->Flags, (FileInfo)->EffectiveAccess);                    \
   } while (0)
 
 NTSTATUS
@@ -401,30 +474,69 @@ static ULONG GetQueryResultBufferSize(PDOKAN_IO_EVENT IoEvent) {
                                             : allocBufferSize;
 }
 
-static BOOL WINAPI
-DokanFillFindStreamData(_In_ const DOKAN_STREAM_DATA *FindStreamData,
-                        _In_ PVOID FindStreamContext) {
-  PDOKAN_FIND_STREAM_CONTEXT context =
-      (PDOKAN_FIND_STREAM_CONTEXT)FindStreamContext;
-  if (context == NULL || context->Overflowed ||
-      context->EntryError != STATUS_SUCCESS) {
-    return FALSE;
+static _Success_(return == STATUS_SUCCESS) NTSTATUS
+    ValidateAndCopyStreamData(_In_opt_ const DOKAN_STREAM_DATA *FindStreamData,
+                              _Out_ PDOKAN_STREAM_DATA Snapshot,
+                              _Out_ size_t *OutNameChars) {
+  if (FindStreamData == NULL) {
+    return STATUS_INVALID_PARAMETER;
   }
-
-  if (FindStreamData == NULL || FindStreamData->StreamName == NULL) {
-    context->EntryError = STATUS_INVALID_PARAMETER;
-    return FALSE;
+  const ULONG structSize = FindStreamData->StructSize;
+  if (structSize < DOKAN_STREAM_DATA_V3_0_SIZE || (structSize & 7u) != 0u) {
+    return STATUS_INVALID_PARAMETER;
   }
-
+  // Copy the 3.0 prefix once before checking fields so caller memory is not
+  // re-read after validation (C_ASSERT above pins sizeof == V3_0_SIZE).
+  memcpy(Snapshot, FindStreamData, DOKAN_STREAM_DATA_V3_0_SIZE);
+  if (Snapshot->Flags != 0u || Snapshot->ReservedPtr != NULL ||
+      Snapshot->StreamName == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (structSize > sizeof(DOKAN_STREAM_DATA) &&
+      !DokanIsZeroByteRange((const UCHAR *)FindStreamData,
+                            sizeof(DOKAN_STREAM_DATA), (size_t)structSize)) {
+    return STATUS_INVALID_PARAMETER;
+  }
   size_t nameChars =
-      wcsnlen(FindStreamData->StreamName, DOKAN_MAX_STREAM_NAME_CHARS + 1);
+      wcsnlen(Snapshot->StreamName, DOKAN_MAX_STREAM_NAME_CHARS + 1);
   if (nameChars == 0) {
-    context->EntryError = STATUS_INVALID_PARAMETER;
-    return FALSE;
+    return STATUS_INVALID_PARAMETER;
   }
   if (nameChars > DOKAN_MAX_STREAM_NAME_CHARS) {
-    context->EntryError = STATUS_NAME_TOO_LONG;
-    return FALSE;
+    return STATUS_NAME_TOO_LONG;
+  }
+  Snapshot->StructSize = (ULONG)sizeof(*Snapshot);
+  *OutNameChars = nameChars;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS DOKAN_CALLBACK
+DokanFillFindStreamData(_In_ const DOKAN_STREAM_DATA *FindStreamData,
+                        _In_ const DOKAN_FILE_INFO *DokanFileInfo) {
+  if (DokanFileInfo == NULL || DokanFileInfo->DokanContext == 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  const DOKAN_IO_EVENT *callerEvent =
+      (const DOKAN_IO_EVENT *)(UINT_PTR)DokanFileInfo->DokanContext;
+  PDOKAN_FIND_STREAM_CONTEXT context =
+      (PDOKAN_FIND_STREAM_CONTEXT)callerEvent->FillStreamContext;
+  if (context == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (context->EntryError != STATUS_SUCCESS) {
+    return context->EntryError;
+  }
+  if (context->Overflowed) {
+    return STATUS_BUFFER_OVERFLOW;
+  }
+
+  DOKAN_STREAM_DATA snapshot;
+  size_t nameChars = 0;
+  NTSTATUS status =
+      ValidateAndCopyStreamData(FindStreamData, &snapshot, &nameChars);
+  if (status != STATUS_SUCCESS) {
+    context->EntryError = status;
+    return status;
   }
 
   PDOKAN_IO_EVENT ioEvent = context->IoEvent;
@@ -433,7 +545,8 @@ DokanFillFindStreamData(_In_ const DOKAN_STREAM_DATA *FindStreamData,
   ULONG streamNameLength = (ULONG)(nameChars * sizeof(WCHAR));
   ULONG unalignedSize = headerBytes + streamNameLength;
 
-  PCHAR baseBuffer = (PCHAR)ioEvent->EventResult->Buffer;
+  PCHAR baseBuffer =
+      (PCHAR)ioEvent->EventResult + offsetof(EVENT_INFORMATION, Buffer);
   ULONG entryOffset = 0;
 
   if (context->HasEntries) {
@@ -441,12 +554,12 @@ DokanFillFindStreamData(_In_ const DOKAN_STREAM_DATA *FindStreamData,
     if (context->LastEntryOffset > resultBufferSize ||
         prevAlignedSize > resultBufferSize - context->LastEntryOffset) {
       context->Overflowed = TRUE;
-      return FALSE;
+      return STATUS_BUFFER_OVERFLOW;
     }
     entryOffset = context->LastEntryOffset + prevAlignedSize;
     if (unalignedSize > resultBufferSize - entryOffset) {
       context->Overflowed = TRUE;
-      return FALSE;
+      return STATUS_BUFFER_OVERFLOW;
     }
     if (prevAlignedSize > context->LastUnalignedSize) {
       RtlZeroMemory(baseBuffer + context->LastEntryOffset +
@@ -457,24 +570,24 @@ DokanFillFindStreamData(_In_ const DOKAN_STREAM_DATA *FindStreamData,
         ->NextEntryOffset = prevAlignedSize;
   } else if (unalignedSize > resultBufferSize) {
     context->Overflowed = TRUE;
-    return FALSE;
+    return STATUS_BUFFER_OVERFLOW;
   }
 
   PFILE_STREAM_INFORMATION streamInfo =
       (PFILE_STREAM_INFORMATION)(baseBuffer + entryOffset);
   streamInfo->NextEntryOffset = 0;
   streamInfo->StreamNameLength = streamNameLength;
-  RtlCopyMemory(streamInfo->StreamName, FindStreamData->StreamName,
+  RtlCopyMemory(baseBuffer + entryOffset + headerBytes, snapshot.StreamName,
                 streamNameLength);
-  streamInfo->StreamSize = FindStreamData->StreamSize;
+  streamInfo->StreamSize = snapshot.StreamSize;
   streamInfo->StreamAllocationSize = DokanResolveAllocationSize(
-      FindStreamData->StreamAllocationSize, FindStreamData->StreamSize,
+      snapshot.StreamAllocationSize, snapshot.StreamSize,
       ioEvent->DokanInstance->DokanOptions);
 
   context->LastEntryOffset = entryOffset;
   context->LastUnalignedSize = unalignedSize;
   context->HasEntries = TRUE;
-  return TRUE;
+  return STATUS_SUCCESS;
 }
 
 static VOID DokanEndDispatchGetFileInformation(
@@ -701,9 +814,10 @@ VOID DispatchQueryInformation(PDOKAN_IO_EVENT IoEvent) {
       findStreamContext.Overflowed = FALSE;
       findStreamContext.EntryError = STATUS_SUCCESS;
 
+      IoEvent->FillStreamContext = &findStreamContext;
       status = IoEvent->DokanInstance->DokanOperations->FindStreams(
-          fileName->Buffer, DokanFillFindStreamData, &findStreamContext,
-          &IoEvent->DokanFileInfo);
+          fileName->Buffer, &DokanFillFindStreamData, &IoEvent->DokanFileInfo);
+      IoEvent->FillStreamContext = NULL;
       DokanFilenameStringRelease(fileName);
       DokanEndDispatchFindStreams(&findStreamContext, status);
       return;
@@ -712,8 +826,13 @@ VOID DispatchQueryInformation(PDOKAN_IO_EVENT IoEvent) {
     }
   } else if (IoEvent->DokanInstance->DokanOperations->GetFileInformation) {
     ZeroMemory(&dokanFileInfo, sizeof(DOKAN_FILE_INFORMATION));
+    dokanFileInfo.StructSize = (ULONG)sizeof(DOKAN_FILE_INFORMATION);
     status = IoEvent->DokanInstance->DokanOperations->GetFileInformation(
         fileName->Buffer, &dokanFileInfo, &IoEvent->DokanFileInfo);
+    if (status == STATUS_SUCCESS &&
+        !DokanValidateFileInformation(&dokanFileInfo)) {
+      status = STATUS_INVALID_PARAMETER;
+    }
     DokanEndDispatchGetFileInformation(IoEvent, &dokanFileInfo, fileName,
                                        status);
     return;

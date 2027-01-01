@@ -75,6 +75,30 @@ C_ASSERT((sizeof(DOKAN_MOUNT_POINT_INFO) & 7u) == 0u);
 C_ASSERT(sizeof(EVENT_MOUNT_POINT_INFO) ==
          DOKAN_EVENT_MOUNT_POINT_INFO_V3_0_SIZE);
 
+BOOL DokanIsZeroByteRange(const UCHAR *Bytes, size_t Start, size_t End) {
+  for (size_t i = Start; i < End; ++i) {
+    if (Bytes[i] != 0u) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+BOOL DokanValidateFileInformation(
+    _In_opt_ const DOKAN_FILE_INFORMATION *FileInfo) {
+  if (FileInfo == NULL) {
+    return FALSE;
+  }
+  if ((FileInfo->Flags & ~DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS) != 0u) {
+    return FALSE;
+  }
+  if ((FileInfo->Flags & DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS) == 0u &&
+      FileInfo->EffectiveAccess != 0u) {
+    return FALSE;
+  }
+  return TRUE;
+}
+
 ULONG64 DokanBuildEventStartFlags(_In_ ULONG64 Options,
                                   _In_ BOOL AllowIpcBatching,
                                   _In_ BOOL DriveLetterInUse) {
@@ -906,6 +930,7 @@ BOOL DokanSetupIoEventForProcessing(PDOKAN_IO_EVENT IoEvent) {
 
   IoEvent->DokanOpenInfo = NULL;
   IoEvent->FillFindContext = NULL;
+  IoEvent->FillStreamContext = NULL;
   RtlZeroMemory(&IoEvent->DokanFileInfo, sizeof(IoEvent->DokanFileInfo));
   IoEvent->DokanFileInfo.StructSize = sizeof(DOKAN_FILE_INFO);
   IoEvent->DokanFileInfo.DokanContext = (ULONG64)(UINT_PTR)IoEvent;

@@ -47,6 +47,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -5792,6 +5793,761 @@ TEST(FileInfoSuite, RawCleanupOutcomeConcurrentDocAndDispositionOrdering) {
           DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING, /*expect_pending=*/false));
     }
   });
+}
+
+// ---------------------------------------------------------------------------
+// Metadata StructSize, HAS_EFFECTIVE_ACCESS, and PFillFindStreamData contract
+// ---------------------------------------------------------------------------
+
+enum class FileInfoContractMode : int {
+  kDefault = 0,
+  kClearZero,
+  kHasEffectiveAccessZero,
+  kHasEffectiveAccessReadOnly,
+  kClearNonZeroAccess,
+  kUnknownFlagBit1,
+  kUnknownFlagBit31WithValid,
+};
+
+constexpr ACCESS_MASK kReadOnlyEffectiveAccess =
+    FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
+struct FileInfoContractState {
+  DOKAN_OPERATIONS orig{};
+  DWORD self_pid = ::GetCurrentProcessId();
+  std::atomic<FileInfoContractMode> ea_mode{FileInfoContractMode::kDefault};
+  std::atomic<FileInfoContractMode> disp_mode{FileInfoContractMode::kDefault};
+  std::atomic<bool> record_basic{false};
+  std::atomic<int> bad_init_count{0};
+  std::atomic<int> ea_calls{0};
+  std::atomic<int> nested_disp_gfi_calls{0};
+  std::atomic<int> set_disp_calls{0};
+  std::mutex mu;
+  ULONG last_nested_struct_size = 0u;
+  bool last_nested_body_zero = false;
+  std::vector<DOKAN_BASIC_INFORMATION> basic_records;
+};
+
+bool IsDokanFileInfoBodyZero(const DOKAN_FILE_INFORMATION &info) noexcept {
+  const auto *raw = reinterpret_cast<const uint8_t *>(&info);
+  for (size_t i = sizeof(info.StructSize); i < sizeof(info); ++i) {
+    if (raw[i] != 0u) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void ApplyFileInfoContractMode(FileInfoContractMode mode,
+                               PDOKAN_FILE_INFORMATION buf) noexcept {
+  switch (mode) {
+    case FileInfoContractMode::kDefault:
+    case FileInfoContractMode::kClearZero:
+      buf->Flags = 0u;
+      buf->EffectiveAccess = 0u;
+      break;
+    case FileInfoContractMode::kHasEffectiveAccessZero:
+      buf->Flags = DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS;
+      buf->EffectiveAccess = 0u;
+      break;
+    case FileInfoContractMode::kHasEffectiveAccessReadOnly:
+      buf->Flags = DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS;
+      buf->EffectiveAccess = kReadOnlyEffectiveAccess;
+      break;
+    case FileInfoContractMode::kClearNonZeroAccess:
+      buf->Flags = 0u;
+      buf->EffectiveAccess = FILE_READ_DATA;
+      break;
+    case FileInfoContractMode::kUnknownFlagBit1:
+      buf->Flags = 1u << 1;
+      buf->EffectiveAccess = 0u;
+      break;
+    case FileInfoContractMode::kUnknownFlagBit31WithValid:
+      buf->Flags = DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS | (1u << 31);
+      buf->EffectiveAccess = 0u;
+      break;
+  }
+}
+
+NTSTATUS DOKAN_CALLBACK ContractGetFileInfo(LPCWSTR path,
+                                            PDOKAN_FILE_INFORMATION buf,
+                                            const DOKAN_FILE_INFO *info) {
+  auto st = std::static_pointer_cast<FileInfoContractState>(
+      ControllableFs::UserDataFromInfo(info));
+  if (buf == nullptr) {
+    st->bad_init_count.fetch_add(1, std::memory_order_release);
+    return STATUS_INVALID_PARAMETER;
+  }
+  const bool body_zero = IsDokanFileInfoBodyZero(*buf);
+  if (buf->StructSize != DOKAN_FILE_INFORMATION_V3_0_SIZE || !body_zero) {
+    st->bad_init_count.fetch_add(1, std::memory_order_release);
+  }
+  const ULONG initial_size = buf->StructSize;
+  const NTSTATUS rc = st->orig.GetFileInformation(path, buf, info);
+  if (rc != STATUS_SUCCESS || info->ProcessId != st->self_pid) {
+    return rc;
+  }
+  const std::wstring key = ControllableFs::NormalizeKey(path);
+  if (key == L"\\EA_TARGET.BIN") {
+    const FileInfoContractMode mode =
+        st->ea_mode.load(std::memory_order_acquire);
+    if (mode != FileInfoContractMode::kDefault) {
+      ApplyFileInfoContractMode(mode, buf);
+      st->ea_calls.fetch_add(1, std::memory_order_release);
+    }
+  } else if (key == L"\\DISP_TARGET.BIN" &&
+             (info->Flags & DOKAN_FILE_INFO_FLAG_NESTED) != 0u) {
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->last_nested_struct_size = initial_size;
+      st->last_nested_body_zero = body_zero;
+    }
+    ApplyFileInfoContractMode(st->disp_mode.load(std::memory_order_acquire),
+                              buf);
+    st->nested_disp_gfi_calls.fetch_add(1, std::memory_order_release);
+  }
+  return rc;
+}
+
+NTSTATUS DOKAN_CALLBACK
+ContractSetBasicInfo(LPCWSTR path, const DOKAN_BASIC_INFORMATION *basic,
+                     const DOKAN_FILE_INFO *info) {
+  auto st = std::static_pointer_cast<FileInfoContractState>(
+      ControllableFs::UserDataFromInfo(info));
+  if (basic == nullptr) {
+    st->bad_init_count.fetch_add(1, std::memory_order_release);
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (basic->StructSize != DOKAN_BASIC_INFORMATION_V3_0_SIZE) {
+    st->bad_init_count.fetch_add(1, std::memory_order_release);
+  } else if (st->record_basic.load(std::memory_order_acquire) &&
+             info->ProcessId == st->self_pid &&
+             ControllableFs::NormalizeKey(path) == L"\\BASIC_TARGET.BIN") {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->basic_records.push_back(*basic);
+  }
+  return st->orig.SetFileBasicInformation(path, basic, info);
+}
+
+NTSTATUS DOKAN_CALLBACK ContractSetDisposition(LPCWSTR path, ULONG flags,
+                                               const DOKAN_FILE_INFO *info) {
+  auto st = std::static_pointer_cast<FileInfoContractState>(
+      ControllableFs::UserDataFromInfo(info));
+  if (info->ProcessId == st->self_pid &&
+      ControllableFs::NormalizeKey(path) == L"\\DISP_TARGET.BIN") {
+    st->set_disp_calls.fetch_add(1, std::memory_order_release);
+  }
+  return st->orig.SetFileDisposition(path, flags, info);
+}
+
+void VerifyFileStatEffectiveAccess(HANDLE h_ea, FileInfoContractState *st) {
+  struct StatCase {
+    const char *label;
+    FileInfoContractMode mode;
+    NTSTATUS expected_status;
+    ACCESS_MASK expected_access;
+  };
+  const StatCase kCases[] = {
+      {"clear_defaults_all", FileInfoContractMode::kClearZero, STATUS_SUCCESS,
+       FILE_ALL_ACCESS},
+      {"flag_preserves_zero", FileInfoContractMode::kHasEffectiveAccessZero,
+       STATUS_SUCCESS, 0u},
+      {"flag_preserves_ro", FileInfoContractMode::kHasEffectiveAccessReadOnly,
+       STATUS_SUCCESS, kReadOnlyEffectiveAccess},
+      {"clear_nonzero_rejected", FileInfoContractMode::kClearNonZeroAccess,
+       STATUS_INVALID_PARAMETER, 0u},
+      {"unknown_bit1_rejected", FileInfoContractMode::kUnknownFlagBit1,
+       STATUS_INVALID_PARAMETER, 0u},
+      {"unknown_bit31_rejected",
+       FileInfoContractMode::kUnknownFlagBit31WithValid,
+       STATUS_INVALID_PARAMETER, 0u},
+  };
+  for (const auto &tc : kCases) {
+    SCOPED_TRACE(tc.label);
+    st->ea_mode.store(tc.mode, std::memory_order_release);
+    const auto stat_res = QueryFixedFileInfo<fstest::nt::FileStatInfo>(
+        h_ea, FileInfoClass::FileStatInformation);
+    const auto stat_lx_res = QueryFixedFileInfo<fstest::nt::FileStatLxInfo>(
+        h_ea, FileInfoClass::FileStatLxInformation);
+    st->ea_mode.store(FileInfoContractMode::kDefault,
+                      std::memory_order_release);
+    EXPECT_EQ(stat_res.status, tc.expected_status)
+        << FormatNtStatus(stat_res.status);
+    EXPECT_EQ(stat_lx_res.status, tc.expected_status)
+        << FormatNtStatus(stat_lx_res.status);
+    if (tc.expected_status == STATUS_SUCCESS && stat_res.ok() &&
+        stat_lx_res.ok()) {
+      EXPECT_EQ(stat_res.value->effective_access, tc.expected_access);
+      EXPECT_EQ(stat_lx_res.value->effective_access, tc.expected_access);
+    }
+  }
+}
+
+void VerifySetBasicInfoLayout(const ScopedMount &mount,
+                              FileInfoContractState *st) {
+  auto h_basic = CreateWin32File(
+      mount.Path(L"basic_target.bin"),
+      FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(h_basic.ok()) << FormatWin32Error(h_basic.error);
+
+  fstest::nt::FileBasicInfo first{};
+  std::memset(&first, 0xCC, sizeof(first));
+  first.creation_time.QuadPart = 0x01D9111122223333LL;
+  first.last_access_time.QuadPart = 0x01D9444455556666LL;
+  first.last_write_time.QuadPart = 0x01D9777788889999LL;
+  first.change_time.QuadPart = 0x01D9AAAABBBBCCCCLL;
+  first.file_attributes = FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN;
+
+  fstest::nt::FileBasicInfo sentinels{};
+  sentinels.creation_time.QuadPart = -1;
+  sentinels.last_access_time.QuadPart = -2;
+  sentinels.last_write_time.QuadPart = 0;
+  sentinels.change_time.QuadPart = -1;
+  sentinels.file_attributes = 0u;
+
+  st->record_basic.store(true, std::memory_order_release);
+  const auto r1 = SetFixedFileInfo(h_basic.value->get(),
+                                   FileInfoClass::FileBasicInformation, first);
+  const auto r2 = SetFixedFileInfo(
+      h_basic.value->get(), FileInfoClass::FileBasicInformation, sentinels);
+  st->record_basic.store(false, std::memory_order_release);
+  EXPECT_EQ(r1.status, STATUS_SUCCESS) << FormatNtStatus(r1.status);
+  EXPECT_EQ(r2.status, STATUS_SUCCESS) << FormatNtStatus(r2.status);
+
+  std::lock_guard<std::mutex> lock(st->mu);
+  ASSERT_EQ(st->basic_records.size(), 2u);
+  EXPECT_EQ(st->basic_records[0].StructSize, 40u);
+  EXPECT_EQ(st->basic_records[0].FileAttributes,
+            static_cast<ULONG>(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN));
+  EXPECT_EQ(st->basic_records[0].CreationTime.QuadPart, 0x01D9111122223333LL);
+  EXPECT_EQ(st->basic_records[0].LastAccessTime.QuadPart, 0x01D9444455556666LL);
+  EXPECT_EQ(st->basic_records[0].LastWriteTime.QuadPart, 0x01D9777788889999LL);
+  EXPECT_EQ(st->basic_records[0].ChangeTime.QuadPart, 0x01D9AAAABBBBCCCCLL);
+
+  EXPECT_EQ(st->basic_records[1].StructSize, 40u);
+  EXPECT_EQ(st->basic_records[1].FileAttributes, 0u);
+  EXPECT_EQ(st->basic_records[1].CreationTime.QuadPart, -1);
+  EXPECT_EQ(st->basic_records[1].LastAccessTime.QuadPart, -2);
+  EXPECT_EQ(st->basic_records[1].LastWriteTime.QuadPart, 0);
+  EXPECT_EQ(st->basic_records[1].ChangeTime.QuadPart, -1);
+}
+
+TEST(FileInfoSuite, GetFileInformationStructSizeAndEffectiveAccessContract) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"FileInfoAbiVol");
+  fs->SeedFile(L"\\ea_target.bin", {'e', 'a'});
+  fs->SeedFile(L"\\basic_target.bin", {'b'});
+  fs->SeedFile(L"\\disp_target.bin", {'d'});
+
+  auto st = std::make_shared<FileInfoContractState>();
+  fs->SetUserData(st);
+
+  MountConfig cfg;
+  cfg.customize_ops = [st](DOKAN_OPERATIONS *ops) {
+    st->orig = *ops;
+    ops->GetFileInformation = ContractGetFileInfo;
+    ops->SetFileBasicInformation = ContractSetBasicInfo;
+    ops->SetFileDisposition = ContractSetDisposition;
+  };
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  // Open before arming ea_mode so open-time minifilter queries succeed.
+  auto h_ea = CreateWin32File(mount.Path(L"ea_target.bin"),
+                              FILE_READ_ATTRIBUTES | FILE_READ_EA | SYNCHRONIZE,
+                              kShareAll, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(h_ea.ok()) << FormatWin32Error(h_ea.error);
+
+  // Flag/EffectiveAccess validation applies on every info class (all OS builds,
+  // including Windows Server 2016 before FileStatInformation).
+  const std::pair<FileInfoContractMode, NTSTATUS> kBasicCases[] = {
+      {FileInfoContractMode::kClearZero, STATUS_SUCCESS},
+      {FileInfoContractMode::kHasEffectiveAccessZero, STATUS_SUCCESS},
+      {FileInfoContractMode::kHasEffectiveAccessReadOnly, STATUS_SUCCESS},
+      {FileInfoContractMode::kClearNonZeroAccess, STATUS_INVALID_PARAMETER},
+      {FileInfoContractMode::kUnknownFlagBit1, STATUS_INVALID_PARAMETER},
+      {FileInfoContractMode::kUnknownFlagBit31WithValid,
+       STATUS_INVALID_PARAMETER},
+  };
+  for (const auto &[mode, expected] : kBasicCases) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    const int before = st->ea_calls.load(std::memory_order_acquire);
+    st->ea_mode.store(mode, std::memory_order_release);
+    const auto res = QueryFixedFileInfo<fstest::nt::FileBasicInfo>(
+        h_ea.value->get(), FileInfoClass::FileBasicInformation);
+    st->ea_mode.store(FileInfoContractMode::kDefault,
+                      std::memory_order_release);
+    EXPECT_GT(st->ea_calls.load(std::memory_order_acquire), before);
+    EXPECT_EQ(res.status, expected) << FormatNtStatus(res.status);
+  }
+
+  if (fstest::core::GetOsInfo().build >= fstest::core::kBuildWin10_1809) {
+    ASSERT_NO_FATAL_FAILURE(
+        VerifyFileStatEffectiveAccess(h_ea.value->get(), st.get()));
+  } else {
+    ::testing::Test::RecordProperty("file_stat_skipped",
+                                    "requires_win10_1809_plus");
+  }
+  h_ea.value->reset();
+
+  ASSERT_NO_FATAL_FAILURE(VerifySetBasicInfoLayout(mount, st.get()));
+
+  // Nested GetFileInformation in dokan/setfile.c receives StructSize == 80 and
+  // rejects invalid Flags / unflagged EffectiveAccess before
+  // SetFileDisposition.
+  auto h_disp =
+      CreateWin32File(mount.Path(L"disp_target.bin"),
+                      DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(h_disp.ok()) << FormatWin32Error(h_disp.error);
+  for (const FileInfoContractMode bad_mode :
+       {FileInfoContractMode::kUnknownFlagBit1,
+        FileInfoContractMode::kClearNonZeroAccess}) {
+    st->disp_mode.store(bad_mode, std::memory_order_release);
+    const auto r = SetDisposition(h_disp.value->get(), true);
+    EXPECT_EQ(r.status, STATUS_INVALID_PARAMETER) << FormatNtStatus(r.status);
+    EXPECT_EQ(st->set_disp_calls.load(std::memory_order_acquire), 0);
+  }
+  st->disp_mode.store(FileInfoContractMode::kHasEffectiveAccessZero,
+                      std::memory_order_release);
+  const auto ok_disp = SetDisposition(h_disp.value->get(), true);
+  EXPECT_EQ(ok_disp.status, STATUS_SUCCESS) << FormatNtStatus(ok_disp.status);
+  EXPECT_EQ(st->set_disp_calls.load(std::memory_order_acquire), 1);
+  EXPECT_GE(st->nested_disp_gfi_calls.load(std::memory_order_acquire), 3);
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    EXPECT_EQ(st->last_nested_struct_size, 80u);
+    EXPECT_TRUE(st->last_nested_body_zero);
+  }
+  h_disp.value->reset();
+
+  EXPECT_EQ(st->bad_init_count.load(std::memory_order_acquire), 0);
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+enum class StreamFillCase : int {
+  kIdle = 0,
+  kNullStreamDataIgnoreError,
+  kNullFileInfoAndZeroCtx,
+  kStructSizeZero,
+  kStructSizeZeroReturnOverflow,
+  kStructSizeShort,
+  kStructSizeMisaligned4,
+  kStructSizeMisaligned1,
+  kNonZeroTailFirstByte,
+  kNonZeroTailLastByte,
+  kNonZeroFlags,
+  kNonNullReservedPtr,
+  kNullStreamName,
+  kEmptyStreamName,
+  kNameTooLongAndLatch,
+  kZeroedExtendedTail,
+  kOverflowPropagate,
+  kOverflowReturnSuccess,
+};
+
+struct StreamFillState {
+  DOKAN_OPERATIONS orig{};
+  DWORD self_pid = ::GetCurrentProcessId();
+  std::atomic<StreamFillCase> mode{StreamFillCase::kIdle};
+  std::atomic<PFillFindStreamData> saved_fill{nullptr};
+  std::atomic<bool> probe_fill_in_gfi{false};
+  std::atomic<NTSTATUS> gfi_fill_rc{STATUS_SUCCESS};
+  std::atomic<int> bad_file_info_count{0};
+  std::mutex mu;
+  std::vector<NTSTATUS> fill_rcs;
+};
+
+constexpr size_t kStreamExtTailBytes = 16u;
+static_assert(offsetof(fstest::nt::FileStreamInfo, stream_name) == 24u);
+static_assert(sizeof(fstest::nt::FileStreamInfo) == 32u);
+
+NTSTATUS InvokeExtendedStreamFill(PFillFindStreamData fill,
+                                  const DOKAN_STREAM_DATA &entry,
+                                  size_t dirty_tail_offset, uint8_t dirty_byte,
+                                  const DOKAN_FILE_INFO *info) {
+  constexpr size_t kTotal = sizeof(DOKAN_STREAM_DATA) + kStreamExtTailBytes;
+  static_assert((kTotal % sizeof(uint64_t)) == 0u);
+  std::vector<uint64_t> words(kTotal / sizeof(uint64_t), 0u);
+  auto *raw = reinterpret_cast<uint8_t *>(words.data());
+  std::memcpy(raw, &entry, sizeof(entry));
+  if (dirty_byte != 0u && dirty_tail_offset < kStreamExtTailBytes) {
+    raw[sizeof(DOKAN_STREAM_DATA) + dirty_tail_offset] = dirty_byte;
+  }
+  return fill(reinterpret_cast<const DOKAN_STREAM_DATA *>(raw), info);
+}
+
+NTSTATUS RunSingleInvalidStreamCase(StreamFillCase mode,
+                                    PFillFindStreamData fill,
+                                    const DOKAN_FILE_INFO *info,
+                                    std::vector<NTSTATUS> *rcs) {
+  int sentinel = 0;
+  DOKAN_STREAM_DATA entry{};
+  entry.StructSize = static_cast<ULONG>(sizeof(entry));
+  entry.StreamSize.QuadPart = 10;
+  entry.StreamName = L"::$DATA";
+  size_t dirty_off = 0u;
+  uint8_t dirty_byte = 0u;
+
+  switch (mode) {
+    case StreamFillCase::kStructSizeZero:
+    case StreamFillCase::kStructSizeZeroReturnOverflow:
+      entry.StructSize = 0u;
+      break;
+    case StreamFillCase::kStructSizeShort:
+      entry.StructSize = DOKAN_STREAM_DATA_V3_0_SIZE - 8u;
+      break;
+    case StreamFillCase::kStructSizeMisaligned4:
+      entry.StructSize = DOKAN_STREAM_DATA_V3_0_SIZE + 4u;
+      break;
+    case StreamFillCase::kStructSizeMisaligned1:
+      entry.StructSize = DOKAN_STREAM_DATA_V3_0_SIZE + 1u;
+      break;
+    case StreamFillCase::kNonZeroTailFirstByte:
+      entry.StructSize =
+          static_cast<ULONG>(sizeof(entry) + kStreamExtTailBytes);
+      dirty_byte = 0x01u;
+      break;
+    case StreamFillCase::kNonZeroTailLastByte:
+      entry.StructSize =
+          static_cast<ULONG>(sizeof(entry) + kStreamExtTailBytes);
+      dirty_off = kStreamExtTailBytes - 1u;
+      dirty_byte = 0x80u;
+      break;
+    case StreamFillCase::kNonZeroFlags:
+      entry.Flags = 1u;
+      break;
+    case StreamFillCase::kNonNullReservedPtr:
+      entry.ReservedPtr = &sentinel;
+      break;
+    case StreamFillCase::kNullStreamName:
+      entry.StreamName = nullptr;
+      break;
+    case StreamFillCase::kEmptyStreamName:
+      entry.StreamName = L"";
+      break;
+    default:
+      return STATUS_INTERNAL_ERROR;
+  }
+  const NTSTATUS rc =
+      InvokeExtendedStreamFill(fill, entry, dirty_off, dirty_byte, info);
+  rcs->push_back(rc);
+  if (mode == StreamFillCase::kStructSizeZeroReturnOverflow) {
+    return STATUS_BUFFER_OVERFLOW;
+  }
+  return rc;
+}
+
+NTSTATUS RunStreamFillCase(StreamFillCase mode, PFillFindStreamData fill,
+                           const DOKAN_FILE_INFO *info,
+                           std::vector<NTSTATUS> *rcs) {
+  DOKAN_STREAM_DATA def{};
+  def.StructSize = static_cast<ULONG>(sizeof(def));
+  def.StreamSize.QuadPart = 10;
+  def.StreamAllocationSize.QuadPart = DOKAN_ALLOCATION_SIZE_ZERO;
+  def.StreamName = L"::$DATA";
+
+  if (mode == StreamFillCase::kNullStreamDataIgnoreError) {
+    rcs->push_back(fill(nullptr, info));
+    return STATUS_SUCCESS;
+  }
+  if (mode == StreamFillCase::kNullFileInfoAndZeroCtx) {
+    DOKAN_FILE_INFO zero_ctx = *info;
+    zero_ctx.DokanContext = 0u;
+    rcs->push_back(fill(&def, nullptr));
+    rcs->push_back(fill(&def, &zero_ctx));
+    const NTSTATUS ok_rc = fill(&def, info);
+    rcs->push_back(ok_rc);
+    return ok_rc;
+  }
+  if (mode == StreamFillCase::kNameTooLongAndLatch) {
+    const std::wstring long_name(32768u, L'a');
+    DOKAN_STREAM_DATA too_long = def;
+    too_long.StreamName = long_name.c_str();
+    rcs->push_back(fill(&too_long, info));
+    rcs->push_back(fill(&def, info));
+    return STATUS_SUCCESS;
+  }
+  if (mode == StreamFillCase::kZeroedExtendedTail) {
+    def.StructSize = static_cast<ULONG>(sizeof(def) + kStreamExtTailBytes);
+    const NTSTATUS rc1 = InvokeExtendedStreamFill(fill, def, 0u, 0u, info);
+    rcs->push_back(rc1);
+    DOKAN_STREAM_DATA ext{};
+    ext.StructSize = static_cast<ULONG>(sizeof(ext) + kStreamExtTailBytes);
+    ext.StreamSize.QuadPart = 20;
+    ext.StreamAllocationSize.QuadPart = 0;
+    ext.StreamName = L":ext:$DATA";
+    const NTSTATUS rc2 = InvokeExtendedStreamFill(fill, ext, 0u, 0u, info);
+    rcs->push_back(rc2);
+    return rc1 != STATUS_SUCCESS ? rc1 : rc2;
+  }
+  if (mode == StreamFillCase::kOverflowPropagate ||
+      mode == StreamFillCase::kOverflowReturnSuccess) {
+    DOKAN_STREAM_DATA second{};
+    second.StructSize = static_cast<ULONG>(sizeof(second));
+    second.StreamSize.QuadPart = 30;
+    second.StreamName = L":second:$DATA";
+    const NTSTATUS rc1 = fill(&def, info);
+    const NTSTATUS rc2 = fill(&second, info);
+    const NTSTATUS rc3 = fill(&def, info);
+    rcs->push_back(rc1);
+    rcs->push_back(rc2);
+    rcs->push_back(rc3);
+    if (mode == StreamFillCase::kOverflowReturnSuccess) {
+      return STATUS_SUCCESS;
+    }
+    return rc1 != STATUS_SUCCESS ? rc1 : rc2;
+  }
+  return RunSingleInvalidStreamCase(mode, fill, info, rcs);
+}
+
+NTSTATUS DOKAN_CALLBACK ContractFindStreams(LPCWSTR path,
+                                            PFillFindStreamData fill,
+                                            const DOKAN_FILE_INFO *info) {
+  if (info == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  auto st = std::static_pointer_cast<StreamFillState>(
+      ControllableFs::UserDataFromInfo(info));
+  if (info->StructSize != sizeof(DOKAN_FILE_INFO) || info->DokanContext == 0u ||
+      info->FcbId == 0u || info->Flags != 0u || info->Reserved0 != 0u ||
+      info->ReservedPtr != nullptr) {
+    st->bad_file_info_count.fetch_add(1, std::memory_order_release);
+  }
+  st->saved_fill.store(fill, std::memory_order_release);
+  if (info->ProcessId != st->self_pid ||
+      ControllableFs::NormalizeKey(path) != L"\\STREAMS.BIN") {
+    return STATUS_SUCCESS;
+  }
+  const StreamFillCase mode = st->mode.load(std::memory_order_acquire);
+  if (mode == StreamFillCase::kIdle) {
+    return STATUS_SUCCESS;
+  }
+  std::vector<NTSTATUS> rcs;
+  const NTSTATUS ret = RunStreamFillCase(mode, fill, info, &rcs);
+  std::lock_guard<std::mutex> lock(st->mu);
+  st->fill_rcs = std::move(rcs);
+  return ret;
+}
+
+NTSTATUS DOKAN_CALLBACK StreamProbeGetFileInfo(LPCWSTR path,
+                                               PDOKAN_FILE_INFORMATION buf,
+                                               const DOKAN_FILE_INFO *info) {
+  auto st = std::static_pointer_cast<StreamFillState>(
+      ControllableFs::UserDataFromInfo(info));
+  if (st->probe_fill_in_gfi.load(std::memory_order_acquire) &&
+      info->ProcessId == st->self_pid &&
+      ControllableFs::NormalizeKey(path) == L"\\STREAMS.BIN") {
+    const PFillFindStreamData fill =
+        st->saved_fill.load(std::memory_order_acquire);
+    if (fill != nullptr) {
+      DOKAN_STREAM_DATA entry{};
+      entry.StructSize = static_cast<ULONG>(sizeof(entry));
+      entry.StreamName = L"::$DATA";
+      st->gfi_fill_rc.store(fill(&entry, info), std::memory_order_release);
+    }
+  }
+  return st->orig.GetFileInformation(path, buf, info);
+}
+
+NTSTATUS QueryStreamsRaw(HANDLE h, StreamFillState *st, StreamFillCase mode,
+                         ULONG buf_len, std::vector<uint64_t> *words_out,
+                         ULONG_PTR *info_out, std::vector<NTSTATUS> *rcs_out) {
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->fill_rcs.clear();
+  }
+  words_out->assign((static_cast<size_t>(buf_len) + 7u) / sizeof(uint64_t), 0u);
+  fstest::nt::IoStatusBlock iosb{};
+  iosb.information = 0xDEADBEEFu;
+  st->mode.store(mode, std::memory_order_release);
+  const NTSTATUS status = fstest::core::Ntdll().NtQueryInformationFile(
+      h, &iosb, words_out->data(), buf_len,
+      FileInfoClass::FileStreamInformation);
+  st->mode.store(StreamFillCase::kIdle, std::memory_order_release);
+  *info_out = iosb.information;
+  std::lock_guard<std::mutex> lock(st->mu);
+  *rcs_out = st->fill_rcs;
+  return status;
+}
+
+TEST(FileInfoSuite, FillFindStreamDataValidationAndOverflowContract) {
+  ASSERT_NE(fstest::core::Ntdll().NtQueryInformationFile, nullptr);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"StreamFillAbiVol");
+  fs->SeedFile(L"\\streams.bin", {'s'});
+
+  auto st = std::make_shared<StreamFillState>();
+  fs->SetUserData(st);
+
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_ALT_STREAM;
+  cfg.allocation_unit_size = 4096u;
+  cfg.customize_ops = [st](DOKAN_OPERATIONS *ops) {
+    st->orig = *ops;
+    ops->FindStreams = ContractFindStreams;
+    ops->GetFileInformation = StreamProbeGetFileInfo;
+  };
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  auto h = CreateWin32File(mount.Path(L"streams.bin"),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(h.ok()) << FormatWin32Error(h.error);
+
+  std::vector<uint64_t> words;
+  ULONG_PTR info_bytes = 0u;
+  std::vector<NTSTATUS> rcs;
+
+  const StreamFillCase kInvalidCases[] = {
+      StreamFillCase::kNullStreamDataIgnoreError,
+      StreamFillCase::kStructSizeZero,
+      StreamFillCase::kStructSizeZeroReturnOverflow,
+      StreamFillCase::kStructSizeShort,
+      StreamFillCase::kStructSizeMisaligned4,
+      StreamFillCase::kStructSizeMisaligned1,
+      StreamFillCase::kNonZeroTailFirstByte,
+      StreamFillCase::kNonZeroTailLastByte,
+      StreamFillCase::kNonZeroFlags,
+      StreamFillCase::kNonNullReservedPtr,
+      StreamFillCase::kNullStreamName,
+      StreamFillCase::kEmptyStreamName,
+  };
+  for (const StreamFillCase mode : kInvalidCases) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    const NTSTATUS status = QueryStreamsRaw(h.value->get(), st.get(), mode,
+                                            512u, &words, &info_bytes, &rcs);
+    EXPECT_EQ(status, STATUS_INVALID_PARAMETER) << FormatNtStatus(status);
+    ASSERT_EQ(rcs.size(), 1u);
+    EXPECT_EQ(rcs[0], STATUS_INVALID_PARAMETER);
+  }
+
+  // NULL DokanFileInfo and DokanContext == 0 return STATUS_INVALID_PARAMETER
+  // without poisoning the active dispatch's FillStreamContext.
+  {
+    const NTSTATUS status = QueryStreamsRaw(
+        h.value->get(), st.get(), StreamFillCase::kNullFileInfoAndZeroCtx, 512u,
+        &words, &info_bytes, &rcs);
+    ASSERT_EQ(status, STATUS_SUCCESS) << FormatNtStatus(status);
+    ASSERT_EQ(rcs.size(), 3u);
+    EXPECT_EQ(rcs[0], STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(rcs[1], STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(rcs[2], STATUS_SUCCESS);
+    ASSERT_LE(static_cast<size_t>(info_bytes), size_t{512});
+    const auto parsed = fstest::core::ParseStreamInfoBuffer(
+        std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t *>(words.data()),
+            static_cast<size_t>(info_bytes)),
+        &error);
+    ASSERT_TRUE(error.empty()) << error;
+    ASSERT_EQ(parsed.size(), 1u);
+    EXPECT_EQ(parsed[0].name, L"::$DATA");
+  }
+
+  // Overlong StreamName latches STATUS_NAME_TOO_LONG for subsequent calls and
+  // overrides a STATUS_SUCCESS return from FindStreams.
+  {
+    const NTSTATUS status = QueryStreamsRaw(
+        h.value->get(), st.get(), StreamFillCase::kNameTooLongAndLatch, 512u,
+        &words, &info_bytes, &rcs);
+    EXPECT_EQ(status, STATUS_NAME_TOO_LONG) << FormatNtStatus(status);
+    ASSERT_EQ(rcs.size(), 2u);
+    EXPECT_EQ(rcs[0], STATUS_NAME_TOO_LONG);
+    EXPECT_EQ(rcs[1], STATUS_NAME_TOO_LONG);
+  }
+
+  // Zeroed extended 3.x tail is accepted and preserves stream metadata.
+  {
+    const NTSTATUS status = QueryStreamsRaw(h.value->get(), st.get(),
+                                            StreamFillCase::kZeroedExtendedTail,
+                                            512u, &words, &info_bytes, &rcs);
+    ASSERT_EQ(status, STATUS_SUCCESS) << FormatNtStatus(status);
+    ASSERT_EQ(rcs.size(), 2u);
+    EXPECT_EQ(rcs[0], STATUS_SUCCESS);
+    EXPECT_EQ(rcs[1], STATUS_SUCCESS);
+    ASSERT_LE(static_cast<size_t>(info_bytes), size_t{512});
+    const auto parsed = fstest::core::ParseStreamInfoBuffer(
+        std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t *>(words.data()),
+            static_cast<size_t>(info_bytes)),
+        &error);
+    ASSERT_TRUE(error.empty()) << error;
+    ASSERT_EQ(parsed.size(), 2u);
+    EXPECT_EQ(parsed[0].name, L"::$DATA");
+    EXPECT_EQ(parsed[0].size, 10);
+    EXPECT_EQ(parsed[0].allocation_size, 0);
+    EXPECT_EQ(parsed[1].name, L":ext:$DATA");
+    EXPECT_EQ(parsed[1].size, 20);
+    EXPECT_EQ(parsed[1].allocation_size, 4096);
+  }
+
+  // Full stream buffer returns STATUS_BUFFER_OVERFLOW on first entry (32 B <
+  // 24 + 14 = 38 B), on 8-byte alignment boundary (38 B < QuadAlign(38) = 40),
+  // and on second entry (48 B and 80 B < 40 + 50 = 90 B), both propagated and
+  // promoted. At 80 B, the trailing 38 B ::$DATA call would fit (40 + 38 = 78
+  // <= 80) without the overflow latch, so rcs[2] and info_bytes == 38 verify
+  // that overflow stays latched.
+  {
+    const NTSTATUS status = QueryStreamsRaw(h.value->get(), st.get(),
+                                            StreamFillCase::kOverflowPropagate,
+                                            32u, &words, &info_bytes, &rcs);
+    EXPECT_EQ(status, STATUS_BUFFER_OVERFLOW) << FormatNtStatus(status);
+    EXPECT_EQ(info_bytes, 0u);
+    ASSERT_EQ(rcs.size(), 3u);
+    EXPECT_EQ(rcs[0], STATUS_BUFFER_OVERFLOW);
+    EXPECT_EQ(rcs[1], STATUS_BUFFER_OVERFLOW);
+    EXPECT_EQ(rcs[2], STATUS_BUFFER_OVERFLOW);
+  }
+  for (const auto &[mode, len] :
+       std::array<std::pair<StreamFillCase, ULONG>, 5>{
+           {{StreamFillCase::kOverflowPropagate, 38u},
+            {StreamFillCase::kOverflowPropagate, 48u},
+            {StreamFillCase::kOverflowReturnSuccess, 48u},
+            {StreamFillCase::kOverflowPropagate, 80u},
+            {StreamFillCase::kOverflowReturnSuccess, 80u}}}) {
+    SCOPED_TRACE(len);
+    SCOPED_TRACE(static_cast<int>(mode));
+    const NTSTATUS status = QueryStreamsRaw(h.value->get(), st.get(), mode, len,
+                                            &words, &info_bytes, &rcs);
+    ASSERT_EQ(status, STATUS_BUFFER_OVERFLOW) << FormatNtStatus(status);
+    EXPECT_EQ(info_bytes, 38u);
+    ASSERT_EQ(rcs.size(), 3u);
+    EXPECT_EQ(rcs[0], STATUS_SUCCESS);
+    EXPECT_EQ(rcs[1], STATUS_BUFFER_OVERFLOW);
+    EXPECT_EQ(rcs[2], STATUS_BUFFER_OVERFLOW);
+    ASSERT_LE(static_cast<size_t>(info_bytes), static_cast<size_t>(len));
+    const auto parsed = fstest::core::ParseStreamInfoBuffer(
+        std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t *>(words.data()),
+            static_cast<size_t>(info_bytes)),
+        &error);
+    ASSERT_TRUE(error.empty()) << error;
+    ASSERT_EQ(parsed.size(), 1u);
+    EXPECT_EQ(parsed[0].name, L"::$DATA");
+    EXPECT_EQ(parsed[0].size, 10);
+    EXPECT_EQ(parsed[0].allocation_size, 0);
+  }
+
+  // Calling PFillFindStreamData with a live non-FindStreams DOKAN_FILE_INFO
+  // (FillStreamContext == NULL) returns STATUS_INVALID_PARAMETER.
+  ASSERT_NE(st->saved_fill.load(std::memory_order_acquire), nullptr);
+  st->probe_fill_in_gfi.store(true, std::memory_order_release);
+  const auto gfi = QueryFixedFileInfo<fstest::nt::FileBasicInfo>(
+      h.value->get(), FileInfoClass::FileBasicInformation);
+  st->probe_fill_in_gfi.store(false, std::memory_order_release);
+  EXPECT_EQ(gfi.status, STATUS_SUCCESS) << FormatNtStatus(gfi.status);
+  EXPECT_EQ(st->gfi_fill_rc.load(std::memory_order_acquire),
+            STATUS_INVALID_PARAMETER);
+
+  h.value->reset();
+  EXPECT_EQ(st->bad_file_info_count.load(std::memory_order_acquire), 0);
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 }  // namespace

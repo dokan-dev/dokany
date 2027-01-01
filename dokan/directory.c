@@ -178,37 +178,74 @@ static VOID DokanWriteDirectoryEntry(FILE_INFORMATION_CLASS DirectoryInfo,
  * \struct DOKAN_FILL_FIND_CONTEXT
  * \brief Per-dispatch fill context stored on DOKAN_IO_EVENT.FillFindContext
  * (resolved from DOKAN_FILE_INFO.DokanContext) so DokanFillFileData can latch
- * allocation or validation failures even when a filesystem ignores its non-zero
- * return value.
+ * allocation or validation failures even when a filesystem ignores its
+ * NTSTATUS return value.
  */
 typedef struct _DOKAN_FILL_FIND_CONTEXT {
   /** Destination directory list collecting packed entries for the chunk. */
   PDOKAN_DIR_LIST DirList;
   /**
    * Non-zero NTSTATUS latched if DokanFillFileData fails
-   * (STATUS_NO_MEMORY, STATUS_INVALID_PARAMETER, or STATUS_NAME_TOO_LONG).
+   * (STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, or
+   * STATUS_NAME_TOO_LONG).
    */
   NTSTATUS FillError;
 } DOKAN_FILL_FIND_CONTEXT, *PDOKAN_FILL_FIND_CONTEXT;
 
-int WINAPI DokanFillFileData(_In_ const DOKAN_FIND_DATA *FindData,
-                             _In_ const DOKAN_FILE_INFO *FileInfo) {
-  if (FileInfo == NULL || FileInfo->DokanContext == 0) {
-    return 1;
+C_ASSERT(sizeof(DOKAN_FIND_DATA) == DOKAN_FIND_DATA_V3_0_SIZE);
+
+static _Success_(return != FALSE) BOOL
+    ValidateAndCopyFindData(_In_opt_ const DOKAN_FIND_DATA *FindData,
+                            _Out_ PDOKAN_FIND_DATA Snapshot) {
+  if (FindData == NULL) {
+    return FALSE;
+  }
+  const ULONG structSize = FindData->StructSize;
+  if (structSize < DOKAN_FIND_DATA_V3_0_SIZE || (structSize & 7u) != 0u) {
+    return FALSE;
+  }
+  // Copy the 3.0 prefix once before checking fields so caller memory is not
+  // re-read after validation (C_ASSERT above pins sizeof == V3_0_SIZE).
+  memcpy(Snapshot, FindData, DOKAN_FIND_DATA_V3_0_SIZE);
+  if (Snapshot->Flags != 0u || Snapshot->ReservedPtr != NULL) {
+    return FALSE;
+  }
+  if (structSize > sizeof(DOKAN_FIND_DATA) &&
+      !DokanIsZeroByteRange((const UCHAR *)FindData, sizeof(DOKAN_FIND_DATA),
+                            (size_t)structSize)) {
+    return FALSE;
+  }
+  Snapshot->StructSize = (ULONG)sizeof(*Snapshot);
+  return TRUE;
+}
+
+static NTSTATUS DOKAN_CALLBACK
+DokanFillFileData(_In_ const DOKAN_FIND_DATA *FindData,
+                  _In_ const DOKAN_FILE_INFO *DokanFileInfo) {
+  if (DokanFileInfo == NULL || DokanFileInfo->DokanContext == 0) {
+    return STATUS_INVALID_PARAMETER;
   }
   const DOKAN_IO_EVENT *ioEvent =
-      (const DOKAN_IO_EVENT *)(UINT_PTR)FileInfo->DokanContext;
+      (const DOKAN_IO_EVENT *)(UINT_PTR)DokanFileInfo->DokanContext;
   PDOKAN_FILL_FIND_CONTEXT fillContext =
       (PDOKAN_FILL_FIND_CONTEXT)ioEvent->FillFindContext;
-  if (fillContext == NULL || fillContext->FillError != STATUS_SUCCESS) {
-    return 1;
+  if (fillContext == NULL) {
+    return STATUS_INVALID_PARAMETER;
   }
-  NTSTATUS status = DokanDirList_PushBack(fillContext->DirList, FindData);
+  if (fillContext->FillError != STATUS_SUCCESS) {
+    return fillContext->FillError;
+  }
+  DOKAN_FIND_DATA snapshot;
+  if (!ValidateAndCopyFindData(FindData, &snapshot)) {
+    fillContext->FillError = STATUS_INVALID_PARAMETER;
+    return STATUS_INVALID_PARAMETER;
+  }
+  NTSTATUS status = DokanDirList_PushBack(fillContext->DirList, &snapshot);
   if (status != STATUS_SUCCESS) {
     fillContext->FillError = status;
-    return 1;
+    return status;
   }
-  return 0;
+  return STATUS_SUCCESS;
 }
 
 // Write entries from the already-filtered DirList (holding logical 0-based
@@ -376,6 +413,7 @@ static BOOL AddMissingCurrentAndParentFolder(PDOKAN_IO_EVENT IoEvent,
     LARGE_INTEGER sysLi;
 
     ZeroMemory(&findData, sizeof(DOKAN_FIND_DATA));
+    findData.StructSize = (ULONG)sizeof(DOKAN_FIND_DATA);
     findData.FileAttributes = FILE_ATTRIBUTE_DIRECTORY;
     // Folders times should ideally be the real current and parent folder times.
     GetSystemTimeAsFileTime(&systime);

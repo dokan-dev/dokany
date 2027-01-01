@@ -2192,6 +2192,7 @@ static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::GetFileSecurity)>);
 static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::SetFileSecurity)>);
 static_assert(kTakesConstFileInfo<decltype(DOKAN_OPERATIONS::FindStreams)>);
 static_assert(kTakesConstFileInfo<PFillFindData>);
+static_assert(kTakesConstFileInfo<PFillFindStreamData>);
 static_assert(kTakesConstFileInfo<DokanApi::FnResetTimeout>);
 static_assert(kTakesConstFileInfo<DokanApi::FnOpenRequestorToken>);
 static_assert(

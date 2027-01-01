@@ -273,11 +273,13 @@ static NTSTATUS DOKAN_CALLBACK memfs_flushfilebuffers(
 // (including ChangeTime), independent AllocationSize (using
 // DOKAN_ALLOCATION_SIZE_ZERO when AllocationSize == 0 and EndOfFile > 0 so
 // dokan3.dll does not auto-align EndOfFile), and EffectiveAccess evaluated
-// against the node's security descriptor via AccessCheck(..., MAXIMUM_ALLOWED).
+// against the node's security descriptor via AccessCheck(..., MAXIMUM_ALLOWED)
+// with DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS set (preserving literal 0).
 static NTSTATUS DOKAN_CALLBACK
 memfs_getfileinformation(LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer,
                          const DOKAN_FILE_INFO *dokan_file_info) {
-  if (buffer == nullptr) {
+  if (buffer == nullptr ||
+      buffer->StructSize < DOKAN_FILE_INFORMATION_V3_0_SIZE) {
     return STATUS_INVALID_PARAMETER;
   }
   open_handle* handle = get_open_handle(dokan_file_info);
@@ -286,8 +288,7 @@ memfs_getfileinformation(LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer,
   }
 
   const NTSTATUS status = handle->node->fill_file_information(
-      *handle->stream, handle->opener_token.get(), handle->granted_access,
-      buffer);
+      *handle->stream, handle->opener_token.get(), buffer);
   if (status != STATUS_SUCCESS) {
     spdlog::warn(L"GetFileInformation: {} failed status={:#x}", file_name,
                  static_cast<ULONG>(status));
@@ -301,8 +302,8 @@ memfs_getfileinformation(LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer,
 
 // FindFiles contract: with FindFilesWithPattern == nullptr, emits "." / ".."
 // (for non-root directories) and all children (including independent
-// ChangeTime) in one pass, stopping with STATUS_NO_MEMORY if fill_find_data
-// returns non-zero.
+// ChangeTime) in one pass, stopping and returning fill_find_data's NTSTATUS if
+// it returns anything other than STATUS_SUCCESS.
 static NTSTATUS DOKAN_CALLBACK
 memfs_findfiles(LPCWSTR file_name, PFillFindData fill_find_data,
                 ULONG /*find_flags*/, const DOKAN_FILE_INFO *dokan_file_info) {
@@ -328,6 +329,7 @@ memfs_findfiles(LPCWSTR file_name, PFillFindData fill_find_data,
   DOKAN_FIND_DATA find_data;
   for (const auto& entry : entries) {
     ZeroMemory(&find_data, sizeof(DOKAN_FIND_DATA));
+    find_data.StructSize = sizeof(find_data);
     find_data.FileName = entry.name.c_str();
     find_data.FileAttributes = entry.attributes;
     find_data.CreationTime.QuadPart = entry.creation_time;
@@ -337,8 +339,9 @@ memfs_findfiles(LPCWSTR file_name, PFillFindData fill_find_data,
     find_data.EndOfFile.QuadPart = entry.end_of_file;
     find_data.AllocationSize.QuadPart = entry.allocation_size;
     find_data.FileIndex = entry.file_index;
-    if (fill_find_data(&find_data, dokan_file_info) != 0) {
-      return STATUS_NO_MEMORY;
+    const NTSTATUS fill_status = fill_find_data(&find_data, dokan_file_info);
+    if (fill_status != STATUS_SUCCESS) {
+      return fill_status;
     }
   }
   return STATUS_SUCCESS;
@@ -603,10 +606,12 @@ static NTSTATUS DOKAN_CALLBACK memfs_setfilesecurity(
 // FindStreams contract: enumerates "::$DATA" (for regular files) and all named
 // ":name:$DATA" alternate streams on the owning filenode. Returns
 // STATUS_SUCCESS with zero entries for directories without named streams, and
-// STATUS_BUFFER_OVERFLOW when fill_find_stream_data returns FALSE.
-static NTSTATUS DOKAN_CALLBACK memfs_findstreams(
-    LPCWSTR file_name, PFillFindStreamData fill_find_stream_data,
-    PVOID find_stream_context, const DOKAN_FILE_INFO *dokan_file_info) {
+// stops to return fill_find_stream_data's NTSTATUS (such as
+// STATUS_BUFFER_OVERFLOW when the output buffer is full) if it is not
+// STATUS_SUCCESS.
+static NTSTATUS DOKAN_CALLBACK
+memfs_findstreams(LPCWSTR file_name, PFillFindStreamData fill_find_stream_data,
+                  const DOKAN_FILE_INFO *dokan_file_info) {
   if (fill_find_stream_data == nullptr) {
     return STATUS_INVALID_PARAMETER;
   }
@@ -622,11 +627,14 @@ static NTSTATUS DOKAN_CALLBACK memfs_findstreams(
   DOKAN_STREAM_DATA stream_data;
   for (const auto& stream : streams) {
     ZeroMemory(&stream_data, sizeof(DOKAN_STREAM_DATA));
+    stream_data.StructSize = sizeof(stream_data);
     stream_data.StreamName = stream.name.c_str();
     stream_data.StreamSize.QuadPart = stream.size;
     stream_data.StreamAllocationSize.QuadPart = stream.allocation_size;
-    if (!fill_find_stream_data(&stream_data, find_stream_context)) {
-      return STATUS_BUFFER_OVERFLOW;
+    const NTSTATUS fill_status =
+        fill_find_stream_data(&stream_data, dokan_file_info);
+    if (fill_status != STATUS_SUCCESS) {
+      return fill_status;
     }
   }
   return STATUS_SUCCESS;

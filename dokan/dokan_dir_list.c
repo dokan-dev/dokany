@@ -118,6 +118,7 @@ static VOID DokanDirEntry_Init(PDOKAN_DIR_ENTRY Entry,
                                const DOKAN_FIND_DATA *FindData,
                                size_t NameOffset, ULONG NameChars) {
   Entry->Data = *FindData;
+  Entry->Data.StructSize = (ULONG)sizeof(DOKAN_FIND_DATA);
   Entry->Data.FileName = NULL;
   Entry->NameOffset = NameOffset;
   Entry->NameChars = NameChars;
@@ -186,7 +187,7 @@ NTSTATUS DokanDirList_PushBack(PDOKAN_DIR_LIST DirList,
   }
   size_t nameWithNul = nameChars + 1;
   if (!DokanDirList_EnsureCapacity(DirList, 1, nameWithNul)) {
-    return STATUS_NO_MEMORY;
+    return STATUS_INSUFFICIENT_RESOURCES;
   }
   size_t nameOffset = DirList->NamesUsed;
   RtlCopyMemory(DirList->Names + nameOffset, FindData->FileName,
