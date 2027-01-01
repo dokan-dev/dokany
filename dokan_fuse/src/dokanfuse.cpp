@@ -30,6 +30,13 @@ static_assert(sizeof(DOKAN_CREATE_PARAMS) ==
 static_assert(sizeof(DOKAN_CREATE_RESULT) == 32u &&
                   sizeof(DOKAN_CREATE_RESULT) == DOKAN_CREATE_RESULT_V3_0_SIZE,
               "DOKAN_CREATE_RESULT ABI size mismatch");
+static_assert(sizeof(DOKAN_WRITE_RESULT) == 40u &&
+                  sizeof(DOKAN_WRITE_RESULT) == DOKAN_WRITE_RESULT_V3_0_SIZE,
+              "DOKAN_WRITE_RESULT ABI size mismatch");
+static_assert(sizeof(DOKAN_MUTATION_RESULT) == 32u &&
+                  sizeof(DOKAN_MUTATION_RESULT) ==
+                      DOKAN_MUTATION_RESULT_V3_0_SIZE,
+              "DOKAN_MUTATION_RESULT ABI size mismatch");
 static_assert(sizeof(DOKAN_FILE_INFORMATION) == 80u &&
                   sizeof(DOKAN_FILE_INFORMATION) ==
                       DOKAN_FILE_INFORMATION_V3_0_SIZE,
@@ -82,14 +89,15 @@ FuseFindFiles(LPCWSTR FileName,
       impl->find_files(FileName, FillFindData, &WalkDirectoryWithSetFuseContext, DokanFileInfo));
 }
 
-static void DOKAN_CALLBACK FuseCleanup(LPCWSTR FileName,
+static VOID DOKAN_CALLBACK FuseCleanup(LPCWSTR FileName,
+                                       DOKAN_MUTATION_RESULT *Result,
                                        const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
 	  FPRINTF(stderr, "Cleanup: %ls\n\n", FileName);
 
   impl_chain_guard guard(impl, DokanFileInfo->ProcessId);
-  impl->cleanup(FileName, DokanFileInfo);
+  impl->cleanup(FileName, Result, DokanFileInfo);
 }
 
 struct Constant {
@@ -340,7 +348,7 @@ static NTSTATUS DOKAN_CALLBACK FuseCreateFile(LPCWSTR FileName,
   return status;
 }
 
-static void DOKAN_CALLBACK FuseCloseFile(LPCWSTR FileName,
+static VOID DOKAN_CALLBACK FuseCloseFile(LPCWSTR FileName,
                                          const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
@@ -365,7 +373,7 @@ static NTSTATUS DOKAN_CALLBACK FuseReadFile(
 
 static NTSTATUS DOKAN_CALLBACK
 FuseWriteFile(LPCWSTR FileName, LPCVOID Buffer, DWORD NumberOfBytesToWrite,
-              LPDWORD NumberOfBytesWritten, LONGLONG Offset,
+              LONGLONG Offset, DOKAN_WRITE_RESULT *Result,
               const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
@@ -373,9 +381,8 @@ FuseWriteFile(LPCWSTR FileName, LPCVOID Buffer, DWORD NumberOfBytesToWrite,
              Offset, NumberOfBytesToWrite);
 
   impl_chain_guard guard(impl, DokanFileInfo->ProcessId);
-  return errno_to_ntstatus_error(
-      impl->write_file(FileName, Buffer, NumberOfBytesToWrite,
-                       NumberOfBytesWritten, Offset, DokanFileInfo));
+  return errno_to_ntstatus_error(impl->write_file(
+      FileName, Buffer, NumberOfBytesToWrite, Offset, Result, DokanFileInfo));
 }
 
 static NTSTATUS DOKAN_CALLBACK
@@ -475,9 +482,12 @@ FuseSetEndOfFile(LPCWSTR FileName, LONGLONG ByteOffset,
       impl->set_end_of_file(FileName, ByteOffset, DokanFileInfo));
 }
 
-static NTSTATUS DOKAN_CALLBACK
-FuseSetAllocationSize(LPCWSTR FileName, LONGLONG ByteOffset,
-                      const DOKAN_FILE_INFO *DokanFileInfo) {
+static NTSTATUS DOKAN_CALLBACK FuseSetAllocationSize(
+    LPCWSTR FileName, LONGLONG ByteOffset, DOKAN_MUTATION_RESULT *Result,
+    const DOKAN_FILE_INFO *DokanFileInfo) {
+  if (ByteOffset < 0 || Result == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "SetAllocationSize: %ls, %lld\n", FileName, ByteOffset);
@@ -490,20 +500,30 @@ FuseSetAllocationSize(LPCWSTR FileName, LONGLONG ByteOffset,
 
   NTSTATUS ret = errno_to_ntstatus_error(
       impl->get_file_information(FileName, &dokanFileInfo, DokanFileInfo));
-
-  if (ret != 0) {
+  if (ret != STATUS_SUCCESS) {
     return ret;
-  } else if (ByteOffset < dokanFileInfo.EndOfFile.QuadPart) {
-    /* https://msdn.microsoft.com/en-us/library/windows/hardware/ff540232(v=vs.85).aspx
-    * The end-of-file position must always be less than or equal to the
-    * allocation size. If the allocation size is set to a value that is
-    * less than the end - of - file position, the end - of - file position
-    * is automatically adjusted to match the allocation size.*/
-    return errno_to_ntstatus_error(
-        impl->set_end_of_file(FileName, ByteOffset, DokanFileInfo));
-  } else {
-    return 0;
   }
+
+  LONGLONG newEof = dokanFileInfo.EndOfFile.QuadPart;
+  if (ByteOffset < newEof) {
+    // End-of-file must remain <= allocation size; truncate when shrinking below
+    // the current EOF.
+    ret = errno_to_ntstatus_error(
+        impl->set_end_of_file(FileName, ByteOffset, DokanFileInfo));
+    if (ret != STATUS_SUCCESS) {
+      return ret;
+    }
+    newEof = ByteOffset;
+  }
+  // FUSE 2.x has no fallocate hook, so report aligned newEof to match
+  // get_file_information's auto-aligned AllocationSize.
+  if (newEof >= 0) {
+    Result->EndOfFile.QuadPart = newEof;
+    Result->AllocationSize.QuadPart =
+        impl_fuse_context::align_allocation_size(newEof, DokanFileInfo);
+    Result->Flags |= DOKAN_MUTATION_RESULT_HAS_SIZES;
+  }
+  return STATUS_SUCCESS;
 }
 
 static NTSTATUS DOKAN_CALLBACK FuseSetFileBasicInformation(

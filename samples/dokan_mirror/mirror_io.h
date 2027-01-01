@@ -56,7 +56,9 @@ THE SOFTWARE.
 // until MirrorCloseFile so post-cleanup PagingIo never observes a freed
 // pointer or races a reused handle value.
 typedef struct _MIRROR_HANDLE_CONTEXT {
-  SRWLOCK HandleLock;  // Shared by I/O callbacks, exclusive in MirrorCleanup.
+  // Shared by I/O callbacks; exclusive in MirrorCleanup and synchronous
+  // non-paging append writes (pairing WriteFile with FilePositionInformation).
+  SRWLOCK HandleLock;
   HANDLE Handle;  // Backing NTFS handle (INVALID_HANDLE_VALUE post-Cleanup).
   // Effective-only requestor token snapshot captured in MirrorCreateFile when
   // /p is enabled (INVALID_HANDLE_VALUE otherwise). Immutable after creation
@@ -73,7 +75,10 @@ typedef struct _MIRROR_HANDLE_CONTEXT {
   BOOL Synchronous;  // TRUE if opened with FILE_SYNCHRONOUS_IO_*.
   BOOL NoBuffering;  // TRUE if opened with FILE_NO_INTERMEDIATE_BUFFERING.
   BOOL ExecuteOnly;  // TRUE if FILE_EXECUTE without FILE_READ_DATA.
-  BOOL OpenedDeleteOnClose;  // TRUE if opened with FILE_DELETE_ON_CLOSE.
+  // Non-zero while per-handle FILE_DELETE_ON_CLOSE remains armed (cleared via
+  // InterlockedExchange when FILE_DISPOSITION_ON_CLOSE succeeds without
+  // FILE_DISPOSITION_DELETE).
+  volatile LONG OpenedDeleteOnClose;
 } MIRROR_HANDLE_CONTEXT, *PMIRROR_HANDLE_CONTEXT;
 
 static __inline HANDLE MirrorGetOpenerToken(
@@ -179,6 +184,13 @@ NTSTATUS MirrorQueryStandardInfoForContext(
     _In_opt_ PMIRROR_HANDLE_CONTEXT Ctx, _In_ LPCWSTR FileName,
     _In_ BOOL IsPaging, _Out_ PMIRROR_NT_FILE_STANDARD_INFORMATION OutStdInfo);
 
+// Queries FileStandardInformation via a caller-impersonated transient attribute
+// handle strictly verified against Ctx->FileIdentity. Fails closed with
+// STATUS_INVALID_HANDLE when Ctx->HasFileIdentity is FALSE.
+NTSTATUS MirrorQueryVerifiedTransientStandardInfo(
+    _In_ LPCWSTR FileName, _In_ const MIRROR_HANDLE_CONTEXT *Ctx,
+    _Out_ PMIRROR_NT_FILE_STANDARD_INFORMATION OutStdInfo);
+
 // Executes NtSetInformationFile on Ctx->Handle under shared HandleLock.
 NTSTATUS MirrorSetInfoForContext(_In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
                                  _In_reads_bytes_(Length) PVOID Buffer,
@@ -196,14 +208,55 @@ NTSTATUS MirrorWriteHandle(_In_ HANDLE Handle, _In_ BOOL Synchronous,
                            _In_ DWORD Length, _Out_ LPDWORD BytesWritten,
                            _In_ LONGLONG Offset, _In_ BOOL WriteToEndOfFile);
 
+// Post-write metadata queried directly on the backing handle used for the
+// write (before releasing HandleLock or closing a transient handle).
+typedef struct _MIRROR_WRITE_OUTCOME {
+  DWORD BytesWritten;
+  BOOL WasSynchronous;
+  BOOL HasPreEof;
+  LONGLONG PreEof;
+  BOOL HasEndOffset;
+  LONGLONG EndOffset;
+  BOOL HasPostSizes;
+  LARGE_INTEGER PostEndOfFile;
+  LARGE_INTEGER PostAllocationSize;
+  NTSTATUS PostQueryStatus;
+} MIRROR_WRITE_OUTCOME, *PMIRROR_WRITE_OUTCOME;
+
+// Records validated post-write FileStandardInformation into Outcome. On an
+// append whose EndOffset was not already obtained from FilePositionInformation
+// (for example, a SYNCHRONIZE-denied async handle where WasSynchronous is
+// FALSE), falls back to StdInfo->EndOfFile; if a concurrent truncation shrank
+// EOF below BytesWritten on an async handle, clamps EndOffset to BytesWritten
+// so an already-committed append is not reported as failed (async handles do
+// not advance CurrentByteOffset).
+VOID MirrorRecordPostWriteStandardInfo(
+    _In_ const MIRROR_NT_FILE_STANDARD_INFORMATION *StdInfo,
+    _In_ BOOL WriteToEndOfFile, _Inout_ PMIRROR_WRITE_OUTCOME Outcome);
+
+// Runs MirrorWriteHandle and, for non-paging writes, captures pre-write EOF
+// (non-append only), synchronous append FilePositionInformation (caller must
+// hold exclusive access to Handle so CurrentByteOffset cannot move between the
+// write and the query), and post-write FileStandardInformation directly on
+// Handle (used as the best-effort append EndOffset fallback when Synchronous is
+// FALSE; if both post-write queries fail, MirrorWriteFile returns that error
+// even though the backing write already completed).
+NTSTATUS MirrorWriteAndQueryHandle(_In_ HANDLE Handle, _In_ BOOL Synchronous,
+                                   _In_ BOOL IsPaging,
+                                   _In_reads_bytes_(Length) LPCVOID Buffer,
+                                   _In_ DWORD Length, _In_ LONGLONG Offset,
+                                   _In_ BOOL WriteToEndOfFile,
+                                   _Out_ PMIRROR_WRITE_OUTCOME OutOutcome);
+
 // Opens a transient buffered write handle under the opener's token (verified
-// against Ctx->FileIdentity when IsPaging is TRUE), performs MirrorWriteHandle,
-// and closes it. *OpenedHandle distinguishes open failure from write failure.
+// against Ctx->FileIdentity when IsPaging is TRUE), performs
+// MirrorWriteAndQueryHandle, and closes it. *OpenedHandle distinguishes open
+// failure from write failure.
 NTSTATUS MirrorRunTransientWrite(
     _In_ LPCWSTR FileName, _In_opt_ const MIRROR_HANDLE_CONTEXT *Ctx,
     _In_ BOOL IsPaging, _In_reads_bytes_(Length) LPCVOID Buffer,
-    _In_ DWORD Length, _Out_ LPDWORD BytesWritten, _In_ LONGLONG Offset,
-    _In_ BOOL WriteToEndOfFile, _Out_ PBOOL OpenedHandle);
+    _In_ DWORD Length, _In_ LONGLONG Offset, _In_ BOOL WriteToEndOfFile,
+    _Out_ PMIRROR_WRITE_OUTCOME OutOutcome, _Out_ PBOOL OpenedHandle);
 
 // Executes LockFileEx (IsLock=TRUE) or UnlockFileEx (IsLock=FALSE) on
 // Ctx->Handle under shared HandleLock.

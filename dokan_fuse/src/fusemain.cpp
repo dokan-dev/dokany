@@ -168,6 +168,38 @@ struct scoped_srw_exclusive {
   scoped_srw_exclusive &operator=(const scoped_srw_exclusive &) = delete;
 };
 
+enum class srw_mode { none, shared, exclusive };
+
+struct scoped_srw_lock {
+  SRWLOCK *lock;
+  srw_mode mode;
+  scoped_srw_lock(SRWLOCK *target, srw_mode target_mode) noexcept
+      : lock(target), mode(target != nullptr ? target_mode : srw_mode::none) {
+    if (mode == srw_mode::exclusive) {
+      AcquireSRWLockExclusive(lock);
+    } else if (mode == srw_mode::shared) {
+      AcquireSRWLockShared(lock);
+    }
+  }
+  ~scoped_srw_lock() {
+    if (mode == srw_mode::exclusive) {
+      ReleaseSRWLockExclusive(lock);
+    } else if (mode == srw_mode::shared) {
+      ReleaseSRWLockShared(lock);
+    }
+  }
+  scoped_srw_lock(const scoped_srw_lock &) = delete;
+  scoped_srw_lock &operator=(const scoped_srw_lock &) = delete;
+};
+
+srw_mode select_write_size_lock_mode(bool is_paging, bool is_append,
+                                     DWORD num_bytes_to_write) noexcept {
+  if (is_paging || num_bytes_to_write == 0) {
+    return srw_mode::none;
+  }
+  return is_append ? srw_mode::exclusive : srw_mode::shared;
+}
+
 struct scoped_critical_section {
   CRITICAL_SECTION *lock;
   explicit scoped_critical_section(CRITICAL_SECTION *target) noexcept
@@ -211,6 +243,8 @@ int truncate_opened_file(const struct fuse_operations &ops,
       hndl ? hndl->get_name() : std::shared_ptr<const std::string>();
   const char *target =
       opened_name ? opened_name->c_str() : fallback_name.c_str();
+  scoped_srw_lock size_guard(hndl ? hndl->size_lock() : nullptr,
+                             srw_mode::exclusive);
   // Prefer handle-based ftruncate when the opened handle is writable (or when
   // path-based truncate is absent); FILE_SUPERSEDE with read-only DesiredAccess
   // opens O_RDONLY, where POSIX ftruncate rejects the descriptor while
@@ -231,22 +265,34 @@ void set_create_result_sizes(DOKAN_CREATE_RESULT *result, LONGLONG eof,
   if (eof < 0) {
     return;
   }
-  LONGLONG alloc = eof;
-  const LONGLONG unit =
-      (dokan_file_info->DokanOptions != nullptr)
-          ? static_cast<LONGLONG>(
-                dokan_file_info->DokanOptions->AllocationUnitSize)
-          : 0;
-  if (unit > 0) {
-    const LONGLONG rem = alloc % unit;
-    if (rem > 0) {
-      const LONGLONG pad = unit - rem;
-      alloc = (alloc > MAXLONGLONG - pad) ? MAXLONGLONG : (alloc + pad);
-    }
-  }
   result->EndOfFile.QuadPart = eof;
-  result->AllocationSize.QuadPart = alloc;
+  result->AllocationSize.QuadPart =
+      impl_fuse_context::align_allocation_size(eof, dokan_file_info);
   result->Flags |= DOKAN_CREATE_RESULT_HAS_SIZES;
+}
+
+int query_fuse_file_size(const struct fuse_operations &ops, const char *path,
+                         fuse_file_info *finfo, LONGLONG *size_out) {
+  if (ops.fgetattr == nullptr && ops.getattr == nullptr) {
+    return -EINVAL;
+  }
+  struct FUSE_STAT st = {0};
+  int rc = -ENOSYS;
+  if (ops.fgetattr != nullptr) {
+    rc = ops.fgetattr(path, &st, finfo);
+  }
+  if (rc == -ENOSYS && ops.getattr != nullptr) {
+    st = {};
+    rc = ops.getattr(path, &st);
+  }
+  if (rc != 0) {
+    return (rc < 0) ? rc : -EIO;
+  }
+  if (st.st_size < 0) {
+    return -EINVAL;
+  }
+  *size_out = static_cast<LONGLONG>(st.st_size);
+  return 0;
 }
 
 void populate_opened_file_sizes(const struct fuse_operations &ops,
@@ -367,6 +413,27 @@ win_error finalize_existing_file_open(impl_fuse_context *ctx,
 }
 
 }  // namespace
+
+LONGLONG impl_fuse_context::align_allocation_size(
+    LONGLONG size, const DOKAN_FILE_INFO *dokan_file_info) {
+  if (size <= 0) {
+    return 0;
+  }
+  const LONGLONG unit =
+      (dokan_file_info != nullptr && dokan_file_info->DokanOptions != nullptr)
+          ? static_cast<LONGLONG>(
+                dokan_file_info->DokanOptions->AllocationUnitSize)
+          : 0;
+  if (unit <= 0) {
+    return size;
+  }
+  const LONGLONG rem = size % unit;
+  if (rem == 0) {
+    return size;
+  }
+  const LONGLONG pad = unit - rem;
+  return (size > MAXLONGLONG - pad) ? MAXLONGLONG : (size + pad);
+}
 
 int impl_fuse_context::do_delete_directory(
     LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info) {
@@ -684,7 +751,7 @@ int impl_fuse_context::open_directory(LPCWSTR file_name,
   return 0; // Use readdir here?
 }
 
-int impl_fuse_context::cleanup(LPCWSTR file_name,
+int impl_fuse_context::cleanup(LPCWSTR file_name, DOKAN_MUTATION_RESULT *result,
                                const DOKAN_FILE_INFO *dokan_file_info) {
   // TODO:
   // There's a subtle race condition possible here. 'Cleanup' is called when the
@@ -696,21 +763,42 @@ int impl_fuse_context::cleanup(LPCWSTR file_name,
   // The one way to solve this is to keep a table of files 'still in flight'
   // and block until the file is closed. We're not doing this yet.
 
-  // No context for directories when ops_.opendir is not set
-  if (dokan_file_info->Context
-    || (dokan_file_info->IsDirectory && !ops_.opendir)) {
-    if (dokan_file_info->DeletePending) {
-      // Release the FUSE handle before unlinking, but keep the
-      // impl_file_handle object alive until close_file() deletes it.
-      impl_file_handle *hndl = get_file_handle(dokan_file_info);
-      if (hndl != nullptr) {
-        hndl->close(&ops_);
-      }
-      if (dokan_file_info->IsDirectory) {
-        do_delete_directory(file_name, dokan_file_info);
-      } else {
-        do_delete_file(file_name, dokan_file_info);
-      }
+  // Directories may have Context == 0 both when ops_.opendir is unset and after
+  // FILE_CREATE / new FILE_OPEN_IF (which call mkdir without opendir).
+  if (!dokan_file_info->Context && !dokan_file_info->IsDirectory) {
+    return 0;
+  }
+
+  if (dokan_file_info->DeletePending) {
+    // Release the FUSE handle before unlinking, but keep the
+    // impl_file_handle object alive until close_file() deletes it.
+    impl_file_handle *hndl = get_file_handle(dokan_file_info);
+    if (hndl != nullptr) {
+      hndl->close(&ops_);
+    }
+    const int del_res = dokan_file_info->IsDirectory
+                            ? do_delete_directory(file_name, dokan_file_info)
+                            : do_delete_file(file_name, dokan_file_info);
+    if (result != nullptr && del_res == 0) {
+      result->Outcome = DOKAN_CLEANUP_OUTCOME_REMOVED;
+    } else if (result != nullptr && del_res < 0 && del_res != -ENOENT) {
+      result->Outcome = DOKAN_CLEANUP_OUTCOME_DECLINED;
+    }
+    return 0;
+  }
+
+  if (result != nullptr &&
+      (dokan_file_info->Flags & DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE) !=
+          0u) {
+    if (!dokan_file_info->IsDirectory) {
+      result->Outcome = DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING;
+      return 0;
+    }
+    const int probe_res = delete_directory(file_name, dokan_file_info);
+    if (probe_res == -ENOTEMPTY || probe_res == -EEXIST) {
+      result->Outcome = DOKAN_CLEANUP_OUTCOME_DECLINED;
+    } else if (probe_res == 0) {
+      result->Outcome = DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING;
     }
   }
 
@@ -772,13 +860,27 @@ int impl_fuse_context::delete_directory(
   bool has_files = false;
   if (ops_.readdir) {
     fuse_file_info *p_finfo = nullptr;
-    fuse_file_info finfo;
+    fuse_file_info finfo = {0};
+    bool opened_temp_dir = false;
     if (hndl) {
       finfo = hndl->make_finfo();
       p_finfo = &finfo;
+    } else if (ops_.opendir) {
+      // Directories created via FILE_CREATE / new FILE_OPEN_IF leave
+      // Context == 0; open a temporary handle for backends whose readdir
+      // requires a valid fi->fh.
+      const int open_rc = ops_.opendir(fname.c_str(), &finfo);
+      if (open_rc < 0) {
+        return open_rc;
+      }
+      p_finfo = &finfo;
+      opened_temp_dir = true;
     }
     ret = ops_.readdir(fname.c_str(), &has_files, &readdir_filler_set_has_files,
                        0, p_finfo);
+    if (opened_temp_dir && ops_.releasedir) {
+      ops_.releasedir(fname.c_str(), &finfo);
+    }
   } else {
     ret = ops_.getdir(fname.c_str(), reinterpret_cast<fuse_dirh_t>(&has_files), &getdir_filler_set_has_files);
     /* We only propagate the return value of getdir() when has_files is set.
@@ -950,49 +1052,101 @@ int impl_fuse_context::read_file(LPCWSTR /*file_name*/, LPVOID buffer,
 }
 
 int impl_fuse_context::write_file(LPCWSTR /*file_name*/, LPCVOID buffer,
-                                  DWORD num_bytes_to_write,
-                                  LPDWORD num_bytes_written, LONGLONG offset,
+                                  DWORD num_bytes_to_write, LONGLONG offset,
+                                  DOKAN_WRITE_RESULT *result,
                                   const DOKAN_FILE_INFO *dokan_file_info) {
   // Please note, that we ignore file_name here, because it might
   // have been retargeted by a symlink.
-
-  *num_bytes_written = 0; // Conform to ReadFile semantics
-
-  if (!ops_.write)
+  if (result == nullptr || !ops_.write) {
     return -EINVAL;
+  }
+  result->BytesWritten = 0;
+
+  const bool is_paging = dokan_file_info->PagingIo != 0;
+  const bool is_append = dokan_file_info->WriteToEndOfFile != 0 || offset == -1;
+  if (is_append && is_paging) {
+    return 0;
+  }
+  if (!is_append && offset < 0) {
+    return -EINVAL;
+  }
 
   impl_file_handle::scoped_use hndl(get_file_handle(dokan_file_info));
-  if (!hndl)
+  if (!hndl) {
     return -EINVAL;
-  if (hndl->is_dir())
-    return -EACCES;
-
-  if (offset < 0) {
-    struct FUSE_STAT stat;
-    if (0 == ops_.getattr(hndl->get_name()->c_str(), &stat)) {
-      offset = stat.st_size;
-    }
   }
-  // Clip the maximum write size
-  if (num_bytes_to_write > conn_info_.max_write)
-    num_bytes_to_write = conn_info_.max_write;
-
-  // check locking
-  if (hndl->check_lock(offset, num_bytes_to_write))
+  if (hndl->is_dir()) {
     return -EACCES;
+  }
+  const std::shared_ptr<const std::string> target_name = hndl->get_name();
+  if (!target_name) {
+    return -EINVAL;
+  }
+
+  if (is_append && num_bytes_to_write == 0) {
+    return 0;
+  }
+
+  // Serialize append EOF resolution + positional write (exclusive) against
+  // concurrent appends, truncations, and non-paging positional writes (shared)
+  // on the same file, since FUSE 2.x ops.write always takes an explicit offset.
+  // Skip extra fgetattr calls on non-append writes to avoid adding two
+  // synchronous backend round trips per write (and non-atomic GROWTH_KNOWN
+  // snapshots); dokan3.sys falls back to cached FileSize when GROWTH_KNOWN is
+  // clear.
+  scoped_srw_lock size_guard(
+      hndl->size_lock(),
+      select_write_size_lock_mode(is_paging, is_append, num_bytes_to_write));
+
+  fuse_file_info finfo(hndl->make_finfo());
+  if (is_append) {
+    CHECKED(query_fuse_file_size(ops_, target_name->c_str(), &finfo, &offset));
+  }
+
+  // Clip the maximum write size and reject end-offset overflow before mutating
+  // the backend.
+  if (num_bytes_to_write > conn_info_.max_write) {
+    num_bytes_to_write = conn_info_.max_write;
+  }
+  if (static_cast<ULONGLONG>(num_bytes_to_write) >
+      static_cast<ULONGLONG>(MAXLONGLONG - offset)) {
+    return -EINVAL;
+  }
+
+  // Check locking.
+  if (hndl->check_lock(offset, num_bytes_to_write)) {
+    return -EACCES;
+  }
 
   FUSE_OFF_T off;
   CHECKED(cast_from_longlong(offset, &off));
 
-  fuse_file_info finfo(hndl->make_finfo());
-  int res =
-      ops_.write(hndl->get_name()->c_str(), static_cast<const char *>(buffer),
+  const int res =
+      ops_.write(target_name->c_str(), static_cast<const char *>(buffer),
                  num_bytes_to_write, off, &finfo);
-  if (res < 0)
-    return res; // Error
+  if (res < 0) {
+    return res;
+  }
+  const DWORD written = static_cast<DWORD>(res);
+  if (written > num_bytes_to_write) {
+    return -EIO;
+  }
 
-  // OK!
-  *num_bytes_written = res;
+  result->BytesWritten = written;
+  if (is_paging || written == 0) {
+    return 0;
+  }
+  const LONGLONG end_offset = offset + static_cast<LONGLONG>(written);
+  result->EndOffset.QuadPart = end_offset;
+  result->Flags |= DOKAN_WRITE_RESULT_HAS_END_OFFSET;
+  if (is_append) {
+    result->EndOfFile.QuadPart = end_offset;
+    result->AllocationSize.QuadPart =
+        align_allocation_size(end_offset, dokan_file_info);
+    result->Flags |= DOKAN_WRITE_RESULT_GROWTH_KNOWN |
+                     DOKAN_WRITE_RESULT_EOF_EXTENDED |
+                     DOKAN_WRITE_RESULT_HAS_SIZES;
+  }
   return 0;
 }
 
@@ -1160,6 +1314,8 @@ int impl_fuse_context::set_end_of_file(LPCWSTR file_name, LONGLONG byte_offset,
   std::string fname = unixify(wchar_to_utf8_cstr(file_name));
   CHECKED(check_and_resolve(&fname));
 
+  scoped_srw_lock size_guard(hndl ? hndl->size_lock() : nullptr,
+                             srw_mode::exclusive);
   if (ops_.ftruncate && hndl) {
     fuse_file_info finfo(hndl->make_finfo());
     return ops_.ftruncate(hndl->get_name()->c_str(), off, &finfo);

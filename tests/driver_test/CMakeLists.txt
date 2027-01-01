@@ -94,7 +94,9 @@ add_library(dokan_event_result_obj OBJECT
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/security.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/setfile.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/volume.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/write.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../sys/core/create_rules.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../sys/core/irp_math.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../sys/core/path_rules.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../sys/core/wire_validate.c")
 target_compile_definitions(dokan_event_result_obj PRIVATE

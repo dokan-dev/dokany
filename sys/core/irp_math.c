@@ -277,12 +277,9 @@ DOKAN_CORE_IO_REPLY_ACTION DokanCoreValidateIoReply(
   } else if (input->has_end_offset) {
     out_plan->end_offset = input->reported_end_offset;
     out_plan->has_valid_end_offset = true;
+  } else {
+    return DokanCoreIoReplyInvalid;
   }
-  // Until DOKAN_OPERATIONS::WriteFile exposes a resolved append end offset
-  // (#1555), FILE_WRITE_TO_END_OF_FILE replies with has_end_offset == false
-  // (and reported_end_offset == 0, verified above) leave has_valid_end_offset
-  // false; flip the missing else branch to DokanCoreIoReplyInvalid once the
-  // user-mode callback reports it.
 
   out_plan->bytes_transferred = input->reply_length;
   out_plan->update_modified_flags = input->is_write;

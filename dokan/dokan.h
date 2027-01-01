@@ -1096,6 +1096,296 @@ typedef struct _DOKAN_CREATE_RESULT {
 #define DOKAN_CREATE_RESULT_V3_0_SIZE 32u
 
 /**
+ * \defgroup DOKAN_WRITE_RESULT_FLAG DOKAN_WRITE_RESULT_FLAG
+ * \brief Validity and growth flags set by the file system in
+ *        \ref DOKAN_WRITE_RESULT.Flags.
+ */
+/** @{ */
+
+/**
+ * Indicates that \ref DOKAN_WRITE_RESULT.EndOffset carries the resolved
+ * post-write end offset (must be `>= BytesWritten`). Required when
+ * \ref DOKAN_FILE_INFO.WriteToEndOfFile is non-zero (or \c Offset is \c -1),
+ * \ref DOKAN_FILE_INFO.PagingIo is \c FALSE, and
+ * \ref DOKAN_WRITE_RESULT.BytesWritten is greater than \c 0. Optional on
+ * non-append writes (where \c dokan3.dll and \c dokan3.sys compute the
+ * effective end offset as `Offset + BytesWritten` when `BytesWritten > 0`) and
+ * on zero-byte writes. When clear, \ref DOKAN_WRITE_RESULT.EndOffset must
+ * remain \c 0.
+ */
+#define DOKAN_WRITE_RESULT_HAS_END_OFFSET (1u << 0)
+
+/**
+ * Indicates that \ref DOKAN_WRITE_RESULT.EndOfFile and
+ * \ref DOKAN_WRITE_RESULT.AllocationSize were populated by the file system.
+ * When set, both values must be non-negative (do not pass
+ * \ref DOKAN_ALLOCATION_SIZE_ZERO; literal \c 0 is unambiguous). When clear,
+ * both fields must remain \c 0.
+ */
+#define DOKAN_WRITE_RESULT_HAS_SIZES (1u << 1)
+
+/**
+ * Indicates that the file system authoritatively reports whether the write
+ * extended logical end-of-file via \ref DOKAN_WRITE_RESULT_EOF_EXTENDED
+ * (controlling \c FILE_NOTIFY_CHANGE_SIZE on non-empty non-paging writes;
+ * ignored on paging writes and zero-byte writes). When clear, \c dokan3.sys
+ * falls back to whether the write advanced its cached FCB \c FileSize.
+ */
+#define DOKAN_WRITE_RESULT_GROWTH_KNOWN (1u << 2)
+
+/**
+ * Indicates that the write extended logical end-of-file. Requires
+ * \ref DOKAN_WRITE_RESULT_GROWTH_KNOWN to also be set; setting this bit alone
+ * is rejected with \c STATUS_INVALID_PARAMETER. Ignored on paging writes and
+ * zero-byte writes.
+ */
+#define DOKAN_WRITE_RESULT_EOF_EXTENDED (1u << 3)
+
+/*
+ * Reserved 3.x DOKAN_WRITE_RESULT.Flags bits (comment-only; must be 0
+ * in 3.0.0): bits 4..31: unassigned upstream 3.x pool
+ */
+
+/** @} */
+
+/**
+ * \struct DOKAN_WRITE_RESULT
+ * \brief Extensible output structure populated by
+ *        \ref DOKAN_OPERATIONS.WriteFile on \c STATUS_SUCCESS.
+ *
+ * The Dokan library zero-initializes this structure (40 bytes on Win32, x64,
+ * and ARM64, 8-byte aligned, zero implicit padding) and sets
+ * \ref DOKAN_WRITE_RESULT.StructSize to \c sizeof(DOKAN_WRITE_RESULT) before
+ * calling \ref DOKAN_OPERATIONS.WriteFile. Callbacks must preserve
+ * \ref DOKAN_WRITE_RESULT.StructSize and must not unconditionally call
+ * `ZeroMemory(Result, sizeof(*Result))`, which clears \c StructSize and would
+ * write past the buffer supplied by an older 3.x library; callbacks compiled
+ * against a newer 3.x header must check \ref DOKAN_WRITE_RESULT.StructSize
+ * before reading or writing any future 3.x tail field.
+ *
+ * Ignored when \ref DOKAN_OPERATIONS.WriteFile returns a failing
+ * (`!NT_SUCCESS`) status.
+ */
+typedef struct _DOKAN_WRITE_RESULT {
+  /**
+   * Size of this structure, in bytes (at least
+   * \ref DOKAN_WRITE_RESULT_V3_0_SIZE; initialized to
+   * \c sizeof(DOKAN_WRITE_RESULT) by the loaded library). Must be preserved by
+   * the callback; modifying it is rejected with \c STATUS_INVALID_PARAMETER
+   * when \ref DOKAN_OPERATIONS.WriteFile returns \c STATUS_SUCCESS.
+   */
+  ULONG StructSize;
+  /**
+   * Bitmask of \ref DOKAN_WRITE_RESULT_FLAG values. Unknown bits and
+   * \ref DOKAN_WRITE_RESULT_EOF_EXTENDED without
+   * \ref DOKAN_WRITE_RESULT_GROWTH_KNOWN are rejected with
+   * \c STATUS_INVALID_PARAMETER when \ref DOKAN_OPERATIONS.WriteFile returns
+   * \c STATUS_SUCCESS.
+   */
+  ULONG Flags;
+  /**
+   * Total number of bytes written. Must be `<= NumberOfBytesToWrite` on
+   * \c STATUS_SUCCESS (otherwise rejected with \c STATUS_INVALID_PARAMETER).
+   */
+  ULONG BytesWritten;
+  /**
+   * Reserved for future 3.x use. Must remain \c 0 on \c STATUS_SUCCESS
+   * (otherwise rejected with \c STATUS_INVALID_PARAMETER).
+   */
+  ULONG Reserved0;
+  /**
+   * Resolved post-write end offset (byte offset immediately following the last
+   * byte written), in bytes, when \ref DOKAN_WRITE_RESULT_HAS_END_OFFSET is set
+   * (must be `>= BytesWritten`); must remain \c 0 when that flag is clear. On
+   * non-empty non-paging append writes, \c dokan3.sys uses this value to
+   * advance cached FCB \c FileSize and, on synchronous I/O,
+   * \c CurrentByteOffset.
+   */
+  LARGE_INTEGER EndOffset;
+  /**
+   * Post-write logical file size (end-of-file offset), in bytes, when
+   * \ref DOKAN_WRITE_RESULT_HAS_SIZES is set (must be `>= 0`); must remain
+   * \c 0 when that flag is clear. On non-empty non-paging writes, \c dokan3.sys
+   * monotonically advances its cached FCB \c FileSize to at least the larger of
+   * \ref EndOffset and \ref EndOfFile.
+   */
+  LARGE_INTEGER EndOfFile;
+  /**
+   * Raw post-write allocation size, in bytes, when
+   * \ref DOKAN_WRITE_RESULT_HAS_SIZES is set (must be `>= 0`; literal \c 0
+   * reports zero, and \ref DOKAN_ALLOCATION_SIZE_ZERO is rejected with
+   * \c STATUS_INVALID_PARAMETER); must remain \c 0 when that flag is clear. On
+   * non-empty non-paging writes, \c dokan3.sys monotonically advances its
+   * cached FCB header \c AllocationSize (clamped to at least the target cached
+   * \c FileSize).
+   */
+  LARGE_INTEGER AllocationSize;
+} DOKAN_WRITE_RESULT, *PDOKAN_WRITE_RESULT;
+
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_WRITE_RESULT layout
+ * (40 bytes on Win32, x64, and ARM64).
+ */
+#define DOKAN_WRITE_RESULT_V3_0_SIZE 40u
+
+/**
+ * \defgroup DOKAN_MUTATION_RESULT_FLAG DOKAN_MUTATION_RESULT_FLAG
+ * \brief Validity flags set by the file system in
+ *        \ref DOKAN_MUTATION_RESULT.Flags.
+ */
+/** @{ */
+
+/**
+ * Indicates that \ref DOKAN_MUTATION_RESULT.EndOfFile and
+ * \ref DOKAN_MUTATION_RESULT.AllocationSize were populated by the file system.
+ * Valid on \ref DOKAN_OPERATIONS.SetAllocationSize (must remain clear on
+ * \ref DOKAN_OPERATIONS.Cleanup in 3.0.0). When set, both values must be
+ * non-negative (do not pass \ref DOKAN_ALLOCATION_SIZE_ZERO; literal \c 0 is
+ * unambiguous). When clear, both fields must remain \c 0.
+ */
+#define DOKAN_MUTATION_RESULT_HAS_SIZES (1u << 0)
+
+/*
+ * Reserved 3.x DOKAN_MUTATION_RESULT.Flags bits (comment-only; must be 0 in
+ * 3.0.0):
+ *   bit 1 (1u << 1): DOKAN_MUTATION_RESULT_HAS_OUTCOME (feature bit 29, #1661)
+ *   bit 2 (1u << 2): DOKAN_MUTATION_RESULT_HAS_NOTIFY_FILTER (feature bit 13,
+ *                    #1175)
+ *   bits 3..31: unassigned upstream 3.x pool
+ */
+
+/** @} */
+
+/**
+ * \defgroup DOKAN_CLEANUP_OUTCOME DOKAN_CLEANUP_OUTCOME
+ * \brief Deletion disposition values reported in
+ *        \ref DOKAN_MUTATION_RESULT.Outcome by \ref DOKAN_OPERATIONS.Cleanup.
+ *
+ * Outward \c IRP_MJ_CLEANUP always completes with \c STATUS_SUCCESS regardless
+ * of the reported outcome.
+ */
+/** @{ */
+
+#ifndef DOKAN_CLEANUP_OUTCOME_UNKNOWN
+/**
+ * Default/unspecified outcome. On a final delete cleanup
+ * (\ref DOKAN_FILE_INFO.DeletePending is \c TRUE), \c dokan3.sys treats
+ * deletion as completed once all in-flight cleanups on the FCB finish; on a
+ * non-final provisional \c FILE_DELETE_ON_CLOSE cleanup, it conservatively
+ * commits \c DELETE_PENDING on the FCB.
+ */
+#define DOKAN_CLEANUP_OUTCOME_UNKNOWN 0u
+#endif
+
+#ifndef DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING
+/**
+ * The file system accepted pending deletion without unlinking the object yet
+ * (for example, on a non-final \c FILE_DELETE_ON_CLOSE cleanup carrying
+ * \ref DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE). On a final delete cleanup,
+ * keeps \c DELETE_PENDING committed on the FCB without latching final-delete
+ * completion or emitting \c FILE_ACTION_REMOVED.
+ */
+#define DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING 1u
+#endif
+
+#ifndef DOKAN_CLEANUP_OUTCOME_DECLINED
+/**
+ * The file system declined deletion (for example, \c FILE_DELETE_ON_CLOSE on a
+ * non-empty directory). On a non-final provisional \c FILE_DELETE_ON_CLOSE
+ * cleanup, \c dokan3.sys rolls back provisional \c DELETE_PENDING when no other
+ * provisional contributor or in-flight final delete cleanup remains and a live
+ * sibling handle exists (never clearing an already-committed
+ * \c SetFileDisposition delete). On a final delete cleanup, clears
+ * \c DELETE_PENDING (unless a concurrent live sibling committed an explicit
+ * delete) and suppresses \c FILE_ACTION_REMOVED.
+ */
+#define DOKAN_CLEANUP_OUTCOME_DECLINED 2u
+#endif
+
+#ifndef DOKAN_CLEANUP_OUTCOME_REMOVED
+/**
+ * The file system removed (unlinked) the object on a final delete cleanup
+ * (\ref DOKAN_FILE_INFO.DeletePending is \c TRUE), latching final-delete
+ * completion so \c dokan3.sys emits \c FILE_ACTION_REMOVED once all in-flight
+ * cleanups on the FCB finish. On a non-final cleanup in 3.0.0, this value does
+ * not latch final-delete completion and is treated like
+ * \ref DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING for provisional
+ * \c FILE_DELETE_ON_CLOSE promotion.
+ */
+#define DOKAN_CLEANUP_OUTCOME_REMOVED 3u
+#endif
+
+/** @} */
+
+/**
+ * \struct DOKAN_MUTATION_RESULT
+ * \brief Extensible output structure populated by
+ *        \ref DOKAN_OPERATIONS.Cleanup and
+ *        \ref DOKAN_OPERATIONS.SetAllocationSize.
+ *
+ * The Dokan library zero-initializes this structure (32 bytes on Win32, x64,
+ * and ARM64, 8-byte aligned, zero implicit padding) and sets
+ * \ref DOKAN_MUTATION_RESULT.StructSize to \c sizeof(DOKAN_MUTATION_RESULT)
+ * before calling the callback. Callbacks must preserve
+ * \ref DOKAN_MUTATION_RESULT.StructSize and must not unconditionally call
+ * `ZeroMemory(Result, sizeof(*Result))`, which clears \c StructSize and would
+ * write past the buffer supplied by an older 3.x library; callbacks compiled
+ * against a newer 3.x header must check \ref DOKAN_MUTATION_RESULT.StructSize
+ * before reading or writing any future 3.x tail field.
+ */
+typedef struct _DOKAN_MUTATION_RESULT {
+  /**
+   * Size of this structure, in bytes (at least
+   * \ref DOKAN_MUTATION_RESULT_V3_0_SIZE; initialized to
+   * \c sizeof(DOKAN_MUTATION_RESULT) by the loaded library). Must be preserved
+   * by the callback.
+   */
+  ULONG StructSize;
+  /**
+   * Bitmask of \ref DOKAN_MUTATION_RESULT_FLAG values. On
+   * \ref DOKAN_OPERATIONS.SetAllocationSize, only
+   * \ref DOKAN_MUTATION_RESULT_HAS_SIZES is valid in 3.0.0. On
+   * \ref DOKAN_OPERATIONS.Cleanup, must remain \c 0 in 3.0.0 (\ref Outcome is
+   * read directly without a flag bit).
+   */
+  ULONG Flags;
+  /**
+   * On \ref DOKAN_OPERATIONS.Cleanup, one of the \ref DOKAN_CLEANUP_OUTCOME
+   * values (`0..3`). On \ref DOKAN_OPERATIONS.SetAllocationSize, reserved and
+   * must remain \c 0 in 3.0.0.
+   */
+  ULONG Outcome;
+  /**
+   * Reserved for future 3.x change-notification filtering (#1175). Must remain
+   * \c 0 in 3.0.0.
+   */
+  ULONG NotifyFilter;
+  /**
+   * Effective post-operation logical file size (end-of-file offset), in bytes,
+   * when \ref DOKAN_MUTATION_RESULT_HAS_SIZES is set on
+   * \ref DOKAN_OPERATIONS.SetAllocationSize (must be `>= 0`); must remain \c 0
+   * when that flag is clear and on \ref DOKAN_OPERATIONS.Cleanup.
+   */
+  LARGE_INTEGER EndOfFile;
+  /**
+   * Raw effective post-operation allocation size, in bytes, when
+   * \ref DOKAN_MUTATION_RESULT_HAS_SIZES is set on
+   * \ref DOKAN_OPERATIONS.SetAllocationSize (must be `>= 0`; literal \c 0
+   * reports zero, and \ref DOKAN_ALLOCATION_SIZE_ZERO is rejected with
+   * \c STATUS_INVALID_PARAMETER); must remain \c 0 when that flag is clear and
+   * on \ref DOKAN_OPERATIONS.Cleanup. \c dokan3.sys clamps its cached FCB
+   * header \c AllocationSize to at least the reconciled \c EndOfFile.
+   */
+  LARGE_INTEGER AllocationSize;
+} DOKAN_MUTATION_RESULT, *PDOKAN_MUTATION_RESULT;
+
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_MUTATION_RESULT layout
+ * (32 bytes on Win32, x64, and ARM64).
+ */
+#define DOKAN_MUTATION_RESULT_V3_0_SIZE 32u
+
+/**
  * \struct DOKAN_MOUNT_POINT_INFO
  * \brief Extensible active Dokan mount point entry returned by
  *        \ref DokanGetMountPointList.
@@ -1625,8 +1915,10 @@ typedef struct _DOKAN_OPTIONS {
  * Set on a non-final \ref DOKAN_OPERATIONS.Cleanup when the closing handle had
  * \c FILE_DELETE_ON_CLOSE armed on an FCB that is not already POSIX-unlinked
  * (so \ref DOKAN_FILE_INFO.DeletePending is \c FALSE on this call while the
- * driver ensures pending deletion is promoted onto the FCB for the final
- * handle's cleanup; suppressed when the FCB is already POSIX-unlinked).
+ * driver provisionally promotes pending deletion onto the FCB for the final
+ * handle's cleanup unless \ref DOKAN_OPERATIONS.Cleanup reports
+ * \ref DOKAN_CLEANUP_OUTCOME_DECLINED; suppressed when the FCB is already
+ * POSIX-unlinked).
  */
 #define DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE (1u << 3)
 
@@ -1800,8 +2092,10 @@ typedef struct _DOKAN_FILE_INFO {
  * non-empty file (for example, cloud placeholders or sparse files).
  * This sentinel applies only to \ref DOKAN_FILE_INFORMATION,
  * \ref DOKAN_FIND_DATA, and \ref DOKAN_STREAM_DATA; do not pass it in
- * \ref DOKAN_CREATE_RESULT.AllocationSize (set
- * \ref DOKAN_CREATE_RESULT_HAS_SIZES with literal \c 0 instead).
+ * \ref DOKAN_CREATE_RESULT.AllocationSize,
+ * \ref DOKAN_WRITE_RESULT.AllocationSize, or
+ * \ref DOKAN_MUTATION_RESULT.AllocationSize (set the corresponding
+ * \c *_HAS_SIZES flag with literal \c 0 instead).
  *
  * Note: the current \c dokan3.sys driver copies reported \c AllocationSize
  * directly into \c AdvancedFCBHeader.AllocationSize (\c sys/fileinfo.c), which
@@ -2317,9 +2611,30 @@ typedef struct _DOKAN_OPERATIONS {
   * \c FILE_DELETE_ON_CLOSE armed on an FCB that is not already POSIX-unlinked,
   * \ref DOKAN_FILE_INFO.Flags includes
   * \ref DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE while
-  * \ref DOKAN_FILE_INFO.DeletePending is \c FALSE, because the driver ensures
-  * pending deletion is promoted onto the FCB for the final handle's Cleanup
-  * (suppressed when the FCB is already POSIX-unlinked).
+  * \ref DOKAN_FILE_INFO.DeletePending is \c FALSE, because the driver
+  * provisionally promotes pending deletion onto the FCB for the final handle's
+  * Cleanup (suppressed when the FCB is already POSIX-unlinked).
+  *
+  * Outward \c IRP_MJ_CLEANUP always completes with \c STATUS_SUCCESS. Use
+  * \c Result->Outcome (one of \ref DOKAN_CLEANUP_OUTCOME) to report deletion
+  * disposition to \c dokan3.sys: for example, \ref DOKAN_CLEANUP_OUTCOME_REMOVED
+  * after unlinking on a final delete cleanup,
+  * \ref DOKAN_CLEANUP_OUTCOME_DECLINED when deletion is declined (such as
+  * \c FILE_DELETE_ON_CLOSE on a non-empty directory), or
+  * \ref DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING on a non-final
+  * \ref DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE cleanup that accepted
+  * pending deletion. Preserve \c Result->StructSize and leave \c Result->Flags,
+  * \c Result->NotifyFilter, \c Result->EndOfFile, and
+  * \c Result->AllocationSize set to \c 0; on a real \c IRP_MJ_CLEANUP, any
+  * invalid field or \c Outcome greater than \ref DOKAN_CLEANUP_OUTCOME_REMOVED
+  * is logged as a warning and defaults \c Outcome to
+  * \ref DOKAN_CLEANUP_OUTCOME_UNKNOWN. \a Result is ignored on synthetic
+  * \ref DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED (\c DokanContext == \c 0) and
+  * \ref DOKAN_FILE_INFO_FLAG_CHILD_PROBE cleanups; on a real \c IRP_MJ_CLEANUP
+  * carrying \ref DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED from
+  * \c FO_FILE_OPEN_CANCELLED, \c Result->Outcome is still validated and
+  * marshaled (for example, when \c DeletePending is \c TRUE from a prior
+  * handle).
   *
   * \ref DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED is set in
   * \ref DOKAN_FILE_INFO.Flags in two situations:
@@ -2383,11 +2698,15 @@ typedef struct _DOKAN_OPERATIONS {
   * \ref CloseFile.
   *
   * \param FileName File path requested by the Kernel on the FileSystem.
+  * \param Result Library-initialized \ref DOKAN_MUTATION_RESULT receiving the
+  *        deletion disposition in \ref DOKAN_MUTATION_RESULT.Outcome (ignored
+  *        on synthetic cleanups where \c DokanContext is \c 0).
   * \param DokanFileInfo Information about the file or directory.
   * \see SetFileDisposition
   */
-  void(DOKAN_CALLBACK *Cleanup)(
+  VOID(DOKAN_CALLBACK *Cleanup)(
       _In_ LPCWSTR FileName,
+      _Inout_ DOKAN_MUTATION_RESULT *Result,
       _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
@@ -2441,7 +2760,7 @@ typedef struct _DOKAN_OPERATIONS {
   * \param FileName File path requested by the Kernel on the FileSystem.
   * \param DokanFileInfo Information about the file or directory.
   */
-  void(DOKAN_CALLBACK *CloseFile)(
+  VOID(DOKAN_CALLBACK *CloseFile)(
       _In_ LPCWSTR FileName,
       _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
@@ -2483,22 +2802,38 @@ typedef struct _DOKAN_OPERATIONS {
   * functions may be invoked concurrently with or after DOKAN_OPERATIONS.Cleanup in order to complete the I/O operations.
   * The file system application should also properly work in this case.
   * This type of request should follow Windows rules like not extending the current file size.
-  * 
+  *
+  * On \c STATUS_SUCCESS, populate \c Result->BytesWritten
+  * (`<= NumberOfBytesToWrite`) and any applicable
+  * \ref DOKAN_WRITE_RESULT_FLAG fields while preserving \c Result->StructSize
+  * and leaving \c Result->Reserved0 set to \c 0. When
+  * \ref DOKAN_FILE_INFO.WriteToEndOfFile is non-zero (or \a Offset is \c -1),
+  * \ref DOKAN_FILE_INFO.PagingIo is \c FALSE, and \c Result->BytesWritten is
+  * greater than \c 0, \ref DOKAN_WRITE_RESULT_HAS_END_OFFSET (with
+  * `Result->EndOffset.QuadPart >= Result->BytesWritten`) is required. Any
+  * invalid \a Result field, \c STATUS_PENDING (reserved for future asynchronous
+  * completion), or other non-zero \c NT_SUCCESS return value is rejected with
+  * \c STATUS_INVALID_PARAMETER. On a failing (`!NT_SUCCESS`) return, \a Result
+  * is ignored and the failure status is forwarded with zero bytes written.
+  *
   * \param FileName File path requested by the Kernel on the FileSystem.
   * \param Buffer Data that has to be written.
   * \param NumberOfBytesToWrite Buffer length and write size to continue with.
-  * \param NumberOfBytesWritten Total number of bytes that have been written.
-  * \param Offset Offset from where the write has to be continued.
+  * \param Offset Offset from where the write has to be continued (\c -1 for
+  *        \c FILE_WRITE_TO_END_OF_FILE).
+  * \param Result Library-initialized \ref DOKAN_WRITE_RESULT receiving
+  *        \c BytesWritten and optional/required post-write metadata.
   * \param DokanFileInfo Information about the file or directory.
-  * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result.
+  * \return \c STATUS_SUCCESS on success or a failing NTSTATUS appropriate to
+  *         the request result.
   * \see ReadFile
   */
   NTSTATUS(DOKAN_CALLBACK *WriteFile)(
       _In_ LPCWSTR FileName,
       _In_ LPCVOID Buffer,
       _In_ DWORD NumberOfBytesToWrite,
-      _Out_ LPDWORD NumberOfBytesWritten,
       _In_ LONGLONG Offset,
+      _Inout_ DOKAN_WRITE_RESULT *Result,
       _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
@@ -2812,17 +3147,36 @@ typedef struct _DOKAN_OPERATIONS {
   /**
   * \brief SetAllocationSize Dokan API callback
   *
-  * SetAllocationSize is used to truncate or extend a file.
+  * SetAllocationSize is used to truncate or extend a file's allocation size.
+  *
+  * On \c STATUS_SUCCESS, filesystems should set
+  * \ref DOKAN_MUTATION_RESULT_HAS_SIZES and populate raw non-negative
+  * \c Result->EndOfFile and \c Result->AllocationSize (never
+  * \ref DOKAN_ALLOCATION_SIZE_ZERO) so \c dokan3.sys reconciles its cached FCB
+  * sizes with the backend's effective rounded allocation and preserved
+  * end-of-file (for example, when \a AllocSize rounds up to a cluster boundary
+  * that does not truncate \c EndOfFile). Preserve \c Result->StructSize and
+  * leave \c Result->Outcome, \c Result->NotifyFilter, and all other
+  * \c Result->Flags bits set to \c 0 (and both size fields \c 0 when
+  * \ref DOKAN_MUTATION_RESULT_HAS_SIZES is clear). Any invalid \a Result field,
+  * \c STATUS_PENDING (reserved for future asynchronous completion), or other
+  * non-zero \c NT_SUCCESS return value is rejected with
+  * \c STATUS_INVALID_PARAMETER. On a failing (`!NT_SUCCESS`) return, \a Result
+  * is ignored.
   *
   * \param FileName File path requested by the Kernel on the FileSystem.
-  * \param AllocSize File length to set.
+  * \param AllocSize Requested allocation size in bytes.
+  * \param Result Library-initialized \ref DOKAN_MUTATION_RESULT receiving
+  *        optional effective post-operation sizes.
   * \param DokanFileInfo Information about the file or directory.
   * \see <a href="https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/0201c69b-50db-412d-bab3-dd97aeede13b"> FileAllocationInformation (MSDN)</a>
-  * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result.
+  * \return \c STATUS_SUCCESS on success or a failing NTSTATUS appropriate to
+  *         the request result.
   */
   NTSTATUS(DOKAN_CALLBACK *SetAllocationSize)(
       _In_ LPCWSTR FileName,
       _In_ LONGLONG AllocSize,
+      _Inout_ DOKAN_MUTATION_RESULT *Result,
       _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**

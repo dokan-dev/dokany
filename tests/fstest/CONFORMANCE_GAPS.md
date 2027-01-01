@@ -75,8 +75,6 @@ counts and modifiers live in the JSON manifests under `baselines/`.
 | [GAP-36](#gap-36-memfs-reports-directory-flag-on-directory-named-data-streams) | `memfs` Reports Directory Flag on Directory Named `$DATA` Streams | `memfs` | Semantic Bug |
 | [GAP-37](#gap-37-base-file-deletepending-not-visible-on-open-named-data-streams) | Base-File `DeletePending` Not Visible on Open Named `$DATA` Streams | `memfs`, `mirror` | Semantic Bug |
 | [GAP-38](#gap-38-file_create-short-circuit-on-open-directories) | `FILE_CREATE` Short-Circuit on Open Directories | `memfs`, `mirror` | Semantic Bug |
-| [GAP-42](#gap-42-non-empty-directory-delete-on-close-marks-sibling-handles-pending) | Non-Empty Directory Delete-on-Close Marks Sibling Handles Pending | `memfs`, `mirror` | Semantic Bug |
-| [GAP-45](#gap-45-synchronous-append-writes-corrupt-currentbyteoffset) | Synchronous Append Writes Corrupt `CurrentByteOffset` | `memfs`, `mirror` | Semantic Bug |
 | [GAP-47](#gap-47-filefsvolumeinformation-hardcodes-zero-volumecreationtime) | `FileFsVolumeInformation` Hardcodes Zero `VolumeCreationTime` | `memfs`, `mirror` | Semantic Bug |
 | [GAP-49](#gap-49-setsecurity-reuses-handle-open-token-instead-of-caller-token) | `SetSecurity` Reuses Handle-Open Token Instead of Caller Token | `memfs`, `mirror` | Semantic Bug |
 | [GAP-50](#gap-50-memfs-non-i30-index_allocation-status) | `memfs` Non-`$I30` `$INDEX_ALLOCATION` Status | `memfs` | Semantic Bug |
@@ -365,67 +363,46 @@ legacy Batch oplock (`FSCTL_REQUEST_BATCH_OPLOCK`), so a conflicting
 (When a sharing conflict occurs alongside `FILE_COMPLETE_IF_OPLOCKED`,
 `DokanDispatchCreate` also bypasses `FsRtlOplockBreakH` and fails with
 `STATUS_SHARING_VIOLATION`, whereas share-compatible opens preserve
-`STATUS_OPLOCK_BREAK_IN_PROGRESS`.) Finally, `DokanInitializeFcb`
-(`sys/util/fcb.c`) initializes `AdvancedFCBHeader.AllocationSize` to `4096`,
-`DokanAdvanceFcbSizesMax` (`sys/write.c`) advances `AllocationSize` only when
-the reply sets `DOKAN_WRITE_REPLY_HAS_SIZES` (not yet supplied by
-`dokan/write.c`), and `DokanCheckLockPreconditions` (`sys/lock.c`) gates
-`DokanCheckOplock` on `DokanLockNeedsOplockCheck`
-(`ByteOffset < AllocationSize`) on kernel-lock mounts, so a byte-range lock
-at offset `>= AllocationSize` (`4096` initially, or the create-time
-`AllocationSize` such as `0` after an empty create, overwrite, or supersede
-reporting `DOKAN_CREATE_RESULT_HAS_SIZES`) on a subsequently grown file skips
-the Read oplock break even while the FCB stays live (without requiring FCB GC)
-unless a host minifilter first updates `AllocationSize` via
-`FileStandardInformation` / `FileNetworkOpenInformation` /
-`FileAllInformation`, a `FileAllocationInformation` completion
-(`sys/fileinfo.c`), a `FileEndOfFileInformation` completion carrying
-`DOKAN_SETFILE_REPLY_HAS_SIZES` (`sys/fileinfo.c`, otherwise leaving
-`AllocationSize` unchanged), or a subsequent file create carrying
-`DOKAN_CREATE_REPLY_HAS_SIZES` (`sys/create.c`; now marshaled by
-`dokan/create.c` whenever a filesystem sets `DOKAN_CREATE_RESULT_HAS_SIZES`,
-and applied by `sys/create.c` on non-destructive opens when `Fcb->SizeEpoch`
-has not advanced and unconditionally on overwrite/supersede, while
-`DOKAN_SETFILE_REPLY_HAS_SIZES` and `DOKAN_WRITE_REPLY_HAS_SIZES` are not yet
-supplied by `dokan3.dll`) -- deferred to the kernel metadata cache (#1390,
-#1411).
+`STATUS_OPLOCK_BREAK_IN_PROGRESS`.) Note on cached `AllocationSize`:
+`DokanInitializeFcb` (`sys/util/fcb.c`) still initializes
+`AdvancedFCBHeader.AllocationSize` to `4096`, and
+`DokanCheckLockPreconditions` (`sys/lock.c`) and `DokanGetOplockRequestCount`
+(`sys/fscontrol.c`) gate oplock-vs-lock checks on
+`AdvancedFCBHeader.AllocationSize`. `dokan3.dll` now marshals
+`DOKAN_CREATE_REPLY_HAS_SIZES` (`dokan/create.c`),
+`DOKAN_WRITE_REPLY_HAS_SIZES` (`dokan/write.c`, via
+`DOKAN_WRITE_RESULT_HAS_SIZES`), and `DOKAN_SETFILE_REPLY_HAS_SIZES` for
+`FileAllocationInformation` (`dokan/setfile.c`, via
+`DOKAN_MUTATION_RESULT_HAS_SIZES`), and both `memfs` and `mirror` populate them
+(resolving the write-grown lock-vs-oplock tests previously tracked here).
+However,
+`DOKAN_OPERATIONS::SetEndOfFile` has no `DOKAN_MUTATION_RESULT` out-parameter in
+3.0.0 (so `FileEndOfFileInformation` does not yet send
+`DOKAN_SETFILE_REPLY_HAS_SIZES`), and filesystems that omit optional
+`*_HAS_SIZES` flags still rely on `DokanCompleteQueryInformation` or
+`FileAllocationInformation` to refresh `AllocationSize` (#1390, #1411).
+Separately, although non-empty non-paging appends now require
+`DOKAN_WRITE_REPLY_HAS_END_OFFSET` at completion, cached `FileSize` is still not
+authoritative at dispatch time, so `DokanCheckWriteByteRangeLock`
+(`sys/write.c`, also called on oplock-break resume in `sys/event.c`) continues
+to skip kernel byte-range-lock checks on non-paging `FILE_WRITE_TO_END_OF_FILE`
+writes (#1390; see also `tests/driver_test/KNOWN_ISSUES.md`).
 
-Three additional paths share these defects: `DokanDispatchCreate` /
+Two additional paths share the remaining oplock defects: `DokanDispatchCreate` /
 `DokanEvaluateCreateOplockState` (`sys/create.c`) handles only
 `FILE_OPEN_REQUIRING_OPLOCK` and never checks `FILE_RESERVE_OPFILTER` (and
 `MirrorCreateFile` in `samples/dokan_mirror/mirror_operations.c` strips
 `FILE_RESERVE_OPFILTER` on backing opens), so contended
-`FILE_RESERVE_OPFILTER` opens return `STATUS_SUCCESS`; the
+`FILE_RESERVE_OPFILTER` opens return `STATUS_SUCCESS`; and the
 `STATUS_SHARING_VIOLATION` branch in `DokanDispatchCreate` (`sys/create.c`)
-invoking `FsRtlOplockBreakH` likewise fails to break legacy Filter oplocks; and
-`DokanGetOplockRequestCount` (`sys/fscontrol.c`) calls
-`FsRtlCheckLockForOplockRequest` with the same stale
-`AdvancedFCBHeader.AllocationSize` initialized to `4096` (`sys/util/fcb.c`),
-not updated by `DokanAdvanceFcbSizesMax` (`sys/write.c`) unless
-`DOKAN_WRITE_REPLY_HAS_SIZES` is set (not yet supplied by `dokan/write.c`), by
-`DokanCompleteCreate` (`sys/create.c`) unless `DOKAN_CREATE_REPLY_HAS_SIZES` is
-set (now marshaled by `dokan/create.c` when supplied by the filesystem;
-published by `sys/create.c` on non-destructive opens only when
-`Fcb->SizeEpoch` has not advanced, and unconditionally on overwrite/supersede),
-or by `FileEndOfFileInformation` unless `DOKAN_SETFILE_REPLY_HAS_SIZES` is set
-(not yet supplied by `dokan3.dll`), and otherwise refreshed only by
-`DokanCompleteQueryInformation` or `FileAllocationInformation` completion in
-`DokanCompleteSetInformation` (`sys/fileinfo.c`), allowing shared oplock
-requests to succeed over locks at or above the stale cached `AllocationSize`
-(`4096` initially, or `0` after an empty create/truncate reporting `HAS_SIZES`
-until `DOKAN_WRITE_REPLY_HAS_SIZES` is supplied or a reopen or size query
-refreshes it).
+invoking `FsRtlOplockBreakH` likewise fails to break legacy Filter oplocks.
 
 **Covered Tests:**
 
-- `LocksOplocksTest.ByteRangeLockAbove4KiBBreaksReadOplock`
-  (`memfs`, `mirror`, `allow_xpass`)
 - `LocksOplocksTest.DirectoryOplockBreaksOnChildCreate` (`memfs`, `mirror`)
 - `LocksOplocksTest.FilterOplockBrokenByShareConflictOpen` (`memfs`, `mirror`)
 - `LocksOplocksTest.OplockOpbatchAckClosePendingReleasesOpener`
   (`memfs`, `mirror`)
-- `LocksOplocksTest.OplockRequestRejectedWhileByteRangeLockAbove4KiBHeld`
-  (`memfs`, `mirror`, `allow_xpass`)
 - `LocksOplocksTest.ReserveOpfilterRejectedWhenAnotherHandleOpen`
   (`memfs`, `mirror`)
 
@@ -540,17 +517,13 @@ its `DokanFCBIsPendingDeletion(fcb)` overwrite while
 `DokanFillFileStandardLinkInfo` (`dokan/fileinfo.c`) hardcodes
 `DeletePending = FALSE` (tracked in #1411). `dokan3.sys` does not complete
 pending `ReadDirectoryChangesW` watches when the watched directory becomes
-delete-pending, `DokanInitializeFcb` (`sys/util/fcb.c:62`) initializes
-`AdvancedFCBHeader.FileSize` to `4096` so `DokanApplyWriteEndLocked`
-(`sys/write.c`) suppresses `FILE_NOTIFY_CHANGE_SIZE` (and
-`FILE_NOTIFY_CHANGE_STREAM_SIZE`, remapped by `DokanNotifyReportChangeForVcb` at
-`sys/dokan.c:540-541`) on sub-4 KiB file and alternate-stream growth unless the
-reply sets `DOKAN_WRITE_REPLY_GROWTH_KNOWN` and `DOKAN_WRITE_REPLY_EOF_EXTENDED`
-(not yet supplied by `dokan/write.c`), a create reply publishes `FileSize` via
-`DOKAN_CREATE_REPLY_HAS_SIZES` (`dokan/create.c`, `sys/create.c`; gated on
-`Fcb->SizeEpoch` for non-destructive opens), or a host minifilter first updates
-`FileSize` via `FileStandardInformation` (`sys/fileinfo.c`, tracked in #1555),
-`DokanCompleteSetInformation`
+delete-pending (note: `dokan/write.c` now marshals
+`DOKAN_WRITE_RESULT_GROWTH_KNOWN` and `DOKAN_WRITE_RESULT_EOF_EXTENDED`, and
+both `memfs` and `mirror` populate them so sub-4 KiB file and alternate-stream
+growth notifications are emitted; filesystems omitting both `GROWTH_KNOWN` and
+`DOKAN_CREATE_RESULT_HAS_SIZES` still fall back to `DokanInitializeFcb`'s
+initial `4096`-byte `AdvancedFCBHeader.FileSize` until refreshed by a query,
+#1390), `DokanCompleteSetInformation`
 (`sys/fileinfo.c:977-980, 988-991`) unconditionally emits
 `FILE_NOTIFY_CHANGE_SIZE` on `FileAllocationInformation` and
 `FileEndOfFileInformation` even when the size is unchanged and omits
@@ -613,11 +586,7 @@ alternate data streams (passing on `mirror_mntmgr` and
   (`memfs`, `mirror`)
 - `InfoQueriesTest.ReadDirectoryChangesSetValidDataLengthNoSizeNotify`
   (`memfs`, `mirror`)
-- `InfoQueriesTest.ReadDirectoryChangesSizeFilter`
-  (`memfs`, `mirror`, `allow_xpass`)
 - `InfoQueriesTest.ReadDirectoryChangesStreamRename` (`memfs`, `mirror`)
-- `InfoQueriesTest.ReadDirectoryChangesStreamSizeFilterSubCluster`
-  (`memfs`, `mirror`, `allow_xpass`)
 - `InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryDeletePendingCompletesWatch`
   (`memfs`, `mirror`)
 - `StreamsTest.StreamGetFinalPathNameDos` (`mirror` without `/o`)
@@ -1189,76 +1158,6 @@ therefore report `STATUS_OBJECT_NAME_COLLISION` instead of
 
 - `CreateOpenTest.CreateNewOnOpenDirectoryReturnsIsADirectory`
   (`memfs`, `mirror`)
-
-### GAP-42: Non-Empty Directory Delete-on-Close Marks Sibling Handles Pending
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`, `mirror`
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA] 2.1.5.5 (closing an open) and
-[MS-FSA 2.1.5.15.3 (`FileDispositionInformation`)][ms-fsa-disp] (verified
-against NTFS on Windows 10 build 19045 and Windows 11 build 26200), closing a
-`FILE_DELETE_ON_CLOSE` handle on a non-empty directory while a sibling handle
-remains open leaves `FileStandardInformation.DeletePending` as `FALSE`, allows
-new opens of the directory, and leaves the directory intact even if its child
-is later removed before the sibling handle closes.
-
-**Observed Dokan Behavior:**
-`DokanDispatchCleanup` (`sys/cleanup.c`) transfers `DOKAN_DELETE_ON_CLOSE` to
-`DOKAN_FCB_STATE_DELETE_PENDING` at dispatch and sets
-`DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE` on non-final cleanups, and
-`DokanCompleteCleanup` rolls back that promotion when user mode replies
-`DOKAN_CLEANUP_OUTCOME_DECLINED` in `EVENT_INFORMATION.Operation.Cleanup.Outcome`
-(#1642). However, `dokan3.dll` (`dokan/cleanup.c`) and
-`DOKAN_OPERATIONS::Cleanup` do not yet surface that flag or populate `Outcome`
-(leaving it `DOKAN_CLEANUP_OUTCOME_UNKNOWN`), so while a sibling handle holds
-the FCB open, `DokanCompleteQueryInformation` (`sys/fileinfo.c`) still reports
-`DeletePending == TRUE`, new opens fail with `STATUS_DELETE_PENDING`, and on
-final cleanup `memfs` removes the directory if it was emptied in the meantime
-(`samples/dokan_memfs/filenodes.cpp`).
-
-**Covered Tests:**
-
-- `DeleteTest.DeleteOnCloseNonEmptyDirectoryWithSiblingOpenNotPending`
-  (`memfs`, `mirror`)
-
-### GAP-45: Synchronous Append Writes Corrupt `CurrentByteOffset`
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`, `mirror`
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.4 (Write)][ms-fsa-events] (verified against NTFS on Windows
-10 build 19045 and Windows 11 build 26200), a synchronous non-paging write
-targeting `FILE_WRITE_TO_END_OF_FILE` (`-1`)—including on a
-`FILE_APPEND_DATA`-only handle, a synchronous Win32 `WriteFile` with
-`OVERLAPPED` offset `-1`, or `NtWriteFile` with `ByteOffset = -1`—advances
-`FileObject->CurrentByteOffset` to `old_eof + bytes_written` so subsequent
-pointer-relative writes append at the new EOF.
-
-**Observed Dokan Behavior:**
-`DokanDispatchWrite` (`sys/write.c`) copies the raw sentinel `ByteOffset = -1`
-into `eventContext->Operation.Write.ByteOffset` alongside
-`DOKAN_WRITE_TO_END_OF_FILE`. `DOKAN_OPERATIONS::WriteFile` (`dokan/dokan.h`)
-passes `Offset` by value with no out-parameter for the resolved end offset, so
-`dokan/write.c` reports `Operation.Write.BytesWritten` and leaves
-`Operation.Write.Flags = 0` (`DOKAN_WRITE_REPLY_HAS_END_OFFSET` clear) and
-`Operation.Write.EndOffset = 0` on append writes. `DokanTryCompleteWrite`
-(`sys/write.c`) via `DokanCoreValidateIoReply` (`sys/core/irp_math.c`) accepts
-append replies with `DOKAN_WRITE_REPLY_HAS_END_OFFSET` clear and
-`EndOffset == 0` while skipping the `fileObject->CurrentByteOffset` and
-`AdvancedFCBHeader.FileSize` updates, leaving both stale instead of advancing to
-the new EOF (tracked in #1555). Because cached `FileSize` also starts at `4096`
-(`sys/util/fcb.c`) with no validity flag (#1390), `DokanCheckWriteByteRangeLock`
-(`sys/write.c`) returns `TRUE` for non-paging `FILE_WRITE_TO_END_OF_FILE` (`-1`)
-writes (including `FILE_APPEND_DATA`-only handles) to avoid false conflicts, so
-append writes still bypass locks at EOF and whole-file locks such as
-`[0, UINT64_MAX)` until authoritative EOF tracking lands.
-
-**Covered Tests:**
-
-- `DataIoTest.SyncAppendWriteAdvancesFilePositionToNewEof` (`memfs`, `mirror`)
 
 ### GAP-47: `FileFsVolumeInformation` Hardcodes Zero `VolumeCreationTime`
 

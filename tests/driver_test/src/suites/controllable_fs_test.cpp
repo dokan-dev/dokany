@@ -139,7 +139,9 @@ TEST(ControllableFsSuite,
     const NTSTATUS status = ops.ZwCreateFile(tc.path, &params, &result, &info);
     const uint64_t created_context = info.Context;
     if (created_context != 0) {
-      ops.Cleanup(tc.path, &info);
+      DOKAN_MUTATION_RESULT cleanup_result{};
+      cleanup_result.StructSize = sizeof(cleanup_result);
+      ops.Cleanup(tc.path, &cleanup_result, &info);
       ops.CloseFile(tc.path, &info);
     }
 
@@ -326,19 +328,41 @@ NTSTATUS DOKAN_CALLBACK AuditCreate(LPCWSTR path,
   return rc;
 }
 
-void DOKAN_CALLBACK AuditCleanup(LPCWSTR path, const DOKAN_FILE_INFO *info) {
+bool IsFreshMutationResult(const DOKAN_MUTATION_RESULT *result) noexcept {
+  if (result == nullptr || result->StructSize != sizeof(*result)) {
+    return false;
+  }
+  DOKAN_MUTATION_RESULT expected{};
+  expected.StructSize = sizeof(expected);
+  return std::memcmp(result, &expected, sizeof(expected)) == 0;
+}
+
+bool IsFreshWriteResult(const DOKAN_WRITE_RESULT *result) noexcept {
+  if (result == nullptr || result->StructSize != sizeof(*result)) {
+    return false;
+  }
+  DOKAN_WRITE_RESULT expected{};
+  expected.StructSize = sizeof(expected);
+  return std::memcmp(result, &expected, sizeof(expected)) == 0;
+}
+
+VOID DOKAN_CALLBACK AuditCleanup(LPCWSTR path, DOKAN_MUTATION_RESULT *result,
+                                 const DOKAN_FILE_INFO *info) {
   auto st = AuditFromInfo(info);
   st->CheckCommon("Cleanup", kCbCleanup, info);
+  if (!IsFreshMutationResult(result)) {
+    st->errors.Add("Cleanup: DOKAN_MUTATION_RESULT not freshly initialized");
+  }
   if (st->record_doc_cleanups.load(std::memory_order_acquire) &&
       info->ProcessId == st->self_pid &&
       ControllableFs::NormalizeKey(path) == L"\\DOC.BIN") {
     std::lock_guard<std::mutex> lock(st->mu);
     st->doc_cleanups.push_back(*info);
   }
-  st->orig.Cleanup(path, info);
+  st->orig.Cleanup(path, result, info);
 }
 
-void DOKAN_CALLBACK AuditClose(LPCWSTR path, const DOKAN_FILE_INFO *info) {
+VOID DOKAN_CALLBACK AuditClose(LPCWSTR path, const DOKAN_FILE_INFO *info) {
   auto st = AuditFromInfo(info);
   st->CheckCommon("CloseFile", kCbClose, info);
   if (info->DokanContext != 0u || info->CaseSensitive != 0u) {
@@ -370,11 +394,14 @@ NTSTATUS DOKAN_CALLBACK AuditRead(LPCWSTR path, LPVOID buf, DWORD len,
 }
 
 NTSTATUS DOKAN_CALLBACK AuditWrite(LPCWSTR path, LPCVOID buf, DWORD len,
-                                   LPDWORD written, LONGLONG off,
+                                   LONGLONG off, DOKAN_WRITE_RESULT *result,
                                    const DOKAN_FILE_INFO *info) {
   auto st = AuditFromInfo(info);
   st->CheckCommon("WriteFile", kCbWrite, info);
-  return st->orig.WriteFile(path, buf, len, written, off, info);
+  if (!IsFreshWriteResult(result)) {
+    st->errors.Add("WriteFile: DOKAN_WRITE_RESULT not freshly initialized");
+  }
+  return st->orig.WriteFile(path, buf, len, off, result, info);
 }
 
 NTSTATUS DOKAN_CALLBACK AuditFlush(LPCWSTR path, const DOKAN_FILE_INFO *info) {
@@ -489,10 +516,15 @@ NTSTATUS DOKAN_CALLBACK AuditSetEndOfFile(LPCWSTR path, LONGLONG off,
 }
 
 NTSTATUS DOKAN_CALLBACK AuditSetAllocationSize(LPCWSTR path, LONGLONG size,
+                                               DOKAN_MUTATION_RESULT *result,
                                                const DOKAN_FILE_INFO *info) {
   auto st = AuditFromInfo(info);
   st->CheckCommon("SetAllocationSize", kCbSetAllocationSize, info);
-  return st->orig.SetAllocationSize(path, size, info);
+  if (!IsFreshMutationResult(result)) {
+    st->errors.Add(
+        "SetAllocationSize: DOKAN_MUTATION_RESULT not freshly initialized");
+  }
+  return st->orig.SetAllocationSize(path, size, result, info);
 }
 
 NTSTATUS DOKAN_CALLBACK AuditGetDiskFreeSpace(PULONGLONG avail,
@@ -1037,8 +1069,8 @@ NTSTATUS DOKAN_CALLBACK ProbeAuditCreate(LPCWSTR path,
   return rc;
 }
 
-void HandleProbeTeardown(LPCWSTR path, const DOKAN_FILE_INFO *info,
-                         bool is_cleanup) {
+void HandleProbeTeardown(LPCWSTR path, DOKAN_MUTATION_RESULT *result,
+                         const DOKAN_FILE_INFO *info, bool is_cleanup) {
   auto st = ProbeAuditFromInfo(info);
   ULONG64 real_ctx = 0u;
   bool matched = false;
@@ -1060,7 +1092,7 @@ void HandleProbeTeardown(LPCWSTR path, const DOKAN_FILE_INFO *info,
   }
   if (!matched) {
     if (is_cleanup) {
-      st->orig.Cleanup(path, info);
+      st->orig.Cleanup(path, result, info);
     } else {
       st->orig.CloseFile(path, info);
     }
@@ -1086,19 +1118,21 @@ void HandleProbeTeardown(LPCWSTR path, const DOKAN_FILE_INFO *info,
   DOKAN_FILE_INFO fwd = *info;
   fwd.Context = real_ctx;
   if (is_cleanup) {
-    st->orig.Cleanup(path, &fwd);
+    st->orig.Cleanup(path, result, &fwd);
   } else {
     st->orig.CloseFile(path, &fwd);
   }
 }
 
-void DOKAN_CALLBACK ProbeAuditCleanup(LPCWSTR path,
+VOID DOKAN_CALLBACK ProbeAuditCleanup(LPCWSTR path,
+                                      DOKAN_MUTATION_RESULT *result,
                                       const DOKAN_FILE_INFO *info) {
-  HandleProbeTeardown(path, info, /*is_cleanup=*/true);
+  EXPECT_TRUE(IsFreshMutationResult(result));
+  HandleProbeTeardown(path, result, info, /*is_cleanup=*/true);
 }
 
-void DOKAN_CALLBACK ProbeAuditClose(LPCWSTR path, const DOKAN_FILE_INFO *info) {
-  HandleProbeTeardown(path, info, /*is_cleanup=*/false);
+VOID DOKAN_CALLBACK ProbeAuditClose(LPCWSTR path, const DOKAN_FILE_INFO *info) {
+  HandleProbeTeardown(path, nullptr, info, /*is_cleanup=*/false);
 }
 
 void ExpectIsolatedProbeTeardown(const DOKAN_FILE_INFO &info,
@@ -1418,14 +1452,16 @@ bool RecordInjectTeardown(InjectCreateState *st, LPCWSTR path,
   return false;
 }
 
-void DOKAN_CALLBACK InjectCleanup(LPCWSTR path, const DOKAN_FILE_INFO *info) {
+VOID DOKAN_CALLBACK InjectCleanup(LPCWSTR path, DOKAN_MUTATION_RESULT *result,
+                                  const DOKAN_FILE_INFO *info) {
+  EXPECT_TRUE(IsFreshMutationResult(result));
   auto st = InjectFromInfo(info);
   if (!RecordInjectTeardown(st.get(), path, info, /*is_cleanup=*/true)) {
-    st->orig.Cleanup(path, info);
+    st->orig.Cleanup(path, result, info);
   }
 }
 
-void DOKAN_CALLBACK InjectClose(LPCWSTR path, const DOKAN_FILE_INFO *info) {
+VOID DOKAN_CALLBACK InjectClose(LPCWSTR path, const DOKAN_FILE_INFO *info) {
   auto st = InjectFromInfo(info);
   if (!RecordInjectTeardown(st.get(), path, info, /*is_cleanup=*/false)) {
     st->orig.CloseFile(path, info);

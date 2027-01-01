@@ -69,6 +69,8 @@ struct OpContext {
   const DOKAN_IO_SECURITY_CONTEXT *security_context = nullptr;
   const DOKAN_CREATE_PARAMS *create_params = nullptr;
   DOKAN_CREATE_RESULT *create_result = nullptr;
+  DOKAN_WRITE_RESULT *write_result = nullptr;
+  DOKAN_MUTATION_RESULT *mutation_result = nullptr;
   const DOKAN_FILE_INFO *file_info = nullptr;
   // Populated only for FsOp::kCreate and FsOp::kPostCreate, where ZwCreateFile
   // receives a mutable DOKAN_FILE_INFO.
@@ -126,6 +128,18 @@ class ControllableFs {
   [[nodiscard]] bool SetNodeReparseTag(std::wstring_view path,
                                        ULONG reparse_tag);
   bool ReadNodeBytes(std::wstring_view path, std::vector<uint8_t> *out) const;
+
+  // Controls whether HandleWrite populates optional GROWTH_KNOWN, EOF_EXTENDED,
+  // and HAS_SIZES fields on non-empty non-paging writes (default true). Tests
+  // probing dokan3.sys's cached AdvancedFCBHeader.FileSize via
+  // FILE_NOTIFY_CHANGE_SIZE disable this while keeping data mutation and
+  // HAS_END_OFFSET intact.
+  void SetReportWriteGrowthAndSizes(bool enabled) noexcept {
+    report_write_growth_and_sizes_.store(enabled, std::memory_order_release);
+  }
+  bool ReportWriteGrowthAndSizes() const noexcept {
+    return report_write_growth_and_sizes_.load(std::memory_order_acquire);
+  }
 
   // Registers a hook and tracks gates so teardown unconditionally unblocks all
   // parked callbacks.
@@ -204,13 +218,14 @@ class ControllableFs {
 
   NTSTATUS HandleCreate(LPCWSTR file_name, const DOKAN_CREATE_PARAMS *params,
                         DOKAN_CREATE_RESULT *result, DOKAN_FILE_INFO *info);
-  void HandleCleanup(LPCWSTR file_name, const DOKAN_FILE_INFO *info);
+  void HandleCleanup(LPCWSTR file_name, DOKAN_MUTATION_RESULT *result,
+                     const DOKAN_FILE_INFO *info);
   void HandleClose(LPCWSTR file_name, const DOKAN_FILE_INFO *info);
   NTSTATUS HandleRead(LPCWSTR file_name, LPVOID buffer, DWORD buffer_length,
                       LPDWORD read_length, LONGLONG offset,
                       const DOKAN_FILE_INFO *info);
   NTSTATUS HandleWrite(LPCWSTR file_name, LPCVOID buffer, DWORD bytes_to_write,
-                       LPDWORD bytes_written, LONGLONG offset,
+                       LONGLONG offset, DOKAN_WRITE_RESULT *result,
                        const DOKAN_FILE_INFO *info);
   NTSTATUS HandleFlush(LPCWSTR file_name, const DOKAN_FILE_INFO *info);
   NTSTATUS HandleGetFileInfo(LPCWSTR file_name, PDOKAN_FILE_INFORMATION buffer,
@@ -232,6 +247,7 @@ class ControllableFs {
   NTSTATUS HandleSetEndOfFile(LPCWSTR file_name, LONGLONG byte_offset,
                               const DOKAN_FILE_INFO *info);
   NTSTATUS HandleSetAllocationSize(LPCWSTR file_name, LONGLONG alloc_size,
+                                   DOKAN_MUTATION_RESULT *result,
                                    const DOKAN_FILE_INFO *info);
   NTSTATUS HandleLockOp(FsOp op, LPCWSTR file_name, LONGLONG byte_offset,
                         LONGLONG length, const DOKAN_FILE_INFO *info);
@@ -253,9 +269,10 @@ class ControllableFs {
                                              const DOKAN_CREATE_PARAMS *params,
                                              DOKAN_CREATE_RESULT *result,
                                              DOKAN_FILE_INFO *info);
-  static void DOKAN_CALLBACK ThunkCleanup(LPCWSTR file_name,
+  static VOID DOKAN_CALLBACK ThunkCleanup(LPCWSTR file_name,
+                                          DOKAN_MUTATION_RESULT *result,
                                           const DOKAN_FILE_INFO *info);
-  static void DOKAN_CALLBACK ThunkClose(LPCWSTR file_name,
+  static VOID DOKAN_CALLBACK ThunkClose(LPCWSTR file_name,
                                         const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkRead(LPCWSTR file_name, LPVOID buffer,
                                            DWORD buffer_length,
@@ -263,8 +280,8 @@ class ControllableFs {
                                            const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkWrite(LPCWSTR file_name, LPCVOID buffer,
                                             DWORD bytes_to_write,
-                                            LPDWORD bytes_written,
                                             LONGLONG offset,
+                                            DOKAN_WRITE_RESULT *result,
                                             const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkFlush(LPCWSTR file_name,
                                             const DOKAN_FILE_INFO *info);
@@ -292,7 +309,8 @@ class ControllableFs {
                                                    LONGLONG byte_offset,
                                                    const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkSetAllocationSize(
-      LPCWSTR file_name, LONGLONG alloc_size, const DOKAN_FILE_INFO *info);
+      LPCWSTR file_name, LONGLONG alloc_size, DOKAN_MUTATION_RESULT *result,
+      const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkLockFile(LPCWSTR file_name,
                                                LONGLONG byte_offset,
                                                LONGLONG length,
@@ -326,6 +344,7 @@ class ControllableFs {
   std::vector<std::weak_ptr<CallbackGate>> tracked_gates_;
   std::shared_ptr<void> user_data_;
 
+  std::atomic<bool> report_write_growth_and_sizes_{true};
   std::atomic<int> active_ops_[static_cast<size_t>(FsOp::kCount)]{};
   std::atomic<int> mounted_count_{0};
   std::atomic<int> unmounted_count_{0};
@@ -347,6 +366,32 @@ struct ScopedClearHooks {
 
   ScopedClearHooks(const ScopedClearHooks &) = delete;
   ScopedClearHooks &operator=(const ScopedClearHooks &) = delete;
+};
+
+// RAII guard that temporarily toggles
+// ControllableFs::SetReportWriteGrowthAndSizes and restores the prior setting
+// on scope exit.
+struct ScopedWriteGrowthAndSizes {
+  std::shared_ptr<ControllableFs> fs;
+  bool previous = true;
+
+  ScopedWriteGrowthAndSizes(std::shared_ptr<ControllableFs> target_fs,
+                            bool enabled) noexcept
+      : fs(std::move(target_fs)),
+        previous(fs != nullptr ? fs->ReportWriteGrowthAndSizes() : true) {
+    if (fs != nullptr) {
+      fs->SetReportWriteGrowthAndSizes(enabled);
+    }
+  }
+  ~ScopedWriteGrowthAndSizes() {
+    if (fs != nullptr) {
+      fs->SetReportWriteGrowthAndSizes(previous);
+    }
+  }
+
+  ScopedWriteGrowthAndSizes(const ScopedWriteGrowthAndSizes &) = delete;
+  ScopedWriteGrowthAndSizes &operator=(const ScopedWriteGrowthAndSizes &) =
+      delete;
 };
 
 }  // namespace dokan_driver_test

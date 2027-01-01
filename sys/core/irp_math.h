@@ -225,13 +225,10 @@ typedef struct _DOKAN_CORE_IO_REPLY_PLAN {
 //   INT64_MAX` (else `DokanCoreIoReplyInvalid`), computing `end_offset` in the
 //   kernel rather than trusting `reported_end_offset`.
 // - For append (`is_write && is_append && !is_paging_io`) replies with
-//   `reply_length > 0`: when `has_end_offset` is true, accepts
+//   `reply_length > 0`: requires `has_end_offset` to be true, accepting
 //   `reported_end_offset` (already verified `>= reply_length`) with
-//   `has_valid_end_offset = true`. When `has_end_offset` is false (with
-//   `reported_end_offset == 0`), returns `DokanCoreIoReplyOk` with
-//   `has_valid_end_offset = false` so callers skip updating cached file size
-//   and current byte offset until `DOKAN_OPERATIONS::WriteFile` returns the
-//   resolved append end offset (#1555).
+//   `has_valid_end_offset = true`. When `has_end_offset` is false, returns
+//   `DokanCoreIoReplyInvalid` with `*out_plan` zeroed (#1555).
 // - On non-zero `DokanCoreIoReplyOk`: sets `bytes_transferred = reply_length`,
 //   `update_modified_flags = is_write`, `update_current_offset =
 //   has_valid_end_offset && is_synchronous_io && !is_paging_io`, and

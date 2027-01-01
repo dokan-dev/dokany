@@ -1454,7 +1454,12 @@ static VOID InvokeReleasedOpenCallbacks(
       ops->Cleanup != NULL) {
     DOKAN_FILE_INFO cleanupFileInfo;
     InitReleasedFileInfo(&cleanupFileInfo, Instance, Released);
-    ops->Cleanup(FileName, &cleanupFileInfo);
+    DOKAN_MUTATION_RESULT cleanupResult;
+    RtlZeroMemory(&cleanupResult, sizeof(cleanupResult));
+    cleanupResult.StructSize = (ULONG)sizeof(cleanupResult);
+    // Synthetic orphan-create retirement (DokanContext == 0): no kernel
+    // IRP_MJ_CLEANUP exists, so cleanupResult is intentionally ignored.
+    ops->Cleanup(FileName, &cleanupResult, &cleanupFileInfo);
   }
   if (ops->CloseFile != NULL) {
     // Pass a fresh descriptor so a deferred or orphan CloseFile never inherits

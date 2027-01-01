@@ -104,7 +104,14 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   limitation:** `FILE_DISPOSITION_ON_CLOSE` requires Windows 10 1809 / Windows
   Server 2019 or later, so on Windows Server 2016 backing NTFS an
   already-opened `FILE_DELETE_ON_CLOSE` handle still deletes the file on
-  `NtClose`.
+  `NtClose`. On delete-relevant cleanups (`DeletePending != 0` or
+  `DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE`, skipping `CHILD_PROBE`),
+  `MirrorCleanup` probes the backing path after `NtClose` (verifying
+  `ctx->FileIdentity` when the object still opens) to report
+  `DOKAN_MUTATION_RESULT.Outcome` (`REMOVED`, `ACCEPTED_PENDING`, `DECLINED`
+  such as a non-empty directory, or `UNKNOWN` when identity/access cannot be
+  confirmed or a final delete sees `STATUS_DELETE_PENDING` from another
+  still-open backing handle); normal closes skip the probe.
 - **`FILE_NO_INTERMEDIATE_BUFFERING` & Paging EOF Clamping:**
   Because Dokan IPC buffers may not satisfy backing volume address alignment,
   `MirrorReadFile` and `MirrorWriteFile` allocate an aligned bounce buffer only
@@ -124,6 +131,28 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   `FindFiles`, and `FindStreams` report NTFS's real `AllocationSize`, encoding
   `AllocationSize == 0` with `EndOfFile > 0` (resident or sparse files) as
   `DOKAN_ALLOCATION_SIZE_ZERO` so `dokan3.dll` does not auto-align `EndOfFile`.
+  By contrast, `MirrorWriteFile` (via `DOKAN_WRITE_RESULT`) and
+  `MirrorSetAllocationSize` (via `DOKAN_MUTATION_RESULT_HAS_SIZES`) report raw
+  non-negative `EndOfFile` and `AllocationSize` (never
+  `DOKAN_ALLOCATION_SIZE_ZERO`), falling back to a `FileIdInformation`-verified
+  transient attribute handle only when direct `FileStandardInformation` returns
+  `STATUS_ACCESS_DENIED`. For mandatory append
+  `DOKAN_WRITE_RESULT_HAS_END_OFFSET`, `MirrorCreateFile` requests
+  `SYNCHRONIZE` with `FILE_SYNCHRONOUS_IO_NONALERT` on writable non-directory
+  backing handles (retrying without `SYNCHRONIZE` on `STATUS_ACCESS_DENIED` if
+  the backing DACL denies it), and `MirrorWriteFile` pairs synchronous
+  non-paging appends with `FilePositionInformation` under exclusive
+  `HandleLock`. On a `SYNCHRONIZE`-denied async handle, `MirrorWriteFile` falls
+  back to post-write `FileStandardInformation.EndOfFile` (clamping to
+  `BytesWritten` if a concurrent truncation shrank EOF below the committed
+  write, since async handles do not advance `CurrentByteOffset`; if a concurrent
+  append interleaved, that fallback offset is best-effort, and if post-write
+  queries themselves fail, `MirrorWriteFile` returns the query error after the
+  backing write has already completed). `MirrorWriteFile` sets
+  `GROWTH_KNOWN | EOF_EXTENDED` on appends and on positional writes extending
+  past the sampled pre-write EOF (leaving `GROWTH_KNOWN` clear otherwise so a
+  concurrent truncate-and-regrow falls back to `dokan3.sys`'s cached `FileSize`
+  comparison instead of suppressing `FILE_NOTIFY_CHANGE_SIZE`).
 - **Directory Enumeration (`FindFiles`):**
   With `FindFilesWithPattern = NULL`, `MirrorFindFiles` enumerates every entry
   in one call (skipping `.` and `..` on `L"\\"` and its `$INDEX_ALLOCATION`

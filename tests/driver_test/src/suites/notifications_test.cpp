@@ -5498,5 +5498,192 @@ TEST(NotificationSuite, NotifyRearmStormRacesVolumeUnmount) {
   EXPECT_GE(total_worker_no_such_device, rounds);
 }
 
+bool LeafEqualsOrdinalIgnoreCase(std::wstring_view a,
+                                 std::wstring_view b) noexcept {
+  return ::CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(),
+                                static_cast<int>(b.size()),
+                                /*bIgnoreCase=*/TRUE) == CSTR_EQUAL;
+}
+
+void WriteSyncAtOffset(HANDLE h, DWORD offset, DWORD len, uint8_t fill) {
+  std::vector<uint8_t> buf(len, fill);
+  OVERLAPPED ov{};
+  ov.Offset = offset;
+  DWORD written = 0;
+  ASSERT_NE(::WriteFile(h, buf.data(), len, &written, &ov), FALSE)
+      << FormatWin32Error(::GetLastError());
+  ASSERT_EQ(written, len);
+}
+
+void FenceSizeNotifyAndCheck(HANDLE watch_h, AsyncRequestGuard *guard,
+                             HANDLE sentinel_h, DWORD *sentinel_eof,
+                             std::wstring_view target_leaf, bool expect_seen,
+                             DWORD timeout_ms) {
+  constexpr DWORD kFenceLen = 16u;
+  ASSERT_NO_FATAL_FAILURE(
+      WriteSyncAtOffset(sentinel_h, *sentinel_eof, kFenceLen, 0x5Au));
+  *sentinel_eof += kFenceLen;
+
+  bool saw_target = false;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    DWORD bytes = 0;
+    ASSERT_TRUE(
+        WaitNotifyOverlapped(watch_h, guard->req.get(), timeout_ms, &bytes));
+    std::vector<NotifyRecord> records;
+    std::string parse_err;
+    ASSERT_TRUE(
+        TryParseNotifyRecords(guard->req->bytes(), bytes, &records, &parse_err))
+        << parse_err;
+    bool saw_sentinel = false;
+    for (const NotifyRecord &rec : records) {
+      if (LeafEqualsOrdinalIgnoreCase(rec.name, target_leaf)) {
+        saw_target = true;
+      }
+      if (LeafEqualsOrdinalIgnoreCase(rec.name, L"sentinel.bin")) {
+        saw_sentinel = true;
+      }
+    }
+    if (saw_sentinel) {
+      EXPECT_EQ(saw_target, expect_seen)
+          << "Unexpected FILE_NOTIFY_CHANGE_SIZE for "
+          << fstest::core::WideToUtf8(target_leaf);
+      return;
+    }
+    ASSERT_TRUE(ArmWatcher(guard->req.get(), watch_h, /*subtree=*/false,
+                           FILE_NOTIFY_CHANGE_SIZE))
+        << FormatWin32Error(::GetLastError());
+  }
+  FAIL() << "Did not observe sentinel.bin FILE_NOTIFY_CHANGE_SIZE barrier";
+}
+
+// End-to-end dokan3.dll test (#1555): DOKAN_WRITE_RESULT_GROWTH_KNOWN and
+// DOKAN_WRITE_RESULT_EOF_EXTENDED emit FILE_NOTIFY_CHANGE_SIZE on sub-4 KiB
+// extending writes (including below an already-cached 4 KiB FCB FileSize) and
+// suppress it on non-extending overwrites (including past cached FileSize).
+TEST(NotificationSuite, WriteResultGrowthKnownControlsSubClusterSizeNotify) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD self_pid = ::GetCurrentProcessId();
+
+  auto fs = ControllableFs::Create(L"WriteGrowthNotifyVol");
+  fs->SeedDirectory(L"\\watch");
+  fs->SeedFile(L"\\watch\\sub4k.bin", std::vector<uint8_t>(10u, 0x11u));
+  fs->SeedFile(L"\\watch\\cached4k.bin", std::vector<uint8_t>(4096u, 0x22u));
+  fs->SeedFile(L"\\watch\\big.bin", std::vector<uint8_t>(8192u, 0x33u));
+  fs->SeedFile(L"\\watch\\sentinel.bin", std::vector<uint8_t>(4096u, 0x44u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const auto open_rw = [&](LPCWSTR rel) {
+    return UniqueHandle(::CreateFileW(
+        mount.Path(rel).c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  };
+  UniqueHandle watch_h = OpenWatchDir(mount.Path(L"watch"));
+  ASSERT_TRUE(watch_h.valid()) << FormatWin32Error(::GetLastError());
+  UniqueHandle sub4k = open_rw(L"watch\\sub4k.bin");
+  ASSERT_TRUE(sub4k.valid()) << FormatWin32Error(::GetLastError());
+  UniqueHandle cached4k = open_rw(L"watch\\cached4k.bin");
+  ASSERT_TRUE(cached4k.valid()) << FormatWin32Error(::GetLastError());
+  UniqueHandle big = open_rw(L"watch\\big.bin");
+  ASSERT_TRUE(big.valid()) << FormatWin32Error(::GetLastError());
+  UniqueHandle sentinel = open_rw(L"watch\\sentinel.bin");
+  ASSERT_TRUE(sentinel.valid()) << FormatWin32Error(::GetLastError());
+
+  // Pin cached FCB FileSize of cached4k.bin to 4096 regardless of host
+  // minifilters.
+  LARGE_INTEGER cached_sz{};
+  ASSERT_NE(::GetFileSizeEx(cached4k.get(), &cached_sz), FALSE)
+      << FormatWin32Error(::GetLastError());
+  ASSERT_EQ(cached_sz.QuadPart, 4096);
+
+  AsyncRequestGuard guard{watch_h.get(),
+                          std::make_unique<AsyncRequest>(kNotifyBufSize)};
+  ASSERT_TRUE(guard.req->valid());
+  DWORD sentinel_eof = 4096u;
+
+  // (1) Sub-4 KiB extending write (10 -> 20) emits FILE_NOTIFY_CHANGE_SIZE.
+  ASSERT_TRUE(ArmWatcher(guard.req.get(), watch_h.get(), /*subtree=*/false,
+                         FILE_NOTIFY_CHANGE_SIZE))
+      << FormatWin32Error(::GetLastError());
+  ASSERT_NO_FATAL_FAILURE(WriteSyncAtOffset(sub4k.get(), 10u, 10u, 0x77u));
+  ASSERT_NO_FATAL_FAILURE(FenceSizeNotifyAndCheck(
+      watch_h.get(), &guard, sentinel.get(), &sentinel_eof, L"sub4k.bin",
+      /*expect_seen=*/true, timeout_ms));
+
+  // (2) In-place overwrite (0..10) suppresses FILE_NOTIFY_CHANGE_SIZE.
+  ASSERT_TRUE(ArmWatcher(guard.req.get(), watch_h.get(), /*subtree=*/false,
+                         FILE_NOTIFY_CHANGE_SIZE))
+      << FormatWin32Error(::GetLastError());
+  ASSERT_NO_FATAL_FAILURE(WriteSyncAtOffset(sub4k.get(), 0u, 10u, 0x88u));
+  ASSERT_NO_FATAL_FAILURE(FenceSizeNotifyAndCheck(
+      watch_h.get(), &guard, sentinel.get(), &sentinel_eof, L"sub4k.bin",
+      /*expect_seen=*/false, timeout_ms));
+
+  // (3) & (4) Authoritative GROWTH_KNOWN overrides cached 4096-byte FileSize in
+  // both directions (0..16 with EOF_EXTENDED emits; 5000..5016 without
+  // EOF_EXTENDED suppresses).
+  {
+    ScopedClearHooks clear_hooks(fs);
+    auto report_extended = std::make_shared<std::atomic<bool>>(true);
+    fs->SetHook(FsOp::kWrite, [self_pid, report_extended](const OpContext &ctx,
+                                                          NTSTATUS *st) {
+      if (ctx.normalized_path != L"\\WATCH\\CACHED4K.BIN" ||
+          ctx.file_info == nullptr || ctx.write_result == nullptr ||
+          ctx.file_info->PagingIo != FALSE ||
+          ctx.file_info->ProcessId != self_pid) {
+        return false;
+      }
+      ctx.write_result->BytesWritten = ctx.length;
+      ctx.write_result->EndOffset.QuadPart =
+          ctx.offset + static_cast<LONGLONG>(ctx.length);
+      ctx.write_result->Flags =
+          DOKAN_WRITE_RESULT_HAS_END_OFFSET | DOKAN_WRITE_RESULT_GROWTH_KNOWN;
+      if (report_extended->load(std::memory_order_acquire)) {
+        ctx.write_result->Flags |= DOKAN_WRITE_RESULT_EOF_EXTENDED;
+      }
+      *st = STATUS_SUCCESS;
+      return true;
+    });
+
+    ASSERT_TRUE(ArmWatcher(guard.req.get(), watch_h.get(), /*subtree=*/false,
+                           FILE_NOTIFY_CHANGE_SIZE))
+        << FormatWin32Error(::GetLastError());
+    ASSERT_NO_FATAL_FAILURE(WriteSyncAtOffset(cached4k.get(), 0u, 16u, 0x99u));
+    ASSERT_NO_FATAL_FAILURE(FenceSizeNotifyAndCheck(
+        watch_h.get(), &guard, sentinel.get(), &sentinel_eof, L"cached4k.bin",
+        /*expect_seen=*/true, timeout_ms));
+
+    report_extended->store(false, std::memory_order_release);
+    ASSERT_TRUE(ArmWatcher(guard.req.get(), watch_h.get(), /*subtree=*/false,
+                           FILE_NOTIFY_CHANGE_SIZE))
+        << FormatWin32Error(::GetLastError());
+    ASSERT_NO_FATAL_FAILURE(
+        WriteSyncAtOffset(cached4k.get(), 5000u, 16u, 0xAAu));
+    ASSERT_NO_FATAL_FAILURE(FenceSizeNotifyAndCheck(
+        watch_h.get(), &guard, sentinel.get(), &sentinel_eof, L"cached4k.bin",
+        /*expect_seen=*/false, timeout_ms));
+  }
+
+  // (5) Unhooked overwrite inside an 8 KiB file above 4 KiB stays silent.
+  ASSERT_TRUE(ArmWatcher(guard.req.get(), watch_h.get(), /*subtree=*/false,
+                         FILE_NOTIFY_CHANGE_SIZE))
+      << FormatWin32Error(::GetLastError());
+  ASSERT_NO_FATAL_FAILURE(WriteSyncAtOffset(big.get(), 5000u, 16u, 0xBBu));
+  ASSERT_NO_FATAL_FAILURE(FenceSizeNotifyAndCheck(
+      watch_h.get(), &guard, sentinel.get(), &sentinel_eof, L"big.bin",
+      /*expect_seen=*/false, timeout_ms));
+
+  guard.CancelAndDrain();
+  sentinel.reset();
+  big.reset();
+  cached4k.reset();
+  sub4k.reset();
+  watch_h.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

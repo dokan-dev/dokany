@@ -176,12 +176,15 @@ static bool is_unpromoted_open_cancelled(
 
 // IRP_MJ_CLEANUP contract: runs when the last user handle closes. Immediately
 // releases share reservations, trims excess preallocation on a data stream's
-// final handle, and unlinks delete-pending objects when the last handle closes
-// (delegating unlink timestamps and tunneling to fs_filenodes), while keeping
-// dokan_file_info->Context alive for concurrent and post-cleanup PagingIo until
-// CloseFile.
-static void DOKAN_CALLBACK
-memfs_cleanup(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info) {
+// final handle, unlinks delete-pending objects when the last handle closes
+// (delegating unlink timestamps and tunneling to fs_filenodes), and reports the
+// deletion disposition in result->Outcome (REMOVED, DECLINED on a non-empty
+// directory or root, ACCEPTED_PENDING on a non-final HANDLE_DELETE_ON_CLOSE, or
+// UNKNOWN), while keeping dokan_file_info->Context alive for concurrent and
+// post-cleanup PagingIo until CloseFile.
+static VOID DOKAN_CALLBACK
+memfs_cleanup(LPCWSTR file_name, DOKAN_MUTATION_RESULT *result,
+              const DOKAN_FILE_INFO *dokan_file_info) {
   fs_filenodes* fs = get_fs(dokan_file_info);
   if (fs == nullptr) {
     return;
@@ -190,16 +193,23 @@ memfs_cleanup(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info) {
                dokan_file_info->DeletePending != 0, dokan_file_info->Flags);
   open_handle* handle = get_open_handle(dokan_file_info);
   if (handle != nullptr) {
-    fs->cleanup_handle(handle, dokan_file_info->DeletePending != 0,
-                       is_unpromoted_open_cancelled(dokan_file_info),
-                       get_allocation_unit_size(dokan_file_info));
+    const bool handle_delete_on_close =
+        (dokan_file_info->Flags &
+         DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE) != 0;
+    const ULONG outcome = fs->cleanup_handle(
+        handle, dokan_file_info->DeletePending != 0, handle_delete_on_close,
+        is_unpromoted_open_cancelled(dokan_file_info),
+        get_allocation_unit_size(dokan_file_info));
+    if (result != nullptr) {
+      result->Outcome = outcome;
+    }
   }
 }
 
 // IRP_MJ_CLOSE contract: runs once all kernel references (including memory
 // manager sections) drop. Releases the pinned filenode/file_stream and frees
 // the open_handle stored in dokan_file_info->Context.
-static void DOKAN_CALLBACK
+static VOID DOKAN_CALLBACK
 memfs_closefile(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info) {
   spdlog::info(L"CloseFile: {}", file_name);
   // Re-adopt the open_handle released into Context by memfs_createfile.
@@ -214,6 +224,7 @@ memfs_closefile(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info) {
     // DeletePending cleared; OPEN_CANCELLED is preserved on orphaned or
     // locally rejected create retirement.
     fs->cleanup_handle(handle.get(), /*kernel_delete_pending=*/false,
+                       /*handle_delete_on_close=*/false,
                        is_unpromoted_open_cancelled(dokan_file_info),
                        get_allocation_unit_size(dokan_file_info));
   }
@@ -247,31 +258,50 @@ static NTSTATUS DOKAN_CALLBACK memfs_readfile(
 // WriteFile contract: honors WriteToEndOfFile (append at current EOF) and
 // clamps PagingIo writes to current EOF without extending the stream or
 // modifying metadata. On non-PagingIo writes of > 0 bytes (default or named
-// stream), notes data modification (unfrozen LastWriteTime/ChangeTime,
-// policy-gated LastAccessTime, and FILE_ATTRIBUTE_ARCHIVE on regular files).
-static NTSTATUS DOKAN_CALLBACK
-memfs_writefile(LPCWSTR file_name, LPCVOID buffer,
-                DWORD number_of_bytes_to_write, LPDWORD number_of_bytes_written,
-                LONGLONG offset, const DOKAN_FILE_INFO *dokan_file_info) {
+// stream), populates result with the resolved EndOffset, raw non-negative
+// EndOfFile/AllocationSize (never DOKAN_ALLOCATION_SIZE_ZERO), and
+// GROWTH_KNOWN/EOF_EXTENDED captured atomically under stream_mutex, and notes
+// data modification (unfrozen LastWriteTime/ChangeTime, policy-gated
+// LastAccessTime, and FILE_ATTRIBUTE_ARCHIVE on regular files).
+static NTSTATUS DOKAN_CALLBACK memfs_writefile(
+    LPCWSTR file_name, LPCVOID buffer, DWORD number_of_bytes_to_write,
+    LONGLONG offset, DOKAN_WRITE_RESULT *result,
+    const DOKAN_FILE_INFO *dokan_file_info) {
+  if (result == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
   open_handle* handle = get_open_handle(dokan_file_info);
   if (handle == nullptr) {
     return STATUS_INVALID_HANDLE;
   }
   const bool paging_io = dokan_file_info->PagingIo != 0;
+  write_outcome outcome;
   const NTSTATUS status = handle->stream->write(
       static_cast<const uint8_t *>(buffer), number_of_bytes_to_write, offset,
       dokan_file_info->WriteToEndOfFile != 0, paging_io,
-      get_allocation_unit_size(dokan_file_info), number_of_bytes_written);
-  const DWORD bytes_written =
-      number_of_bytes_written != nullptr ? *number_of_bytes_written : 0;
-  if (status == STATUS_SUCCESS && !paging_io && bytes_written > 0) {
+      get_allocation_unit_size(dokan_file_info), &outcome);
+  if (status == STATUS_SUCCESS) {
+    result->BytesWritten = outcome.bytes_written;
+  }
+  if (status == STATUS_SUCCESS && !paging_io && outcome.bytes_written > 0) {
+    result->EndOffset.QuadPart = outcome.end_offset;
+    result->Flags |=
+        DOKAN_WRITE_RESULT_HAS_END_OFFSET | DOKAN_WRITE_RESULT_GROWTH_KNOWN;
+    if (outcome.eof_extended) {
+      result->Flags |= DOKAN_WRITE_RESULT_EOF_EXTENDED;
+    }
+    if (outcome.end_of_file >= 0 && outcome.allocation_size >= 0) {
+      result->EndOfFile.QuadPart = outcome.end_of_file;
+      result->AllocationSize.QuadPart = outcome.allocation_size;
+      result->Flags |= DOKAN_WRITE_RESULT_HAS_SIZES;
+    }
     fs_filenodes *fs = get_fs(dokan_file_info);
     if (fs != nullptr) {
       fs->note_data_modified(*handle);
     }
   }
   spdlog::info(L"WriteFile: {} BytesToWrite={} Offset={} Written={}", file_name,
-               number_of_bytes_to_write, offset, bytes_written);
+               number_of_bytes_to_write, offset, outcome.bytes_written);
   return status;
 }
 
@@ -461,13 +491,18 @@ memfs_setendoffile(LPCWSTR file_name, LONGLONG byte_offset,
 }
 
 // SetAllocationSize contract: handles explicit FileAllocationInformation
-// requests by updating aligned allocation size (truncating EOF if needed) and,
-// on non-PagingIo allocation or EOF changes, notes data modification (unfrozen
+// requests by updating aligned allocation size (truncating EOF only when the
+// rounded allocation falls below EOF), reports the effective raw non-negative
+// EndOfFile/AllocationSize via DOKAN_MUTATION_RESULT_HAS_SIZES, and, on
+// non-PagingIo allocation or EOF changes, notes data modification (unfrozen
 // LastWriteTime/ChangeTime, policy-gated LastAccessTime, and
 // FILE_ATTRIBUTE_ARCHIVE on regular files).
-static NTSTATUS DOKAN_CALLBACK
-memfs_setallocationsize(LPCWSTR file_name, LONGLONG alloc_size,
-                        const DOKAN_FILE_INFO *dokan_file_info) {
+static NTSTATUS DOKAN_CALLBACK memfs_setallocationsize(
+    LPCWSTR file_name, LONGLONG alloc_size, DOKAN_MUTATION_RESULT *result,
+    const DOKAN_FILE_INFO *dokan_file_info) {
+  if (result == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
   spdlog::info(L"SetAllocationSize: {} AllocSize={}", file_name, alloc_size);
   open_handle* handle = get_open_handle(dokan_file_info);
   if (handle == nullptr) {
@@ -475,8 +510,16 @@ memfs_setallocationsize(LPCWSTR file_name, LONGLONG alloc_size,
   }
   const bool paging_io = dokan_file_info->PagingIo != 0;
   bool changed = false;
+  LONGLONG eof = 0;
+  LONGLONG effective_alloc = 0;
   const NTSTATUS status = handle->stream->set_allocation_size(
-      alloc_size, get_allocation_unit_size(dokan_file_info), &changed);
+      alloc_size, get_allocation_unit_size(dokan_file_info), &changed, &eof,
+      &effective_alloc);
+  if (status == STATUS_SUCCESS && eof >= 0 && effective_alloc >= 0) {
+    result->EndOfFile.QuadPart = eof;
+    result->AllocationSize.QuadPart = effective_alloc;
+    result->Flags |= DOKAN_MUTATION_RESULT_HAS_SIZES;
+  }
   if (status == STATUS_SUCCESS && changed && !paging_io) {
     fs_filenodes *fs = get_fs(dokan_file_info);
     if (fs != nullptr) {

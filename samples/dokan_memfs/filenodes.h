@@ -123,9 +123,11 @@ class fs_filenodes {
   // before updating node/stream delete state while preserving any
   // delete-pending state set by another handle. Trims excess preallocation back
   // to allocation_unit-aligned EndOfFile when the final open handle on a data
-  // stream closes ([MS-FSA] 2.1.5.5).
-  void cleanup_handle(open_handle *handle, bool kernel_delete_pending,
-                      bool unpromoted_open_cancelled, ULONG allocation_unit);
+  // stream closes ([MS-FSA] 2.1.5.5). Returns the DOKAN_CLEANUP_OUTCOME_* value
+  // to report in DOKAN_MUTATION_RESULT::Outcome for real IRP_MJ_CLEANUP calls.
+  ULONG cleanup_handle(open_handle *handle, bool kernel_delete_pending,
+                       bool handle_delete_on_close,
+                       bool unpromoted_open_cancelled, ULONG allocation_unit);
 
   NTSTATUS set_disposition(open_handle* handle, ULONG disposition_flags);
 
@@ -217,8 +219,9 @@ class fs_filenodes {
       const std::shared_ptr<filenode> &node, bool can_unlink) const;
   void finalize_unlinked_node_locked(const unlinked_node_info &unlinked,
                                      bool is_directory);
-  void cleanup_delete_directory_handle(open_handle* handle,
-                                       bool kernel_delete_pending);
+  ULONG cleanup_delete_directory_handle(open_handle *handle,
+                                        bool kernel_delete_pending,
+                                        bool handle_delete_on_close);
 
   static NTSTATUS validate_subtree_cycle_locked(
       const std::shared_ptr<filenode> &src,

@@ -83,8 +83,14 @@ ordinary non-delete cleanups operate directly on the pinned `open_handle`
 - **`Create` -> `Cleanup` -> `Close` Handle Lifetime & `PagingIo`:**
   `memfs_createfile` pins the target `filenode` and `file_stream` inside an
   `open_handle` stored in `DOKAN_FILE_INFO::Context`. `memfs_cleanup`
-  (`IRP_MJ_CLEANUP`) releases share reservations and unlinks delete-pending
-  objects when the last user handle closes, while keeping `Context` alive until
+  (`IRP_MJ_CLEANUP`) releases share reservations, unlinks delete-pending
+  objects when the last user handle closes, and reports the deletion disposition
+  in `DOKAN_MUTATION_RESULT.Outcome` (`DOKAN_CLEANUP_OUTCOME_REMOVED`,
+  `DOKAN_CLEANUP_OUTCOME_DECLINED` for a non-empty directory or root,
+  `DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING` for a non-final
+  `DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE` cleanup, or
+  `DOKAN_CLEANUP_OUTCOME_UNKNOWN` when a concurrent sibling cleanup or open
+  alternate stream still defers unlinking), while keeping `Context` alive until
   `memfs_closefile` (`IRP_MJ_CLOSE`). Post-cleanup `PagingIo` reads and writes
   (such as active memory-mapped views after rename replacement) therefore keep
   accessing the original unlinked `file_stream`, and `PagingIo` writes clamp to
@@ -143,7 +149,13 @@ ordinary non-delete cleanups operate directly on the pinned `open_handle`
   shrinking `data` or modifying timestamps. `GetFileInformation`,
   `FindFiles`, and `FindStreams` encode `AllocationSize == 0` with
   `EndOfFile > 0` as `DOKAN_ALLOCATION_SIZE_ZERO` so `dokan3.dll` does not
-  auto-align `EndOfFile`.
+  auto-align `EndOfFile`. By contrast, `memfs_writefile` (via
+  `DOKAN_WRITE_RESULT` on non-empty non-paging writes, including
+  `DOKAN_WRITE_RESULT_HAS_END_OFFSET`, `DOKAN_WRITE_RESULT_HAS_SIZES`,
+  `DOKAN_WRITE_RESULT_GROWTH_KNOWN`, and `DOKAN_WRITE_RESULT_EOF_EXTENDED`) and
+  `memfs_setallocationsize` (via `DOKAN_MUTATION_RESULT_HAS_SIZES`) report raw
+  non-negative `EndOfFile` and `AllocationSize` captured atomically under
+  `stream_mutex` (never `DOKAN_ALLOCATION_SIZE_ZERO`).
 - **Directory Enumeration (`FindFiles`) & Persistent Security (`FILE_PERSISTENT_ACLS`):**
   With `FindFilesWithPattern = nullptr`, `memfs_findfiles` snapshots `.`, `..`
   (on non-root directories), and all children in one pass and stops with
