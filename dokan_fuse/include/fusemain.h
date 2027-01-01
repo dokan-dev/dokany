@@ -184,11 +184,17 @@ class impl_fuse_context {
   int move_file(LPCWSTR file_name, LPCWSTR new_file_name, BOOL replace_existing,
                 const DOKAN_FILE_INFO *dokan_file_info);
 
-  int lock_file(LPCWSTR file_name, LONGLONG byte_offset, LONGLONG length,
+  bool supports_lock_range(ULONGLONG byte_offset, ULONGLONG length,
+                           ULONG key) const noexcept;
+
+  bool supports_lock_flags(ULONG lock_flags) const noexcept;
+
+  int lock_file(LPCWSTR file_name, ULONGLONG byte_offset, ULONGLONG length,
+                ULONG key, ULONG lock_flags,
                 const DOKAN_FILE_INFO *dokan_file_info);
 
-  int unlock_file(LPCWSTR file_name, LONGLONG byte_offset, LONGLONG length,
-                  const DOKAN_FILE_INFO *dokan_file_info);
+  int unlock_file(LPCWSTR file_name, ULONGLONG byte_offset, ULONGLONG length,
+                  ULONG key, const DOKAN_FILE_INFO *dokan_file_info);
 
   int set_end_of_file(LPCWSTR file_name, LONGLONG byte_offset,
                       const DOKAN_FILE_INFO *dokan_file_info);

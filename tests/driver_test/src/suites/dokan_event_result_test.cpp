@@ -80,6 +80,7 @@ struct DispatchStubState {
   bool record_release_step = false;
   bool forward_release_open_info = false;
   bool poison_released_buffers = false;
+  bool poison_default_pool_payload = false;
   bool track_batch_refcount = false;
   bool overwrite_output_prefix = false;
   bool has_ioctl_output_frame = false;
@@ -334,7 +335,13 @@ PEVENT_INFORMATION PopEventResult() {
   if (g_stub.fail_default_pool) {
     return nullptr;
   }
-  return AllocZeroedAligned(DOKAN_EVENT_INFO_DEFAULT_SIZE);
+  PEVENT_INFORMATION ptr = AllocZeroedAligned(DOKAN_EVENT_INFO_DEFAULT_SIZE);
+  if (ptr != nullptr && g_stub.poison_default_pool_payload) {
+    constexpr size_t kPayloadOff = offsetof(EVENT_INFORMATION, Buffer);
+    std::memset(reinterpret_cast<UCHAR *>(ptr) + kPayloadOff, 0xA5,
+                DOKAN_EVENT_INFO_DEFAULT_SIZE - kPayloadOff);
+  }
+  return ptr;
 }
 
 PEVENT_INFORMATION Pop16KEventResult() {
@@ -3727,7 +3734,7 @@ struct FileInfoDispatchSpy {
   ACCESS_MASK effective_access = 0u;
   ULONG get_file_info_buf_struct_size = 0u;
   bool get_file_info_buf_body_zero = false;
-  DWORD volume_serial = 0x20261231u;
+  ULONG64 volume_serial = 0x1122334420261231ULL;
   ULONG cleanup_result_struct_size = 0u;
   bool cleanup_result_body_zero = false;
   bool apply_cleanup_result = false;
@@ -3802,20 +3809,19 @@ NTSTATUS DOKAN_CALLBACK SpyNestedSetDisposition(LPCWSTR, ULONG,
   return STATUS_SUCCESS;
 }
 
-NTSTATUS DOKAN_CALLBACK
-SpyNestedGetVolumeInfo(LPWSTR vol_name, DWORD vol_name_size, LPDWORD vol_serial,
-                       LPDWORD max_comp_len, LPDWORD fs_flags, LPWSTR fs_name,
-                       DWORD fs_name_size, const DOKAN_FILE_INFO *info) {
+NTSTATUS DOKAN_CALLBACK SpyNestedGetVolumeInfo(
+    DOKAN_VOLUME_INFORMATION *vol_info, const DOKAN_FILE_INFO *info) {
   auto *spy = SpyFromOptions(info);
   if (spy != nullptr) {
     ++spy->get_vol_info_calls;
     spy->get_vol_info = *info;
-    *vol_serial = spy->volume_serial;
+    vol_info->VolumeSerialNumber = spy->volume_serial;
   }
-  wcscpy_s(vol_name, vol_name_size, L"SPY");
-  *max_comp_len = 255u;
-  *fs_flags = FILE_UNICODE_ON_DISK;
-  wcscpy_s(fs_name, fs_name_size, L"NTFS");
+  wcscpy_s(vol_info->VolumeNameBuffer, vol_info->VolumeNameSize, L"SPY");
+  vol_info->MaximumComponentLength = 255u;
+  vol_info->FileSystemFlags = FILE_UNICODE_ON_DISK;
+  wcscpy_s(vol_info->FileSystemNameBuffer, vol_info->FileSystemNameSize,
+           L"NTFS");
   return STATUS_SUCCESS;
 }
 
@@ -3908,12 +3914,17 @@ TEST(DokanEventResultSuite, NestedVolumeAndSetFileCallbacksIsolateFileInfo) {
         static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&spy));
     DOKAN_OPERATIONS ops{};
     ops.GetVolumeInformation = SpyNestedGetVolumeInfo;
-    DOKAN_INSTANCE instance{};
-    instance.DokanOptions = &options;
-    instance.DokanOperations = &ops;
+    // Heap-allocate so CachedVolumeSerialNumber is 8-byte aligned on Win32 x86
+    // (required by Interlocked*64) without relying on 4-byte x86 stack frames.
+    auto instance = std::make_unique<DOKAN_INSTANCE>();
+    ASSERT_EQ(
+        reinterpret_cast<uintptr_t>(&instance->CachedVolumeSerialNumber) % 8u,
+        0u);
+    instance->DokanOptions = &options;
+    instance->DokanOperations = &ops;
 
     DOKAN_IO_EVENT ev{};
-    ev.DokanInstance = &instance;
+    ev.DokanInstance = instance.get();
     const ULONG64 expected_dokan_ctx =
         static_cast<ULONG64>(reinterpret_cast<UINT_PTR>(&ev));
     ev.DokanFileInfo.StructSize = sizeof(DOKAN_FILE_INFO);
@@ -3933,9 +3944,9 @@ TEST(DokanEventResultSuite, NestedVolumeAndSetFileCallbacksIsolateFileInfo) {
     ev.DokanFileInfo.DokanOptions = &options;
     ev.DokanFileInfo.ReservedPtr = &options;
 
-    ULONG serial = 0u;
+    ULONG64 serial = 0ULL;
     ASSERT_EQ(DokanGetCachedVolumeSerialNumber(&ev, &serial), STATUS_SUCCESS);
-    EXPECT_EQ(serial, 0x20261231u);
+    EXPECT_EQ(serial, 0x1122334420261231ULL);
     ASSERT_EQ(spy.get_vol_info_calls, 1);
     EXPECT_EQ(spy.get_vol_info.StructSize, sizeof(DOKAN_FILE_INFO));
     EXPECT_EQ(spy.get_vol_info.Flags, DOKAN_FILE_INFO_FLAG_NESTED);
@@ -3958,10 +3969,10 @@ TEST(DokanEventResultSuite, NestedVolumeAndSetFileCallbacksIsolateFileInfo) {
     EXPECT_EQ(ev.DokanFileInfo.Context, 0xCAFEULL);
     EXPECT_EQ(ev.DokanFileInfo.FcbId, 0x7777ULL);
 
-    ULONG cached_serial = 0u;
+    ULONG64 cached_serial = 0ULL;
     EXPECT_EQ(DokanGetCachedVolumeSerialNumber(&ev, &cached_serial),
               STATUS_SUCCESS);
-    EXPECT_EQ(cached_serial, 0x20261231u);
+    EXPECT_EQ(cached_serial, 0x1122334420261231ULL);
     EXPECT_EQ(spy.get_vol_info_calls, 1);
   }
 
@@ -10282,6 +10293,618 @@ TEST(DokanEventResultSuite, DispatchWriteValidatesAndMarshalsWriteResult) {
       EXPECT_EQ(res->Operation.Write.AllocationSize.QuadPart,
                 tc.expected_alloc);
     }
+  }
+}
+
+enum class VolSpyMutation {
+  kNone,
+  kReservedByte,
+  kStructSize,
+  kVolBufNull,
+  kVolBufAlt,
+  kVolSize,
+  kFsBufNull,
+  kFsBufAlt,
+  kFsSize,
+  kVolUnterminated,
+  kFsUnterminated,
+  kDirtyAll,
+};
+
+struct VolSpyPlan {
+  int calls = 0;
+  bool init_ok = false;
+  NTSTATUS return_status = STATUS_SUCCESS;
+  ULONG flags = 0u;
+  ULONG64 serial = 0x1122334455667788ULL;
+  LONGLONG creation_time = 0;
+  ULONG max_component = 255u;
+  ULONG fs_flags = FILE_UNICODE_ON_DISK | FILE_CASE_PRESERVED_NAMES;
+  BOOLEAN supports_objects = FALSE;
+  std::wstring vol_name = L"VolUnit";
+  std::wstring fs_name = L"NTFS";
+  VolSpyMutation mutation = VolSpyMutation::kNone;
+  size_t reserved_index = 0u;
+  ULONG override_u32 = 0u;
+  WCHAR alt_buf[16] = L"ALT";
+};
+
+bool CheckInitialVolumeInfo(const DOKAN_VOLUME_INFORMATION *vi) noexcept {
+  if (vi == nullptr || vi->StructSize != sizeof(DOKAN_VOLUME_INFORMATION) ||
+      vi->Flags != 0u || vi->VolumeSerialNumber != 0ULL ||
+      vi->VolumeCreationTime.QuadPart != 0 ||
+      vi->MaximumComponentLength != 0u || vi->FileSystemFlags != 0u ||
+      vi->SupportsObjects != FALSE || vi->VolumeNameBuffer == nullptr ||
+      vi->VolumeNameSize != MAX_PATH || vi->FileSystemNameBuffer == nullptr ||
+      vi->FileSystemNameSize != MAX_PATH) {
+    return false;
+  }
+  if (DokanIsZeroByteRange(vi->Reserved0, 0u, sizeof(vi->Reserved0)) == FALSE) {
+    return false;
+  }
+  const auto *vol_bytes = reinterpret_cast<const UCHAR *>(vi->VolumeNameBuffer);
+  const auto *fs_bytes =
+      reinterpret_cast<const UCHAR *>(vi->FileSystemNameBuffer);
+  return DokanIsZeroByteRange(vol_bytes, 0u,
+                              static_cast<size_t>(vi->VolumeNameSize) *
+                                  sizeof(WCHAR)) != FALSE &&
+         DokanIsZeroByteRange(fs_bytes, 0u,
+                              static_cast<size_t>(vi->FileSystemNameSize) *
+                                  sizeof(WCHAR)) != FALSE;
+}
+
+void ApplyVolSpyMutation(VolSpyPlan *plan, DOKAN_VOLUME_INFORMATION *vi) {
+  switch (plan->mutation) {
+    case VolSpyMutation::kNone:
+      break;
+    case VolSpyMutation::kReservedByte:
+      vi->Reserved0[plan->reserved_index] = 1u;
+      break;
+    case VolSpyMutation::kStructSize:
+      vi->StructSize = plan->override_u32;
+      break;
+    case VolSpyMutation::kVolBufNull:
+      vi->VolumeNameBuffer = nullptr;
+      break;
+    case VolSpyMutation::kVolBufAlt:
+      vi->VolumeNameBuffer = plan->alt_buf;
+      break;
+    case VolSpyMutation::kVolSize:
+      vi->VolumeNameSize = plan->override_u32;
+      break;
+    case VolSpyMutation::kFsBufNull:
+      vi->FileSystemNameBuffer = nullptr;
+      break;
+    case VolSpyMutation::kFsBufAlt:
+      vi->FileSystemNameBuffer = plan->alt_buf;
+      break;
+    case VolSpyMutation::kFsSize:
+      vi->FileSystemNameSize = plan->override_u32;
+      break;
+    case VolSpyMutation::kVolUnterminated:
+      std::fill_n(vi->VolumeNameBuffer, vi->VolumeNameSize, L'A');
+      break;
+    case VolSpyMutation::kFsUnterminated:
+      std::fill_n(vi->FileSystemNameBuffer, vi->FileSystemNameSize, L'B');
+      break;
+    case VolSpyMutation::kDirtyAll:
+      vi->StructSize = 0u;
+      vi->Flags = 0xFFFFFFFFu;
+      vi->VolumeSerialNumber = 0xDEADBEEFCAFEBABEULL;
+      vi->VolumeCreationTime.QuadPart = 0x01DB000000000001LL;
+      vi->MaximumComponentLength = 999u;
+      vi->FileSystemFlags = 0xFFFFFFFFu;
+      vi->SupportsObjects = TRUE;
+      std::memset(vi->Reserved0, 0x7E, sizeof(vi->Reserved0));
+      std::fill_n(vi->VolumeNameBuffer, vi->VolumeNameSize, L'X');
+      std::fill_n(vi->FileSystemNameBuffer, vi->FileSystemNameSize, L'Y');
+      vi->VolumeNameBuffer = plan->alt_buf;
+      vi->VolumeNameSize = 1u;
+      vi->FileSystemNameBuffer = nullptr;
+      vi->FileSystemNameSize = 0u;
+      break;
+  }
+}
+
+NTSTATUS DOKAN_CALLBACK SpyQueryVolumeInfo(DOKAN_VOLUME_INFORMATION *vi,
+                                           const DOKAN_FILE_INFO *info) {
+  auto *plan = reinterpret_cast<VolSpyPlan *>(
+      static_cast<uintptr_t>(info->DokanOptions->GlobalContext));
+  ++plan->calls;
+  plan->init_ok = CheckInitialVolumeInfo(vi);
+  vi->Flags = plan->flags;
+  vi->VolumeSerialNumber = plan->serial;
+  vi->VolumeCreationTime.QuadPart = plan->creation_time;
+  vi->MaximumComponentLength = plan->max_component;
+  vi->FileSystemFlags = plan->fs_flags;
+  vi->SupportsObjects = plan->supports_objects;
+  if (!plan->vol_name.empty()) {
+    wcsncpy_s(vi->VolumeNameBuffer, vi->VolumeNameSize, plan->vol_name.c_str(),
+              _TRUNCATE);
+  }
+  if (!plan->fs_name.empty()) {
+    wcsncpy_s(vi->FileSystemNameBuffer, vi->FileSystemNameSize,
+              plan->fs_name.c_str(), _TRUNCATE);
+  }
+  ApplyVolSpyMutation(plan, vi);
+  return plan->return_status;
+}
+
+struct ScopedIoEventResult {
+  DOKAN_IO_EVENT *ev;
+  ~ScopedIoEventResult() { FreeResult(ev); }
+};
+
+void RunVolumeDispatch(DOKAN_INSTANCE *instance, DOKAN_OPTIONS *options,
+                       fstest::nt::FsInfoClass info_class, ULONG out_len,
+                       DOKAN_IO_EVENT *ev, EVENT_CONTEXT *ctx) {
+  constexpr UCHAR kIrpMjQueryVolumeInfo = 0x0au;
+  *ctx = {};
+  ctx->HeaderSize = static_cast<USHORT>(DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+  ctx->Length = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+  ctx->MajorFunction = kIrpMjQueryVolumeInfo;
+  ctx->SerialNumber = 101u;
+  ctx->Operation.Volume.FsInformationClass = static_cast<ULONG>(info_class);
+  ctx->Operation.Volume.BufferLength = out_len;
+
+  *ev = {};
+  ev->DokanInstance = instance;
+  ev->EventContext = ctx;
+  ev->DokanFileInfo.StructSize = sizeof(DOKAN_FILE_INFO);
+  ev->DokanFileInfo.DokanOptions = options;
+  DispatchQueryVolumeInformation(ev);
+}
+
+TEST(DokanEventResultSuite,
+     DispatchQueryVolumeInformationValidatesAndPropagates) {
+  constexpr ULONG kOutLen = 1024u;
+  constexpr ULONG kVolHdr =
+      static_cast<ULONG>(offsetof(fstest::nt::FileFsVolumeInfo, volume_label));
+  constexpr ULONG kAttrHdr = static_cast<ULONG>(
+      offsetof(fstest::nt::FileFsAttributeInfo, file_system_name));
+  constexpr ULONG64 kSerial64 = 0x1122334455667788ULL;
+  constexpr ULONG64 kPoisonSerial = 0xAABBCCDDEEFF0011ULL;
+  constexpr LONGLONG kCreationTime = 0x01DB123456789ABCLL;
+
+  // (1) Valid 64-bit serial, creation time, SupportsObjects normalization,
+  // zeroed padding byte 17, 259-WCHAR label, and >10-WCHAR filesystem name.
+  for (BOOLEAN raw_supports :
+       {static_cast<BOOLEAN>(FALSE), static_cast<BOOLEAN>(TRUE),
+        static_cast<BOOLEAN>(2u)}) {
+    SCOPED_TRACE(static_cast<unsigned>(raw_supports));
+    ScopedStubState stub_guard;
+    // Poison the pooled payload so the pad-byte check below directly exercises
+    // DokanFsVolumeInformation's fixed-header RtlZeroMemory.
+    g_stub.poison_default_pool_payload = true;
+    VolSpyPlan plan;
+    plan.flags = DOKAN_VOLUME_INFO_HAS_CREATION_TIME;
+    plan.serial = kSerial64;
+    plan.creation_time = kCreationTime;
+    plan.supports_objects = raw_supports;
+    plan.vol_name = std::wstring(MAX_PATH - 1u, L'V');
+    plan.fs_name = L"DokanCustomFS123";
+
+    DOKAN_OPTIONS options{};
+    options.StructSize = sizeof(options);
+    options.GlobalContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&plan));
+    DOKAN_OPERATIONS ops{};
+    ops.GetVolumeInformation = SpyQueryVolumeInfo;
+    auto instance = std::make_unique<DOKAN_INSTANCE>();
+    ASSERT_EQ(
+        reinterpret_cast<uintptr_t>(&instance->CachedVolumeSerialNumber) % 8u,
+        0u);
+    instance->DokanOptions = &options;
+    instance->DokanOperations = &ops;
+
+    EVENT_CONTEXT ctx{};
+    DOKAN_IO_EVENT ev{};
+    ScopedIoEventResult free_ev{&ev};
+    RunVolumeDispatch(instance.get(), &options,
+                      fstest::nt::FsInfoClass::FileFsVolumeInformation, kOutLen,
+                      &ev, &ctx);
+    EXPECT_EQ(plan.calls, 1);
+    EXPECT_TRUE(plan.init_ok);
+    EXPECT_EQ(g_stub.event_completion_calls, 1);
+    ASSERT_NE(ev.EventResult, nullptr);
+    ASSERT_EQ(ev.EventResult->Status, STATUS_SUCCESS);
+    const ULONG expected_label_bytes =
+        static_cast<ULONG>(plan.vol_name.size() * sizeof(WCHAR));
+    ASSERT_EQ(ev.EventResult->BufferLength, kVolHdr + expected_label_bytes);
+
+    const auto *payload = reinterpret_cast<const UCHAR *>(ev.EventResult) +
+                          offsetof(EVENT_INFORMATION, Buffer);
+    fstest::nt::FileFsVolumeInfo vol{};
+    std::memcpy(&vol, payload, kVolHdr);
+    EXPECT_EQ(vol.volume_creation_time.QuadPart, kCreationTime);
+    EXPECT_EQ(vol.volume_serial_number, 0x55667788u);
+    EXPECT_EQ(vol.volume_label_length, expected_label_bytes);
+    EXPECT_EQ(vol.supports_objects, raw_supports != FALSE
+                                        ? static_cast<BOOLEAN>(TRUE)
+                                        : static_cast<BOOLEAN>(FALSE));
+    EXPECT_EQ(
+        payload[offsetof(fstest::nt::FileFsVolumeInfo, supports_objects) + 1u],
+        0u);
+    EXPECT_EQ(payload[kVolHdr + expected_label_bytes], 0xA5u);
+    EXPECT_EQ(std::memcmp(payload + kVolHdr, plan.vol_name.data(),
+                          expected_label_bytes),
+              0);
+
+    ULONG64 cached = 0ULL;
+    ASSERT_EQ(DokanGetCachedVolumeSerialNumber(&ev, &cached), STATUS_SUCCESS);
+    EXPECT_EQ(cached, kSerial64);
+    EXPECT_EQ(plan.calls, 1);
+
+    FreeResult(&ev);
+    RunVolumeDispatch(instance.get(), &options,
+                      fstest::nt::FsInfoClass::FileFsAttributeInformation,
+                      kOutLen, &ev, &ctx);
+    ASSERT_NE(ev.EventResult, nullptr);
+    ASSERT_EQ(ev.EventResult->Status, STATUS_SUCCESS);
+    const ULONG expected_fs_bytes =
+        static_cast<ULONG>(plan.fs_name.size() * sizeof(WCHAR));
+    ASSERT_EQ(ev.EventResult->BufferLength, kAttrHdr + expected_fs_bytes);
+    const auto *attr_payload = reinterpret_cast<const UCHAR *>(ev.EventResult) +
+                               offsetof(EVENT_INFORMATION, Buffer);
+    fstest::nt::FileFsAttributeInfo attr{};
+    std::memcpy(&attr, attr_payload, kAttrHdr);
+    EXPECT_EQ(attr.file_system_attributes, plan.fs_flags);
+    EXPECT_EQ(attr.maximum_component_name_length, 255);
+    EXPECT_EQ(attr.file_system_name_length, expected_fs_bytes);
+    EXPECT_EQ(std::memcmp(attr_payload + kAttrHdr, plan.fs_name.data(),
+                          expected_fs_bytes),
+              0);
+  }
+
+  // (2) STATUS_NOT_IMPLEMENTED after dirtying every field (and nullptr
+  // callback) resets cleanly to built-in defaults.
+  for (bool use_null_cb : {false, true}) {
+    SCOPED_TRACE(use_null_cb ? "null_cb" : "dirty_not_implemented");
+    ScopedStubState stub_guard;
+    VolSpyPlan plan;
+    plan.return_status = STATUS_NOT_IMPLEMENTED;
+    plan.mutation = VolSpyMutation::kDirtyAll;
+    DOKAN_OPTIONS options{};
+    options.StructSize = sizeof(options);
+    options.GlobalContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&plan));
+    DOKAN_OPERATIONS ops{};
+    ops.GetVolumeInformation = use_null_cb ? nullptr : SpyQueryVolumeInfo;
+    auto instance = std::make_unique<DOKAN_INSTANCE>();
+    instance->DokanOptions = &options;
+    instance->DokanOperations = &ops;
+
+    EVENT_CONTEXT ctx{};
+    DOKAN_IO_EVENT ev{};
+    ScopedIoEventResult free_ev{&ev};
+    RunVolumeDispatch(instance.get(), &options,
+                      fstest::nt::FsInfoClass::FileFsVolumeInformation, kOutLen,
+                      &ev, &ctx);
+    ASSERT_NE(ev.EventResult, nullptr);
+    ASSERT_EQ(ev.EventResult->Status, STATUS_SUCCESS);
+    const auto *payload = reinterpret_cast<const UCHAR *>(ev.EventResult) +
+                          offsetof(EVENT_INFORMATION, Buffer);
+    fstest::nt::FileFsVolumeInfo vol{};
+    std::memcpy(&vol, payload, kVolHdr);
+    EXPECT_EQ(vol.volume_creation_time.QuadPart, 0);
+    EXPECT_EQ(vol.volume_serial_number, 0x19831116u);
+    EXPECT_EQ(vol.supports_objects, FALSE);
+    ASSERT_EQ(vol.volume_label_length, 5u * sizeof(WCHAR));
+    EXPECT_EQ(std::memcmp(payload + kVolHdr, L"DOKAN", 5u * sizeof(WCHAR)), 0);
+
+    ULONG64 cached = 0ULL;
+    ASSERT_EQ(DokanGetCachedVolumeSerialNumber(&ev, &cached), STATUS_SUCCESS);
+    EXPECT_EQ(cached, 0x19831116ULL);
+
+    FreeResult(&ev);
+    RunVolumeDispatch(instance.get(), &options,
+                      fstest::nt::FsInfoClass::FileFsAttributeInformation,
+                      kOutLen, &ev, &ctx);
+    ASSERT_NE(ev.EventResult, nullptr);
+    ASSERT_EQ(ev.EventResult->Status, STATUS_SUCCESS);
+    const auto *attr_payload = reinterpret_cast<const UCHAR *>(ev.EventResult) +
+                               offsetof(EVENT_INFORMATION, Buffer);
+    fstest::nt::FileFsAttributeInfo attr{};
+    std::memcpy(&attr, attr_payload, kAttrHdr);
+    EXPECT_EQ(attr.maximum_component_name_length, 256);
+    ASSERT_EQ(attr.file_system_name_length, 4u * sizeof(WCHAR));
+    EXPECT_EQ(std::memcmp(attr_payload + kAttrHdr, L"NTFS", 4u * sizeof(WCHAR)),
+              0);
+  }
+
+  // (3) Invalid replies and non-zero NT_SUCCESS return
+  // STATUS_INVALID_PARAMETER; failing NTSTATUS is propagated (not swallowed).
+  // None poison the cache.
+  struct RejectCase {
+    const char *name;
+    NTSTATUS cb_status;
+    ULONG flags;
+    LONGLONG creation_time;
+    VolSpyMutation mutation;
+    size_t reserved_index;
+    ULONG override_u32;
+    NTSTATUS expected_status;
+  };
+  constexpr ULONG kSize = static_cast<ULONG>(sizeof(DOKAN_VOLUME_INFORMATION));
+  const RejectCase kRejects[] = {
+      {"reserved0_0", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kReservedByte, 0u,
+       0u, STATUS_INVALID_PARAMETER},
+      {"reserved0_1", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kReservedByte, 1u,
+       0u, STATUS_INVALID_PARAMETER},
+      {"reserved0_2", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kReservedByte, 2u,
+       0u, STATUS_INVALID_PARAMETER},
+      {"reserved0_3", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kReservedByte, 3u,
+       0u, STATUS_INVALID_PARAMETER},
+      {"reserved0_4", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kReservedByte, 4u,
+       0u, STATUS_INVALID_PARAMETER},
+      {"reserved0_5", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kReservedByte, 5u,
+       0u, STATUS_INVALID_PARAMETER},
+      {"reserved0_6", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kReservedByte, 6u,
+       0u, STATUS_INVALID_PARAMETER},
+      {"unknown_flag_bit1", STATUS_SUCCESS, 1u << 1, 0, VolSpyMutation::kNone,
+       0u, 0u, STATUS_INVALID_PARAMETER},
+      {"unknown_flag_high", STATUS_SUCCESS, 0x80000000u, 0,
+       VolSpyMutation::kNone, 0u, 0u, STATUS_INVALID_PARAMETER},
+      {"creation_time_without_flag", STATUS_SUCCESS, 0u, kCreationTime,
+       VolSpyMutation::kNone, 0u, 0u, STATUS_INVALID_PARAMETER},
+      {"struct_size_zero", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kStructSize,
+       0u, 0u, STATUS_INVALID_PARAMETER},
+      {"struct_size_small", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kStructSize,
+       0u, kSize - 8u, STATUS_INVALID_PARAMETER},
+      {"struct_size_large", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kStructSize,
+       0u, kSize + 8u, STATUS_INVALID_PARAMETER},
+      {"vol_buf_null", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kVolBufNull, 0u,
+       0u, STATUS_INVALID_PARAMETER},
+      {"vol_buf_alt", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kVolBufAlt, 0u, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"vol_size_zero", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kVolSize, 0u, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"vol_size_shrunk", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kVolSize, 0u,
+       MAX_PATH - 1u, STATUS_INVALID_PARAMETER},
+      {"fs_buf_null", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kFsBufNull, 0u, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"fs_buf_alt", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kFsBufAlt, 0u, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"fs_size_zero", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kFsSize, 0u, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"fs_size_shrunk", STATUS_SUCCESS, 0u, 0, VolSpyMutation::kFsSize, 0u,
+       MAX_PATH - 1u, STATUS_INVALID_PARAMETER},
+      {"vol_unterminated", STATUS_SUCCESS, 0u, 0,
+       VolSpyMutation::kVolUnterminated, 0u, 0u, STATUS_INVALID_PARAMETER},
+      {"fs_unterminated", STATUS_SUCCESS, 0u, 0,
+       VolSpyMutation::kFsUnterminated, 0u, 0u, STATUS_INVALID_PARAMETER},
+      {"status_pending", STATUS_PENDING, 0u, 0, VolSpyMutation::kNone, 0u, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"nonzero_nt_success", static_cast<NTSTATUS>(0x00000001), 0u, 0,
+       VolSpyMutation::kNone, 0u, 0u, STATUS_INVALID_PARAMETER},
+      {"status_buffer_overflow", STATUS_BUFFER_OVERFLOW, 0u, 0,
+       VolSpyMutation::kNone, 0u, 0u, STATUS_INVALID_PARAMETER},
+      {"device_not_ready", STATUS_DEVICE_NOT_READY, 0u, 0,
+       VolSpyMutation::kNone, 0u, 0u, STATUS_DEVICE_NOT_READY},
+  };
+
+  for (const auto &tc : kRejects) {
+    for (auto info_class :
+         {fstest::nt::FsInfoClass::FileFsVolumeInformation,
+          fstest::nt::FsInfoClass::FileFsAttributeInformation}) {
+      SCOPED_TRACE(tc.name);
+      ScopedStubState stub_guard;
+      VolSpyPlan plan;
+      plan.return_status = tc.cb_status;
+      plan.flags = tc.flags;
+      plan.serial = kPoisonSerial;
+      plan.creation_time = tc.creation_time;
+      plan.mutation = tc.mutation;
+      plan.reserved_index = tc.reserved_index;
+      plan.override_u32 = tc.override_u32;
+
+      DOKAN_OPTIONS options{};
+      options.StructSize = sizeof(options);
+      options.GlobalContext =
+          static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&plan));
+      DOKAN_OPERATIONS ops{};
+      ops.GetVolumeInformation = SpyQueryVolumeInfo;
+      auto instance = std::make_unique<DOKAN_INSTANCE>();
+      instance->DokanOptions = &options;
+      instance->DokanOperations = &ops;
+
+      EVENT_CONTEXT ctx{};
+      DOKAN_IO_EVENT ev{};
+      ScopedIoEventResult free_ev{&ev};
+      RunVolumeDispatch(instance.get(), &options, info_class, kOutLen, &ev,
+                        &ctx);
+      ASSERT_NE(ev.EventResult, nullptr);
+      EXPECT_EQ(ev.EventResult->Status, tc.expected_status);
+      EXPECT_EQ(ev.EventResult->BufferLength, 0u);
+      EXPECT_EQ(instance->VolumeSerialCached, 0);
+
+      // The lazy cached-serial path must propagate the same failure without
+      // caching the poison serial.
+      ULONG64 uncached = 0xDEADBEEFULL;
+      EXPECT_EQ(DokanGetCachedVolumeSerialNumber(&ev, &uncached),
+                tc.expected_status);
+      EXPECT_EQ(uncached, 0ULL);
+      EXPECT_EQ(instance->VolumeSerialCached, 0);
+
+      // Also confirm a previously cached 64-bit serial is not overwritten.
+      DokanCacheVolumeSerialNumber(instance.get(), kSerial64);
+      FreeResult(&ev);
+      RunVolumeDispatch(instance.get(), &options, info_class, kOutLen, &ev,
+                        &ctx);
+      ASSERT_NE(ev.EventResult, nullptr);
+      EXPECT_EQ(ev.EventResult->Status, tc.expected_status);
+      EXPECT_EQ(ev.EventResult->BufferLength, 0u);
+      ULONG64 cached = 0ULL;
+      ASSERT_EQ(DokanGetCachedVolumeSerialNumber(&ev, &cached), STATUS_SUCCESS);
+      EXPECT_EQ(cached, kSerial64);
+    }
+  }
+}
+
+struct LockSpyPlan {
+  int lock_calls = 0;
+  int unlock_calls = 0;
+  NTSTATUS return_status = STATUS_SUCCESS;
+  std::wstring seen_name;
+  ULONGLONG seen_offset = 0ULL;
+  ULONGLONG seen_length = 0ULL;
+  ULONG seen_key = 0u;
+  ULONG seen_flags = 0u;
+  ULONG seen_info_lock_key = 0u;
+};
+
+NTSTATUS DOKAN_CALLBACK SpyLockFile(LPCWSTR file_name, ULONGLONG byte_offset,
+                                    ULONGLONG length, ULONG key,
+                                    ULONG lock_flags,
+                                    const DOKAN_FILE_INFO *info) {
+  auto *plan = reinterpret_cast<LockSpyPlan *>(
+      static_cast<uintptr_t>(info->DokanOptions->GlobalContext));
+  ++plan->lock_calls;
+  plan->seen_name = file_name != nullptr ? file_name : L"";
+  plan->seen_offset = byte_offset;
+  plan->seen_length = length;
+  plan->seen_key = key;
+  plan->seen_flags = lock_flags;
+  plan->seen_info_lock_key = info->LockKey;
+  return plan->return_status;
+}
+
+NTSTATUS DOKAN_CALLBACK SpyUnlockFile(LPCWSTR file_name, ULONGLONG byte_offset,
+                                      ULONGLONG length, ULONG key,
+                                      const DOKAN_FILE_INFO *info) {
+  auto *plan = reinterpret_cast<LockSpyPlan *>(
+      static_cast<uintptr_t>(info->DokanOptions->GlobalContext));
+  ++plan->unlock_calls;
+  plan->seen_name = file_name != nullptr ? file_name : L"";
+  plan->seen_offset = byte_offset;
+  plan->seen_length = length;
+  plan->seen_key = key;
+  plan->seen_info_lock_key = info->LockKey;
+  return plan->return_status;
+}
+
+TEST(DokanEventResultSuite, DispatchLockTranslatesFlagsKeyAndRanges) {
+  constexpr UCHAR kIrpMjLockControl = 0x11u;
+  constexpr UCHAR kIrpMnLock = 0x01u;
+  constexpr UCHAR kIrpMnUnlockSingle = 0x02u;
+  constexpr UCHAR kIrpMnUnlockAll = 0x03u;
+  constexpr UCHAR kIrpMnUnlockAllByKey = 0x04u;
+  // WDK wdm.h values (opposite bit order from DOKAN_LOCK_*).
+  constexpr UCHAR kSlFailImmediately = 0x01u;
+  constexpr UCHAR kSlExclusiveLock = 0x02u;
+
+  struct LockCase {
+    const char *name;
+    UCHAR minor;
+    UCHAR irp_flags;
+    ULONGLONG offset;
+    ULONGLONG length;
+    ULONG key;
+    bool install_cb;
+    NTSTATUS cb_status;
+    int expected_lock_calls;
+    int expected_unlock_calls;
+    ULONG expected_flags;
+    NTSTATUS expected_status;
+  };
+  const LockCase kCases[] = {
+      {"lock_shared_blocking", kIrpMnLock, 0x00u, 0x8000000000000000ULL,
+       0x1000ULL, 0u, true, STATUS_SUCCESS, 1, 0, 0u, STATUS_SUCCESS},
+      {"lock_fail_immediately_only", kIrpMnLock, kSlFailImmediately, 0ULL,
+       0x8000000000000000ULL, 0xCAFEBABEu, true, STATUS_SUCCESS, 1, 0,
+       DOKAN_LOCK_FAIL_IMMEDIATELY, STATUS_SUCCESS},
+      {"lock_exclusive_only", kIrpMnLock, kSlExclusiveLock,
+       0xFFFFFFFFFFFFFFFFULL, 0ULL, 0x12345678u, true, STATUS_SUCCESS, 1, 0,
+       DOKAN_LOCK_EXCLUSIVE, STATUS_SUCCESS},
+      {"lock_both_flags", kIrpMnLock,
+       static_cast<UCHAR>(kSlFailImmediately | kSlExclusiveLock),
+       0x8000000000000000ULL, 0xFFFFFFFFFFFFFFFFULL, 0x80000001u, true,
+       STATUS_SUCCESS, 1, 0, DOKAN_LOCK_EXCLUSIVE | DOKAN_LOCK_FAIL_IMMEDIATELY,
+       STATUS_SUCCESS},
+      {"lock_masks_unknown_sl_bits", kIrpMnLock, 0xFCu, 16ULL, 32ULL, 5u, true,
+       STATUS_SUCCESS, 1, 0, 0u, STATUS_SUCCESS},
+      {"lock_masks_unknown_with_known", kIrpMnLock, 0xFFu, 16ULL, 32ULL, 6u,
+       true, STATUS_SUCCESS, 1, 0,
+       DOKAN_LOCK_EXCLUSIVE | DOKAN_LOCK_FAIL_IMMEDIATELY, STATUS_SUCCESS},
+      {"lock_rejects_pending", kIrpMnLock, kSlExclusiveLock, 0ULL, 8ULL, 1u,
+       true, STATUS_PENDING, 1, 0, DOKAN_LOCK_EXCLUSIVE,
+       STATUS_INVALID_PARAMETER},
+      {"lock_rejects_nonzero_success", kIrpMnLock, 0u, 0ULL, 8ULL, 1u, true,
+       static_cast<NTSTATUS>(0x00000001), 1, 0, 0u, STATUS_INVALID_PARAMETER},
+      {"lock_propagates_conflict", kIrpMnLock, kSlFailImmediately, 0ULL, 8ULL,
+       2u, true, STATUS_LOCK_NOT_GRANTED, 1, 0, DOKAN_LOCK_FAIL_IMMEDIATELY,
+       STATUS_LOCK_NOT_GRANTED},
+      {"lock_null_cb", kIrpMnLock, kSlExclusiveLock, 0ULL, 8ULL, 3u, false,
+       STATUS_SUCCESS, 0, 0, 0u, STATUS_NOT_IMPLEMENTED},
+      {"unlock_single_u64_key", kIrpMnUnlockSingle, 0xFFu,
+       0x8000000000000000ULL, 0x8000000000000001ULL, 0xDEADBEEFu, true,
+       STATUS_SUCCESS, 0, 1, 0u, STATUS_SUCCESS},
+      {"unlock_rejects_pending", kIrpMnUnlockSingle, 0u, 0ULL, 8ULL, 9u, true,
+       STATUS_PENDING, 0, 1, 0u, STATUS_INVALID_PARAMETER},
+      {"unlock_rejects_nonzero_success", kIrpMnUnlockSingle, 0u, 0ULL, 8ULL, 9u,
+       true, static_cast<NTSTATUS>(0x00000001), 0, 1, 0u,
+       STATUS_INVALID_PARAMETER},
+      {"unlock_propagates_error", kIrpMnUnlockSingle, 0u, 0ULL, 8ULL, 9u, true,
+       STATUS_RANGE_NOT_LOCKED, 0, 1, 0u, STATUS_RANGE_NOT_LOCKED},
+      {"unlock_null_cb", kIrpMnUnlockSingle, 0u, 0ULL, 8ULL, 9u, false,
+       STATUS_SUCCESS, 0, 0, 0u, STATUS_NOT_IMPLEMENTED},
+      {"unlock_all_unimplemented", kIrpMnUnlockAll, 0u, 0ULL, 0ULL, 0u, true,
+       STATUS_SUCCESS, 0, 0, 0u, STATUS_NOT_IMPLEMENTED},
+      {"unlock_all_by_key_unimplemented", kIrpMnUnlockAllByKey, 0u, 0ULL, 0ULL,
+       7u, true, STATUS_SUCCESS, 0, 0, 0u, STATUS_NOT_IMPLEMENTED},
+      {"unknown_minor", 0x7Fu, 0u, 0ULL, 0ULL, 7u, true, STATUS_SUCCESS, 0, 0,
+       0u, STATUS_NOT_IMPLEMENTED},
+  };
+
+  for (const auto &tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ScopedStubState stub_guard;
+    ScopedSetFileHarness harness(L"\\lock.bin");
+    LockSpyPlan plan;
+    plan.return_status = tc.cb_status;
+
+    DOKAN_OPTIONS options{};
+    options.StructSize = sizeof(options);
+    options.GlobalContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&plan));
+    harness.instance().DokanOptions = &options;
+    harness.ops().LockFile = tc.install_cb ? SpyLockFile : nullptr;
+    harness.ops().UnlockFile = tc.install_cb ? SpyUnlockFile : nullptr;
+
+    EVENT_CONTEXT ctx{};
+    ctx.HeaderSize = static_cast<USHORT>(DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+    ctx.Length = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+    ctx.MajorFunction = kIrpMjLockControl;
+    ctx.MinorFunction = tc.minor;
+    ctx.Flags = tc.irp_flags;
+    ctx.SerialNumber = 102u;
+    ctx.Operation.Lock.ByteOffset = tc.offset;
+    ctx.Operation.Lock.Length = tc.length;
+    ctx.Operation.Lock.Key = tc.key;
+
+    DOKAN_IO_EVENT &ev = harness.io_event();
+    ev.EventContext = &ctx;
+    ev.DokanFileInfo.StructSize = sizeof(DOKAN_FILE_INFO);
+    ev.DokanFileInfo.DokanOptions = &options;
+
+    DispatchLock(&ev);
+
+    EXPECT_EQ(plan.lock_calls, tc.expected_lock_calls);
+    EXPECT_EQ(plan.unlock_calls, tc.expected_unlock_calls);
+    if (tc.expected_lock_calls + tc.expected_unlock_calls > 0) {
+      EXPECT_EQ(plan.seen_name, L"\\lock.bin");
+      EXPECT_EQ(plan.seen_offset, tc.offset);
+      EXPECT_EQ(plan.seen_length, tc.length);
+      EXPECT_EQ(plan.seen_key, tc.key);
+      EXPECT_EQ(plan.seen_info_lock_key, tc.key);
+    }
+    if (tc.expected_lock_calls > 0) {
+      EXPECT_EQ(plan.seen_flags, tc.expected_flags);
+    }
+    EXPECT_EQ(g_stub.event_completion_calls, 1);
+    ASSERT_NE(ev.EventResult, nullptr);
+    EXPECT_EQ(ev.EventResult->Status, tc.expected_status);
+    EXPECT_EQ(ev.EventResult->BufferLength, 0u);
   }
 }
 

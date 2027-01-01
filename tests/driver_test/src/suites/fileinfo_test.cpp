@@ -6909,5 +6909,452 @@ TEST(FileInfoSuite,
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+enum class LiveVolMode : int {
+  kValidWithCreation = 0,
+  kValidSupportsTwo,
+  kValidNoCreation,
+  kReserved0,
+  kUnknownFlagBit1,
+  kUnknownFlagHigh,
+  kCreationWithoutFlag,
+  kBadStructSize,
+  kBadVolBuf,
+  kBadVolSize,
+  kBadFsBuf,
+  kBadFsSize,
+  kUnterminatedVol,
+  kUnterminatedFs,
+  kStatusPending,
+  kNonZeroSuccess,
+  kDeviceNotReady,
+  kDirtyNotImplemented,
+};
+
+struct LiveVolState {
+  static constexpr ULONG64 kSerial64 = 0x1122334455667788ULL;
+  static constexpr ULONG64 kPoisonSerial = 0xAABBCCDDEEFF0011ULL;
+  static constexpr LONGLONG kCreationTime = 0x01DB123456789ABCLL;
+
+  DWORD self_pid = ::GetCurrentProcessId();
+  std::atomic<ULONG64> target_ctx{0u};
+  std::atomic<int> mode{static_cast<int>(LiveVolMode::kValidWithCreation)};
+  std::atomic<size_t> reserved_index{0u};
+  std::atomic<bool> block_non_nested{false};
+  std::atomic<bool> fail_nested{false};
+  std::atomic<int> targeted_calls{0};
+  std::atomic<int> nested_calls{0};
+  std::atomic<bool> saw_bad_init{false};
+  WCHAR alt_buf[8] = L"ALT";
+};
+
+bool IsZeroedVolumeInfoInit(const DOKAN_VOLUME_INFORMATION *vi) noexcept {
+  if (vi == nullptr || vi->StructSize != sizeof(DOKAN_VOLUME_INFORMATION) ||
+      vi->Flags != 0u || vi->VolumeSerialNumber != 0ULL ||
+      vi->VolumeCreationTime.QuadPart != 0 ||
+      vi->MaximumComponentLength != 0u || vi->FileSystemFlags != 0u ||
+      vi->SupportsObjects != FALSE || vi->VolumeNameBuffer == nullptr ||
+      vi->VolumeNameSize != MAX_PATH || vi->FileSystemNameBuffer == nullptr ||
+      vi->FileSystemNameSize != MAX_PATH) {
+    return false;
+  }
+  const auto all_zero = [](const void *ptr, size_t len) noexcept {
+    const auto *bytes = static_cast<const uint8_t *>(ptr);
+    return std::all_of(bytes, bytes + len, [](uint8_t b) { return b == 0u; });
+  };
+  return all_zero(vi->Reserved0, sizeof(vi->Reserved0)) &&
+         all_zero(vi->VolumeNameBuffer,
+                  static_cast<size_t>(vi->VolumeNameSize) * sizeof(WCHAR)) &&
+         all_zero(vi->FileSystemNameBuffer,
+                  static_cast<size_t>(vi->FileSystemNameSize) * sizeof(WCHAR));
+}
+
+void FillBaselineLiveVol(DOKAN_VOLUME_INFORMATION *vi, ULONG64 serial) {
+  vi->VolumeSerialNumber = serial;
+  vi->MaximumComponentLength = 255u;
+  vi->FileSystemFlags = FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK;
+  wcsncpy_s(vi->VolumeNameBuffer, vi->VolumeNameSize, L"VolInfoLabel",
+            _TRUNCATE);
+  wcsncpy_s(vi->FileSystemNameBuffer, vi->FileSystemNameSize,
+            L"DokanCustomFS123", _TRUNCATE);
+}
+
+NTSTATUS ApplyLiveVolMode(LiveVolState *st, LiveVolMode mode,
+                          DOKAN_VOLUME_INFORMATION *vi) {
+  switch (mode) {
+    case LiveVolMode::kValidWithCreation:
+      FillBaselineLiveVol(vi, LiveVolState::kSerial64);
+      vi->Flags = DOKAN_VOLUME_INFO_HAS_CREATION_TIME;
+      vi->VolumeCreationTime.QuadPart = LiveVolState::kCreationTime;
+      vi->SupportsObjects = TRUE;
+      return STATUS_SUCCESS;
+    case LiveVolMode::kValidSupportsTwo:
+      FillBaselineLiveVol(vi, LiveVolState::kSerial64);
+      vi->Flags = DOKAN_VOLUME_INFO_HAS_CREATION_TIME;
+      vi->VolumeCreationTime.QuadPart = LiveVolState::kCreationTime;
+      vi->SupportsObjects = 2u;
+      return STATUS_SUCCESS;
+    case LiveVolMode::kValidNoCreation:
+      FillBaselineLiveVol(vi, LiveVolState::kSerial64);
+      vi->SupportsObjects = FALSE;
+      return STATUS_SUCCESS;
+    case LiveVolMode::kReserved0:
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      vi->Reserved0[st->reserved_index.load(std::memory_order_acquire)] = 1u;
+      return STATUS_SUCCESS;
+    case LiveVolMode::kUnknownFlagBit1:
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      vi->Flags = (1u << 1);
+      return STATUS_SUCCESS;
+    case LiveVolMode::kUnknownFlagHigh:
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      vi->Flags = 0x80000000u;
+      return STATUS_SUCCESS;
+    case LiveVolMode::kCreationWithoutFlag:
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      vi->VolumeCreationTime.QuadPart = LiveVolState::kCreationTime;
+      return STATUS_SUCCESS;
+    case LiveVolMode::kBadStructSize:
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      vi->StructSize = 0u;
+      return STATUS_SUCCESS;
+    case LiveVolMode::kBadVolBuf:
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      vi->VolumeNameBuffer = st->alt_buf;
+      return STATUS_SUCCESS;
+    case LiveVolMode::kBadVolSize:
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      vi->VolumeNameSize = MAX_PATH - 1u;
+      return STATUS_SUCCESS;
+    case LiveVolMode::kBadFsBuf:
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      vi->FileSystemNameBuffer = nullptr;
+      return STATUS_SUCCESS;
+    case LiveVolMode::kBadFsSize:
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      vi->FileSystemNameSize = 0u;
+      return STATUS_SUCCESS;
+    case LiveVolMode::kUnterminatedVol:
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      std::fill_n(vi->VolumeNameBuffer, vi->VolumeNameSize, L'A');
+      return STATUS_SUCCESS;
+    case LiveVolMode::kUnterminatedFs:
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      std::fill_n(vi->FileSystemNameBuffer, vi->FileSystemNameSize, L'B');
+      return STATUS_SUCCESS;
+    case LiveVolMode::kStatusPending:
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      return STATUS_PENDING;
+    case LiveVolMode::kNonZeroSuccess:
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      return static_cast<NTSTATUS>(0x00000001);
+    case LiveVolMode::kDeviceNotReady:
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      return STATUS_DEVICE_NOT_READY;
+    case LiveVolMode::kDirtyNotImplemented:
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      vi->StructSize = 0u;
+      vi->Flags = 0xFFFFFFFFu;
+      vi->VolumeCreationTime.QuadPart = LiveVolState::kCreationTime;
+      vi->SupportsObjects = TRUE;
+      std::memset(vi->Reserved0, 0x5A, sizeof(vi->Reserved0));
+      vi->VolumeNameBuffer = st->alt_buf;
+      vi->VolumeNameSize = 1u;
+      return STATUS_NOT_IMPLEMENTED;
+  }
+  return STATUS_INVALID_PARAMETER;
+}
+
+NTSTATUS DOKAN_CALLBACK LiveContractGetVolumeInfo(DOKAN_VOLUME_INFORMATION *vi,
+                                                  const DOKAN_FILE_INFO *info) {
+  auto st = std::static_pointer_cast<LiveVolState>(
+      ControllableFs::UserDataFromInfo(info));
+  if (st == nullptr) {
+    return STATUS_DEVICE_REMOVED;
+  }
+  if (!IsZeroedVolumeInfoInit(vi)) {
+    st->saw_bad_init.store(true, std::memory_order_release);
+  }
+  if ((info->Flags & DOKAN_FILE_INFO_FLAG_NESTED) != 0u) {
+    if (st->block_non_nested.load(std::memory_order_acquire) &&
+        info->ProcessId != st->self_pid) {
+      return STATUS_UNSUCCESSFUL;
+    }
+    st->nested_calls.fetch_add(1, std::memory_order_acq_rel);
+    if (st->fail_nested.load(std::memory_order_acquire)) {
+      FillBaselineLiveVol(vi, LiveVolState::kPoisonSerial);
+      vi->Reserved0[6] = 1u;
+      return STATUS_SUCCESS;
+    }
+    FillBaselineLiveVol(vi, LiveVolState::kSerial64);
+    return STATUS_SUCCESS;
+  }
+  if (st->block_non_nested.load(std::memory_order_acquire)) {
+    return STATUS_UNSUCCESSFUL;
+  }
+  // Gate fault-injection modes strictly on the test's own probe handle so
+  // background shell/minifilter volume queries cannot race or skew results.
+  const ULONG64 target = st->target_ctx.load(std::memory_order_acquire);
+  if (target == 0u || info->ProcessId != st->self_pid ||
+      info->Context != target) {
+    FillBaselineLiveVol(vi, LiveVolState::kSerial64);
+    return STATUS_SUCCESS;
+  }
+  st->targeted_calls.fetch_add(1, std::memory_order_acq_rel);
+  const auto mode =
+      static_cast<LiveVolMode>(st->mode.load(std::memory_order_acquire));
+  return ApplyLiveVolMode(st.get(), mode, vi);
+}
+
+NTSTATUS QueryRawFsInfo(HANDLE handle, fstest::nt::FsInfoClass info_class,
+                        std::span<uint8_t> buf, ULONG_PTR *info_bytes) {
+  std::fill(buf.begin(), buf.end(), uint8_t{0xA5});
+  fstest::nt::IoStatusBlock iosb{};
+  const NTSTATUS st = fstest::core::Ntdll().NtQueryVolumeInformationFile(
+      handle, &iosb, buf.data(), static_cast<ULONG>(buf.size()), info_class);
+  *info_bytes = iosb.information;
+  return st;
+}
+
+TEST(FileInfoSuite, VolumeInformationContractAnd64BitSerial) {
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
+  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"VolInfoBase");
+  fs->SeedFile(L"\\vol_probe.bin", std::vector<uint8_t>{'v'});
+  auto st = std::make_shared<LiveVolState>();
+  fs->SetUserData(st);
+
+  MountConfig cfg;
+  cfg.customize_ops = [](DOKAN_OPERATIONS *ops) {
+    ops->GetVolumeInformation = LiveContractGetVolumeInfo;
+  };
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  ScopedClearHooks clear_hooks(fs);
+  fs->SetHook(FsOp::kPostCreate, [st](const OpContext &ctx, NTSTATUS *) {
+    if (ctx.normalized_path == L"\\VOL_PROBE.BIN" && ctx.file_info != nullptr &&
+        ctx.file_info->ProcessId == st->self_pid) {
+      st->target_ctx.store(ctx.file_info->Context, std::memory_order_release);
+    }
+    return false;
+  });
+
+  auto h = CreateWin32File(mount.Path(L"vol_probe.bin"),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(h.ok()) << FormatWin32Error(h.error);
+  ASSERT_NE(st->target_ctx.load(std::memory_order_acquire), 0u);
+  fs->ClearHooks();
+
+  constexpr size_t kVolHdr =
+      offsetof(fstest::nt::FileFsVolumeInfo, volume_label);
+  constexpr size_t kVolPad =
+      offsetof(fstest::nt::FileFsVolumeInfo, supports_objects) + 1u;
+  constexpr size_t kAttrHdr =
+      offsetof(fstest::nt::FileFsAttributeInfo, file_system_name);
+  alignas(fstest::nt::kInfoBufferAlignment) std::array<uint8_t, 1024> buf{};
+  ULONG_PTR written = 0u;
+
+  const auto check_vol = [&](LiveVolMode mode, LONGLONG expect_ctime,
+                             BOOLEAN expect_supports, ULONG expect_serial32,
+                             std::wstring_view expect_label) {
+    st->mode.store(static_cast<int>(mode), std::memory_order_release);
+    const NTSTATUS qst = QueryRawFsInfo(
+        h.value->get(), fstest::nt::FsInfoClass::FileFsVolumeInformation, buf,
+        &written);
+    ASSERT_EQ(qst, STATUS_SUCCESS) << FormatNtStatus(qst);
+    const size_t label_bytes = expect_label.size() * sizeof(WCHAR);
+    ASSERT_EQ(written, kVolHdr + label_bytes);
+    fstest::nt::FileFsVolumeInfo vol{};
+    std::memcpy(&vol, buf.data(), kVolHdr);
+    EXPECT_EQ(vol.volume_serial_number, expect_serial32);
+    EXPECT_EQ(vol.volume_creation_time.QuadPart, expect_ctime);
+    EXPECT_EQ(vol.supports_objects, expect_supports);
+    EXPECT_EQ(vol.volume_label_length, static_cast<ULONG>(label_bytes));
+    EXPECT_EQ(buf[kVolPad], 0u);
+    EXPECT_EQ(
+        std::memcmp(buf.data() + kVolHdr, expect_label.data(), label_bytes), 0);
+  };
+
+  // (1) Full 64-bit serial in FileIdInformation, low 32 bits + creation time +
+  // normalized SupportsObjects + zeroed pad byte 17 in FileFsVolumeInformation.
+  ASSERT_NO_FATAL_FAILURE(check_vol(LiveVolMode::kValidWithCreation,
+                                    LiveVolState::kCreationTime, TRUE,
+                                    0x55667788u, L"VolInfoLabel"));
+  FILE_ID_INFO id_info{};
+  ASSERT_NE(::GetFileInformationByHandleEx(h.value->get(), FileIdInfo, &id_info,
+                                           sizeof(id_info)),
+            FALSE)
+      << FormatWin32Error(::GetLastError());
+  EXPECT_EQ(id_info.VolumeSerialNumber, LiveVolState::kSerial64);
+
+  ASSERT_NO_FATAL_FAILURE(check_vol(LiveVolMode::kValidSupportsTwo,
+                                    LiveVolState::kCreationTime, TRUE,
+                                    0x55667788u, L"VolInfoLabel"));
+  ASSERT_NO_FATAL_FAILURE(check_vol(LiveVolMode::kValidNoCreation, 0, FALSE,
+                                    0x55667788u, L"VolInfoLabel"));
+
+  // (2) FileSystemName longer than 10 WCHARs passes through untouched.
+  st->mode.store(static_cast<int>(LiveVolMode::kValidWithCreation),
+                 std::memory_order_release);
+  ASSERT_EQ(QueryRawFsInfo(h.value->get(),
+                           fstest::nt::FsInfoClass::FileFsAttributeInformation,
+                           buf, &written),
+            STATUS_SUCCESS);
+  constexpr std::wstring_view kLongFs = L"DokanCustomFS123";
+  ASSERT_EQ(written, kAttrHdr + kLongFs.size() * sizeof(WCHAR));
+  fstest::nt::FileFsAttributeInfo attr{};
+  std::memcpy(&attr, buf.data(), kAttrHdr);
+  EXPECT_EQ(attr.maximum_component_name_length, 255);
+  EXPECT_EQ(
+      attr.file_system_attributes,
+      static_cast<ULONG>(FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK));
+  EXPECT_EQ(attr.file_system_name_length,
+            static_cast<ULONG>(kLongFs.size() * sizeof(WCHAR)));
+  EXPECT_EQ(std::memcmp(buf.data() + kAttrHdr, kLongFs.data(),
+                        kLongFs.size() * sizeof(WCHAR)),
+            0);
+
+  // (3) Rejections (each Reserved0 byte, unknown Flags, creation time without
+  // flag, mutated descriptors, unterminated buffers, non-zero NT_SUCCESS) and
+  // propagated failing NTSTATUS on both volume and attribute queries.
+  for (size_t i = 0; i < 7u; ++i) {
+    SCOPED_TRACE(i);
+    st->reserved_index.store(i, std::memory_order_release);
+    st->mode.store(static_cast<int>(LiveVolMode::kReserved0),
+                   std::memory_order_release);
+    EXPECT_EQ(QueryRawFsInfo(h.value->get(),
+                             fstest::nt::FsInfoClass::FileFsVolumeInformation,
+                             buf, &written),
+              STATUS_INVALID_PARAMETER);
+  }
+  const LiveVolMode kInvalidModes[] = {
+      LiveVolMode::kUnknownFlagBit1,
+      LiveVolMode::kUnknownFlagHigh,
+      LiveVolMode::kCreationWithoutFlag,
+      LiveVolMode::kBadStructSize,
+      LiveVolMode::kBadVolBuf,
+      LiveVolMode::kBadVolSize,
+      LiveVolMode::kBadFsBuf,
+      LiveVolMode::kBadFsSize,
+      LiveVolMode::kUnterminatedVol,
+      LiveVolMode::kUnterminatedFs,
+      LiveVolMode::kStatusPending,
+      LiveVolMode::kNonZeroSuccess,
+  };
+  for (LiveVolMode mode : kInvalidModes) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    st->mode.store(static_cast<int>(mode), std::memory_order_release);
+    EXPECT_EQ(QueryRawFsInfo(h.value->get(),
+                             fstest::nt::FsInfoClass::FileFsVolumeInformation,
+                             buf, &written),
+              STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(
+        QueryRawFsInfo(h.value->get(),
+                       fstest::nt::FsInfoClass::FileFsAttributeInformation, buf,
+                       &written),
+        STATUS_INVALID_PARAMETER);
+  }
+
+  st->mode.store(static_cast<int>(LiveVolMode::kDeviceNotReady),
+                 std::memory_order_release);
+  EXPECT_EQ(QueryRawFsInfo(h.value->get(),
+                           fstest::nt::FsInfoClass::FileFsVolumeInformation,
+                           buf, &written),
+            STATUS_DEVICE_NOT_READY);
+  EXPECT_EQ(QueryRawFsInfo(h.value->get(),
+                           fstest::nt::FsInfoClass::FileFsAttributeInformation,
+                           buf, &written),
+            STATUS_DEVICE_NOT_READY);
+
+  // None of the rejected/failed replies poisoned the cached 64-bit serial.
+  id_info = {};
+  ASSERT_NE(::GetFileInformationByHandleEx(h.value->get(), FileIdInfo, &id_info,
+                                           sizeof(id_info)),
+            FALSE)
+      << FormatWin32Error(::GetLastError());
+  EXPECT_EQ(id_info.VolumeSerialNumber, LiveVolState::kSerial64);
+
+  // (4) STATUS_NOT_IMPLEMENTED after dirtying VolumeInfo falls back cleanly.
+  ASSERT_NO_FATAL_FAILURE(check_vol(LiveVolMode::kDirtyNotImplemented, 0, FALSE,
+                                    0x19831116u, L"DOKAN"));
+  ASSERT_EQ(QueryRawFsInfo(h.value->get(),
+                           fstest::nt::FsInfoClass::FileFsAttributeInformation,
+                           buf, &written),
+            STATUS_SUCCESS);
+  std::memcpy(&attr, buf.data(), kAttrHdr);
+  EXPECT_EQ(attr.maximum_component_name_length, 256);
+  ASSERT_EQ(attr.file_system_name_length, 4u * sizeof(WCHAR));
+  EXPECT_EQ(std::memcmp(buf.data() + kAttrHdr, L"NTFS", 4u * sizeof(WCHAR)), 0);
+
+  EXPECT_FALSE(st->saw_bad_init.load(std::memory_order_acquire));
+  EXPECT_GT(st->targeted_calls.load(std::memory_order_acquire), 0);
+
+  h.value.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(FileInfoSuite, VolumeInformationLazy64BitSerialRejectsInvalidReply) {
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"VolInfoLazy");
+  fs->SeedFile(L"\\lazy_id.bin", std::vector<uint8_t>{'l'});
+  auto st = std::make_shared<LiveVolState>();
+  // Keep VolumeSerialCached cold against background mount-time volume queries,
+  // and latch fail_nested so a same-PID minifilter query before our probe
+  // cannot consume the invalid reply.
+  st->block_non_nested.store(true, std::memory_order_release);
+  st->fail_nested.store(true, std::memory_order_release);
+  fs->SetUserData(st);
+
+  MountConfig cfg;
+  cfg.customize_ops = [](DOKAN_OPERATIONS *ops) {
+    ops->GetVolumeInformation = LiveContractGetVolumeInfo;
+  };
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  auto h = CreateWin32File(mount.Path(L"lazy_id.bin"),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(h.ok()) << FormatWin32Error(h.error);
+
+  const int nested_before = st->nested_calls.load(std::memory_order_acquire);
+  fstest::nt::IoStatusBlock iosb{};
+  FILE_ID_INFO id_info{};
+  const NTSTATUS first_st = ntdll.NtQueryInformationFile(
+      h.value->get(), &iosb, &id_info, static_cast<ULONG>(sizeof(id_info)),
+      fstest::nt::FileInfoClass::FileIdInformation);
+  EXPECT_EQ(first_st, STATUS_INVALID_PARAMETER) << FormatNtStatus(first_st);
+  const int nested_after_first =
+      st->nested_calls.load(std::memory_order_acquire);
+  EXPECT_GT(nested_after_first, nested_before);
+
+  st->fail_nested.store(false, std::memory_order_release);
+  iosb = {};
+  id_info = {};
+  const NTSTATUS second_st = ntdll.NtQueryInformationFile(
+      h.value->get(), &iosb, &id_info, static_cast<ULONG>(sizeof(id_info)),
+      fstest::nt::FileInfoClass::FileIdInformation);
+  ASSERT_EQ(second_st, STATUS_SUCCESS) << FormatNtStatus(second_st);
+  EXPECT_EQ(id_info.VolumeSerialNumber, LiveVolState::kSerial64);
+  EXPECT_GT(st->nested_calls.load(std::memory_order_acquire),
+            nested_after_first);
+  EXPECT_FALSE(st->saw_bad_init.load(std::memory_order_acquire));
+
+  h.value.reset();
+  st->block_non_nested.store(false, std::memory_order_release);
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

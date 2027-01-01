@@ -2449,16 +2449,12 @@ VOID DOKAN_CALLBACK ProbeCloseFile(LPCWSTR file_name,
 }
 
 NTSTATUS DOKAN_CALLBACK ProbeGetVolumeInformation(
-    LPWSTR vol_name, DWORD vol_name_size, LPDWORD vol_serial,
-    LPDWORD max_component, LPDWORD fs_flags, LPWSTR fs_name, DWORD fs_name_size,
-    const DOKAN_FILE_INFO *info) {
+    DOKAN_VOLUME_INFORMATION *vol_info, const DOKAN_FILE_INFO *info) {
   const std::shared_ptr<ContextProbeState> probe = ProbeFromInfo(info);
   if (probe == nullptr) {
     return STATUS_DEVICE_REMOVED;
   }
-  const NTSTATUS st = probe->orig_ops.GetVolumeInformation(
-      vol_name, vol_name_size, vol_serial, max_component, fs_flags, fs_name,
-      fs_name_size, info);
+  const NTSTATUS st = probe->orig_ops.GetVolumeInformation(vol_info, info);
   const ULONG64 expected = probe->created_ctx.load(std::memory_order_acquire);
   if (probe->arm_vol.load(std::memory_order_acquire) && expected != 0 &&
       info->Context == expected && info->ProcessId == probe->self_pid) {

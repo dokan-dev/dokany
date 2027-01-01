@@ -874,6 +874,96 @@ _Static_assert(_Generic(((DOKAN_OPERATIONS *)0)->SetFileSecurity,
                        default: 0) == 1,
                "DOKAN_OPERATIONS.SetFileSecurity signature");
 
+// DOKAN_VOLUME_INFORMATION layout (56 B on Win32, 64 B on x64/ARM64, 0 tail
+// padding) and DOKAN_LOCK_* / LockFile / UnlockFile / GetVolumeInformation.
+#if defined(SL_FAIL_IMMEDIATELY) || defined(SL_EXCLUSIVE_LOCK)
+#error "dokan/dokan.h must not leak WDK SL_* lock flags"
+#endif
+_Static_assert(DOKAN_VOLUME_INFO_HAS_CREATION_TIME == (1u << 0),
+               "DOKAN_VOLUME_INFO_HAS_CREATION_TIME");
+_Static_assert(DOKAN_LOCK_EXCLUSIVE == (1u << 0), "DOKAN_LOCK_EXCLUSIVE");
+_Static_assert(DOKAN_LOCK_FAIL_IMMEDIATELY == (1u << 1),
+               "DOKAN_LOCK_FAIL_IMMEDIATELY");
+_Static_assert(sizeof(DOKAN_VOLUME_INFORMATION) ==
+                   (sizeof(void *) == 8 ? 64u : 56u),
+               "DOKAN_VOLUME_INFORMATION size");
+_Static_assert(DOKAN_VOLUME_INFORMATION_V3_0_SIZE ==
+                   sizeof(DOKAN_VOLUME_INFORMATION),
+               "DOKAN_VOLUME_INFORMATION_V3_0_SIZE");
+_Static_assert(offsetof(DOKAN_VOLUME_INFORMATION, StructSize) == 0u,
+               "DOKAN_VOLUME_INFORMATION.StructSize offset");
+_Static_assert(offsetof(DOKAN_VOLUME_INFORMATION, Flags) == 4u,
+               "DOKAN_VOLUME_INFORMATION.Flags offset");
+_Static_assert(offsetof(DOKAN_VOLUME_INFORMATION, VolumeSerialNumber) == 8u,
+               "DOKAN_VOLUME_INFORMATION.VolumeSerialNumber offset");
+_Static_assert(offsetof(DOKAN_VOLUME_INFORMATION, VolumeCreationTime) == 16u,
+               "DOKAN_VOLUME_INFORMATION.VolumeCreationTime offset");
+_Static_assert(offsetof(DOKAN_VOLUME_INFORMATION, MaximumComponentLength) ==
+                   24u,
+               "DOKAN_VOLUME_INFORMATION.MaximumComponentLength offset");
+_Static_assert(offsetof(DOKAN_VOLUME_INFORMATION, FileSystemFlags) == 28u,
+               "DOKAN_VOLUME_INFORMATION.FileSystemFlags offset");
+_Static_assert(offsetof(DOKAN_VOLUME_INFORMATION, VolumeNameSize) == 32u,
+               "DOKAN_VOLUME_INFORMATION.VolumeNameSize offset");
+_Static_assert(offsetof(DOKAN_VOLUME_INFORMATION, FileSystemNameSize) == 36u,
+               "DOKAN_VOLUME_INFORMATION.FileSystemNameSize offset");
+_Static_assert(offsetof(DOKAN_VOLUME_INFORMATION, SupportsObjects) == 40u,
+               "DOKAN_VOLUME_INFORMATION.SupportsObjects offset");
+_Static_assert(offsetof(DOKAN_VOLUME_INFORMATION, Reserved0) == 41u,
+               "DOKAN_VOLUME_INFORMATION.Reserved0 offset");
+_Static_assert(sizeof(((DOKAN_VOLUME_INFORMATION *)0)->Reserved0) == 7u,
+               "DOKAN_VOLUME_INFORMATION.Reserved0 size");
+_Static_assert(offsetof(DOKAN_VOLUME_INFORMATION, VolumeNameBuffer) == 48u,
+               "DOKAN_VOLUME_INFORMATION.VolumeNameBuffer offset");
+_Static_assert(offsetof(DOKAN_VOLUME_INFORMATION, FileSystemNameBuffer) ==
+                   48u + sizeof(void *),
+               "DOKAN_VOLUME_INFORMATION.FileSystemNameBuffer offset");
+_Static_assert(offsetof(DOKAN_VOLUME_INFORMATION, FileSystemNameBuffer) +
+                       sizeof(LPWSTR) ==
+                   sizeof(DOKAN_VOLUME_INFORMATION),
+               "DOKAN_VOLUME_INFORMATION zero tail padding");
+_Static_assert(_Generic(((DOKAN_VOLUME_INFORMATION *)0)->VolumeSerialNumber,
+                       ULONG64: 1,
+                       default: 0) == 1,
+               "DOKAN_VOLUME_INFORMATION.VolumeSerialNumber must be ULONG64");
+_Static_assert(
+    _Generic(((DOKAN_VOLUME_INFORMATION *)0)->VolumeCreationTime,
+            LARGE_INTEGER: 1,
+            default: 0) == 1,
+    "DOKAN_VOLUME_INFORMATION.VolumeCreationTime must be LARGE_INTEGER");
+_Static_assert(_Generic(((DOKAN_VOLUME_INFORMATION *)0)->SupportsObjects,
+                       BOOLEAN: 1,
+                       default: 0) == 1,
+               "DOKAN_VOLUME_INFORMATION.SupportsObjects must be BOOLEAN");
+_Static_assert(_Generic(((DOKAN_VOLUME_INFORMATION *)0)->VolumeNameBuffer,
+                       LPWSTR: 1,
+                       default: 0) == 1,
+               "DOKAN_VOLUME_INFORMATION.VolumeNameBuffer must be LPWSTR");
+_Static_assert(_Generic(((DOKAN_VOLUME_INFORMATION *)0)->FileSystemNameBuffer,
+                       LPWSTR: 1,
+                       default: 0) == 1,
+               "DOKAN_VOLUME_INFORMATION.FileSystemNameBuffer must be LPWSTR");
+_Static_assert(_Generic((PDOKAN_VOLUME_INFORMATION)0,
+                       DOKAN_VOLUME_INFORMATION *: 1,
+                       default: 0) == 1,
+               "PDOKAN_VOLUME_INFORMATION must be DOKAN_VOLUME_INFORMATION *");
+_Static_assert(_Generic(((DOKAN_OPERATIONS *)0)->LockFile,
+                       NTSTATUS(__stdcall *)(LPCWSTR, ULONGLONG, ULONGLONG,
+                                             ULONG, ULONG,
+                                             const DOKAN_FILE_INFO *): 1,
+                       default: 0) == 1,
+               "DOKAN_OPERATIONS.LockFile signature");
+_Static_assert(_Generic(((DOKAN_OPERATIONS *)0)->UnlockFile,
+                       NTSTATUS(__stdcall *)(LPCWSTR, ULONGLONG, ULONGLONG,
+                                             ULONG, const DOKAN_FILE_INFO *): 1,
+                       default: 0) == 1,
+               "DOKAN_OPERATIONS.UnlockFile signature");
+_Static_assert(_Generic(((DOKAN_OPERATIONS *)0)->GetVolumeInformation,
+                       NTSTATUS(__stdcall *)(DOKAN_VOLUME_INFORMATION *,
+                                             const DOKAN_FILE_INFO *): 1,
+                       default: 0) == 1,
+               "DOKAN_OPERATIONS.GetVolumeInformation signature");
+
 // DOKAN_OPERATIONS layout (104 B on Win32, 200 B on x64/ARM64, 0 tail padding).
 _Static_assert(sizeof(DOKAN_OPERATIONS) == (sizeof(void *) == 8 ? 200u : 104u),
                "DOKAN_OPERATIONS size");
@@ -1035,6 +1125,8 @@ _Static_assert(_Alignof(DOKAN_WRITE_RESULT) == 8,
                "DOKAN_WRITE_RESULT alignment");
 _Static_assert(_Alignof(DOKAN_MUTATION_RESULT) == 8,
                "DOKAN_MUTATION_RESULT alignment");
+_Static_assert(_Alignof(DOKAN_VOLUME_INFORMATION) == 8,
+               "DOKAN_VOLUME_INFORMATION alignment");
 _Static_assert(_Alignof(DOKAN_MOUNT_POINT_INFO) == 8,
                "DOKAN_MOUNT_POINT_INFO alignment");
 _Static_assert(_Alignof(DOKAN_BASIC_INFORMATION) == 8,

@@ -36,78 +36,9 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 C_ASSERT(sizeof(DOKAN_NT_FILE_STANDARD_LINK_INFORMATION) == 12);
 C_ASSERT(sizeof(DOKAN_NT_FILE_STAT_INFORMATION) == 72);
 C_ASSERT(sizeof(DOKAN_NT_FILE_STAT_LX_INFORMATION) == 96);
-C_ASSERT(sizeof(DOKAN_BASIC_INFORMATION) == DOKAN_BASIC_INFORMATION_V3_0_SIZE);
-C_ASSERT(sizeof(DOKAN_BASIC_INFORMATION) == 40u);
-C_ASSERT((sizeof(DOKAN_BASIC_INFORMATION) & 7u) == 0u);
-_Static_assert(_Alignof(DOKAN_BASIC_INFORMATION) == 8u,
-               "DOKAN_BASIC_INFORMATION must be 8-byte aligned");
-C_ASSERT(offsetof(DOKAN_BASIC_INFORMATION, StructSize) == 0u);
-C_ASSERT(offsetof(DOKAN_BASIC_INFORMATION, FileAttributes) == 4u);
-C_ASSERT(offsetof(DOKAN_BASIC_INFORMATION, CreationTime) == 8u);
-C_ASSERT(offsetof(DOKAN_BASIC_INFORMATION, LastAccessTime) == 16u);
-C_ASSERT(offsetof(DOKAN_BASIC_INFORMATION, LastWriteTime) == 24u);
-C_ASSERT(offsetof(DOKAN_BASIC_INFORMATION, ChangeTime) == 32u);
-C_ASSERT(offsetof(DOKAN_BASIC_INFORMATION, ChangeTime) +
-             sizeof(LARGE_INTEGER) ==
-         sizeof(DOKAN_BASIC_INFORMATION));
-
-C_ASSERT(DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS == (1u << 0));
-C_ASSERT(sizeof(DOKAN_FILE_INFORMATION) == DOKAN_FILE_INFORMATION_V3_0_SIZE);
-C_ASSERT(sizeof(DOKAN_FILE_INFORMATION) == 80u);
-C_ASSERT((sizeof(DOKAN_FILE_INFORMATION) & 7u) == 0u);
-_Static_assert(_Alignof(DOKAN_FILE_INFORMATION) == 8u,
-               "DOKAN_FILE_INFORMATION must be 8-byte aligned");
-C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, StructSize) == 0u);
-C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, Flags) == 4u);
-C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, FileAttributes) == 8u);
-C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, NumberOfLinks) == 12u);
-C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, CreationTime) == 16u);
-C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, LastAccessTime) == 24u);
-C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, LastWriteTime) == 32u);
-C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, ChangeTime) == 40u);
-C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, AllocationSize) == 48u);
-C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, EndOfFile) == 56u);
-C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, FileIndex) == 64u);
-C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, ReparseTag) == 72u);
-C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, EffectiveAccess) == 76u);
-C_ASSERT(offsetof(DOKAN_FILE_INFORMATION, EffectiveAccess) +
-             sizeof(ACCESS_MASK) ==
-         sizeof(DOKAN_FILE_INFORMATION));
-
-C_ASSERT(sizeof(DOKAN_FIND_DATA) == DOKAN_FIND_DATA_V3_0_SIZE);
-C_ASSERT(sizeof(DOKAN_FIND_DATA) == 72u + 2u * sizeof(PVOID));
-C_ASSERT((sizeof(DOKAN_FIND_DATA) & 7u) == 0u);
-_Static_assert(_Alignof(DOKAN_FIND_DATA) == 8u,
-               "DOKAN_FIND_DATA must be 8-byte aligned");
-C_ASSERT(offsetof(DOKAN_FIND_DATA, StructSize) == 0u);
-C_ASSERT(offsetof(DOKAN_FIND_DATA, Flags) == 4u);
-C_ASSERT(offsetof(DOKAN_FIND_DATA, FileAttributes) == 8u);
-C_ASSERT(offsetof(DOKAN_FIND_DATA, ReparseTag) == 12u);
-C_ASSERT(offsetof(DOKAN_FIND_DATA, CreationTime) == 16u);
-C_ASSERT(offsetof(DOKAN_FIND_DATA, LastAccessTime) == 24u);
-C_ASSERT(offsetof(DOKAN_FIND_DATA, LastWriteTime) == 32u);
-C_ASSERT(offsetof(DOKAN_FIND_DATA, ChangeTime) == 40u);
-C_ASSERT(offsetof(DOKAN_FIND_DATA, AllocationSize) == 48u);
-C_ASSERT(offsetof(DOKAN_FIND_DATA, EndOfFile) == 56u);
-C_ASSERT(offsetof(DOKAN_FIND_DATA, FileIndex) == 64u);
-C_ASSERT(offsetof(DOKAN_FIND_DATA, FileName) == 72u);
-C_ASSERT(offsetof(DOKAN_FIND_DATA, ReservedPtr) == 72u + sizeof(PVOID));
-C_ASSERT(offsetof(DOKAN_FIND_DATA, ReservedPtr) + sizeof(PVOID) ==
-         sizeof(DOKAN_FIND_DATA));
-
+// Full public-struct ABI layout assertions live in dokan_abi_static_asserts.c;
+// keep the local prefix-size guard for ValidateAndCopyStreamData's memcpy.
 C_ASSERT(sizeof(DOKAN_STREAM_DATA) == DOKAN_STREAM_DATA_V3_0_SIZE);
-C_ASSERT(sizeof(DOKAN_STREAM_DATA) == 24u + 2u * sizeof(PVOID));
-C_ASSERT((sizeof(DOKAN_STREAM_DATA) & 7u) == 0u);
-_Static_assert(_Alignof(DOKAN_STREAM_DATA) == 8u,
-               "DOKAN_STREAM_DATA must be 8-byte aligned");
-C_ASSERT(offsetof(DOKAN_STREAM_DATA, StructSize) == 0u);
-C_ASSERT(offsetof(DOKAN_STREAM_DATA, Flags) == 4u);
-C_ASSERT(offsetof(DOKAN_STREAM_DATA, StreamSize) == 8u);
-C_ASSERT(offsetof(DOKAN_STREAM_DATA, StreamAllocationSize) == 16u);
-C_ASSERT(offsetof(DOKAN_STREAM_DATA, StreamName) == 24u);
-C_ASSERT(offsetof(DOKAN_STREAM_DATA, ReservedPtr) == 24u + sizeof(PVOID));
-C_ASSERT(offsetof(DOKAN_STREAM_DATA, ReservedPtr) + sizeof(PVOID) ==
-         sizeof(DOKAN_STREAM_DATA));
 // Bounded by DOKAN_MAX_STREAM_NAME_CHARS, so header + StreamNameLength and its
 // 8-byte QuadAlign cannot overflow ULONG.
 C_ASSERT(FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamName) +
@@ -357,7 +288,7 @@ DokanFillIdInfo(PFILE_ID_INFORMATION IdInfo,
     return STATUS_BUFFER_OVERFLOW;
   }
 
-  ULONG volumeSerial = 0;
+  ULONG64 volumeSerial = 0ULL;
   NTSTATUS status = DokanGetCachedVolumeSerialNumber(IoEvent, &volumeSerial);
   if (status != STATUS_SUCCESS) {
     return status;

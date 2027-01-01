@@ -80,6 +80,10 @@ struct OpContext {
   ULONG create_disposition = 0;
   int64_t offset = 0;
   uint32_t length = 0;
+  ULONGLONG lock_offset = 0;
+  ULONGLONG lock_length = 0;
+  ULONG lock_key = 0;
+  ULONG lock_flags = 0;
   ULONG rename_flags = 0;
 };
 
@@ -249,19 +253,20 @@ class ControllableFs {
   NTSTATUS HandleSetAllocationSize(LPCWSTR file_name, LONGLONG alloc_size,
                                    DOKAN_MUTATION_RESULT *result,
                                    const DOKAN_FILE_INFO *info);
-  NTSTATUS HandleLockOp(FsOp op, LPCWSTR file_name, LONGLONG byte_offset,
-                        LONGLONG length, const DOKAN_FILE_INFO *info);
-  NTSTATUS HandleLockFile(LPCWSTR file_name, LONGLONG byte_offset,
-                          LONGLONG length, const DOKAN_FILE_INFO *info);
-  NTSTATUS HandleUnlockFile(LPCWSTR file_name, LONGLONG byte_offset,
-                            LONGLONG length, const DOKAN_FILE_INFO *info);
+  NTSTATUS HandleLockOp(FsOp op, LPCWSTR file_name, ULONGLONG byte_offset,
+                        ULONGLONG length, ULONG key, ULONG lock_flags,
+                        const DOKAN_FILE_INFO *info);
+  NTSTATUS HandleLockFile(LPCWSTR file_name, ULONGLONG byte_offset,
+                          ULONGLONG length, ULONG key, ULONG lock_flags,
+                          const DOKAN_FILE_INFO *info);
+  NTSTATUS HandleUnlockFile(LPCWSTR file_name, ULONGLONG byte_offset,
+                            ULONGLONG length, ULONG key,
+                            const DOKAN_FILE_INFO *info);
   NTSTATUS HandleGetDiskFreeSpace(PULONGLONG free_bytes, PULONGLONG total_bytes,
                                   PULONGLONG total_free_bytes,
                                   const DOKAN_FILE_INFO *info);
-  NTSTATUS HandleGetVolumeInfo(LPWSTR volume_name, DWORD volume_name_size,
-                               LPDWORD volume_serial, LPDWORD max_component,
-                               LPDWORD fs_flags, LPWSTR fs_name,
-                               DWORD fs_name_size, const DOKAN_FILE_INFO *info);
+  NTSTATUS HandleGetVolumeInfo(DOKAN_VOLUME_INFORMATION *volume_info,
+                               const DOKAN_FILE_INFO *info);
   NTSTATUS HandleMounted(LPCWSTR mount_point, const DOKAN_FILE_INFO *info);
   NTSTATUS HandleUnmounted(const DOKAN_FILE_INFO *info);
 
@@ -312,20 +317,19 @@ class ControllableFs {
       LPCWSTR file_name, LONGLONG alloc_size, DOKAN_MUTATION_RESULT *result,
       const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkLockFile(LPCWSTR file_name,
-                                               LONGLONG byte_offset,
-                                               LONGLONG length,
+                                               ULONGLONG byte_offset,
+                                               ULONGLONG length, ULONG key,
+                                               ULONG lock_flags,
                                                const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkUnlockFile(LPCWSTR file_name,
-                                                 LONGLONG byte_offset,
-                                                 LONGLONG length,
+                                                 ULONGLONG byte_offset,
+                                                 ULONGLONG length, ULONG key,
                                                  const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkGetDiskFreeSpace(
       PULONGLONG free_bytes, PULONGLONG total_bytes,
       PULONGLONG total_free_bytes, const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkGetVolumeInfo(
-      LPWSTR volume_name, DWORD volume_name_size, LPDWORD volume_serial,
-      LPDWORD max_component, LPDWORD fs_flags, LPWSTR fs_name,
-      DWORD fs_name_size, const DOKAN_FILE_INFO *info);
+      DOKAN_VOLUME_INFORMATION *volume_info, const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkMounted(LPCWSTR mount_point,
                                               const DOKAN_FILE_INFO *info);
   static NTSTATUS DOKAN_CALLBACK ThunkUnmounted(const DOKAN_FILE_INFO *info);

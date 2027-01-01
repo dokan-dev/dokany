@@ -197,7 +197,8 @@ NTSTATUS MirrorSetInfoForContext(_In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
                                  _In_ ULONG Length,
                                  _In_ ULONG FileInformationClass);
 
-// Async-safe positional ReadFile / WriteFile / LockFileEx / UnlockFileEx.
+// Async-safe positional ReadFile / WriteFile and native NtLockFile /
+// NtUnlockFile helpers.
 NTSTATUS MirrorReadHandle(_In_ HANDLE Handle, _In_ BOOL Synchronous,
                           _Out_writes_bytes_(Length) PVOID Buffer,
                           _In_ DWORD Length, _Out_ LPDWORD BytesRead,
@@ -258,11 +259,20 @@ NTSTATUS MirrorRunTransientWrite(
     _In_ DWORD Length, _In_ LONGLONG Offset, _In_ BOOL WriteToEndOfFile,
     _Out_ PMIRROR_WRITE_OUTCOME OutOutcome, _Out_ PBOOL OpenedHandle);
 
-// Executes LockFileEx (IsLock=TRUE) or UnlockFileEx (IsLock=FALSE) on
-// Ctx->Handle under shared HandleLock.
-NTSTATUS MirrorLockUnlockHandle(_In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
-                                _In_ LONGLONG ByteOffset, _In_ LONGLONG Length,
-                                _In_ BOOL IsLock);
+// Executes NtLockFile on Ctx->Handle under shared HandleLock, preserving the
+// full unsigned 64-bit range, NT lock Key, and DOKAN_LOCK_EXCLUSIVE. Rejects
+// unknown LockFlags bits with STATUS_INVALID_PARAMETER, and always passes
+// FailImmediately = TRUE (even when DOKAN_LOCK_FAIL_IMMEDIATELY is clear)
+// until cancellable async dispatch exists (#1386).
+NTSTATUS MirrorLockHandle(_In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
+                          _In_ ULONGLONG ByteOffset, _In_ ULONGLONG Length,
+                          _In_ ULONG Key, _In_ ULONG LockFlags);
+
+// Executes NtUnlockFile on Ctx->Handle under shared HandleLock, preserving the
+// full unsigned 64-bit range and NT lock Key.
+NTSTATUS MirrorUnlockHandle(_In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
+                            _In_ ULONGLONG ByteOffset, _In_ ULONGLONG Length,
+                            _In_ ULONG Key);
 
 // Probes whether a directory has any entry other than "." and ".." using a
 // dedicated transient FILE_LIST_DIRECTORY handle (impersonating OpenerToken

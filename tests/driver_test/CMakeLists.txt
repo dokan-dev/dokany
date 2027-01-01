@@ -91,6 +91,7 @@ add_library(dokan_event_result_obj OBJECT
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/cleanup.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/create.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/dokan_event_result.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/lock.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/security.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/setfile.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/volume.c"
@@ -109,11 +110,6 @@ target_include_directories(dokan_event_result_obj PRIVATE
 if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND MSVC)
   target_compile_options(dokan_event_result_obj PRIVATE
       /W4 /utf-8 /clang:-Wall /clang:-Wextra /clang:-Wno-unused-function)
-  # Pre-existing unused-but-set `status` in DokanFsVolumeInformation
-  # (dokan/volume.c); keep out-of-scope error-return behavior untouched here.
-  set_source_files_properties(
-      "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/volume.c"
-      PROPERTIES COMPILE_OPTIONS "/clang:-Wno-unused-but-set-variable")
 elseif(MSVC)
   target_compile_options(dokan_event_result_obj PRIVATE
       /W4 /utf-8 /MP /wd4505)

@@ -58,6 +58,13 @@ non-empty non-paging append writes), and \ref DOKAN_OPERATIONS.Cleanup and
 \c Result->Outcome on \c Cleanup while outward \c IRP_MJ_CLEANUP always
 completes with \c STATUS_SUCCESS, and effective post-operation sizes via
 \ref DOKAN_MUTATION_RESULT_HAS_SIZES on \c SetAllocationSize).
+\ref DOKAN_OPERATIONS.GetVolumeInformation receives a library-initialized
+\ref DOKAN_VOLUME_INFORMATION (supporting a 64-bit \c VolumeSerialNumber,
+optional \c VolumeCreationTime via \ref DOKAN_VOLUME_INFO_HAS_CREATION_TIME,
+\c SupportsObjects, and \c WCHAR-counted name buffers), and
+\ref DOKAN_OPERATIONS.LockFile / \ref DOKAN_OPERATIONS.UnlockFile take unsigned
+64-bit ranges and the NT lock \c Key (mirrored in
+\ref DOKAN_FILE_INFO.LockKey), plus \ref DOKAN_LOCK_FLAG on \c LockFile.
 
 Note: when applications make use of memory mapped files, WriteFile or ReadFile
 functions may be invoked concurrently with or after Cleanup in order to complete

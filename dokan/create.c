@@ -31,57 +31,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
   (DOKAN_CREATE_RESULT_HAS_INFORMATION | \
    DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS | DOKAN_CREATE_RESULT_HAS_SIZES)
 
-C_ASSERT(sizeof(DOKAN_FILE_INFO) == (sizeof(void *) == 8 ? 64 : 56));
-C_ASSERT(FIELD_OFFSET(DOKAN_FILE_INFO, CaseSensitive) == 46);
-
-C_ASSERT(sizeof(DOKAN_UNICODE_STRING) == (sizeof(void *) == 8 ? 16u : 8u));
-_Static_assert(_Alignof(DOKAN_UNICODE_STRING) == sizeof(void *),
-               "DOKAN_UNICODE_STRING must be pointer-aligned");
-C_ASSERT(sizeof(DOKAN_ACCESS_STATE) == (sizeof(void *) == 8 ? 64u : 40u));
-_Static_assert(_Alignof(DOKAN_ACCESS_STATE) == sizeof(void *),
-               "DOKAN_ACCESS_STATE must be pointer-aligned");
-C_ASSERT(sizeof(DOKAN_IO_SECURITY_CONTEXT) ==
-         (sizeof(void *) == 8 ? 72u : 44u));
-_Static_assert(_Alignof(DOKAN_IO_SECURITY_CONTEXT) == sizeof(void *),
-               "DOKAN_IO_SECURITY_CONTEXT must be pointer-aligned");
-
-C_ASSERT(DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED == (1u << 0));
-C_ASSERT(sizeof(DOKAN_CREATE_PARAMS) == DOKAN_CREATE_PARAMS_V3_0_SIZE);
-C_ASSERT(sizeof(DOKAN_CREATE_PARAMS) == (sizeof(void *) == 8 ? 56u : 48u));
-C_ASSERT((sizeof(DOKAN_CREATE_PARAMS) & 7u) == 0u);
-_Static_assert(_Alignof(DOKAN_CREATE_PARAMS) == 8u,
-               "DOKAN_CREATE_PARAMS must be 8-byte aligned");
-C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, StructSize) == 0u);
-C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, Flags) == 4u);
-C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, DesiredAccess) == 8u);
-C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, FileAttributes) == 12u);
-C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, ShareAccess) == 16u);
-C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, CreateDisposition) == 20u);
-C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, CreateOptions) == 24u);
-C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, SdAssignStatus) == 28u);
-C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, AllocationSize) == 32u);
-C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, SecurityContext) == 40u);
-C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, ReservedPtr) == 40u + sizeof(void *));
-C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, ReservedPtr) + sizeof(PVOID) ==
-         sizeof(DOKAN_CREATE_PARAMS));
-
-C_ASSERT(DOKAN_CREATE_RESULT_HAS_INFORMATION == (1u << 0));
-C_ASSERT(DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS == (1u << 1));
-C_ASSERT(DOKAN_CREATE_RESULT_HAS_SIZES == (1u << 2));
-C_ASSERT(sizeof(DOKAN_CREATE_RESULT) == DOKAN_CREATE_RESULT_V3_0_SIZE);
-C_ASSERT(sizeof(DOKAN_CREATE_RESULT) == 32u);
-C_ASSERT((sizeof(DOKAN_CREATE_RESULT) & 7u) == 0u);
-_Static_assert(_Alignof(DOKAN_CREATE_RESULT) == 8u,
-               "DOKAN_CREATE_RESULT must be 8-byte aligned");
-C_ASSERT(offsetof(DOKAN_CREATE_RESULT, StructSize) == 0u);
-C_ASSERT(offsetof(DOKAN_CREATE_RESULT, Flags) == 4u);
-C_ASSERT(offsetof(DOKAN_CREATE_RESULT, Information) == 8u);
-C_ASSERT(offsetof(DOKAN_CREATE_RESULT, GrantedAccess) == 12u);
-C_ASSERT(offsetof(DOKAN_CREATE_RESULT, EndOfFile) == 16u);
-C_ASSERT(offsetof(DOKAN_CREATE_RESULT, AllocationSize) == 24u);
-C_ASSERT(offsetof(DOKAN_CREATE_RESULT, AllocationSize) +
-             sizeof(LARGE_INTEGER) ==
-         sizeof(DOKAN_CREATE_RESULT));
+// Public-struct ABI layout assertions live in dokan_abi_static_asserts.c.
 
 // Reject literal "." and ".." path components per [MS-FSA 2.1.5.1]. Win32
 // canonicalizes "." and ".." before calling the kernel, so literal segments

@@ -586,7 +586,7 @@ jobs:
             }
           }
 
-      - name: Verify sys/abi_static_asserts.c (UM /Zp1 and KM modern NTDDI_VERSION)
+      - name: Verify ABI static asserts (UM /Zp1 and KM modern NTDDI_VERSION)
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -621,24 +621,30 @@ jobs:
           )
           try {
             Set-Content -LiteralPath $overrideTargets -Value ($targetsLines -join [Environment]::NewLine) -Encoding ASCII
+            $umAbiSources = @(
+              @{ File = '..\sys\abi_static_asserts.c'; Obj = 'abi_static_asserts.obj'; Label = 'sys/abi_static_asserts.c' },
+              @{ File = 'dokan_abi_static_asserts.c'; Obj = 'dokan_abi_static_asserts.obj'; Label = 'dokan/dokan_abi_static_asserts.c' }
+            )
             foreach ($platform in @('Win32', 'x64', 'ARM64')) {
               $intDir = (Join-Path $abiOut "um-$platform") + '\'
-              Write-Host "Checking sys/abi_static_asserts.c UM /Zp1 ($platform)..."
-              $msArgs = @(
-                '.\dokan\dokan.vcxproj',
-                '/nodeReuse:False',
-                '/t:ClCompile',
-                '/p:SelectedFiles=..\sys\abi_static_asserts.c',
-                '/p:Configuration=Debug',
-                "/p:Platform=$platform",
-                "/p:IntDir=$intDir",
-                '/p:BuildProjectReferences=false',
-                '/p:RunCodeAnalysis=false',
-                "/p:ForceImportAfterCppTargets=$overrideTargets"
-              )
-              Exec-External { msbuild @msArgs }
-              if (-not (Test-Path -LiteralPath (Join-Path $intDir 'abi_static_asserts.obj') -PathType Leaf)) {
-                throw "Expected UM /Zp1 object output missing for $platform"
+              foreach ($src in $umAbiSources) {
+                Write-Host "Checking $($src.Label) UM /Zp1 ($platform)..."
+                $msArgs = @(
+                  '.\dokan\dokan.vcxproj',
+                  '/nodeReuse:False',
+                  '/t:ClCompile',
+                  "/p:SelectedFiles=$($src.File)",
+                  '/p:Configuration=Debug',
+                  "/p:Platform=$platform",
+                  "/p:IntDir=$intDir",
+                  '/p:BuildProjectReferences=false',
+                  '/p:RunCodeAnalysis=false',
+                  "/p:ForceImportAfterCppTargets=$overrideTargets"
+                )
+                Exec-External { msbuild @msArgs }
+                if (-not (Test-Path -LiteralPath (Join-Path $intDir $src.Obj) -PathType Leaf)) {
+                  throw "Expected UM /Zp1 object output $($src.Obj) missing for $platform"
+                }
               }
             }
             foreach ($platform in @('x64', 'ARM64')) {
@@ -827,7 +833,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/driver-test-bin
-          key: driver-test-bin-${{ hashFiles('tests/driver_test/CMakeLists.txt', 'tests/driver_test/src/**', 'tests/fstest/CMakeLists.txt', 'tests/fstest/deps.json', 'tests/fstest/core/**', 'tests/fstest/cli/**', 'tests/fstest/suite/include/**', 'tests/fstest/suite/src/test_config.cpp', 'tests/fstest/suite/src/test_fixture.cpp', 'tests/fstest/suite/src/test_metadata.cpp', 'dokan/cleanup.c', 'dokan/create.c', 'dokan/dokan.h', 'dokan/dokanc.h', 'dokan/dokani.h', 'dokan/dokan_dir_list.h', 'dokan/dokan_event_result.c', 'dokan/dokan_filename.h', 'dokan/dokan_filename.c', 'dokan/dokan_open_table.h', 'dokan/dokan_open_table.c', 'dokan/dokan_pool.h', 'dokan/dokan_vector.h', 'dokan/fileinfo.h', 'dokan/list.h', 'dokan/security.c', 'dokan/setfile.c', 'dokan/volume.c', 'dokan/write.c', 'samples/dokan_memfs/filenode.cpp', 'samples/dokan_memfs/filenode.h', 'samples/dokan_memfs/filenodes.cpp', 'samples/dokan_memfs/filenodes.h', 'samples/dokan_memfs/filenodes_create.cpp', 'samples/dokan_memfs/filenodes_move.cpp', 'samples/dokan_memfs/memfs.cpp', 'samples/dokan_memfs/memfs.h', 'samples/dokan_memfs/memfs_helper.cpp', 'samples/dokan_memfs/memfs_helper.h', 'samples/dokan_memfs/memfs_operations.cpp', 'samples/dokan_memfs/memfs_operations.h', 'samples/dokan_memfs/memfs_security.cpp', 'samples/dokan_memfs/memfs_security.h', 'samples/dokan_mirror/mirror.h', 'samples/dokan_mirror/mirror_io.c', 'samples/dokan_mirror/mirror_io.h', 'samples/dokan_mirror/mirror_nt.h', 'samples/dokan_mirror/mirror_operations.c', 'samples/dokan_mirror/mirror_operations.h', 'samples/dokan_mirror/mirror_path.c', 'samples/dokan_mirror/mirror_path.h', 'samples/dokan_mirror/mirror_security.c', 'samples/dokan_mirror/mirror_security.h', 'sys/public.h', 'sys/core/core_types.h', 'sys/core/create_rules.h', 'sys/core/create_rules.c', 'sys/core/irp_math.h', 'sys/core/irp_math.c', 'sys/core/path_rules.h', 'sys/core/path_rules.c', 'sys/core/wire_validate.h', 'sys/core/wire_validate.c', 'scripts/build_driver_test.ps1', 'scripts/cmake_test_helper.ps1', 'scripts/build_helper.ps1', 'scripts/ci/build_test_tools.ps1') }}
+          key: driver-test-bin-${{ hashFiles('tests/driver_test/CMakeLists.txt', 'tests/driver_test/src/**', 'tests/fstest/CMakeLists.txt', 'tests/fstest/deps.json', 'tests/fstest/core/**', 'tests/fstest/cli/**', 'tests/fstest/suite/include/**', 'tests/fstest/suite/src/test_config.cpp', 'tests/fstest/suite/src/test_fixture.cpp', 'tests/fstest/suite/src/test_metadata.cpp', 'dokan/cleanup.c', 'dokan/create.c', 'dokan/dokan.h', 'dokan/dokanc.h', 'dokan/dokani.h', 'dokan/dokan_dir_list.h', 'dokan/dokan_event_result.c', 'dokan/dokan_filename.h', 'dokan/dokan_filename.c', 'dokan/dokan_open_table.h', 'dokan/dokan_open_table.c', 'dokan/dokan_pool.h', 'dokan/dokan_vector.h', 'dokan/fileinfo.h', 'dokan/list.h', 'dokan/lock.c', 'dokan/security.c', 'dokan/setfile.c', 'dokan/volume.c', 'dokan/write.c', 'samples/dokan_memfs/filenode.cpp', 'samples/dokan_memfs/filenode.h', 'samples/dokan_memfs/filenodes.cpp', 'samples/dokan_memfs/filenodes.h', 'samples/dokan_memfs/filenodes_create.cpp', 'samples/dokan_memfs/filenodes_move.cpp', 'samples/dokan_memfs/memfs.cpp', 'samples/dokan_memfs/memfs.h', 'samples/dokan_memfs/memfs_helper.cpp', 'samples/dokan_memfs/memfs_helper.h', 'samples/dokan_memfs/memfs_operations.cpp', 'samples/dokan_memfs/memfs_operations.h', 'samples/dokan_memfs/memfs_security.cpp', 'samples/dokan_memfs/memfs_security.h', 'samples/dokan_mirror/mirror.h', 'samples/dokan_mirror/mirror_io.c', 'samples/dokan_mirror/mirror_io.h', 'samples/dokan_mirror/mirror_nt.h', 'samples/dokan_mirror/mirror_operations.c', 'samples/dokan_mirror/mirror_operations.h', 'samples/dokan_mirror/mirror_path.c', 'samples/dokan_mirror/mirror_path.h', 'samples/dokan_mirror/mirror_security.c', 'samples/dokan_mirror/mirror_security.h', 'sys/public.h', 'sys/core/core_types.h', 'sys/core/create_rules.h', 'sys/core/create_rules.c', 'sys/core/irp_math.h', 'sys/core/irp_math.c', 'sys/core/path_rules.h', 'sys/core/path_rules.c', 'sys/core/wire_validate.h', 'sys/core/wire_validate.c', 'scripts/build_driver_test.ps1', 'scripts/cmake_test_helper.ps1', 'scripts/build_helper.ps1', 'scripts/ci/build_test_tools.ps1') }}
 
       # Read-only restore: build-test-tools owns saving fstest-deps so the two
       # parallel jobs never race on the same cache key.

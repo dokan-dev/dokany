@@ -567,6 +567,62 @@ static_assert(std::is_same_v<
               NTSTATUS(__stdcall *)(LPCWSTR, SECURITY_INFORMATION, const VOID *,
                                     ULONG, const DOKAN_FILE_INFO *)>);
 
+// DOKAN_VOLUME_INFORMATION layout (56 B on Win32, 64 B on x64/ARM64, 0 tail
+// padding) and DOKAN_LOCK_* / LockFile / UnlockFile / GetVolumeInformation.
+#if defined(SL_FAIL_IMMEDIATELY) || defined(SL_EXCLUSIVE_LOCK)
+#error "dokan/dokan.h must not leak WDK SL_* lock flags"
+#endif
+static_assert(DOKAN_VOLUME_INFO_HAS_CREATION_TIME == (1u << 0));
+static_assert(DOKAN_LOCK_EXCLUSIVE == (1u << 0));
+static_assert(DOKAN_LOCK_FAIL_IMMEDIATELY == (1u << 1));
+static_assert(sizeof(DOKAN_VOLUME_INFORMATION) ==
+              (sizeof(void *) == 8 ? 64u : 56u));
+static_assert(DOKAN_VOLUME_INFORMATION_V3_0_SIZE ==
+              sizeof(DOKAN_VOLUME_INFORMATION));
+static_assert(offsetof(DOKAN_VOLUME_INFORMATION, StructSize) == 0u);
+static_assert(offsetof(DOKAN_VOLUME_INFORMATION, Flags) == 4u);
+static_assert(offsetof(DOKAN_VOLUME_INFORMATION, VolumeSerialNumber) == 8u);
+static_assert(offsetof(DOKAN_VOLUME_INFORMATION, VolumeCreationTime) == 16u);
+static_assert(offsetof(DOKAN_VOLUME_INFORMATION, MaximumComponentLength) ==
+              24u);
+static_assert(offsetof(DOKAN_VOLUME_INFORMATION, FileSystemFlags) == 28u);
+static_assert(offsetof(DOKAN_VOLUME_INFORMATION, VolumeNameSize) == 32u);
+static_assert(offsetof(DOKAN_VOLUME_INFORMATION, FileSystemNameSize) == 36u);
+static_assert(offsetof(DOKAN_VOLUME_INFORMATION, SupportsObjects) == 40u);
+static_assert(offsetof(DOKAN_VOLUME_INFORMATION, Reserved0) == 41u);
+static_assert(sizeof(DOKAN_VOLUME_INFORMATION::Reserved0) == 7u);
+static_assert(offsetof(DOKAN_VOLUME_INFORMATION, VolumeNameBuffer) == 48u);
+static_assert(offsetof(DOKAN_VOLUME_INFORMATION, FileSystemNameBuffer) ==
+              48u + sizeof(void *));
+static_assert(offsetof(DOKAN_VOLUME_INFORMATION, FileSystemNameBuffer) +
+                  sizeof(LPWSTR) ==
+              sizeof(DOKAN_VOLUME_INFORMATION));
+static_assert(std::is_same_v<
+              decltype(DOKAN_VOLUME_INFORMATION::VolumeSerialNumber), ULONG64>);
+static_assert(
+    std::is_same_v<decltype(DOKAN_VOLUME_INFORMATION::VolumeCreationTime),
+                   LARGE_INTEGER>);
+static_assert(std::is_same_v<
+              decltype(DOKAN_VOLUME_INFORMATION::SupportsObjects), BOOLEAN>);
+static_assert(std::is_same_v<
+              decltype(DOKAN_VOLUME_INFORMATION::VolumeNameBuffer), LPWSTR>);
+static_assert(
+    std::is_same_v<decltype(DOKAN_VOLUME_INFORMATION::FileSystemNameBuffer),
+                   LPWSTR>);
+static_assert(
+    std::is_same_v<PDOKAN_VOLUME_INFORMATION, DOKAN_VOLUME_INFORMATION *>);
+static_assert(
+    std::is_same_v<decltype(DOKAN_OPERATIONS::LockFile),
+                   NTSTATUS(__stdcall *)(LPCWSTR, ULONGLONG, ULONGLONG, ULONG,
+                                         ULONG, const DOKAN_FILE_INFO *)>);
+static_assert(
+    std::is_same_v<decltype(DOKAN_OPERATIONS::UnlockFile),
+                   NTSTATUS(__stdcall *)(LPCWSTR, ULONGLONG, ULONGLONG, ULONG,
+                                         const DOKAN_FILE_INFO *)>);
+static_assert(std::is_same_v<decltype(DOKAN_OPERATIONS::GetVolumeInformation),
+                             NTSTATUS(__stdcall *)(DOKAN_VOLUME_INFORMATION *,
+                                                   const DOKAN_FILE_INFO *)>);
+
 // DOKAN_OPERATIONS layout (104 B on Win32, 200 B on x64/ARM64, 0 tail padding).
 static_assert(sizeof(DOKAN_OPERATIONS) == (sizeof(void *) == 8 ? 200u : 104u));
 static_assert(DOKAN_OPERATIONS_V3_0_SIZE == sizeof(DOKAN_OPERATIONS));
@@ -670,6 +726,7 @@ static_assert(alignof(DOKAN_CREATE_PARAMS) == 8);
 static_assert(alignof(DOKAN_CREATE_RESULT) == 8);
 static_assert(alignof(DOKAN_WRITE_RESULT) == 8);
 static_assert(alignof(DOKAN_MUTATION_RESULT) == 8);
+static_assert(alignof(DOKAN_VOLUME_INFORMATION) == 8);
 static_assert(alignof(DOKAN_MOUNT_POINT_INFO) == 8);
 static_assert(alignof(DOKAN_BASIC_INFORMATION) == 8);
 static_assert(alignof(DOKAN_OPTIONS) == 8);

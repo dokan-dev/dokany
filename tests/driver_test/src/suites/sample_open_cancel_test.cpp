@@ -55,6 +55,7 @@ BOOL MirrorCanonicalizeRootDirectory(_In_ LPCWSTR RawRoot);
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -980,6 +981,301 @@ TEST_F(SampleOpenCancelSuite,
       ops, &opts, supports_on_close, /*include_named_stream=*/false));
   std::string cleanup_err;
   EXPECT_TRUE(temp_dir.Cleanup(&cleanup_err)) << cleanup_err;
+}
+
+struct ContendedLockCase {
+  ULONGLONG offset;
+  ULONGLONG length;
+  ULONG waiter_key;
+  ULONG waiter_flags;
+  DWORD wait_ms;
+};
+
+// Runs a contended MirrorLockFile call on a worker thread so a regression back
+// to a blocking NtLockFile fails with a bounded timeout instead of hanging the
+// test runner. On timeout, closes the distinct holder handle (releasing its
+// backing NTFS lock independently of UnlockFile) and falls back to
+// CancelSynchronousIo (for a synchronous waiter, including same-handle probes
+// where holder is nullptr) before joining.
+void VerifyContendedMirrorLock(const DOKAN_OPERATIONS &ops,
+                               DirectHandle *holder,
+                               const DOKAN_FILE_INFO &waiter_info,
+                               const ContendedLockCase &tc) {
+  UniqueHandle started_ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  UniqueHandle done_ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  ASSERT_TRUE(started_ev.valid());
+  ASSERT_TRUE(done_ev.valid());
+
+  std::atomic<NTSTATUS> waiter_status{STATUS_UNSUCCESSFUL};
+  std::thread waiter([&]() {
+    ::SetEvent(started_ev.get());
+    const NTSTATUS st =
+        ops.LockFile(L"\\lock.bin", tc.offset, tc.length, tc.waiter_key,
+                     tc.waiter_flags, &waiter_info);
+    waiter_status.store(st, std::memory_order_release);
+    ::SetEvent(done_ev.get());
+  });
+
+  struct ReleaseAndJoin {
+    DirectHandle *holder;
+    HANDLE done_ev;
+    DWORD wait_ms;
+    std::thread *waiter;
+    ~ReleaseAndJoin() {
+      if (!waiter->joinable()) {
+        return;
+      }
+      if (::WaitForSingleObject(done_ev, 0u) == WAIT_OBJECT_0) {
+        waiter->join();
+        return;
+      }
+      if (holder != nullptr) {
+        holder->CleanupAndClose(0u, FALSE, 0u);
+      }
+      if (holder == nullptr ||
+          ::WaitForSingleObject(done_ev, wait_ms) != WAIT_OBJECT_0) {
+        (void)::CancelSynchronousIo(waiter->native_handle());
+      }
+      waiter->join();
+    }
+  } guard{holder, done_ev.get(), tc.wait_ms, &waiter};
+
+  ASSERT_EQ(::WaitForSingleObject(started_ev.get(), tc.wait_ms), WAIT_OBJECT_0);
+  ASSERT_EQ(::WaitForSingleObject(done_ev.get(), tc.wait_ms), WAIT_OBJECT_0)
+      << "MirrorLockFile blocked on a contended range";
+  waiter.join();
+
+  EXPECT_EQ(waiter_status.load(std::memory_order_acquire),
+            STATUS_LOCK_NOT_GRANTED);
+}
+
+TEST_F(SampleOpenCancelSuite, MirrorDirectLockUnlockAndVolumeInfoContract) {
+  ScopedTempDir temp_dir;
+  ASSERT_TRUE(CreateHostTempDir(L"dokan_mirror_lock_dir", &temp_dir));
+
+  DOKAN_OPERATIONS ops{};
+  ScopedMirrorBackend backend;
+  ASSERT_TRUE(InitMirrorForRoot(temp_dir.Path(), &ops, &backend));
+  ASSERT_NE(ops.GetVolumeInformation, nullptr);
+  ASSERT_NE(ops.LockFile, nullptr);
+  ASSERT_NE(ops.UnlockFile, nullptr);
+  wcscpy_s(g_VolumeName, L"MirrorVolInfo");
+  struct ResetVolName {
+    ~ResetVolName() { g_VolumeName[0] = L'\0'; }
+  } reset_vol_name;
+
+  DOKAN_OPTIONS opts{};
+  opts.StructSize = sizeof(opts);
+  opts.Version = DOKAN_VERSION;
+  opts.Options = DOKAN_OPTION_FILELOCK_USER_MODE;
+  opts.AllocationUnitSize = 4096u;
+  opts.SectorSize = 512u;
+
+  DOKAN_FILE_INFO vol_fi{};
+  vol_fi.StructSize = sizeof(vol_fi);
+  vol_fi.DokanOptions = &opts;
+  EXPECT_EQ(ops.GetVolumeInformation(nullptr, &vol_fi),
+            STATUS_INVALID_PARAMETER);
+
+  {
+    WCHAR vol_name[MAX_PATH]{};
+    WCHAR fs_name[MAX_PATH]{};
+    DOKAN_VOLUME_INFORMATION vi{};
+    vi.StructSize = sizeof(vi);
+    vi.VolumeNameBuffer = vol_name;
+    vi.VolumeNameSize = MAX_PATH;
+    vi.FileSystemNameBuffer = fs_name;
+    vi.FileSystemNameSize = MAX_PATH;
+    ASSERT_EQ(ops.GetVolumeInformation(&vi, &vol_fi), STATUS_SUCCESS);
+    EXPECT_EQ(vi.StructSize, sizeof(vi));
+    EXPECT_EQ(vi.Flags, 0u);
+    EXPECT_EQ(vi.VolumeSerialNumber, 0x19831116ULL);
+    EXPECT_EQ(vi.VolumeCreationTime.QuadPart, 0);
+    EXPECT_EQ(vi.SupportsObjects, FALSE);
+    EXPECT_EQ(vi.VolumeNameBuffer, vol_name);
+    EXPECT_EQ(vi.VolumeNameSize, static_cast<ULONG>(MAX_PATH));
+    EXPECT_EQ(vi.FileSystemNameBuffer, fs_name);
+    EXPECT_EQ(vi.FileSystemNameSize, static_cast<ULONG>(MAX_PATH));
+    EXPECT_STREQ(vol_name, L"MirrorVolInfo");
+    EXPECT_NE(fs_name[0], L'\0');
+    const UCHAR kZero[sizeof(vi.Reserved0)]{};
+    EXPECT_EQ(std::memcmp(vi.Reserved0, kZero, sizeof(kZero)), 0);
+  }
+  {
+    DOKAN_VOLUME_INFORMATION vi{};
+    vi.StructSize = sizeof(vi);
+    ASSERT_EQ(ops.GetVolumeInformation(&vi, &vol_fi), STATUS_SUCCESS);
+    EXPECT_EQ(vi.VolumeNameBuffer, nullptr);
+    EXPECT_EQ(vi.VolumeNameSize, 0u);
+    EXPECT_EQ(vi.FileSystemNameBuffer, nullptr);
+    EXPECT_EQ(vi.FileSystemNameSize, 0u);
+    EXPECT_EQ(vi.VolumeSerialNumber, 0x19831116ULL);
+  }
+
+  constexpr ACCESS_MASK kRwSync =
+      FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE;
+  constexpr ULONG kSyncFile =
+      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+  DirectHandle h1;
+  DirectHandle h2;
+  DirectHandle h_async;
+  ASSERT_EQ(DirectOpen(ops, &opts, L"\\lock.bin", kRwSync, FILE_CREATE,
+                       kSyncFile, &h1),
+            STATUS_SUCCESS);
+  ASSERT_EQ(
+      DirectOpen(ops, &opts, L"\\lock.bin", kRwSync, FILE_OPEN, kSyncFile, &h2),
+      STATUS_SUCCESS);
+  ASSERT_EQ(DirectOpen(ops, &opts, L"\\lock.bin", FILE_READ_DATA, FILE_OPEN,
+                       FILE_NON_DIRECTORY_FILE, &h_async),
+            STATUS_SUCCESS);
+
+  const DOKAN_FILE_INFO i1 = h1.MakeInfo(0u, FALSE);
+  const DOKAN_FILE_INFO i2 = h2.MakeInfo(0u, FALSE);
+  const DOKAN_FILE_INFO i_async = h_async.MakeInfo(0u, FALSE);
+
+  // Unknown LockFlags fail closed.
+  EXPECT_EQ(ops.LockFile(L"\\lock.bin", 0ULL, 1ULL, 0u, (1u << 2), &i1),
+            STATUS_INVALID_PARAMETER);
+
+  // Unsigned 64-bit offset >= 2^63 and non-zero NT lock Key are preserved.
+  constexpr ULONGLONG kHighOffset = 0x8000000000000000ULL;
+  constexpr ULONG kKey = 0xCAFEBABEu;
+  constexpr ULONG kExclNow = DOKAN_LOCK_EXCLUSIVE | DOKAN_LOCK_FAIL_IMMEDIATELY;
+  ASSERT_EQ(
+      ops.LockFile(L"\\lock.bin", kHighOffset, 0x1000ULL, kKey, kExclNow, &i1),
+      STATUS_SUCCESS);
+  EXPECT_EQ(
+      ops.LockFile(L"\\lock.bin", kHighOffset, 0x1000ULL, kKey, kExclNow, &i2),
+      STATUS_LOCK_NOT_GRANTED);
+  EXPECT_EQ(ops.LockFile(L"\\lock.bin", kHighOffset, 0x1000ULL, 0u,
+                         DOKAN_LOCK_FAIL_IMMEDIATELY, &i2),
+            STATUS_LOCK_NOT_GRANTED);
+  EXPECT_EQ(ops.UnlockFile(L"\\lock.bin", kHighOffset, 0x1000ULL, 0u, &i1),
+            STATUS_RANGE_NOT_LOCKED);
+  EXPECT_EQ(
+      ops.UnlockFile(L"\\lock.bin", kHighOffset, 0x1000ULL, 0x12345678u, &i1),
+      STATUS_RANGE_NOT_LOCKED);
+  ASSERT_EQ(ops.UnlockFile(L"\\lock.bin", kHighOffset, 0x1000ULL, kKey, &i1),
+            STATUS_SUCCESS);
+
+  // Shared locks coexist (including on an async handle) and block exclusive.
+  ASSERT_EQ(ops.LockFile(L"\\lock.bin", 0ULL, 64ULL, 7u,
+                         DOKAN_LOCK_FAIL_IMMEDIATELY, &i1),
+            STATUS_SUCCESS);
+  ASSERT_EQ(ops.LockFile(L"\\lock.bin", 0ULL, 64ULL, 8u,
+                         DOKAN_LOCK_FAIL_IMMEDIATELY, &i_async),
+            STATUS_SUCCESS);
+  EXPECT_EQ(ops.LockFile(L"\\lock.bin", 0ULL, 64ULL, 9u, kExclNow, &i2),
+            STATUS_LOCK_NOT_GRANTED);
+  ASSERT_EQ(ops.UnlockFile(L"\\lock.bin", 0ULL, 64ULL, 7u, &i1),
+            STATUS_SUCCESS);
+  ASSERT_EQ(ops.UnlockFile(L"\\lock.bin", 0ULL, 64ULL, 8u, &i_async),
+            STATUS_SUCCESS);
+
+  // Until cancellable async dispatch exists (#1386), MirrorLockFile always
+  // passes FailImmediately = TRUE (even with DOKAN_LOCK_FAIL_IMMEDIATELY clear)
+  // across multi-threaded, SingleThread, async, and same-handle callers.
+  ASSERT_EQ(ops.LockFile(L"\\lock.bin", 128ULL, 16ULL, 1u, kExclNow, &i1),
+            STATUS_SUCCESS);
+  DOKAN_OPTIONS opts_st = opts;
+  opts_st.SingleThread = TRUE;
+  DOKAN_FILE_INFO i2_st = i2;
+  i2_st.DokanOptions = &opts_st;
+  const DWORD wait_ms = GetTestConfig().timeout_ms;
+  ASSERT_NO_FATAL_FAILURE(VerifyContendedMirrorLock(
+      ops, &h1, i2, {128ULL, 16ULL, 2u, DOKAN_LOCK_EXCLUSIVE, wait_ms}));
+  ASSERT_NO_FATAL_FAILURE(VerifyContendedMirrorLock(
+      ops, &h1, i2_st, {128ULL, 16ULL, 2u, DOKAN_LOCK_EXCLUSIVE, wait_ms}));
+  ASSERT_NO_FATAL_FAILURE(VerifyContendedMirrorLock(
+      ops, &h1, i_async, {128ULL, 16ULL, 4u, 0u, wait_ms}));
+  ASSERT_NO_FATAL_FAILURE(VerifyContendedMirrorLock(
+      ops, nullptr, i1, {128ULL, 16ULL, 2u, DOKAN_LOCK_EXCLUSIVE, wait_ms}));
+  ASSERT_EQ(ops.UnlockFile(L"\\lock.bin", 128ULL, 16ULL, 1u, &i1),
+            STATUS_SUCCESS);
+
+  // Uncontended calls with DOKAN_LOCK_FAIL_IMMEDIATELY clear still succeed on
+  // both synchronous and asynchronous backing handles (and confirm no phantom
+  // lock remained from the rejected contended calls above).
+  ASSERT_EQ(
+      ops.LockFile(L"\\lock.bin", 128ULL, 16ULL, 2u, DOKAN_LOCK_EXCLUSIVE, &i2),
+      STATUS_SUCCESS);
+  ASSERT_EQ(ops.UnlockFile(L"\\lock.bin", 128ULL, 16ULL, 2u, &i2),
+            STATUS_SUCCESS);
+  ASSERT_EQ(ops.LockFile(L"\\lock.bin", 128ULL, 16ULL, 4u, 0u, &i_async),
+            STATUS_SUCCESS);
+  ASSERT_EQ(ops.UnlockFile(L"\\lock.bin", 128ULL, 16ULL, 4u, &i_async),
+            STATUS_SUCCESS);
+
+  h_async.CleanupAndClose(0u, FALSE, 0u);
+  h2.CleanupAndClose(0u, FALSE, 0u);
+  h1.CleanupAndClose(0u, FALSE, 0u);
+  std::string cleanup_err;
+  EXPECT_TRUE(temp_dir.Cleanup(&cleanup_err)) << cleanup_err;
+}
+
+TEST_F(SampleOpenCancelSuite, MemfsDirectVolumeInfoAndLockStubs) {
+  ScopedShimReset shim_reset;
+  DOKAN_OPTIONS captured_opts{};
+  DOKAN_OPERATIONS captured_ops{};
+  memfs::memfs fs;
+  bool captured = false;
+  ASSERT_NO_THROW(captured =
+                      StartCapturedMemfs(&fs, &captured_opts, &captured_ops));
+  ASSERT_TRUE(captured);
+  ASSERT_NE(captured_ops.GetVolumeInformation, nullptr);
+  ASSERT_NE(captured_ops.LockFile, nullptr);
+  ASSERT_NE(captured_ops.UnlockFile, nullptr);
+
+  DOKAN_FILE_INFO fi{};
+  fi.StructSize = sizeof(fi);
+  fi.DokanOptions = &captured_opts;
+  EXPECT_EQ(captured_ops.GetVolumeInformation(nullptr, &fi),
+            STATUS_INVALID_PARAMETER);
+
+  {
+    WCHAR vol_name[MAX_PATH]{};
+    WCHAR fs_name[MAX_PATH]{};
+    DOKAN_VOLUME_INFORMATION vi{};
+    vi.StructSize = sizeof(vi);
+    vi.VolumeNameBuffer = vol_name;
+    vi.VolumeNameSize = MAX_PATH;
+    vi.FileSystemNameBuffer = fs_name;
+    vi.FileSystemNameSize = MAX_PATH;
+    ASSERT_EQ(captured_ops.GetVolumeInformation(&vi, &fi), STATUS_SUCCESS);
+    EXPECT_EQ(vi.StructSize, sizeof(vi));
+    EXPECT_EQ(vi.Flags, 0u);
+    EXPECT_EQ(vi.SupportsObjects, FALSE);
+    EXPECT_STREQ(vol_name, L"Dokan MemFS");
+    EXPECT_STREQ(fs_name, L"NTFS");
+  }
+  {
+    // Small buffers truncate cleanly without triggering CRT invalid-parameter.
+    WCHAR vol_name[4]{};
+    WCHAR fs_name[4]{};
+    DOKAN_VOLUME_INFORMATION vi{};
+    vi.StructSize = sizeof(vi);
+    vi.VolumeNameBuffer = vol_name;
+    vi.VolumeNameSize = 4u;
+    vi.FileSystemNameBuffer = fs_name;
+    vi.FileSystemNameSize = 4u;
+    ASSERT_EQ(captured_ops.GetVolumeInformation(&vi, &fi), STATUS_SUCCESS);
+    EXPECT_STREQ(vol_name, L"Dok");
+    EXPECT_STREQ(fs_name, L"NTF");
+  }
+  {
+    DOKAN_VOLUME_INFORMATION vi{};
+    vi.StructSize = sizeof(vi);
+    ASSERT_EQ(captured_ops.GetVolumeInformation(&vi, &fi), STATUS_SUCCESS);
+    EXPECT_EQ(vi.VolumeNameBuffer, nullptr);
+    EXPECT_EQ(vi.FileSystemNameBuffer, nullptr);
+  }
+
+  EXPECT_EQ(captured_ops.LockFile(L"\\x", 0x8000000000000000ULL, 1ULL, 7u,
+                                  DOKAN_LOCK_EXCLUSIVE, &fi),
+            STATUS_NOT_IMPLEMENTED);
+  EXPECT_EQ(
+      captured_ops.UnlockFile(L"\\x", 0x8000000000000000ULL, 1ULL, 7u, &fi),
+      STATUS_NOT_IMPLEMENTED);
 }
 
 struct LiveCancelHook {

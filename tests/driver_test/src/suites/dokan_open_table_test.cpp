@@ -938,9 +938,7 @@ NTSTATUS DOKAN_CALLBACK TrackGetFileSecurity(
 }
 
 NTSTATUS DOKAN_CALLBACK TrackGetVolumeInfo(
-    LPWSTR volume_name, DWORD volume_name_size, LPDWORD volume_serial,
-    LPDWORD max_component, LPDWORD fs_flags, LPWSTR fs_name, DWORD fs_name_size,
-    const DOKAN_FILE_INFO *info) {
+    DOKAN_VOLUME_INFORMATION *volume_info, const DOKAN_FILE_INFO *info) {
   auto state = TrackerFromInfo(info);
   if (state == nullptr) {
     return STATUS_INVALID_PARAMETER;
@@ -953,9 +951,7 @@ NTSTATUS DOKAN_CALLBACK TrackGetVolumeInfo(
   if (guard.unknown()) {
     return STATUS_INVALID_HANDLE;
   }
-  return state->orig_ops.GetVolumeInformation(
-      volume_name, volume_name_size, volume_serial, max_component, fs_flags,
-      fs_name, fs_name_size, guard.info());
+  return state->orig_ops.GetVolumeInformation(volume_info, guard.info());
 }
 
 NTSTATUS DOKAN_CALLBACK TrackUnmounted(const DOKAN_FILE_INFO *info) {

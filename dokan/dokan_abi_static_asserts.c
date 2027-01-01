@@ -1,0 +1,853 @@
+/*
+  Dokan : user-mode file system library for Windows
+
+  Copyright (C) 2026 Dokan Project Contributors
+
+  http://dokan-dev.github.io
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 3 of the License, or (at your option) any
+later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+You should have received a copy of the GNU Lesser General Public License along
+with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// Gate 2 compile-time ABI invariants for dokan/dokan.h (#1382).
+// Compiled in dokan/dokan.vcxproj (Win32, x64, ARM64) under C11 (stdc11), and
+// re-checked in CI with /Zp1 + DOKAN_REQUIRE_ZP1 + /WX. Named with the dokan_
+// prefix so $(IntDir)dokan_abi_static_asserts.obj does not collide with
+// ..\sys\abi_static_asserts.c.
+
+// Windows SDK headers assert natural alignment and do not guard themselves
+// against /Zp1, so pre-include them at 8-byte packing before including
+// dokan/dokan.h under 1-byte ambient packing.
+#pragma pack(push, 8)
+#define WIN32_NO_STATUS
+#include <windows.h>
+#include <winioctl.h>
+#undef WIN32_NO_STATUS
+#include <ntstatus.h>
+#include <stddef.h>
+#pragma pack(pop)
+
+#ifdef DOKAN_REQUIRE_ZP1
+typedef struct _DOKAN_SDK_AMBIENT_ZP1_SENTINEL {
+  UCHAR Byte;
+  ULONG64 Qword;
+} DOKAN_SDK_AMBIENT_ZP1_SENTINEL;
+_Static_assert(sizeof(DOKAN_SDK_AMBIENT_ZP1_SENTINEL) == 9u,
+               "DOKAN_REQUIRE_ZP1 must be compiled with /Zp1");
+#endif
+
+// Include under 1-byte ambient packing to verify dokan/dokan.h enforces its own
+// explicit #pragma pack(push, 8) / #pragma pack(pop) on every public struct and
+// restores the caller's ambient packing afterward.
+#pragma pack(push, 1)
+#include "dokan.h"
+typedef struct _DOKAN_SDK_PACK_RESTORE_SENTINEL {
+  UCHAR Byte;
+  ULONG64 Qword;
+} DOKAN_SDK_PACK_RESTORE_SENTINEL;
+#pragma pack(pop)
+
+#if defined(SL_FAIL_IMMEDIATELY) || defined(SL_EXCLUSIVE_LOCK)
+#error "dokan/dokan.h must not leak WDK SL_* lock flags"
+#endif
+
+#define DOKAN_STATIC_ASSERT(expr, msg) _Static_assert((expr), msg)
+#define DOKAN_PTR_SIZE (sizeof(void *))
+#define DOKAN_SELECT_32_64(v32, v64) (DOKAN_PTR_SIZE == 8u ? (v64) : (v32))
+
+#define DOKAN_ASSERT_FIELD(type, field, expected_off, expected_size) \
+  DOKAN_STATIC_ASSERT(offsetof(type, field) == (expected_off),       \
+                      #type "." #field " offset changed");           \
+  DOKAN_STATIC_ASSERT(sizeof(((type *)0)->field) == (expected_size), \
+                      #type "." #field " size changed")
+
+#define DOKAN_ASSERT_ADJACENT(type, prev_field, next_field)           \
+  DOKAN_STATIC_ASSERT(                                                \
+      offsetof(type, prev_field) + sizeof(((type *)0)->prev_field) == \
+          offsetof(type, next_field),                                 \
+      #type " has implicit padding before " #next_field)
+
+#define DOKAN_ASSERT_NO_TAIL_PAD(type, last_field)                    \
+  DOKAN_STATIC_ASSERT(                                                \
+      offsetof(type, last_field) + sizeof(((type *)0)->last_field) == \
+          sizeof(type),                                               \
+      #type " has implicit tail padding")
+
+// Every 3.x growth step of an 8-aligned extensible struct must add a multiple
+// of 8 bytes with zero implicit padding on Win32/x64/ARM64 and assert
+// sizeof(V3_k) > sizeof(V3_{k-1}).
+#define DOKAN_ASSERT_EXTENSIBLE_8(type, sz32, sz64, v3_0_size)                \
+  DOKAN_STATIC_ASSERT(sizeof(type) == DOKAN_SELECT_32_64((sz32), (sz64)),     \
+                      #type " size changed");                                 \
+  DOKAN_STATIC_ASSERT(sizeof(type) == (v3_0_size),                            \
+                      #type " V3_0_SIZE mismatch");                           \
+  DOKAN_STATIC_ASSERT(_Alignof(type) == 8u, #type " must be 8-byte aligned"); \
+  DOKAN_STATIC_ASSERT((sizeof(type) % 8u) == 0u,                              \
+                      #type " size must be a multiple of 8 bytes")
+
+// Pointer-aligned extensible structs (no 64-bit scalar fields, even pointer
+// count so 3.0.0 sizes are also multiples of 8 on both 32- and 64-bit).
+#define DOKAN_ASSERT_EXTENSIBLE_PTR(type, sz32, sz64, v3_0_size)          \
+  DOKAN_STATIC_ASSERT(sizeof(type) == DOKAN_SELECT_32_64((sz32), (sz64)), \
+                      #type " size changed");                             \
+  DOKAN_STATIC_ASSERT(sizeof(type) == (v3_0_size),                        \
+                      #type " V3_0_SIZE mismatch");                       \
+  DOKAN_STATIC_ASSERT(_Alignof(type) == DOKAN_PTR_SIZE,                   \
+                      #type " must be pointer-aligned");                  \
+  DOKAN_STATIC_ASSERT((sizeof(type) % 8u) == 0u,                          \
+                      #type " size must be a multiple of 8 bytes")
+
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_SDK_PACK_RESTORE_SENTINEL) == 9u,
+                    "dokan/dokan.h must restore ambient #pragma pack");
+#if defined(_WIN64)
+DOKAN_STATIC_ASSERT(DOKAN_PTR_SIZE == 8u, "expected 64-bit pointers");
+#else
+DOKAN_STATIC_ASSERT(DOKAN_PTR_SIZE == 4u, "expected 32-bit pointers");
+#endif
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_HANDLE) == DOKAN_PTR_SIZE,
+                    "DOKAN_HANDLE must be pointer-sized");
+
+// ---------------------------------------------------------------------------
+// 1. Extensible public structs (14 total): sizeof, _Alignof, V3_0_SIZE, every
+//    field offset/size, and zero interior or tail padding.
+// ---------------------------------------------------------------------------
+
+// 1.1 DOKAN_INIT_OPTIONS (16 / 24 B, pointer-aligned)
+DOKAN_ASSERT_EXTENSIBLE_PTR(DOKAN_INIT_OPTIONS, 16u, 24u,
+                            DOKAN_INIT_OPTIONS_V3_0_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_INIT_OPTIONS, StructSize, 0u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_INIT_OPTIONS, Flags, 4u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_INIT_OPTIONS, LogCallback, 8u, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_INIT_OPTIONS, LogContext, 8u + DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_ADJACENT(DOKAN_INIT_OPTIONS, StructSize, Flags);
+DOKAN_ASSERT_ADJACENT(DOKAN_INIT_OPTIONS, Flags, LogCallback);
+DOKAN_ASSERT_ADJACENT(DOKAN_INIT_OPTIONS, LogCallback, LogContext);
+DOKAN_ASSERT_NO_TAIL_PAD(DOKAN_INIT_OPTIONS, LogContext);
+
+// 1.2 DOKAN_OPTIONS (88 / 112 B, 8-byte aligned)
+DOKAN_ASSERT_EXTENSIBLE_8(DOKAN_OPTIONS, 88u, 112u, DOKAN_OPTIONS_V3_0_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, StructSize, 0u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, Version, 4u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, Options, 8u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, GlobalContext, 16u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, RequestedFeatures, 24u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, RequiredFeatures, 32u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, Timeout, 40u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, AllocationUnitSize, 44u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, SectorSize, 48u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, VolumeSecurityDescriptorLength, 52u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, LogLevel, 56u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, SingleThread, 60u, 1u);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, Reserved0, 61u, 3u);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, MountPoint, 64u, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, UNCName, 64u + DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, VolumeSecurityDescriptor,
+                   64u + 2u * DOKAN_PTR_SIZE, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, LogCallback, 64u + 3u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, LogContext, 64u + 4u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPTIONS, ReservedPtr, 64u + 5u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, StructSize, Version);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, Version, Options);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, Options, GlobalContext);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, GlobalContext, RequestedFeatures);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, RequestedFeatures, RequiredFeatures);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, RequiredFeatures, Timeout);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, Timeout, AllocationUnitSize);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, AllocationUnitSize, SectorSize);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, SectorSize,
+                      VolumeSecurityDescriptorLength);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, VolumeSecurityDescriptorLength, LogLevel);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, LogLevel, SingleThread);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, SingleThread, Reserved0);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, Reserved0, MountPoint);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, MountPoint, UNCName);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, UNCName, VolumeSecurityDescriptor);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, VolumeSecurityDescriptor, LogCallback);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, LogCallback, LogContext);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPTIONS, LogContext, ReservedPtr);
+DOKAN_ASSERT_NO_TAIL_PAD(DOKAN_OPTIONS, ReservedPtr);
+
+// 1.3 DOKAN_OPERATIONS (104 / 200 B, pointer-aligned, 24 callbacks)
+DOKAN_ASSERT_EXTENSIBLE_PTR(DOKAN_OPERATIONS, 104u, 200u,
+                            DOKAN_OPERATIONS_V3_0_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, StructSize, 0u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, Reserved0, 4u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, ZwCreateFile, 8u + 0u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, Cleanup, 8u + 1u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, CloseFile, 8u + 2u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, ReadFile, 8u + 3u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, WriteFile, 8u + 4u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, FlushFileBuffers, 8u + 5u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, GetFileInformation,
+                   8u + 6u * DOKAN_PTR_SIZE, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, FindFiles, 8u + 7u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, FindFilesWithPattern,
+                   8u + 8u * DOKAN_PTR_SIZE, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, SetFileBasicInformation,
+                   8u + 9u * DOKAN_PTR_SIZE, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, SetFileDisposition,
+                   8u + 10u * DOKAN_PTR_SIZE, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, MoveFile, 8u + 11u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, SetEndOfFile, 8u + 12u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, SetAllocationSize,
+                   8u + 13u * DOKAN_PTR_SIZE, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, SetValidDataLength,
+                   8u + 14u * DOKAN_PTR_SIZE, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, LockFile, 8u + 15u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, UnlockFile, 8u + 16u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, GetDiskFreeSpace,
+                   8u + 17u * DOKAN_PTR_SIZE, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, GetVolumeInformation,
+                   8u + 18u * DOKAN_PTR_SIZE, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, Mounted, 8u + 19u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, Unmounted, 8u + 20u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, GetFileSecurity, 8u + 21u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, SetFileSecurity, 8u + 22u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_OPERATIONS, FindStreams, 8u + 23u * DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, StructSize, Reserved0);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, Reserved0, ZwCreateFile);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, ZwCreateFile, Cleanup);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, Cleanup, CloseFile);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, CloseFile, ReadFile);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, ReadFile, WriteFile);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, WriteFile, FlushFileBuffers);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, FlushFileBuffers, GetFileInformation);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, GetFileInformation, FindFiles);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, FindFiles, FindFilesWithPattern);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, FindFilesWithPattern,
+                      SetFileBasicInformation);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, SetFileBasicInformation,
+                      SetFileDisposition);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, SetFileDisposition, MoveFile);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, MoveFile, SetEndOfFile);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, SetEndOfFile, SetAllocationSize);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, SetAllocationSize, SetValidDataLength);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, SetValidDataLength, LockFile);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, LockFile, UnlockFile);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, UnlockFile, GetDiskFreeSpace);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, GetDiskFreeSpace, GetVolumeInformation);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, GetVolumeInformation, Mounted);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, Mounted, Unmounted);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, Unmounted, GetFileSecurity);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, GetFileSecurity, SetFileSecurity);
+DOKAN_ASSERT_ADJACENT(DOKAN_OPERATIONS, SetFileSecurity, FindStreams);
+DOKAN_ASSERT_NO_TAIL_PAD(DOKAN_OPERATIONS, FindStreams);
+
+// 1.4 DOKAN_MOUNT_POINT_INFO (40 / 56 B, 8-byte aligned)
+DOKAN_ASSERT_EXTENSIBLE_8(DOKAN_MOUNT_POINT_INFO, 40u, 56u,
+                          DOKAN_MOUNT_POINT_INFO_V3_0_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_MOUNT_POINT_INFO, StructSize, 0u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_MOUNT_POINT_INFO, NextEntryOffset, 4u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_MOUNT_POINT_INFO, Type, 8u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_MOUNT_POINT_INFO, SessionId, 12u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_MOUNT_POINT_INFO, MountOptions, 16u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_MOUNT_POINT_INFO, MountPoint, 24u, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_MOUNT_POINT_INFO, UNCName, 24u + DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_MOUNT_POINT_INFO, DeviceName,
+                   24u + 2u * DOKAN_PTR_SIZE, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_MOUNT_POINT_INFO, ReservedPtr,
+                   24u + 3u * DOKAN_PTR_SIZE, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_ADJACENT(DOKAN_MOUNT_POINT_INFO, StructSize, NextEntryOffset);
+DOKAN_ASSERT_ADJACENT(DOKAN_MOUNT_POINT_INFO, NextEntryOffset, Type);
+DOKAN_ASSERT_ADJACENT(DOKAN_MOUNT_POINT_INFO, Type, SessionId);
+DOKAN_ASSERT_ADJACENT(DOKAN_MOUNT_POINT_INFO, SessionId, MountOptions);
+DOKAN_ASSERT_ADJACENT(DOKAN_MOUNT_POINT_INFO, MountOptions, MountPoint);
+DOKAN_ASSERT_ADJACENT(DOKAN_MOUNT_POINT_INFO, MountPoint, UNCName);
+DOKAN_ASSERT_ADJACENT(DOKAN_MOUNT_POINT_INFO, UNCName, DeviceName);
+DOKAN_ASSERT_ADJACENT(DOKAN_MOUNT_POINT_INFO, DeviceName, ReservedPtr);
+DOKAN_ASSERT_NO_TAIL_PAD(DOKAN_MOUNT_POINT_INFO, ReservedPtr);
+
+// 1.5 DOKAN_FILE_INFO (56 / 64 B, 8-byte aligned)
+DOKAN_ASSERT_EXTENSIBLE_8(DOKAN_FILE_INFO, 56u, 64u, DOKAN_FILE_INFO_V3_0_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, StructSize, 0u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, Flags, 4u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, Context, 8u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, DokanContext, 16u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, FcbId, 24u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, ProcessId, 32u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, LockKey, 36u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, IsDirectory, 40u, 1u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, DeletePending, 41u, 1u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, PagingIo, 42u, 1u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, SynchronousIo, 43u, 1u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, Nocache, 44u, 1u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, WriteToEndOfFile, 45u, 1u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, CaseSensitive, 46u, 1u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, Reserved0, 47u, 1u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, DokanOptions, 48u, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFO, ReservedPtr, 48u + DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, StructSize, Flags);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, Flags, Context);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, Context, DokanContext);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, DokanContext, FcbId);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, FcbId, ProcessId);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, ProcessId, LockKey);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, LockKey, IsDirectory);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, IsDirectory, DeletePending);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, DeletePending, PagingIo);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, PagingIo, SynchronousIo);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, SynchronousIo, Nocache);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, Nocache, WriteToEndOfFile);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, WriteToEndOfFile, CaseSensitive);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, CaseSensitive, Reserved0);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, Reserved0, DokanOptions);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFO, DokanOptions, ReservedPtr);
+DOKAN_ASSERT_NO_TAIL_PAD(DOKAN_FILE_INFO, ReservedPtr);
+
+// 1.6 DOKAN_BASIC_INFORMATION (40 / 40 B, 8-byte aligned)
+DOKAN_ASSERT_EXTENSIBLE_8(DOKAN_BASIC_INFORMATION, 40u, 40u,
+                          DOKAN_BASIC_INFORMATION_V3_0_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_BASIC_INFORMATION, StructSize, 0u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_BASIC_INFORMATION, FileAttributes, 4u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_BASIC_INFORMATION, CreationTime, 8u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_BASIC_INFORMATION, LastAccessTime, 16u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_BASIC_INFORMATION, LastWriteTime, 24u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_BASIC_INFORMATION, ChangeTime, 32u, 8u);
+DOKAN_ASSERT_ADJACENT(DOKAN_BASIC_INFORMATION, StructSize, FileAttributes);
+DOKAN_ASSERT_ADJACENT(DOKAN_BASIC_INFORMATION, FileAttributes, CreationTime);
+DOKAN_ASSERT_ADJACENT(DOKAN_BASIC_INFORMATION, CreationTime, LastAccessTime);
+DOKAN_ASSERT_ADJACENT(DOKAN_BASIC_INFORMATION, LastAccessTime, LastWriteTime);
+DOKAN_ASSERT_ADJACENT(DOKAN_BASIC_INFORMATION, LastWriteTime, ChangeTime);
+DOKAN_ASSERT_NO_TAIL_PAD(DOKAN_BASIC_INFORMATION, ChangeTime);
+
+// 1.7 DOKAN_FILE_INFORMATION (80 / 80 B, 8-byte aligned)
+DOKAN_ASSERT_EXTENSIBLE_8(DOKAN_FILE_INFORMATION, 80u, 80u,
+                          DOKAN_FILE_INFORMATION_V3_0_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFORMATION, StructSize, 0u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFORMATION, Flags, 4u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFORMATION, FileAttributes, 8u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFORMATION, NumberOfLinks, 12u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFORMATION, CreationTime, 16u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFORMATION, LastAccessTime, 24u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFORMATION, LastWriteTime, 32u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFORMATION, ChangeTime, 40u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFORMATION, AllocationSize, 48u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFORMATION, EndOfFile, 56u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFORMATION, FileIndex, 64u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFORMATION, ReparseTag, 72u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_FILE_INFORMATION, EffectiveAccess, 76u, 4u);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFORMATION, StructSize, Flags);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFORMATION, Flags, FileAttributes);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFORMATION, FileAttributes, NumberOfLinks);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFORMATION, NumberOfLinks, CreationTime);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFORMATION, CreationTime, LastAccessTime);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFORMATION, LastAccessTime, LastWriteTime);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFORMATION, LastWriteTime, ChangeTime);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFORMATION, ChangeTime, AllocationSize);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFORMATION, AllocationSize, EndOfFile);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFORMATION, EndOfFile, FileIndex);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFORMATION, FileIndex, ReparseTag);
+DOKAN_ASSERT_ADJACENT(DOKAN_FILE_INFORMATION, ReparseTag, EffectiveAccess);
+DOKAN_ASSERT_NO_TAIL_PAD(DOKAN_FILE_INFORMATION, EffectiveAccess);
+
+// 1.8 DOKAN_FIND_DATA (80 / 88 B, 8-byte aligned)
+DOKAN_ASSERT_EXTENSIBLE_8(DOKAN_FIND_DATA, 80u, 88u, DOKAN_FIND_DATA_V3_0_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_FIND_DATA, StructSize, 0u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_FIND_DATA, Flags, 4u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_FIND_DATA, FileAttributes, 8u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_FIND_DATA, ReparseTag, 12u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_FIND_DATA, CreationTime, 16u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FIND_DATA, LastAccessTime, 24u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FIND_DATA, LastWriteTime, 32u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FIND_DATA, ChangeTime, 40u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FIND_DATA, AllocationSize, 48u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FIND_DATA, EndOfFile, 56u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FIND_DATA, FileIndex, 64u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_FIND_DATA, FileName, 72u, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_FIND_DATA, ReservedPtr, 72u + DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_ADJACENT(DOKAN_FIND_DATA, StructSize, Flags);
+DOKAN_ASSERT_ADJACENT(DOKAN_FIND_DATA, Flags, FileAttributes);
+DOKAN_ASSERT_ADJACENT(DOKAN_FIND_DATA, FileAttributes, ReparseTag);
+DOKAN_ASSERT_ADJACENT(DOKAN_FIND_DATA, ReparseTag, CreationTime);
+DOKAN_ASSERT_ADJACENT(DOKAN_FIND_DATA, CreationTime, LastAccessTime);
+DOKAN_ASSERT_ADJACENT(DOKAN_FIND_DATA, LastAccessTime, LastWriteTime);
+DOKAN_ASSERT_ADJACENT(DOKAN_FIND_DATA, LastWriteTime, ChangeTime);
+DOKAN_ASSERT_ADJACENT(DOKAN_FIND_DATA, ChangeTime, AllocationSize);
+DOKAN_ASSERT_ADJACENT(DOKAN_FIND_DATA, AllocationSize, EndOfFile);
+DOKAN_ASSERT_ADJACENT(DOKAN_FIND_DATA, EndOfFile, FileIndex);
+DOKAN_ASSERT_ADJACENT(DOKAN_FIND_DATA, FileIndex, FileName);
+DOKAN_ASSERT_ADJACENT(DOKAN_FIND_DATA, FileName, ReservedPtr);
+DOKAN_ASSERT_NO_TAIL_PAD(DOKAN_FIND_DATA, ReservedPtr);
+
+// 1.9 DOKAN_STREAM_DATA (32 / 40 B, 8-byte aligned)
+DOKAN_ASSERT_EXTENSIBLE_8(DOKAN_STREAM_DATA, 32u, 40u,
+                          DOKAN_STREAM_DATA_V3_0_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_STREAM_DATA, StructSize, 0u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_STREAM_DATA, Flags, 4u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_STREAM_DATA, StreamSize, 8u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_STREAM_DATA, StreamAllocationSize, 16u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_STREAM_DATA, StreamName, 24u, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_STREAM_DATA, ReservedPtr, 24u + DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_ADJACENT(DOKAN_STREAM_DATA, StructSize, Flags);
+DOKAN_ASSERT_ADJACENT(DOKAN_STREAM_DATA, Flags, StreamSize);
+DOKAN_ASSERT_ADJACENT(DOKAN_STREAM_DATA, StreamSize, StreamAllocationSize);
+DOKAN_ASSERT_ADJACENT(DOKAN_STREAM_DATA, StreamAllocationSize, StreamName);
+DOKAN_ASSERT_ADJACENT(DOKAN_STREAM_DATA, StreamName, ReservedPtr);
+DOKAN_ASSERT_NO_TAIL_PAD(DOKAN_STREAM_DATA, ReservedPtr);
+
+// 1.10 DOKAN_CREATE_PARAMS (48 / 56 B, 8-byte aligned)
+DOKAN_ASSERT_EXTENSIBLE_8(DOKAN_CREATE_PARAMS, 48u, 56u,
+                          DOKAN_CREATE_PARAMS_V3_0_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_PARAMS, StructSize, 0u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_PARAMS, Flags, 4u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_PARAMS, DesiredAccess, 8u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_PARAMS, FileAttributes, 12u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_PARAMS, ShareAccess, 16u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_PARAMS, CreateDisposition, 20u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_PARAMS, CreateOptions, 24u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_PARAMS, SdAssignStatus, 28u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_PARAMS, AllocationSize, 32u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_PARAMS, SecurityContext, 40u, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_PARAMS, ReservedPtr, 40u + DOKAN_PTR_SIZE,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_ADJACENT(DOKAN_CREATE_PARAMS, StructSize, Flags);
+DOKAN_ASSERT_ADJACENT(DOKAN_CREATE_PARAMS, Flags, DesiredAccess);
+DOKAN_ASSERT_ADJACENT(DOKAN_CREATE_PARAMS, DesiredAccess, FileAttributes);
+DOKAN_ASSERT_ADJACENT(DOKAN_CREATE_PARAMS, FileAttributes, ShareAccess);
+DOKAN_ASSERT_ADJACENT(DOKAN_CREATE_PARAMS, ShareAccess, CreateDisposition);
+DOKAN_ASSERT_ADJACENT(DOKAN_CREATE_PARAMS, CreateDisposition, CreateOptions);
+DOKAN_ASSERT_ADJACENT(DOKAN_CREATE_PARAMS, CreateOptions, SdAssignStatus);
+DOKAN_ASSERT_ADJACENT(DOKAN_CREATE_PARAMS, SdAssignStatus, AllocationSize);
+DOKAN_ASSERT_ADJACENT(DOKAN_CREATE_PARAMS, AllocationSize, SecurityContext);
+DOKAN_ASSERT_ADJACENT(DOKAN_CREATE_PARAMS, SecurityContext, ReservedPtr);
+DOKAN_ASSERT_NO_TAIL_PAD(DOKAN_CREATE_PARAMS, ReservedPtr);
+
+// 1.11 DOKAN_CREATE_RESULT (32 / 32 B, 8-byte aligned)
+DOKAN_ASSERT_EXTENSIBLE_8(DOKAN_CREATE_RESULT, 32u, 32u,
+                          DOKAN_CREATE_RESULT_V3_0_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_RESULT, StructSize, 0u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_RESULT, Flags, 4u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_RESULT, Information, 8u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_RESULT, GrantedAccess, 12u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_RESULT, EndOfFile, 16u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_CREATE_RESULT, AllocationSize, 24u, 8u);
+DOKAN_ASSERT_ADJACENT(DOKAN_CREATE_RESULT, StructSize, Flags);
+DOKAN_ASSERT_ADJACENT(DOKAN_CREATE_RESULT, Flags, Information);
+DOKAN_ASSERT_ADJACENT(DOKAN_CREATE_RESULT, Information, GrantedAccess);
+DOKAN_ASSERT_ADJACENT(DOKAN_CREATE_RESULT, GrantedAccess, EndOfFile);
+DOKAN_ASSERT_ADJACENT(DOKAN_CREATE_RESULT, EndOfFile, AllocationSize);
+DOKAN_ASSERT_NO_TAIL_PAD(DOKAN_CREATE_RESULT, AllocationSize);
+
+// 1.12 DOKAN_WRITE_RESULT (40 / 40 B, 8-byte aligned)
+DOKAN_ASSERT_EXTENSIBLE_8(DOKAN_WRITE_RESULT, 40u, 40u,
+                          DOKAN_WRITE_RESULT_V3_0_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_WRITE_RESULT, StructSize, 0u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_WRITE_RESULT, Flags, 4u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_WRITE_RESULT, BytesWritten, 8u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_WRITE_RESULT, Reserved0, 12u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_WRITE_RESULT, EndOffset, 16u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_WRITE_RESULT, EndOfFile, 24u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_WRITE_RESULT, AllocationSize, 32u, 8u);
+DOKAN_ASSERT_ADJACENT(DOKAN_WRITE_RESULT, StructSize, Flags);
+DOKAN_ASSERT_ADJACENT(DOKAN_WRITE_RESULT, Flags, BytesWritten);
+DOKAN_ASSERT_ADJACENT(DOKAN_WRITE_RESULT, BytesWritten, Reserved0);
+DOKAN_ASSERT_ADJACENT(DOKAN_WRITE_RESULT, Reserved0, EndOffset);
+DOKAN_ASSERT_ADJACENT(DOKAN_WRITE_RESULT, EndOffset, EndOfFile);
+DOKAN_ASSERT_ADJACENT(DOKAN_WRITE_RESULT, EndOfFile, AllocationSize);
+DOKAN_ASSERT_NO_TAIL_PAD(DOKAN_WRITE_RESULT, AllocationSize);
+
+// 1.13 DOKAN_MUTATION_RESULT (32 / 32 B, 8-byte aligned)
+DOKAN_ASSERT_EXTENSIBLE_8(DOKAN_MUTATION_RESULT, 32u, 32u,
+                          DOKAN_MUTATION_RESULT_V3_0_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_MUTATION_RESULT, StructSize, 0u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_MUTATION_RESULT, Flags, 4u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_MUTATION_RESULT, Outcome, 8u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_MUTATION_RESULT, NotifyFilter, 12u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_MUTATION_RESULT, EndOfFile, 16u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_MUTATION_RESULT, AllocationSize, 24u, 8u);
+DOKAN_ASSERT_ADJACENT(DOKAN_MUTATION_RESULT, StructSize, Flags);
+DOKAN_ASSERT_ADJACENT(DOKAN_MUTATION_RESULT, Flags, Outcome);
+DOKAN_ASSERT_ADJACENT(DOKAN_MUTATION_RESULT, Outcome, NotifyFilter);
+DOKAN_ASSERT_ADJACENT(DOKAN_MUTATION_RESULT, NotifyFilter, EndOfFile);
+DOKAN_ASSERT_ADJACENT(DOKAN_MUTATION_RESULT, EndOfFile, AllocationSize);
+DOKAN_ASSERT_NO_TAIL_PAD(DOKAN_MUTATION_RESULT, AllocationSize);
+
+// 1.14 DOKAN_VOLUME_INFORMATION (56 / 64 B, 8-byte aligned)
+DOKAN_ASSERT_EXTENSIBLE_8(DOKAN_VOLUME_INFORMATION, 56u, 64u,
+                          DOKAN_VOLUME_INFORMATION_V3_0_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_VOLUME_INFORMATION, StructSize, 0u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_VOLUME_INFORMATION, Flags, 4u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_VOLUME_INFORMATION, VolumeSerialNumber, 8u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_VOLUME_INFORMATION, VolumeCreationTime, 16u, 8u);
+DOKAN_ASSERT_FIELD(DOKAN_VOLUME_INFORMATION, MaximumComponentLength, 24u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_VOLUME_INFORMATION, FileSystemFlags, 28u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_VOLUME_INFORMATION, VolumeNameSize, 32u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_VOLUME_INFORMATION, FileSystemNameSize, 36u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_VOLUME_INFORMATION, SupportsObjects, 40u, 1u);
+DOKAN_ASSERT_FIELD(DOKAN_VOLUME_INFORMATION, Reserved0, 41u, 7u);
+DOKAN_ASSERT_FIELD(DOKAN_VOLUME_INFORMATION, VolumeNameBuffer, 48u,
+                   DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_VOLUME_INFORMATION, FileSystemNameBuffer,
+                   48u + DOKAN_PTR_SIZE, DOKAN_PTR_SIZE);
+DOKAN_ASSERT_ADJACENT(DOKAN_VOLUME_INFORMATION, StructSize, Flags);
+DOKAN_ASSERT_ADJACENT(DOKAN_VOLUME_INFORMATION, Flags, VolumeSerialNumber);
+DOKAN_ASSERT_ADJACENT(DOKAN_VOLUME_INFORMATION, VolumeSerialNumber,
+                      VolumeCreationTime);
+DOKAN_ASSERT_ADJACENT(DOKAN_VOLUME_INFORMATION, VolumeCreationTime,
+                      MaximumComponentLength);
+DOKAN_ASSERT_ADJACENT(DOKAN_VOLUME_INFORMATION, MaximumComponentLength,
+                      FileSystemFlags);
+DOKAN_ASSERT_ADJACENT(DOKAN_VOLUME_INFORMATION, FileSystemFlags,
+                      VolumeNameSize);
+DOKAN_ASSERT_ADJACENT(DOKAN_VOLUME_INFORMATION, VolumeNameSize,
+                      FileSystemNameSize);
+DOKAN_ASSERT_ADJACENT(DOKAN_VOLUME_INFORMATION, FileSystemNameSize,
+                      SupportsObjects);
+DOKAN_ASSERT_ADJACENT(DOKAN_VOLUME_INFORMATION, SupportsObjects, Reserved0);
+DOKAN_ASSERT_ADJACENT(DOKAN_VOLUME_INFORMATION, Reserved0, VolumeNameBuffer);
+DOKAN_ASSERT_ADJACENT(DOKAN_VOLUME_INFORMATION, VolumeNameBuffer,
+                      FileSystemNameBuffer);
+DOKAN_ASSERT_NO_TAIL_PAD(DOKAN_VOLUME_INFORMATION, FileSystemNameBuffer);
+
+// ---------------------------------------------------------------------------
+// 2. Fixed NT-mirror structs (3 total; non-extensible, pointer-aligned, with
+//    expected 4-byte NT alignment padding on 64-bit targets).
+// ---------------------------------------------------------------------------
+
+// 2.1 DOKAN_UNICODE_STRING (8 / 16 B)
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_UNICODE_STRING) == DOKAN_SELECT_32_64(8u, 16u),
+                    "DOKAN_UNICODE_STRING size changed");
+DOKAN_STATIC_ASSERT(_Alignof(DOKAN_UNICODE_STRING) == DOKAN_PTR_SIZE,
+                    "DOKAN_UNICODE_STRING must be pointer-aligned");
+DOKAN_ASSERT_FIELD(DOKAN_UNICODE_STRING, Length, 0u, 2u);
+DOKAN_ASSERT_FIELD(DOKAN_UNICODE_STRING, MaximumLength, 2u, 2u);
+DOKAN_ASSERT_FIELD(DOKAN_UNICODE_STRING, Buffer, DOKAN_SELECT_32_64(4u, 8u),
+                   DOKAN_PTR_SIZE);
+
+// 2.2 DOKAN_ACCESS_STATE (40 / 64 B)
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_ACCESS_STATE) == DOKAN_SELECT_32_64(40u, 64u),
+                    "DOKAN_ACCESS_STATE size changed");
+DOKAN_STATIC_ASSERT(_Alignof(DOKAN_ACCESS_STATE) == DOKAN_PTR_SIZE,
+                    "DOKAN_ACCESS_STATE must be pointer-aligned");
+DOKAN_ASSERT_FIELD(DOKAN_ACCESS_STATE, SecurityEvaluated, 0u, 1u);
+DOKAN_ASSERT_FIELD(DOKAN_ACCESS_STATE, GenerateAudit, 1u, 1u);
+DOKAN_ASSERT_FIELD(DOKAN_ACCESS_STATE, GenerateOnClose, 2u, 1u);
+DOKAN_ASSERT_FIELD(DOKAN_ACCESS_STATE, AuditPrivileges, 3u, 1u);
+DOKAN_ASSERT_FIELD(DOKAN_ACCESS_STATE, Flags, 4u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_ACCESS_STATE, RemainingDesiredAccess, 8u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_ACCESS_STATE, PreviouslyGrantedAccess, 12u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_ACCESS_STATE, OriginalDesiredAccess, 16u, 4u);
+DOKAN_ASSERT_FIELD(DOKAN_ACCESS_STATE, SecurityDescriptor,
+                   DOKAN_SELECT_32_64(20u, 24u), DOKAN_PTR_SIZE);
+DOKAN_ASSERT_FIELD(DOKAN_ACCESS_STATE, ObjectName, DOKAN_SELECT_32_64(24u, 32u),
+                   DOKAN_SELECT_32_64(8u, 16u));
+DOKAN_ASSERT_FIELD(DOKAN_ACCESS_STATE, ObjectType, DOKAN_SELECT_32_64(32u, 48u),
+                   DOKAN_SELECT_32_64(8u, 16u));
+
+// 2.3 DOKAN_IO_SECURITY_CONTEXT (44 / 72 B)
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_IO_SECURITY_CONTEXT) ==
+                        DOKAN_SELECT_32_64(44u, 72u),
+                    "DOKAN_IO_SECURITY_CONTEXT size changed");
+DOKAN_STATIC_ASSERT(_Alignof(DOKAN_IO_SECURITY_CONTEXT) == DOKAN_PTR_SIZE,
+                    "DOKAN_IO_SECURITY_CONTEXT must be pointer-aligned");
+DOKAN_ASSERT_FIELD(DOKAN_IO_SECURITY_CONTEXT, AccessState, 0u,
+                   DOKAN_SELECT_32_64(40u, 64u));
+DOKAN_ASSERT_FIELD(DOKAN_IO_SECURITY_CONTEXT, DesiredAccess,
+                   DOKAN_SELECT_32_64(40u, 64u), 4u);
+
+// ---------------------------------------------------------------------------
+// 3. Version, option, flag, and status constants from dokan/dokan.h.
+// ---------------------------------------------------------------------------
+
+// Pinned for the 3.0.0 Gate 2 ABI freeze (#1382).
+// scripts/set_assembly_version.ps1 stamps dokan/dokan.h and
+// dokan_wix/version.xml from CHANGELOG.md, so update DOKAN_VERSION below
+// alongside CHANGELOG.md when bumping to a subsequent 3.x release (see
+// RELEASING.md).
+DOKAN_STATIC_ASSERT(DOKAN_MAKE_VERSION(3, 0, 0) == 0x00030000u,
+                    "DOKAN_MAKE_VERSION encoding changed");
+DOKAN_STATIC_ASSERT(DOKAN_MAKE_VERSION(3, 12, 5) == 0x00030C05u,
+                    "DOKAN_MAKE_VERSION non-zero encoding changed");
+DOKAN_STATIC_ASSERT(DOKAN_VERSION == 0x00030000u, "DOKAN_VERSION changed");
+DOKAN_STATIC_ASSERT(DOKAN_MINIMUM_COMPATIBLE_VERSION == 0x00030000u,
+                    "DOKAN_MINIMUM_COMPATIBLE_VERSION changed");
+DOKAN_STATIC_ASSERT(DOKAN_VERSION_MAJOR(DOKAN_VERSION) == 3u,
+                    "DOKAN_VERSION_MAJOR changed");
+DOKAN_STATIC_ASSERT(DOKAN_VERSION_MAJOR(0x00030C05u) == 3u,
+                    "DOKAN_VERSION_MAJOR extraction changed");
+DOKAN_STATIC_ASSERT(DOKAN_VERSION_MINOR(0x00030C05u) == 12u,
+                    "DOKAN_VERSION_MINOR extraction changed");
+DOKAN_STATIC_ASSERT(DOKAN_VERSION_PATCH(0x00030C05u) == 5u,
+                    "DOKAN_VERSION_PATCH extraction changed");
+
+DOKAN_STATIC_ASSERT(DOKAN_IRP_TIMEOUT_DEFAULT_MS == 15000u,
+                    "DOKAN_IRP_TIMEOUT_DEFAULT_MS changed");
+DOKAN_STATIC_ASSERT(DOKAN_IRP_TIMEOUT_MIN_MS == 15000u,
+                    "DOKAN_IRP_TIMEOUT_MIN_MS changed");
+DOKAN_STATIC_ASSERT(DOKAN_IRP_TIMEOUT_MAX_MS == 300000u,
+                    "DOKAN_IRP_TIMEOUT_MAX_MS changed");
+DOKAN_STATIC_ASSERT(DOKAN_ALLOCATION_SIZE_ZERO == -1LL,
+                    "DOKAN_ALLOCATION_SIZE_ZERO changed");
+
+// DOKAN_OPTION_* bit positions, 64-bit widths, sum-equals-OR disjointness, and
+// disjointness from DOKAN_OPTION_PRIVATE_MASK.
+#define DOKAN_ASSERT_OPTION_BIT(opt, bit)                                      \
+  DOKAN_STATIC_ASSERT((opt) == (1ULL << (bit)), #opt " bit position changed"); \
+  DOKAN_STATIC_ASSERT(sizeof(opt) == 8u, #opt " must be 64-bit")
+
+DOKAN_ASSERT_OPTION_BIT(DOKAN_OPTION_DEBUG, 0);
+DOKAN_ASSERT_OPTION_BIT(DOKAN_OPTION_STDERR, 1);
+DOKAN_ASSERT_OPTION_BIT(DOKAN_OPTION_ALT_STREAM, 2);
+DOKAN_ASSERT_OPTION_BIT(DOKAN_OPTION_WRITE_PROTECT, 3);
+DOKAN_ASSERT_OPTION_BIT(DOKAN_OPTION_NETWORK, 4);
+DOKAN_ASSERT_OPTION_BIT(DOKAN_OPTION_REMOVABLE, 5);
+DOKAN_ASSERT_OPTION_BIT(DOKAN_OPTION_MOUNT_MANAGER, 6);
+DOKAN_ASSERT_OPTION_BIT(DOKAN_OPTION_CURRENT_SESSION, 7);
+DOKAN_ASSERT_OPTION_BIT(DOKAN_OPTION_FILELOCK_USER_MODE, 8);
+DOKAN_ASSERT_OPTION_BIT(DOKAN_OPTION_CASE_SENSITIVE, 9);
+DOKAN_ASSERT_OPTION_BIT(DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE, 10);
+DOKAN_ASSERT_OPTION_BIT(DOKAN_OPTION_DISPATCH_DRIVER_LOGS, 11);
+DOKAN_ASSERT_OPTION_BIT(DOKAN_OPTION_ALLOW_IPC_BATCHING, 12);
+DOKAN_ASSERT_OPTION_BIT(DOKAN_OPTION_POSIX_UNLINK_RENAME, 13);
+
+#define DOKAN_OPTION_ALL_SUM                                                 \
+  (DOKAN_OPTION_DEBUG + DOKAN_OPTION_STDERR + DOKAN_OPTION_ALT_STREAM +      \
+   DOKAN_OPTION_WRITE_PROTECT + DOKAN_OPTION_NETWORK +                       \
+   DOKAN_OPTION_REMOVABLE + DOKAN_OPTION_MOUNT_MANAGER +                     \
+   DOKAN_OPTION_CURRENT_SESSION + DOKAN_OPTION_FILELOCK_USER_MODE +          \
+   DOKAN_OPTION_CASE_SENSITIVE + DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE + \
+   DOKAN_OPTION_DISPATCH_DRIVER_LOGS + DOKAN_OPTION_ALLOW_IPC_BATCHING +     \
+   DOKAN_OPTION_POSIX_UNLINK_RENAME)
+
+#define DOKAN_OPTION_ALL_OR                                                  \
+  (DOKAN_OPTION_DEBUG | DOKAN_OPTION_STDERR | DOKAN_OPTION_ALT_STREAM |      \
+   DOKAN_OPTION_WRITE_PROTECT | DOKAN_OPTION_NETWORK |                       \
+   DOKAN_OPTION_REMOVABLE | DOKAN_OPTION_MOUNT_MANAGER |                     \
+   DOKAN_OPTION_CURRENT_SESSION | DOKAN_OPTION_FILELOCK_USER_MODE |          \
+   DOKAN_OPTION_CASE_SENSITIVE | DOKAN_OPTION_ENABLE_UNMOUNT_NETWORK_DRIVE | \
+   DOKAN_OPTION_DISPATCH_DRIVER_LOGS | DOKAN_OPTION_ALLOW_IPC_BATCHING |     \
+   DOKAN_OPTION_POSIX_UNLINK_RENAME)
+
+DOKAN_STATIC_ASSERT(DOKAN_OPTION_ALL_SUM == DOKAN_OPTION_ALL_OR,
+                    "DOKAN_OPTION_* bits must be pairwise disjoint");
+DOKAN_STATIC_ASSERT(DOKAN_OPTION_ALL_OR == DOKAN_OPTION_VALID_STANDARD_MASK,
+                    "DOKAN_OPTION_VALID_STANDARD_MASK mismatch");
+DOKAN_STATIC_ASSERT(DOKAN_OPTION_VALID_STANDARD_MASK == 0x3FFFULL,
+                    "DOKAN_OPTION_VALID_STANDARD_MASK changed");
+DOKAN_STATIC_ASSERT(DOKAN_OPTION_PRIVATE_MASK == 0xFF00000000000000ULL,
+                    "DOKAN_OPTION_PRIVATE_MASK changed");
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_OPTION_PRIVATE_MASK) == 8u,
+                    "DOKAN_OPTION_PRIVATE_MASK must be 64-bit");
+DOKAN_STATIC_ASSERT(
+    (DOKAN_OPTION_VALID_STANDARD_MASK & DOKAN_OPTION_PRIVATE_MASK) == 0ULL,
+    "DOKAN_OPTION_VALID_STANDARD_MASK overlaps DOKAN_OPTION_PRIVATE_MASK");
+
+// Public log levels, init flags, callback flags, and return codes.
+DOKAN_STATIC_ASSERT(DOKAN_LOG_LEVEL_DEFAULT == 0u, "DOKAN_LOG_LEVEL_DEFAULT");
+DOKAN_STATIC_ASSERT(DOKAN_LOG_LEVEL_ERROR == 1u, "DOKAN_LOG_LEVEL_ERROR");
+DOKAN_STATIC_ASSERT(DOKAN_LOG_LEVEL_WARNING == 2u, "DOKAN_LOG_LEVEL_WARNING");
+DOKAN_STATIC_ASSERT(DOKAN_LOG_LEVEL_INFO == 3u, "DOKAN_LOG_LEVEL_INFO");
+DOKAN_STATIC_ASSERT(DOKAN_LOG_LEVEL_DEBUG == 4u, "DOKAN_LOG_LEVEL_DEBUG");
+
+DOKAN_STATIC_ASSERT(DOKAN_INIT_FLAG_DEBUG == (1u << 0),
+                    "DOKAN_INIT_FLAG_DEBUG");
+DOKAN_STATIC_ASSERT(DOKAN_INIT_FLAG_STDERR == (1u << 1),
+                    "DOKAN_INIT_FLAG_STDERR");
+DOKAN_STATIC_ASSERT((DOKAN_INIT_FLAG_DEBUG + DOKAN_INIT_FLAG_STDERR) ==
+                        (DOKAN_INIT_FLAG_DEBUG | DOKAN_INIT_FLAG_STDERR),
+                    "DOKAN_INIT_FLAG_* must be disjoint");
+
+DOKAN_STATIC_ASSERT(DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED == (1u << 0),
+                    "DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED");
+DOKAN_STATIC_ASSERT(DOKAN_FILE_INFO_FLAG_CHILD_PROBE == (1u << 1),
+                    "DOKAN_FILE_INFO_FLAG_CHILD_PROBE");
+DOKAN_STATIC_ASSERT(DOKAN_FILE_INFO_FLAG_NESTED == (1u << 2),
+                    "DOKAN_FILE_INFO_FLAG_NESTED");
+DOKAN_STATIC_ASSERT(DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE == (1u << 3),
+                    "DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE");
+DOKAN_STATIC_ASSERT((DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED +
+                     DOKAN_FILE_INFO_FLAG_CHILD_PROBE +
+                     DOKAN_FILE_INFO_FLAG_NESTED +
+                     DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE) ==
+                        (DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED |
+                         DOKAN_FILE_INFO_FLAG_CHILD_PROBE |
+                         DOKAN_FILE_INFO_FLAG_NESTED |
+                         DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE),
+                    "DOKAN_FILE_INFO_FLAG_* must be disjoint");
+
+DOKAN_STATIC_ASSERT(DOKAN_FIND_RESTART_SCAN == 0x00000001,
+                    "DOKAN_FIND_RESTART_SCAN");
+DOKAN_STATIC_ASSERT(DOKAN_FIND_SINGLE_ENTRY == 0x00000002,
+                    "DOKAN_FIND_SINGLE_ENTRY");
+DOKAN_STATIC_ASSERT(DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS == (1u << 0),
+                    "DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS");
+DOKAN_STATIC_ASSERT(DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED == (1u << 0),
+                    "DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED");
+DOKAN_STATIC_ASSERT(DOKAN_CREATE_RESULT_HAS_INFORMATION == (1u << 0),
+                    "DOKAN_CREATE_RESULT_HAS_INFORMATION");
+DOKAN_STATIC_ASSERT(DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS == (1u << 1),
+                    "DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS");
+DOKAN_STATIC_ASSERT(DOKAN_CREATE_RESULT_HAS_SIZES == (1u << 2),
+                    "DOKAN_CREATE_RESULT_HAS_SIZES");
+DOKAN_STATIC_ASSERT(DOKAN_WRITE_RESULT_HAS_END_OFFSET == (1u << 0),
+                    "DOKAN_WRITE_RESULT_HAS_END_OFFSET");
+DOKAN_STATIC_ASSERT(DOKAN_WRITE_RESULT_HAS_SIZES == (1u << 1),
+                    "DOKAN_WRITE_RESULT_HAS_SIZES");
+DOKAN_STATIC_ASSERT(DOKAN_WRITE_RESULT_GROWTH_KNOWN == (1u << 2),
+                    "DOKAN_WRITE_RESULT_GROWTH_KNOWN");
+DOKAN_STATIC_ASSERT(DOKAN_WRITE_RESULT_EOF_EXTENDED == (1u << 3),
+                    "DOKAN_WRITE_RESULT_EOF_EXTENDED");
+DOKAN_STATIC_ASSERT(DOKAN_MUTATION_RESULT_HAS_SIZES == (1u << 0),
+                    "DOKAN_MUTATION_RESULT_HAS_SIZES");
+DOKAN_STATIC_ASSERT(DOKAN_VOLUME_INFO_HAS_CREATION_TIME == (1u << 0),
+                    "DOKAN_VOLUME_INFO_HAS_CREATION_TIME");
+DOKAN_STATIC_ASSERT(DOKAN_LOCK_EXCLUSIVE == (1u << 0), "DOKAN_LOCK_EXCLUSIVE");
+DOKAN_STATIC_ASSERT(DOKAN_LOCK_FAIL_IMMEDIATELY == (1u << 1),
+                    "DOKAN_LOCK_FAIL_IMMEDIATELY");
+DOKAN_STATIC_ASSERT((DOKAN_LOCK_EXCLUSIVE + DOKAN_LOCK_FAIL_IMMEDIATELY) ==
+                        (DOKAN_LOCK_EXCLUSIVE | DOKAN_LOCK_FAIL_IMMEDIATELY),
+                    "DOKAN_LOCK_* must be disjoint");
+
+DOKAN_STATIC_ASSERT(DOKAN_SUCCESS == 0, "DOKAN_SUCCESS");
+DOKAN_STATIC_ASSERT(DOKAN_ERROR == -1, "DOKAN_ERROR");
+DOKAN_STATIC_ASSERT(DOKAN_DRIVE_LETTER_ERROR == -2, "DOKAN_DRIVE_LETTER_ERROR");
+DOKAN_STATIC_ASSERT(DOKAN_DRIVER_INSTALL_ERROR == -3,
+                    "DOKAN_DRIVER_INSTALL_ERROR");
+DOKAN_STATIC_ASSERT(DOKAN_START_ERROR == -4, "DOKAN_START_ERROR");
+DOKAN_STATIC_ASSERT(DOKAN_MOUNT_ERROR == -5, "DOKAN_MOUNT_ERROR");
+DOKAN_STATIC_ASSERT(DOKAN_MOUNT_POINT_ERROR == -6, "DOKAN_MOUNT_POINT_ERROR");
+DOKAN_STATIC_ASSERT(DOKAN_VERSION_ERROR == -7, "DOKAN_VERSION_ERROR");
+DOKAN_STATIC_ASSERT(DOKAN_NOT_INITIALIZED_ERROR == -8,
+                    "DOKAN_NOT_INITIALIZED_ERROR");
+DOKAN_STATIC_ASSERT(DOKAN_INVALID_PARAMETER_ERROR == -9,
+                    "DOKAN_INVALID_PARAMETER_ERROR");
+DOKAN_STATIC_ASSERT(DOKAN_RESOURCE_ERROR == -10, "DOKAN_RESOURCE_ERROR");
+
+// Callback signatures locked by the final Gate 2 changes (use literal
+// __stdcall rather than DOKAN_CALLBACK so Win32 catches calling-convention
+// drift).
+DOKAN_STATIC_ASSERT(_Generic(((DOKAN_OPERATIONS *)0)->LockFile,
+                            NTSTATUS(__stdcall *)(LPCWSTR, ULONGLONG, ULONGLONG,
+                                                  ULONG, ULONG,
+                                                  const DOKAN_FILE_INFO *): 1,
+                            default: 0) == 1,
+                    "DOKAN_OPERATIONS.LockFile signature changed");
+DOKAN_STATIC_ASSERT(_Generic(((DOKAN_OPERATIONS *)0)->UnlockFile,
+                            NTSTATUS(__stdcall *)(LPCWSTR, ULONGLONG, ULONGLONG,
+                                                  ULONG,
+                                                  const DOKAN_FILE_INFO *): 1,
+                            default: 0) == 1,
+                    "DOKAN_OPERATIONS.UnlockFile signature changed");
+DOKAN_STATIC_ASSERT(_Generic(((DOKAN_OPERATIONS *)0)->GetVolumeInformation,
+                            NTSTATUS(__stdcall *)(DOKAN_VOLUME_INFORMATION *,
+                                                  const DOKAN_FILE_INFO *): 1,
+                            default: 0) == 1,
+                    "DOKAN_OPERATIONS.GetVolumeInformation signature changed");
+
+// ---------------------------------------------------------------------------
+// 4. Non-vacuous parity between dokan/dokan.h and sys/public.h.
+//    Pin dokan.h's 10 shared-name macros to their exact 3.0.0 values before
+//    including sys/public.h (without #undef, avoiding cross-file #undef /
+//    SonarCloud c:S959). sys/abi_static_asserts.c (compiled in
+//    dokan/dokan.vcxproj and the UM /Zp1 check without dokan/dokan.h)
+//    independently pins sys/public.h's definitions of all 10 macros --
+//    including the 5 #ifndef-guarded ones (DOKAN_CLEANUP_OUTCOME_* and
+//    VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE) -- to the same literal values and
+//    64-bit widths, while including sys/public.h below also enforces
+//    token-identical redefinition (C4005 under /WX) on the 5 unguarded macros
+//    (DOKAN_FEATURE_* and DOKAN_*_FILE_SYSTEM) and asserts equality for all
+//    distinct-name SDK/wire flag pairs.
+// ---------------------------------------------------------------------------
+
+DOKAN_STATIC_ASSERT(DOKAN_FEATURE_NETWORK_FS == (1ULL << 0),
+                    "dokan.h DOKAN_FEATURE_NETWORK_FS changed");
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_FEATURE_NETWORK_FS) == 8u,
+                    "dokan.h DOKAN_FEATURE_NETWORK_FS must be 64-bit");
+DOKAN_STATIC_ASSERT(DOKAN_FEATURE_OPTIONAL_FSCTLS == (1ULL << 1),
+                    "dokan.h DOKAN_FEATURE_OPTIONAL_FSCTLS changed");
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_FEATURE_OPTIONAL_FSCTLS) == 8u,
+                    "dokan.h DOKAN_FEATURE_OPTIONAL_FSCTLS must be 64-bit");
+DOKAN_STATIC_ASSERT(DOKAN_FEATURE_PRIVATE_MASK == 0xFF00000000000000ULL,
+                    "dokan.h DOKAN_FEATURE_PRIVATE_MASK changed");
+DOKAN_STATIC_ASSERT(sizeof(DOKAN_FEATURE_PRIVATE_MASK) == 8u,
+                    "dokan.h DOKAN_FEATURE_PRIVATE_MASK must be 64-bit");
+DOKAN_STATIC_ASSERT(
+    (DOKAN_FEATURE_NETWORK_FS + DOKAN_FEATURE_OPTIONAL_FSCTLS) ==
+        (DOKAN_FEATURE_NETWORK_FS | DOKAN_FEATURE_OPTIONAL_FSCTLS),
+    "DOKAN_FEATURE_* bits must be disjoint");
+DOKAN_STATIC_ASSERT(((DOKAN_FEATURE_NETWORK_FS |
+                      DOKAN_FEATURE_OPTIONAL_FSCTLS) &
+                     DOKAN_FEATURE_PRIVATE_MASK) == 0ULL,
+                    "DOKAN_FEATURE_* overlaps DOKAN_FEATURE_PRIVATE_MASK");
+
+DOKAN_STATIC_ASSERT(DOKAN_DISK_FILE_SYSTEM == 0u,
+                    "dokan.h DOKAN_DISK_FILE_SYSTEM changed");
+DOKAN_STATIC_ASSERT(DOKAN_NETWORK_FILE_SYSTEM == 1u,
+                    "dokan.h DOKAN_NETWORK_FILE_SYSTEM changed");
+DOKAN_STATIC_ASSERT(DOKAN_CLEANUP_OUTCOME_UNKNOWN == 0u,
+                    "dokan.h DOKAN_CLEANUP_OUTCOME_UNKNOWN changed");
+DOKAN_STATIC_ASSERT(DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING == 1u,
+                    "dokan.h DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING changed");
+DOKAN_STATIC_ASSERT(DOKAN_CLEANUP_OUTCOME_DECLINED == 2u,
+                    "dokan.h DOKAN_CLEANUP_OUTCOME_DECLINED changed");
+DOKAN_STATIC_ASSERT(DOKAN_CLEANUP_OUTCOME_REMOVED == 3u,
+                    "dokan.h DOKAN_CLEANUP_OUTCOME_REMOVED changed");
+DOKAN_STATIC_ASSERT(VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE == 16384,
+                    "dokan.h VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE changed");
+
+#pragma pack(push, 1)
+#include "public.h"
+#pragma pack(pop)
+
+DOKAN_STATIC_ASSERT(DOKAN_OPTION_PRIVATE_MASK == DOKAN_EVENT_PRIVATE_MASK,
+                    "DOKAN_OPTION_PRIVATE_MASK != DOKAN_EVENT_PRIVATE_MASK");
+DOKAN_STATIC_ASSERT(
+    DOKAN_OPTION_POSIX_UNLINK_RENAME == DOKAN_EVENT_POSIX_UNLINK_RENAME,
+    "DOKAN_OPTION_POSIX_UNLINK_RENAME != DOKAN_EVENT_POSIX_UNLINK_RENAME");
+DOKAN_STATIC_ASSERT(DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED ==
+                        DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED,
+                    "DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED parity mismatch");
+DOKAN_STATIC_ASSERT(DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS ==
+                        DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS,
+                    "DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS parity mismatch");
+DOKAN_STATIC_ASSERT(DOKAN_CREATE_RESULT_HAS_SIZES ==
+                        DOKAN_CREATE_REPLY_HAS_SIZES,
+                    "DOKAN_CREATE_RESULT_HAS_SIZES parity mismatch");
+DOKAN_STATIC_ASSERT(DOKAN_WRITE_RESULT_HAS_END_OFFSET ==
+                        DOKAN_WRITE_REPLY_HAS_END_OFFSET,
+                    "DOKAN_WRITE_RESULT_HAS_END_OFFSET parity mismatch");
+DOKAN_STATIC_ASSERT(DOKAN_WRITE_RESULT_HAS_SIZES == DOKAN_WRITE_REPLY_HAS_SIZES,
+                    "DOKAN_WRITE_RESULT_HAS_SIZES parity mismatch");
+DOKAN_STATIC_ASSERT(DOKAN_WRITE_RESULT_GROWTH_KNOWN ==
+                        DOKAN_WRITE_REPLY_GROWTH_KNOWN,
+                    "DOKAN_WRITE_RESULT_GROWTH_KNOWN parity mismatch");
+DOKAN_STATIC_ASSERT(DOKAN_WRITE_RESULT_EOF_EXTENDED ==
+                        DOKAN_WRITE_REPLY_EOF_EXTENDED,
+                    "DOKAN_WRITE_RESULT_EOF_EXTENDED parity mismatch");
+DOKAN_STATIC_ASSERT(DOKAN_MUTATION_RESULT_HAS_SIZES ==
+                        DOKAN_SETFILE_REPLY_HAS_SIZES,
+                    "DOKAN_MUTATION_RESULT_HAS_SIZES parity mismatch");
