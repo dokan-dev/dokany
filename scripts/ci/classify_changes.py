@@ -177,6 +177,7 @@ CODEQL_DRIVER_TEST_EXACT_INPUTS: frozenset[str] = frozenset({
     'dokan/dokan_vector.h',
     'dokan/fileinfo.h',
     'dokan/list.h',
+    'dokan/lock.c',
     'dokan/security.c',
     'dokan/setfile.c',
     'dokan/volume.c',

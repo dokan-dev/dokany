@@ -340,8 +340,23 @@ NTSTATUS NTAPI NtSetSecurityObject(
     _In_ HANDLE Handle, _In_ SECURITY_INFORMATION SecurityInformation,
     _In_ PSECURITY_DESCRIPTOR SecurityDescriptor);
 
-// NtQueryInformationFile and NtSetInformationFile do not take a caller Event
-// handle and wait internally in the I/O manager when a driver pends the IRP.
+NTSTATUS NTAPI NtLockFile(_In_ HANDLE FileHandle, _In_opt_ HANDLE Event,
+                          _In_opt_ PIO_APC_ROUTINE ApcRoutine,
+                          _In_opt_ PVOID ApcContext,
+                          _Out_ PIO_STATUS_BLOCK IoStatusBlock,
+                          _In_ PLARGE_INTEGER ByteOffset,
+                          _In_ PLARGE_INTEGER Length, _In_ ULONG Key,
+                          _In_ BOOLEAN FailImmediately,
+                          _In_ BOOLEAN ExclusiveLock);
+
+NTSTATUS NTAPI NtUnlockFile(_In_ HANDLE FileHandle,
+                            _Out_ PIO_STATUS_BLOCK IoStatusBlock,
+                            _In_ PLARGE_INTEGER ByteOffset,
+                            _In_ PLARGE_INTEGER Length, _In_ ULONG Key);
+
+// NtQueryInformationFile, NtSetInformationFile, and NtUnlockFile do not take a
+// caller Event handle and wait internally in the I/O manager when a driver
+// pends the IRP.
 static __inline NTSTATUS MirrorNtQueryInformationFile(
     _In_ HANDLE Handle, _Out_ PIO_STATUS_BLOCK IoStatusBlock,
     _Out_writes_bytes_(Length) PVOID Buffer, _In_ ULONG Length,

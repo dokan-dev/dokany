@@ -36,7 +36,9 @@ THE SOFTWARE.
  * (MirrorQueryDirectoryFile), caller-impersonated transient handle opens (with
  * FileIdInformation verification for PagingIo writes, EOF clamps, and
  * execute-only SEC_IMAGE SE_BACKUP_NAME reads), async-safe OVERLAPPED
- * completion across ReadFile / WriteFile / LockFileEx / UnlockFileEx,
+ * completion across ReadFile / WriteFile, native NtLockFile / NtUnlockFile
+ * byte-range locking (preserving unsigned 64-bit ranges, Key, and
+ * DOKAN_LOCK_EXCLUSIVE, always non-blocking until #1386),
  * NoBuffering bounce buffer allocation, and read-only transient directory
  * emptiness probing.
  */
@@ -411,9 +413,9 @@ static NTSTATUS MirrorInitOverlapped(_In_ BOOL Synchronous,
   return STATUS_SUCCESS;
 }
 
-// Completes a synchronous or overlapped Win32 file I/O call (ReadFile,
-// WriteFile, LockFileEx, UnlockFileEx) and unconditionally closes any local
-// waitable event created by MirrorInitOverlapped.
+// Completes a synchronous or overlapped Win32 file I/O call (ReadFile or
+// WriteFile) and unconditionally closes any local waitable event created by
+// MirrorInitOverlapped.
 static NTSTATUS MirrorFinishOverlappedIo(
     _In_ HANDLE Handle, _In_ BOOL Synchronous, _Inout_ LPOVERLAPPED Overlapped,
     _In_ BOOL IoSucceeded, _In_ DWORD ImmediateError, _In_ BOOL MapEof,
@@ -619,38 +621,90 @@ NTSTATUS MirrorRunTransientWrite(
   return writeStatus;
 }
 
-NTSTATUS MirrorLockUnlockHandle(_In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
-                                _In_ LONGLONG ByteOffset, _In_ LONGLONG Length,
-                                _In_ BOOL IsLock) {
+static LARGE_INTEGER MirrorLargeIntegerFromU64(_In_ ULONGLONG Value) {
+  LARGE_INTEGER out;
+  // Copy raw bits so values >= 2^63 avoid implementation-defined signed casts.
+  memcpy(&out.QuadPart, &Value, sizeof(Value));
+  return out;
+}
+
+static NTSTATUS MirrorNtLockFile(_In_ HANDLE Handle, _In_ BOOL Synchronous,
+                                 _In_ ULONGLONG ByteOffset,
+                                 _In_ ULONGLONG Length, _In_ ULONG Key,
+                                 _In_ BOOLEAN ExclusiveLock) {
+  HANDLE event = NULL;
+  if (!Synchronous) {
+    event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (event == NULL) {
+      return DokanNtStatusFromWin32(GetLastError());
+    }
+  }
+
+  IO_STATUS_BLOCK iosb;
+  ZeroMemory(&iosb, sizeof(iosb));
+  LARGE_INTEGER offset = MirrorLargeIntegerFromU64(ByteOffset);
+  LARGE_INTEGER length = MirrorLargeIntegerFromU64(Length);
+  // Always pass FailImmediately = TRUE while Dokan 3.0.0 callbacks are
+  // synchronous without cancel notifications (#1386): an unbounded wait under
+  // shared HandleLock can outlive IRP cancellation/timeout (leaving a phantom
+  // lock), deadlock MirrorCleanup (exclusive HandleLock) or a promoted
+  // synchronous backing FILE_OBJECT, and exhaust the mount's pull threads.
+  NTSTATUS status =
+      NtLockFile(Handle, event, NULL, NULL, &iosb, &offset, &length, Key,
+                 /*FailImmediately=*/TRUE, ExclusiveLock);
+  if (status == STATUS_PENDING) {
+    // Still wait if a filter or remote backing filesystem pends a
+    // FailImmediately=TRUE request so stack-allocated iosb stays valid.
+    NTSTATUS waitStatus =
+        NtWaitForSingleObject(event != NULL ? event : Handle, FALSE, NULL);
+    status = NT_SUCCESS(waitStatus) ? iosb.Status : waitStatus;
+  }
+
+  if (event != NULL) {
+    CloseHandle(event);
+  }
+  return status;
+}
+
+NTSTATUS MirrorLockHandle(_In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
+                          _In_ ULONGLONG ByteOffset, _In_ ULONGLONG Length,
+                          _In_ ULONG Key, _In_ ULONG LockFlags) {
   if (Ctx == NULL) {
     return STATUS_INVALID_HANDLE;
   }
+  if ((LockFlags & ~(DOKAN_LOCK_EXCLUSIVE | DOKAN_LOCK_FAIL_IMMEDIATELY)) !=
+      0u) {
+    return STATUS_INVALID_PARAMETER;
+  }
 
-  LARGE_INTEGER offset;
-  LARGE_INTEGER length;
-  offset.QuadPart = ByteOffset;
-  length.QuadPart = Length;
+  const BOOLEAN exclusive = (BOOLEAN)((LockFlags & DOKAN_LOCK_EXCLUSIVE) != 0u);
 
   NTSTATUS status = STATUS_INVALID_HANDLE;
   AcquireSRWLockShared(&Ctx->HandleLock);
   if (MirrorIsValidHandle(Ctx->Handle)) {
-    OVERLAPPED ov;
-    status = MirrorInitOverlapped(Ctx->Synchronous, offset.LowPart,
-                                  (DWORD)offset.HighPart, &ov);
-    if (NT_SUCCESS(status)) {
-      BOOL ok;
-      if (IsLock) {
-        ok = LockFileEx(Ctx->Handle,
-                        LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
-                        length.LowPart, (DWORD)length.HighPart, &ov);
-      } else {
-        ok = UnlockFileEx(Ctx->Handle, 0, length.LowPart,
-                          (DWORD)length.HighPart, &ov);
-      }
-      DWORD error = ok ? ERROR_SUCCESS : GetLastError();
-      status = MirrorFinishOverlappedIo(Ctx->Handle, Ctx->Synchronous, &ov, ok,
-                                        error, FALSE, NULL);
-    }
+    status = MirrorNtLockFile(Ctx->Handle, Ctx->Synchronous, ByteOffset, Length,
+                              Key, exclusive);
+  }
+  ReleaseSRWLockShared(&Ctx->HandleLock);
+  return status;
+}
+
+NTSTATUS MirrorUnlockHandle(_In_opt_ PMIRROR_HANDLE_CONTEXT Ctx,
+                            _In_ ULONGLONG ByteOffset, _In_ ULONGLONG Length,
+                            _In_ ULONG Key) {
+  if (Ctx == NULL) {
+    return STATUS_INVALID_HANDLE;
+  }
+
+  IO_STATUS_BLOCK iosb;
+  ZeroMemory(&iosb, sizeof(iosb));
+  LARGE_INTEGER offset = MirrorLargeIntegerFromU64(ByteOffset);
+  LARGE_INTEGER length = MirrorLargeIntegerFromU64(Length);
+
+  NTSTATUS status = STATUS_INVALID_HANDLE;
+  AcquireSRWLockShared(&Ctx->HandleLock);
+  if (MirrorIsValidHandle(Ctx->Handle)) {
+    status = NtUnlockFile(Ctx->Handle, &iosb, &offset, &length, Key);
   }
   ReleaseSRWLockShared(&Ctx->HandleLock);
   return status;

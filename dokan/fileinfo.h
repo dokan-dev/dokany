@@ -1426,6 +1426,12 @@ typedef struct _FILE_NETWORK_PHYSICAL_NAME_INFORMATION {
 #define SL_OPEN_TARGET_DIRECTORY 0x04
 #define SL_CASE_SENSITIVE 0x80
 
+// IRP_MJ_LOCK_CONTROL stack-location flags (matching WDK wdm.h). Note that
+// these bits are in the opposite order of DOKAN_LOCK_EXCLUSIVE (1u) and
+// DOKAN_LOCK_FAIL_IMMEDIATELY (2u).
+#define SL_FAIL_IMMEDIATELY 0x01
+#define SL_EXCLUSIVE_LOCK 0x02
+
 #define ALIGN_DOWN(length, type) ((ULONG)(length) & ~(sizeof(type) - 1))
 
 #define ALIGN_UP(length, type)                                                 \

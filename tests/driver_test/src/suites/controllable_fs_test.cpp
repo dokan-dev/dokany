@@ -538,10 +538,7 @@ NTSTATUS DOKAN_CALLBACK AuditGetDiskFreeSpace(PULONGLONG avail,
   return st->orig.GetDiskFreeSpace(avail, total, free, info);
 }
 
-NTSTATUS DOKAN_CALLBACK AuditGetVolumeInfo(LPWSTR vol_name, DWORD vol_size,
-                                           LPDWORD serial, LPDWORD max_comp,
-                                           LPDWORD fs_flags, LPWSTR fs_name,
-                                           DWORD fs_size,
+NTSTATUS DOKAN_CALLBACK AuditGetVolumeInfo(DOKAN_VOLUME_INFORMATION *vol_info,
                                            const DOKAN_FILE_INFO *info) {
   auto st = AuditFromInfo(info);
   st->CheckCommon("GetVolumeInformation", kCbGetVolumeInfo, info);
@@ -557,8 +554,7 @@ NTSTATUS DOKAN_CALLBACK AuditGetVolumeInfo(LPWSTR vol_name, DWORD vol_size,
     }
     st->saw_handleless_vol_info.store(true, std::memory_order_release);
   }
-  return st->orig.GetVolumeInformation(vol_name, vol_size, serial, max_comp,
-                                       fs_flags, fs_name, fs_size, info);
+  return st->orig.GetVolumeInformation(vol_info, info);
 }
 
 void InstallAuditOps(const std::shared_ptr<FileInfoAuditState> &st,
@@ -1874,6 +1870,202 @@ TEST(ControllableFsSuite,
   }
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+LARGE_INTEGER LargeIntFromU64(ULONGLONG value) noexcept {
+  LARGE_INTEGER out{};
+  std::memcpy(&out.QuadPart, &value, sizeof(value));
+  return out;
+}
+
+struct ObservedLockCall {
+  bool is_lock = false;
+  ULONGLONG offset = 0ULL;
+  ULONGLONG length = 0ULL;
+  ULONG key = 0u;
+  ULONG flags = 0u;
+  ULONG info_lock_key = 0u;
+};
+
+struct LockProbeState {
+  std::mutex mu;
+  std::vector<ObservedLockCall> calls;
+  std::atomic<NTSTATUS> next_lock_status{STATUS_SUCCESS};
+  std::atomic<NTSTATUS> next_unlock_status{STATUS_SUCCESS};
+  std::atomic<int> get_info_calls{0};
+  std::atomic<ULONG> nonzero_non_lock_key{0u};
+};
+
+TEST(ControllableFsSuite, UserModeLockFileForwardsU64RangeKeyAndFlags) {
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtLockFile, nullptr);
+  ASSERT_NE(ntdll.NtUnlockFile, nullptr);
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"UserModeLock");
+  fs->SeedFile(L"\\lock.bin", std::vector<uint8_t>(16u, 'k'));
+
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_FILELOCK_USER_MODE;
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  auto probe = std::make_shared<LockProbeState>();
+  ScopedClearHooks clear_hooks(fs);
+  const auto record_lock = [probe](bool is_lock, const OpContext &ctx,
+                                   NTSTATUS *status_out) {
+    if (ctx.normalized_path != L"\\LOCK.BIN") {
+      return false;
+    }
+    ObservedLockCall rec;
+    rec.is_lock = is_lock;
+    rec.offset = ctx.lock_offset;
+    rec.length = ctx.lock_length;
+    rec.key = ctx.lock_key;
+    rec.flags = ctx.lock_flags;
+    rec.info_lock_key =
+        (ctx.file_info != nullptr) ? ctx.file_info->LockKey : 0xFFFFFFFFu;
+    {
+      std::lock_guard<std::mutex> lock(probe->mu);
+      probe->calls.push_back(rec);
+    }
+    *status_out =
+        is_lock ? probe->next_lock_status.load(std::memory_order_acquire)
+                : probe->next_unlock_status.load(std::memory_order_acquire);
+    return true;
+  };
+  fs->SetHook(FsOp::kLockFile,
+              [record_lock](const OpContext &ctx, NTSTATUS *st) {
+                return record_lock(true, ctx, st);
+              });
+  fs->SetHook(FsOp::kUnlockFile,
+              [record_lock](const OpContext &ctx, NTSTATUS *st) {
+                return record_lock(false, ctx, st);
+              });
+  fs->SetHook(FsOp::kGetFileInfo, [probe](const OpContext &ctx, NTSTATUS *) {
+    if (ctx.normalized_path == L"\\LOCK.BIN" && ctx.file_info != nullptr) {
+      probe->get_info_calls.fetch_add(1, std::memory_order_acq_rel);
+      if (ctx.file_info->LockKey != 0u) {
+        probe->nonzero_non_lock_key.store(ctx.file_info->LockKey,
+                                          std::memory_order_release);
+      }
+    }
+    return false;
+  });
+  // Opportunistic check: IRP_MJ_CLOSE may be deferred until after
+  // ScopedMount::Unmount disarms hooks, so get_info_calls above is the
+  // guaranteed non-lock assertion.
+  fs->SetHook(FsOp::kClose, [probe](const OpContext &ctx, NTSTATUS *) {
+    if (ctx.normalized_path == L"\\LOCK.BIN" && ctx.file_info != nullptr &&
+        ctx.file_info->LockKey != 0u) {
+      probe->nonzero_non_lock_key.store(ctx.file_info->LockKey,
+                                        std::memory_order_release);
+    }
+    return false;
+  });
+
+  UniqueHandle h(::CreateFileW(mount.Path(L"lock.bin").c_str(),
+                               GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(h.valid()) << FormatWin32Error(::GetLastError());
+
+  struct RangeCase {
+    const char *name;
+    ULONGLONG offset;
+    ULONGLONG length;
+    ULONG key;
+    BOOLEAN fail_immediately;
+    BOOLEAN exclusive;
+    ULONG expected_flags;
+  };
+  const RangeCase kCases[] = {
+      {"high_offset_shared_blocking", 0x8000000000000000ULL, 0x1000ULL,
+       0xCAFEBABEu, FALSE, FALSE, 0u},
+      {"high_offset_shared_nowait", 0x8000000000000000ULL, 0x2000ULL,
+       0x12345678u, TRUE, FALSE, DOKAN_LOCK_FAIL_IMMEDIATELY},
+      {"high_length_excl_blocking", 0ULL, 0x8000000000000000ULL, 0x80000001u,
+       FALSE, TRUE, DOKAN_LOCK_EXCLUSIVE},
+      {"near_max_excl_nowait_zero_key", 0xFFFFFFFFFFFF0000ULL, 0x1000ULL, 0u,
+       TRUE, TRUE, DOKAN_LOCK_EXCLUSIVE | DOKAN_LOCK_FAIL_IMMEDIATELY},
+      {"high_offset_zero_len", 0x8000000000000000ULL, 0ULL, 0x00ABCDEFu, TRUE,
+       TRUE, DOKAN_LOCK_EXCLUSIVE | DOKAN_LOCK_FAIL_IMMEDIATELY},
+  };
+
+  for (const auto &tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    {
+      std::lock_guard<std::mutex> lock(probe->mu);
+      probe->calls.clear();
+    }
+    LARGE_INTEGER off = LargeIntFromU64(tc.offset);
+    LARGE_INTEGER len = LargeIntFromU64(tc.length);
+    fstest::nt::IoStatusBlock iosb{};
+    const NTSTATUS lock_st =
+        ntdll.NtLockFile(h.get(), nullptr, nullptr, nullptr, &iosb, &off, &len,
+                         tc.key, tc.fail_immediately, tc.exclusive);
+    ASSERT_EQ(lock_st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(lock_st);
+
+    iosb = {};
+    const NTSTATUS unlock_st =
+        ntdll.NtUnlockFile(h.get(), &iosb, &off, &len, tc.key);
+    ASSERT_EQ(unlock_st, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(unlock_st);
+
+    std::lock_guard<std::mutex> lock(probe->mu);
+    ASSERT_EQ(probe->calls.size(), 2u);
+    EXPECT_TRUE(probe->calls[0].is_lock);
+    EXPECT_EQ(probe->calls[0].offset, tc.offset);
+    EXPECT_EQ(probe->calls[0].length, tc.length);
+    EXPECT_EQ(probe->calls[0].key, tc.key);
+    EXPECT_EQ(probe->calls[0].flags, tc.expected_flags);
+    EXPECT_EQ(probe->calls[0].info_lock_key, tc.key);
+
+    EXPECT_FALSE(probe->calls[1].is_lock);
+    EXPECT_EQ(probe->calls[1].offset, tc.offset);
+    EXPECT_EQ(probe->calls[1].length, tc.length);
+    EXPECT_EQ(probe->calls[1].key, tc.key);
+    EXPECT_EQ(probe->calls[1].info_lock_key, tc.key);
+  }
+
+  // Error propagation and STATUS_PENDING rejection.
+  LARGE_INTEGER off = LargeIntFromU64(0x8000000000000000ULL);
+  LARGE_INTEGER len = LargeIntFromU64(8ULL);
+  fstest::nt::IoStatusBlock iosb{};
+  probe->next_lock_status.store(STATUS_LOCK_NOT_GRANTED,
+                                std::memory_order_release);
+  EXPECT_EQ(ntdll.NtLockFile(h.get(), nullptr, nullptr, nullptr, &iosb, &off,
+                             &len, 0x42u, TRUE, TRUE),
+            STATUS_LOCK_NOT_GRANTED);
+
+  probe->next_unlock_status.store(STATUS_RANGE_NOT_LOCKED,
+                                  std::memory_order_release);
+  iosb = {};
+  EXPECT_EQ(ntdll.NtUnlockFile(h.get(), &iosb, &off, &len, 0x42u),
+            STATUS_RANGE_NOT_LOCKED);
+
+  probe->next_lock_status.store(STATUS_PENDING, std::memory_order_release);
+  iosb = {};
+  EXPECT_EQ(ntdll.NtLockFile(h.get(), nullptr, nullptr, nullptr, &iosb, &off,
+                             &len, 0x42u, FALSE, TRUE),
+            STATUS_INVALID_PARAMETER);
+
+  probe->next_unlock_status.store(STATUS_PENDING, std::memory_order_release);
+  iosb = {};
+  EXPECT_EQ(ntdll.NtUnlockFile(h.get(), &iosb, &off, &len, 0x42u),
+            STATUS_INVALID_PARAMETER);
+
+  // Subsequent non-lock callbacks must observe LockKey == 0.
+  probe->get_info_calls.store(0, std::memory_order_release);
+  BY_HANDLE_FILE_INFORMATION bhfi{};
+  ASSERT_NE(::GetFileInformationByHandle(h.get(), &bhfi), FALSE)
+      << FormatWin32Error(::GetLastError());
+  EXPECT_GE(probe->get_info_calls.load(std::memory_order_acquire), 1);
+
+  h.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  EXPECT_EQ(probe->nonzero_non_lock_key.load(std::memory_order_acquire), 0u);
 }
 
 }  // namespace

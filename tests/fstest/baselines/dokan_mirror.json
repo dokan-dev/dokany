@@ -261,11 +261,11 @@
           "gap": "GAP-31"
         },
         "InfoQueriesTest.FileFsVolumeInfoReportsNonZeroCreationTime": {
-          "reason": "dokan3.dll DokanFsVolumeInformation (dokan/volume.c) and dokan3.sys DokanQueryPreStartVolumeInformation (sys/volume.c) hardcode FileFsVolumeInformation.VolumeCreationTime to 0",
+          "reason": "mirror leaves DOKAN_VOLUME_INFO_HAS_CREATION_TIME clear (VolumeCreationTime = 0) and dokan3.sys DokanQueryPreStartVolumeInformation (sys/volume.c) hardcodes FileFsVolumeInformation.VolumeCreationTime to 0",
           "gap": "GAP-47"
         },
         "InfoQueriesTest.FileFsVolumeInfoSupportsObjects": {
-          "reason": "dokan3.dll DokanFsVolumeInformation (dokan/volume.c) and dokan3.sys DokanQueryPreStartVolumeInformation (sys/volume.c) hardcode FileFsVolumeInformation.SupportsObjects to FALSE because Dokan does not support Object IDs",
+          "reason": "mirror leaves DOKAN_VOLUME_INFORMATION.SupportsObjects = FALSE and dokan3.sys DokanQueryPreStartVolumeInformation (sys/volume.c) hardcodes FileFsVolumeInformation.SupportsObjects to FALSE because Dokan does not support Object IDs",
           "gap": "GAP-27"
         },
         "InfoQueriesTest.GetFinalPathNameByHandleWFormats": {

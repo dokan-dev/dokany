@@ -196,6 +196,28 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   `FileValidDataLengthInformation`, storage-reserve resize flags (`0x1B0`) are
   forwarded only under `/p` (where both `ctx->Handle` and the rename call run
   under `ctx->OpenerToken`) and rejected with `STATUS_NOT_SUPPORTED` otherwise.
+- **User-Mode Byte-Range Locking (`/f`):**
+  When `DOKAN_OPTION_FILELOCK_USER_MODE` is enabled, `MirrorLockFile` and
+  `MirrorUnlockFile` forward directly to `NtLockFile` and `NtUnlockFile` so
+  full unsigned 64-bit `ByteOffset`/`Length` ranges (including `>= 2^63`), the
+  NT lock `Key`, and `DOKAN_LOCK_EXCLUSIVE` (shared vs. exclusive) are
+  preserved; `DOKAN_LOCK_FAIL_IMMEDIATELY` is accepted and unknown `LockFlags`
+  bits return `STATUS_INVALID_PARAMETER`. Because Dokan 3.0.0 callbacks are
+  synchronous without cancel notifications (`#1386`), `MirrorLockHandle` always
+  passes `FailImmediately = TRUE` on all worker configurations (even when
+  `DOKAN_LOCK_FAIL_IMMEDIATELY` is clear), returning `STATUS_LOCK_NOT_GRANTED`
+  on contention instead of blocking. Waiting inside `NtLockFile` under shared
+  `ctx->HandleLock` would otherwise risk phantom backing locks after caller
+  cancellation or `DOKAN_OPTIONS.Timeout` (late replies have no rollback),
+  `MirrorCleanup` deadlocks or unmount hangs on exclusive `ctx->HandleLock`,
+  same-handle `NtUnlockFile` deadlocks behind the kernel synchronous
+  `FILE_OBJECT` lock on synchronous backing handles (including Win32
+  `FILE_FLAG_OVERLAPPED` opens with `SYNCHRONIZE` or write access), and
+  pull-thread exhaustion. Blocking `/f` waits in `dokan_mirror` are deferred to
+  `#1386`. In 3.0.0, `ReadFile`/`WriteFile` do not yet receive
+  the caller's lock `Key` (`#1571`) and issue Win32 I/O with implicit key `0`,
+  and `IRP_MN_UNLOCK_ALL` / `IRP_MN_UNLOCK_ALL_BY_KEY` return
+  `STATUS_NOT_IMPLEMENTED`.
 - **Security Descriptor Sizing (`GetFileSecurity`):**
   `NtQuerySecurityObject`'s `STATUS_BUFFER_TOO_SMALL` is mapped to
   `STATUS_BUFFER_OVERFLOW` with `*LengthNeeded` populated so Dokan forwards the

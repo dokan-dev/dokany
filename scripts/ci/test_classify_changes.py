@@ -269,6 +269,7 @@ def main() -> int:
         'dokan/dokan_vector.h',
         'dokan/fileinfo.h',
         'dokan/list.h',
+        'dokan/lock.c',
         'dokan/security.c',
         'dokan/setfile.c',
         'dokan/volume.c',

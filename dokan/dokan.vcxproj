@@ -273,6 +273,7 @@
     <ClCompile Include="create.c" />
     <ClCompile Include="directory.c" />
     <ClCompile Include="dokan.c" />
+    <ClCompile Include="dokan_abi_static_asserts.c" />
     <ClCompile Include="dokan_dir_list.c" />
     <ClCompile Include="dokan_event_result.c" />
     <ClCompile Include="dokan_filename.c" />

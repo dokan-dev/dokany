@@ -67,8 +67,9 @@ signatures receive an RFC 3161 timestamp.
 ## Release Steps
 
 1. Update the top version header in `CHANGELOG.md` (lines 1-10, 4-part format
-   such as `3.0.0.1000`) and bump `PROJECT_NUMBER` in `documentations/Doxyfile`
-   (still updated manually).
+   such as `3.0.0.1000`), and bump `PROJECT_NUMBER` in `documentations/Doxyfile`
+   and the pinned `DOKAN_VERSION` assertion in
+   `dokan/dokan_abi_static_asserts.c` (both still updated manually).
 2. From the repository root in PowerShell, with the environment variables above
    set, run:
 

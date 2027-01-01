@@ -23,8 +23,32 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "dokani.h"
 #include "fileinfo.h"
 
+static ULONG DokanTranslateLockFlags(UCHAR IrpFlags) {
+  ULONG lockFlags = 0u;
+  // WDK SL_FAIL_IMMEDIATELY (0x01) and SL_EXCLUSIVE_LOCK (0x02) have the
+  // opposite bit order from DOKAN_LOCK_EXCLUSIVE (1u) and
+  // DOKAN_LOCK_FAIL_IMMEDIATELY (2u); translate explicitly so raw SL_* bits
+  // never leak into callbacks.
+  if ((IrpFlags & SL_EXCLUSIVE_LOCK) != 0u) {
+    lockFlags |= DOKAN_LOCK_EXCLUSIVE;
+  }
+  if ((IrpFlags & SL_FAIL_IMMEDIATELY) != 0u) {
+    lockFlags |= DOKAN_LOCK_FAIL_IMMEDIATELY;
+  }
+  return lockFlags;
+}
+
+static NTSTATUS DokanNormalizeLockStatus(NTSTATUS Status) {
+  // Reject STATUS_PENDING (reserved for future async completion, #1386) and any
+  // other non-zero NT_SUCCESS status before sending the reply to the driver.
+  if (NT_SUCCESS(Status) && Status != STATUS_SUCCESS) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  return Status;
+}
+
 VOID DispatchLock(PDOKAN_IO_EVENT IoEvent) {
-  NTSTATUS status;
+  NTSTATUS status = STATUS_NOT_IMPLEMENTED;
 
   PDOKAN_SHARED_FILENAME fileName = DokanAcquireEventFileNameOrFail(IoEvent);
   if (fileName == NULL) {
@@ -42,21 +66,20 @@ VOID DispatchLock(PDOKAN_IO_EVENT IoEvent) {
                                             : -1,
            IoEvent);
 
-  IoEvent->EventResult->Status = STATUS_NOT_IMPLEMENTED;
+  const ULONGLONG byteOffset = IoEvent->EventContext->Operation.Lock.ByteOffset;
+  const ULONGLONG length = IoEvent->EventContext->Operation.Lock.Length;
+  const ULONG key = IoEvent->EventContext->Operation.Lock.Key;
 
   switch (IoEvent->EventContext->MinorFunction) {
   case IRP_MN_LOCK:
     if (IoEvent->DokanInstance->DokanOperations->LockFile) {
-      status = IoEvent->DokanInstance->DokanOperations->LockFile(
-          fileName->Buffer,
-          (LONGLONG)IoEvent->EventContext->Operation.Lock.ByteOffset,
-          (LONGLONG)IoEvent->EventContext->Operation.Lock.Length,
-          // EventContext->Operation.Lock.Key,
-          &IoEvent->DokanFileInfo);
-
-      if (status != STATUS_NOT_IMPLEMENTED) {
-        IoEvent->EventResult->Status = status;
-      }
+      const ULONG lockFlags =
+          DokanTranslateLockFlags(IoEvent->EventContext->Flags);
+      IoEvent->DokanFileInfo.LockKey = key;
+      status = DokanNormalizeLockStatus(
+          IoEvent->DokanInstance->DokanOperations->LockFile(
+              fileName->Buffer, byteOffset, length, key, lockFlags,
+              &IoEvent->DokanFileInfo));
     }
     break;
   case IRP_MN_UNLOCK_ALL:
@@ -65,16 +88,11 @@ VOID DispatchLock(PDOKAN_IO_EVENT IoEvent) {
     break;
   case IRP_MN_UNLOCK_SINGLE:
     if (IoEvent->DokanInstance->DokanOperations->UnlockFile) {
-      status = IoEvent->DokanInstance->DokanOperations->UnlockFile(
-          fileName->Buffer,
-          (LONGLONG)IoEvent->EventContext->Operation.Lock.ByteOffset,
-          (LONGLONG)IoEvent->EventContext->Operation.Lock.Length,
-          // EventContext->Operation.Lock.Key,
-          &IoEvent->DokanFileInfo);
-
-      if (status != STATUS_NOT_IMPLEMENTED) {
-        IoEvent->EventResult->Status = status;
-      }
+      IoEvent->DokanFileInfo.LockKey = key;
+      status = DokanNormalizeLockStatus(
+          IoEvent->DokanInstance->DokanOperations->UnlockFile(
+              fileName->Buffer, byteOffset, length, key,
+              &IoEvent->DokanFileInfo));
     }
     break;
   default:
@@ -82,6 +100,7 @@ VOID DispatchLock(PDOKAN_IO_EVENT IoEvent) {
              IoEvent->EventContext->MinorFunction);
   }
 
+  IoEvent->EventResult->Status = status;
   DokanFilenameStringRelease(fileName);
   EventCompletion(IoEvent);
 }

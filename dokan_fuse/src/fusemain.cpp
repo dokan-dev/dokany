@@ -11,6 +11,7 @@
 #ifndef _MSC_VER
 #include <unistd.h>
 #endif
+#include <limits>
 #include <map>
 
 #include "fusemain.h"
@@ -1243,58 +1244,124 @@ int impl_fuse_context::move_file(LPCWSTR file_name, LPCWSTR new_file_name,
   return 0;
 }
 
-int impl_fuse_context::lock_file(LPCWSTR file_name, LONGLONG byte_offset,
-                                 LONGLONG length,
-                                 const DOKAN_FILE_INFO *dokan_file_info) {
-  impl_file_handle::scoped_use hndl(get_file_handle(dokan_file_info));
-  if (!hndl)
-    return -EINVAL;
-  if (hndl->is_dir())
-    return -EACCES;
+static_assert(F_RDLCK != F_WRLCK && F_RDLCK != F_UNLCK && F_WRLCK != F_UNLCK &&
+                  F_SETLK != F_SETLKW,
+              "POSIX flock lock constants must be distinct");
 
-  FUSE_OFF_T off;
-  CHECKED(cast_from_longlong(byte_offset, &off));
-
-  if (ops_.lock) {
-    fuse_file_info finfo(hndl->make_finfo());
-
-    struct flock lock;
-    lock.l_type = F_WRLCK;
-    lock.l_whence = SEEK_SET;
-    lock.l_start = off;
-    lock.l_len = length;
-
-    return ops_.lock(hndl->get_name()->c_str(), &finfo, F_SETLK, &lock);
-  }
-
-  return hndl->lock(byte_offset, length);
+static bool fits_posix_flock_range(ULONGLONG byte_offset,
+                                   ULONGLONG length) noexcept {
+  using flock_t = struct flock;
+  typedef decltype(flock_t::l_start) start_t;
+  typedef decltype(flock_t::l_len) len_t;
+  constexpr ULONGLONG max_start =
+      static_cast<ULONGLONG>((std::numeric_limits<start_t>::max)());
+  constexpr ULONGLONG max_len =
+      static_cast<ULONGLONG>((std::numeric_limits<len_t>::max)());
+  // Reject length == 0 because POSIX flock treats l_len == 0 as "to EOF",
+  // whereas NT treats Length == 0 as a distinct zero-byte lock range.
+  return length != 0u && byte_offset <= max_start && length <= max_len &&
+         length <= max_start - byte_offset;
 }
 
-int impl_fuse_context::unlock_file(LPCWSTR file_name, LONGLONG byte_offset,
-                                   LONGLONG length,
-                                   const DOKAN_FILE_INFO *dokan_file_info) {
+// Caller must have already verified fits_posix_flock_range(byte_offset, length)
+// (via supports_lock_range when ops_.lock != nullptr).
+static struct flock make_posix_flock(short type, ULONGLONG byte_offset,
+                                     ULONGLONG length, ULONG pid) noexcept {
+  struct flock lock = {};
+  lock.l_type = type;
+  lock.l_whence = SEEK_SET;
+  lock.l_start = static_cast<decltype(lock.l_start)>(byte_offset);
+  lock.l_len = static_cast<decltype(lock.l_len)>(length);
+  lock.l_pid = static_cast<decltype(lock.l_pid)>(pid);
+  return lock;
+}
+
+bool impl_fuse_context::supports_lock_range(ULONGLONG byte_offset,
+                                            ULONGLONG length,
+                                            ULONG key) const noexcept {
+  if (key != 0u || length == 0u) {
+    return false;
+  }
+  if (ops_.lock != nullptr) {
+    return fits_posix_flock_range(byte_offset, length);
+  }
+  const ULONGLONG max_ll = static_cast<ULONGLONG>(LLONG_MAX);
+  return byte_offset <= max_ll && length <= max_ll - byte_offset;
+}
+
+bool impl_fuse_context::supports_lock_flags(ULONG lock_flags) const noexcept {
+  if ((lock_flags & ~(DOKAN_LOCK_EXCLUSIVE | DOKAN_LOCK_FAIL_IMMEDIATELY)) !=
+      0u) {
+    return false;
+  }
+  if (ops_.lock != nullptr) {
+    return true;
+  }
+  // impl_file_lock only models exclusive, non-blocking ranges.
+  return (lock_flags & DOKAN_LOCK_EXCLUSIVE) != 0u &&
+         (lock_flags & DOKAN_LOCK_FAIL_IMMEDIATELY) != 0u;
+}
+
+int impl_fuse_context::lock_file(LPCWSTR file_name, ULONGLONG byte_offset,
+                                 ULONGLONG length, ULONG key, ULONG lock_flags,
+                                 const DOKAN_FILE_INFO *dokan_file_info) {
+  // FuseLockFile rejects these earlier with STATUS_NOT_SUPPORTED; keep the
+  // check here to guard direct callers of this public impl_fuse_context method.
+  if (!supports_lock_range(byte_offset, length, key) ||
+      !supports_lock_flags(lock_flags)) {
+    return -EINVAL;
+  }
+
   impl_file_handle::scoped_use hndl(get_file_handle(dokan_file_info));
   if (!hndl)
     return -EINVAL;
   if (hndl->is_dir())
     return -EACCES;
 
-  FUSE_OFF_T off;
-  CHECKED(cast_from_longlong(byte_offset, &off));
+  const bool exclusive = (lock_flags & DOKAN_LOCK_EXCLUSIVE) != 0u;
+  const bool fail_immediately =
+      (lock_flags & DOKAN_LOCK_FAIL_IMMEDIATELY) != 0u;
 
   if (ops_.lock) {
+    struct flock lock =
+        make_posix_flock(static_cast<short>(exclusive ? F_WRLCK : F_RDLCK),
+                         byte_offset, length, dokan_file_info->ProcessId);
+
     fuse_file_info finfo(hndl->make_finfo());
+    const int cmd = fail_immediately ? F_SETLK : F_SETLKW;
+    return ops_.lock(hndl->get_name()->c_str(), &finfo, cmd, &lock);
+  }
 
-    struct flock lock;
-    lock.l_type = F_UNLCK;
-    lock.l_whence = SEEK_SET;
-    lock.l_start = off;
-    lock.l_len = length;
+  return hndl->lock(static_cast<long long>(byte_offset),
+                    static_cast<long long>(length));
+}
 
+int impl_fuse_context::unlock_file(LPCWSTR file_name, ULONGLONG byte_offset,
+                                   ULONGLONG length, ULONG key,
+                                   const DOKAN_FILE_INFO *dokan_file_info) {
+  // FuseUnlockFile rejects this earlier with STATUS_NOT_SUPPORTED; keep the
+  // check here to guard direct callers of this public impl_fuse_context method.
+  if (!supports_lock_range(byte_offset, length, key)) {
+    return -EINVAL;
+  }
+
+  impl_file_handle::scoped_use hndl(get_file_handle(dokan_file_info));
+  if (!hndl)
+    return -EINVAL;
+  if (hndl->is_dir())
+    return -EACCES;
+
+  if (ops_.lock) {
+    struct flock lock =
+        make_posix_flock(static_cast<short>(F_UNLCK), byte_offset, length,
+                         dokan_file_info->ProcessId);
+
+    fuse_file_info finfo(hndl->make_finfo());
     return ops_.lock(hndl->get_name()->c_str(), &finfo, F_SETLK, &lock);
   }
 
-  return hndl->unlock(byte_offset, length);
+  return hndl->unlock(static_cast<long long>(byte_offset),
+                      static_cast<long long>(length));
 }
 
 int impl_fuse_context::set_end_of_file(LPCWSTR file_name, LONGLONG byte_offset,
@@ -1451,17 +1518,21 @@ int impl_fuse_context::get_volume_information(
   // case sensitive
   *volume_flags = 3;
 
-  if (volname_)
-    utf8_to_wchar_buf(volname_, volume_name_buffer, volume_name_size);
-  else
-    utf8_to_wchar_buf(DEFAULT_FUSE_VOLUME_NAME, volume_name_buffer,
-                      volume_name_size);
+  if (volume_name_buffer != nullptr && volume_name_size > 0u) {
+    const int max_vol = volume_name_size > static_cast<DWORD>(INT_MAX)
+                            ? INT_MAX
+                            : static_cast<int>(volume_name_size);
+    utf8_to_wchar_buf(volname_ ? volname_ : DEFAULT_FUSE_VOLUME_NAME,
+                      volume_name_buffer, max_vol);
+  }
 
-  if (fsname_)
-    utf8_to_wchar_buf(fsname_, file_system_name_buffer, file_system_name_size);
-  else
-    utf8_to_wchar_buf(DEFAULT_FUSE_FILESYSTEM_NAME, file_system_name_buffer,
-                      file_system_name_size);
+  if (file_system_name_buffer != nullptr && file_system_name_size > 0u) {
+    const int max_fs = file_system_name_size > static_cast<DWORD>(INT_MAX)
+                           ? INT_MAX
+                           : static_cast<int>(file_system_name_size);
+    utf8_to_wchar_buf(fsname_ ? fsname_ : DEFAULT_FUSE_FILESYSTEM_NAME,
+                      file_system_name_buffer, max_fs);
+  }
 
   return 0;
 }

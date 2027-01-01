@@ -141,8 +141,13 @@ typedef struct _DOKAN_INSTANCE {
   LONG UnmountedCalled;
   /** Non-zero once CachedVolumeSerialNumber holds a valid volume serial. */
   volatile LONG VolumeSerialCached;
-  /** Cached volume serial number populated from GetVolumeInformation. */
-  volatile LONG CachedVolumeSerialNumber;
+  /**
+   * Cached 64-bit volume serial number populated from GetVolumeInformation.
+   * Accessed via Interlocked*64, so DOKAN_INSTANCE must be 8-byte aligned
+   * (guaranteed by malloc in NewDokanInstance; stack callers on Win32 must
+   * explicitly align or heap-allocate).
+   */
+  volatile LONG64 CachedVolumeSerialNumber;
   /** Shared per-mount table tracking current cached paths for open handles. */
   DOKAN_FILENAME_TABLE FileNameTable;
   /** Per-mount sharded table mapping opaque OpenIds to live DOKAN_OPEN_INFO. */
@@ -449,10 +454,10 @@ ACCESS_MASK DokanResolveEffectiveAccess(ULONG Flags,
 VOID DokanFillFileId128(ULONG64 FileIndex, FILE_ID_128 *FileId);
 
 VOID DokanCacheVolumeSerialNumber(PDOKAN_INSTANCE DokanInstance,
-                                  ULONG VolumeSerialNumber);
+                                  ULONG64 VolumeSerialNumber);
 
 NTSTATUS DokanGetCachedVolumeSerialNumber(PDOKAN_IO_EVENT IoEvent,
-                                          PULONG VolumeSerialNumber);
+                                          PULONG64 VolumeSerialNumber);
 
 BOOL DokanMount(PDOKAN_INSTANCE DokanInstance,
                 PDOKAN_OPTIONS DokanOptions);

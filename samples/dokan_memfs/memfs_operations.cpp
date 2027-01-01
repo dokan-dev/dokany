@@ -543,19 +543,20 @@ memfs_setvaliddatalength(LPCWSTR file_name, LONGLONG valid_data_length,
   return handle->stream->set_valid_data_length(valid_data_length);
 }
 
-static NTSTATUS DOKAN_CALLBACK
-memfs_lockfile(LPCWSTR file_name, LONGLONG byte_offset, LONGLONG length,
-               const DOKAN_FILE_INFO * /*dokan_file_info*/) {
-  spdlog::info(L"LockFile: {} ByteOffset={} Length={}", file_name, byte_offset,
-               length);
+static NTSTATUS DOKAN_CALLBACK memfs_lockfile(
+    LPCWSTR file_name, ULONGLONG byte_offset, ULONGLONG length, ULONG key,
+    ULONG lock_flags, const DOKAN_FILE_INFO * /*dokan_file_info*/) {
+  spdlog::info(
+      L"LockFile: {} ByteOffset={} Length={} Key={:#x} LockFlags={:#x}",
+      file_name, byte_offset, length, key, lock_flags);
   return STATUS_NOT_IMPLEMENTED;
 }
 
 static NTSTATUS DOKAN_CALLBACK
-memfs_unlockfile(LPCWSTR file_name, LONGLONG byte_offset, LONGLONG length,
-                 const DOKAN_FILE_INFO * /*dokan_file_info*/) {
-  spdlog::info(L"UnlockFile: {} ByteOffset={} Length={}", file_name,
-               byte_offset, length);
+memfs_unlockfile(LPCWSTR file_name, ULONGLONG byte_offset, ULONGLONG length,
+                 ULONG key, const DOKAN_FILE_INFO * /*dokan_file_info*/) {
+  spdlog::info(L"UnlockFile: {} ByteOffset={} Length={} Key={:#x}", file_name,
+               byte_offset, length, key);
   return STATUS_NOT_IMPLEMENTED;
 }
 
@@ -580,28 +581,28 @@ static NTSTATUS DOKAN_CALLBACK memfs_getdiskfreespace(
 // memfs honors per-request SL_CASE_SENSITIVE (DokanFileInfo->CaseSensitive) as
 // well as mount-wide /b, alongside case preservation, persistent ACLs, and
 // alternate streams.
-static NTSTATUS DOKAN_CALLBACK memfs_getvolumeinformation(
-    LPWSTR volume_name_buffer, DWORD volume_name_size,
-    LPDWORD volume_serial_number, LPDWORD maximum_component_length,
-    LPDWORD filesystem_flags, LPWSTR filesystem_name_buffer,
-    DWORD filesystem_name_size, const DOKAN_FILE_INFO * /*dokan_file_info*/) {
+static NTSTATUS DOKAN_CALLBACK
+memfs_getvolumeinformation(DOKAN_VOLUME_INFORMATION *volume_info,
+                           const DOKAN_FILE_INFO * /*dokan_file_info*/) {
   spdlog::info(L"GetVolumeInformation");
-  if (volume_name_buffer != nullptr && volume_name_size > 0) {
-    wcscpy_s(volume_name_buffer, volume_name_size, L"Dokan MemFS");
+  if (volume_info == nullptr) {
+    return STATUS_INVALID_PARAMETER;
   }
-  if (volume_serial_number != nullptr) {
-    *volume_serial_number = kVolumeSerial;
+  if (volume_info->VolumeNameBuffer != nullptr &&
+      volume_info->VolumeNameSize > 0u) {
+    wcsncpy_s(volume_info->VolumeNameBuffer, volume_info->VolumeNameSize,
+              L"Dokan MemFS", _TRUNCATE);
   }
-  if (maximum_component_length != nullptr) {
-    *maximum_component_length = static_cast<DWORD>(kMaxComponentLength);
-  }
-  if (filesystem_flags != nullptr) {
-    *filesystem_flags = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
-                        FILE_UNICODE_ON_DISK | FILE_PERSISTENT_ACLS |
-                        FILE_SUPPORTS_REMOTE_STORAGE | FILE_NAMED_STREAMS;
-  }
-  if (filesystem_name_buffer != nullptr && filesystem_name_size > 0) {
-    wcscpy_s(filesystem_name_buffer, filesystem_name_size, L"NTFS");
+  volume_info->VolumeSerialNumber = kVolumeSerial;
+  volume_info->MaximumComponentLength = static_cast<ULONG>(kMaxComponentLength);
+  volume_info->FileSystemFlags =
+      FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
+      FILE_UNICODE_ON_DISK | FILE_PERSISTENT_ACLS |
+      FILE_SUPPORTS_REMOTE_STORAGE | FILE_NAMED_STREAMS;
+  if (volume_info->FileSystemNameBuffer != nullptr &&
+      volume_info->FileSystemNameSize > 0u) {
+    wcsncpy_s(volume_info->FileSystemNameBuffer,
+              volume_info->FileSystemNameSize, L"NTFS", _TRUNCATE);
   }
   return STATUS_SUCCESS;
 }

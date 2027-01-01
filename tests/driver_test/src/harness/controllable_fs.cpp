@@ -1384,16 +1384,25 @@ NTSTATUS ControllableFs::HandleGetDiskFreeSpace(PULONGLONG free_bytes,
 }
 
 NTSTATUS ControllableFs::HandleGetVolumeInfo(
-    LPWSTR volume_name, DWORD volume_name_size, LPDWORD volume_serial,
-    LPDWORD max_component, LPDWORD fs_flags, LPWSTR fs_name, DWORD fs_name_size,
-    const DOKAN_FILE_INFO *info) {
+    DOKAN_VOLUME_INFORMATION *volume_info, const DOKAN_FILE_INFO *info) {
   UNREFERENCED_PARAMETER(info);
+  if (volume_info == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
   ScopedSrwShared guard(&data_lock_);
-  CopyWideStringTrunc(volume_name, volume_name_size, volume_label_);
-  *volume_serial = kVolumeSerial;
-  *max_component = kMaxComponentLen;
-  *fs_flags = kDefaultFsFlags;
-  CopyWideStringTrunc(fs_name, fs_name_size, L"NTFS");
+  if (volume_info->VolumeNameBuffer != nullptr &&
+      volume_info->VolumeNameSize > 0u) {
+    CopyWideStringTrunc(volume_info->VolumeNameBuffer,
+                        volume_info->VolumeNameSize, volume_label_);
+  }
+  volume_info->VolumeSerialNumber = kVolumeSerial;
+  volume_info->MaximumComponentLength = kMaxComponentLen;
+  volume_info->FileSystemFlags = kDefaultFsFlags;
+  if (volume_info->FileSystemNameBuffer != nullptr &&
+      volume_info->FileSystemNameSize > 0u) {
+    CopyWideStringTrunc(volume_info->FileSystemNameBuffer,
+                        volume_info->FileSystemNameSize, L"NTFS");
+  }
   return STATUS_SUCCESS;
 }
 
@@ -1559,50 +1568,61 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetAllocationSize(
 }
 
 NTSTATUS ControllableFs::HandleLockOp(FsOp op, LPCWSTR file_name,
-                                      LONGLONG byte_offset, LONGLONG length,
+                                      ULONGLONG byte_offset, ULONGLONG length,
+                                      ULONG key, ULONG lock_flags,
                                       const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(&active_ops_[static_cast<size_t>(op)]);
-  const uint32_t clamped_len =
-      (length <= 0)
-          ? 0u
-          : static_cast<uint32_t>((
-                std::min<LONGLONG>)(length,
-                                    static_cast<LONGLONG>((std::numeric_limits<
-                                                           uint32_t>::max)())));
-  NTSTATUS hook_status = STATUS_SUCCESS;
-  if (RunHook(op, file_name, info, &hook_status, byte_offset, clamped_len)) {
-    return hook_status;
+  if (OpHook hook = LookupHook(op)) {
+    const uint32_t clamped_len = static_cast<uint32_t>(
+        (std::min<ULONGLONG>)(length,
+                              static_cast<ULONGLONG>(
+                                  (std::numeric_limits<uint32_t>::max)())));
+    OpContext ctx = MakeOpContext(op, file_name, info);
+    ctx.offset = static_cast<int64_t>(byte_offset);
+    ctx.length = clamped_len;
+    ctx.lock_offset = byte_offset;
+    ctx.lock_length = length;
+    ctx.lock_key = key;
+    ctx.lock_flags = lock_flags;
+    NTSTATUS hook_status = STATUS_SUCCESS;
+    if (hook(ctx, &hook_status)) {
+      return hook_status;
+    }
   }
   return STATUS_NOT_IMPLEMENTED;
 }
 
-NTSTATUS ControllableFs::HandleLockFile(LPCWSTR file_name, LONGLONG byte_offset,
-                                        LONGLONG length,
+NTSTATUS ControllableFs::HandleLockFile(LPCWSTR file_name,
+                                        ULONGLONG byte_offset, ULONGLONG length,
+                                        ULONG key, ULONG lock_flags,
                                         const DOKAN_FILE_INFO *info) {
-  return HandleLockOp(FsOp::kLockFile, file_name, byte_offset, length, info);
+  return HandleLockOp(FsOp::kLockFile, file_name, byte_offset, length, key,
+                      lock_flags, info);
 }
 
 NTSTATUS ControllableFs::HandleUnlockFile(LPCWSTR file_name,
-                                          LONGLONG byte_offset, LONGLONG length,
+                                          ULONGLONG byte_offset,
+                                          ULONGLONG length, ULONG key,
                                           const DOKAN_FILE_INFO *info) {
-  return HandleLockOp(FsOp::kUnlockFile, file_name, byte_offset, length, info);
+  return HandleLockOp(FsOp::kUnlockFile, file_name, byte_offset, length, key,
+                      /*lock_flags=*/0u, info);
 }
 
-NTSTATUS DOKAN_CALLBACK
-ControllableFs::ThunkLockFile(LPCWSTR file_name, LONGLONG byte_offset,
-                              LONGLONG length, const DOKAN_FILE_INFO *info) {
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkLockFile(
+    LPCWSTR file_name, ULONGLONG byte_offset, ULONGLONG length, ULONG key,
+    ULONG lock_flags, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
-  return (self != nullptr)
-             ? self->HandleLockFile(file_name, byte_offset, length, info)
-             : STATUS_DEVICE_REMOVED;
+  return (self != nullptr) ? self->HandleLockFile(file_name, byte_offset,
+                                                  length, key, lock_flags, info)
+                           : STATUS_DEVICE_REMOVED;
 }
 
-NTSTATUS DOKAN_CALLBACK
-ControllableFs::ThunkUnlockFile(LPCWSTR file_name, LONGLONG byte_offset,
-                                LONGLONG length, const DOKAN_FILE_INFO *info) {
+NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkUnlockFile(
+    LPCWSTR file_name, ULONGLONG byte_offset, ULONGLONG length, ULONG key,
+    const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr)
-             ? self->HandleUnlockFile(file_name, byte_offset, length, info)
+             ? self->HandleUnlockFile(file_name, byte_offset, length, key, info)
              : STATUS_DEVICE_REMOVED;
 }
 
@@ -1617,15 +1637,10 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetDiskFreeSpace(
 }
 
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetVolumeInfo(
-    LPWSTR volume_name, DWORD volume_name_size, LPDWORD volume_serial,
-    LPDWORD max_component, LPDWORD fs_flags, LPWSTR fs_name, DWORD fs_name_size,
-    const DOKAN_FILE_INFO *info) {
+    DOKAN_VOLUME_INFORMATION *volume_info, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
-  return (self != nullptr)
-             ? self->HandleGetVolumeInfo(volume_name, volume_name_size,
-                                         volume_serial, max_component, fs_flags,
-                                         fs_name, fs_name_size, info)
-             : STATUS_DEVICE_REMOVED;
+  return (self != nullptr) ? self->HandleGetVolumeInfo(volume_info, info)
+                           : STATUS_DEVICE_REMOVED;
 }
 
 NTSTATUS DOKAN_CALLBACK

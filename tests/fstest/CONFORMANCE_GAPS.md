@@ -990,8 +990,9 @@ and managing per-file GUID Object IDs via Object ID FSCTLs (reporting
 binary 8/16-byte IDs to user mode), while
 `DokanVolumeUserFsRequest` (`sys/fscontrol.c`) returns
 `STATUS_INVALID_DEVICE_REQUEST` (`ERROR_INVALID_FUNCTION`) for all Object ID
-FSCTLs, and both `DokanFsVolumeInformation` (`dokan/volume.c:177`) and
-`DokanQueryPreStartVolumeInformation` (`sys/volume.c:98`) hardcode
+FSCTLs. `DokanFsVolumeInformation` (`dokan/volume.c`) propagates
+`DOKAN_VOLUME_INFORMATION.SupportsObjects`, while `memfs` and `mirror` leave it
+`FALSE` and `DokanQueryPreStartVolumeInformation` (`sys/volume.c:98`) hardcodes
 `FileFsVolumeInformation.SupportsObjects` to `FALSE`.
 
 **Covered Tests:**
@@ -1171,10 +1172,12 @@ against NTFS on Windows 10 build 19045 and Windows 11 build 26200),
 timestamp for the mounted volume.
 
 **Observed Dokan Behavior:**
-Both `DokanFsVolumeInformation` (`dokan/volume.c:175`) and
+`DokanFsVolumeInformation` (`dokan/volume.c`) propagates
+`DOKAN_VOLUME_INFORMATION.VolumeCreationTime` when
+`DOKAN_VOLUME_INFO_HAS_CREATION_TIME` is set (and reports `0` otherwise), while
+`memfs` and `mirror` leave `DOKAN_VOLUME_INFO_HAS_CREATION_TIME` clear and
 `DokanQueryPreStartVolumeInformation` (`sys/volume.c:94`) unconditionally
-assign `VolumeCreationTime.QuadPart = 0`, and `DOKAN_OPERATIONS` provides no
-field to report a volume creation time.
+assigns `VolumeCreationTime.QuadPart = 0`.
 
 **Covered Tests:**
 

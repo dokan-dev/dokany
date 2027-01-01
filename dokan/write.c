@@ -29,14 +29,8 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <stddef.h>
 #include <stdint.h>
 
-C_ASSERT(DOKAN_WRITE_RESULT_HAS_END_OFFSET == (1u << 0));
-C_ASSERT(DOKAN_WRITE_RESULT_HAS_SIZES == (1u << 1));
-C_ASSERT(DOKAN_WRITE_RESULT_GROWTH_KNOWN == (1u << 2));
-C_ASSERT(DOKAN_WRITE_RESULT_EOF_EXTENDED == (1u << 3));
-C_ASSERT(DOKAN_WRITE_RESULT_HAS_END_OFFSET == DOKAN_WRITE_REPLY_HAS_END_OFFSET);
-C_ASSERT(DOKAN_WRITE_RESULT_HAS_SIZES == DOKAN_WRITE_REPLY_HAS_SIZES);
-C_ASSERT(DOKAN_WRITE_RESULT_GROWTH_KNOWN == DOKAN_WRITE_REPLY_GROWTH_KNOWN);
-C_ASSERT(DOKAN_WRITE_RESULT_EOF_EXTENDED == DOKAN_WRITE_REPLY_EOF_EXTENDED);
+// Public-struct ABI layout and sys/public.h flag parity assertions live in
+// dokan_abi_static_asserts.c; keep the Layer 1 core/irp_math.h parity checks.
 C_ASSERT(DOKAN_WRITE_RESULT_HAS_END_OFFSET ==
          DOKAN_CORE_WRITE_REPLY_HAS_END_OFFSET);
 C_ASSERT(DOKAN_WRITE_RESULT_HAS_SIZES == DOKAN_CORE_WRITE_REPLY_HAS_SIZES);
@@ -44,20 +38,6 @@ C_ASSERT(DOKAN_WRITE_RESULT_GROWTH_KNOWN ==
          DOKAN_CORE_WRITE_REPLY_GROWTH_KNOWN);
 C_ASSERT(DOKAN_WRITE_RESULT_EOF_EXTENDED ==
          DOKAN_CORE_WRITE_REPLY_EOF_EXTENDED);
-C_ASSERT(sizeof(DOKAN_WRITE_RESULT) == DOKAN_WRITE_RESULT_V3_0_SIZE);
-C_ASSERT(sizeof(DOKAN_WRITE_RESULT) == 40u);
-C_ASSERT((sizeof(DOKAN_WRITE_RESULT) & 7u) == 0u);
-_Static_assert(_Alignof(DOKAN_WRITE_RESULT) == 8u,
-               "DOKAN_WRITE_RESULT must be 8-byte aligned");
-C_ASSERT(offsetof(DOKAN_WRITE_RESULT, StructSize) == 0u);
-C_ASSERT(offsetof(DOKAN_WRITE_RESULT, Flags) == 4u);
-C_ASSERT(offsetof(DOKAN_WRITE_RESULT, BytesWritten) == 8u);
-C_ASSERT(offsetof(DOKAN_WRITE_RESULT, Reserved0) == 12u);
-C_ASSERT(offsetof(DOKAN_WRITE_RESULT, EndOffset) == 16u);
-C_ASSERT(offsetof(DOKAN_WRITE_RESULT, EndOfFile) == 24u);
-C_ASSERT(offsetof(DOKAN_WRITE_RESULT, AllocationSize) == 32u);
-C_ASSERT(offsetof(DOKAN_WRITE_RESULT, AllocationSize) + sizeof(LARGE_INTEGER) ==
-         sizeof(DOKAN_WRITE_RESULT));
 
 DWORD SendWriteRequest(PDOKAN_IO_EVENT IoEvent, ULONG WriteEventContextLength,
                        PDOKAN_IO_BATCH *WriteIoBatch) {

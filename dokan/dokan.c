@@ -58,101 +58,14 @@ C_ASSERT(DOKAN_MINIMUM_COMPATIBLE_VERSION == 0x00030000u);
 C_ASSERT(DOKAN_VERSION_MAJOR(DOKAN_VERSION) == 3u);
 C_ASSERT(DOKAN_VERSION >= DOKAN_MINIMUM_COMPATIBLE_VERSION);
 
-C_ASSERT(DOKAN_OPTION_POSIX_UNLINK_RENAME == DOKAN_EVENT_POSIX_UNLINK_RENAME);
-C_ASSERT(DOKAN_OPTION_PRIVATE_MASK == DOKAN_EVENT_PRIVATE_MASK);
-C_ASSERT((DOKAN_OPTION_VALID_STANDARD_MASK & DOKAN_OPTION_PRIVATE_MASK) ==
-         0ULL);
+// Full public-struct ABI layout and option/feature parity assertions live in
+// dokan_abi_static_asserts.c; keep the DLL-local feature-mask check and the
+// prefix-size guards for the ValidateAndCopy* memcpy calls below.
 C_ASSERT((DOKAN_DLL_SUPPORTED_STANDARD_FEATURES & DOKAN_FEATURE_PRIVATE_MASK) ==
          0ULL);
-
 C_ASSERT(sizeof(DOKAN_INIT_OPTIONS) == DOKAN_INIT_OPTIONS_V3_0_SIZE);
-C_ASSERT(sizeof(DOKAN_INIT_OPTIONS) == 8u + 2u * sizeof(PVOID));
-C_ASSERT(offsetof(DOKAN_INIT_OPTIONS, LogContext) + sizeof(PVOID) ==
-         sizeof(DOKAN_INIT_OPTIONS));
-
 C_ASSERT(sizeof(DOKAN_OPTIONS) == DOKAN_OPTIONS_V3_0_SIZE);
-C_ASSERT(sizeof(DOKAN_OPTIONS) == 64u + 6u * sizeof(PVOID));
-C_ASSERT((sizeof(DOKAN_OPTIONS) & 7u) == 0u);
-C_ASSERT(offsetof(DOKAN_OPTIONS, StructSize) == 0u);
-C_ASSERT(offsetof(DOKAN_OPTIONS, Version) == 4u);
-C_ASSERT(offsetof(DOKAN_OPTIONS, Options) == 8u);
-C_ASSERT(offsetof(DOKAN_OPTIONS, GlobalContext) == 16u);
-C_ASSERT(offsetof(DOKAN_OPTIONS, RequestedFeatures) == 24u);
-C_ASSERT(offsetof(DOKAN_OPTIONS, RequiredFeatures) == 32u);
-C_ASSERT(offsetof(DOKAN_OPTIONS, Timeout) == 40u);
-C_ASSERT(offsetof(DOKAN_OPTIONS, AllocationUnitSize) == 44u);
-C_ASSERT(offsetof(DOKAN_OPTIONS, SectorSize) == 48u);
-C_ASSERT(offsetof(DOKAN_OPTIONS, VolumeSecurityDescriptorLength) == 52u);
-C_ASSERT(offsetof(DOKAN_OPTIONS, LogLevel) == 56u);
-C_ASSERT(offsetof(DOKAN_OPTIONS, SingleThread) == 60u);
-C_ASSERT(offsetof(DOKAN_OPTIONS, Reserved0) == 61u);
-C_ASSERT(offsetof(DOKAN_OPTIONS, MountPoint) == 64u);
-C_ASSERT(offsetof(DOKAN_OPTIONS, UNCName) == 64u + sizeof(PVOID));
-C_ASSERT(offsetof(DOKAN_OPTIONS, VolumeSecurityDescriptor) ==
-         64u + 2u * sizeof(PVOID));
-C_ASSERT(offsetof(DOKAN_OPTIONS, LogCallback) == 64u + 3u * sizeof(PVOID));
-C_ASSERT(offsetof(DOKAN_OPTIONS, LogContext) == 64u + 4u * sizeof(PVOID));
-C_ASSERT(offsetof(DOKAN_OPTIONS, ReservedPtr) == 64u + 5u * sizeof(PVOID));
-C_ASSERT(offsetof(DOKAN_OPTIONS, ReservedPtr) + sizeof(PVOID) ==
-         sizeof(DOKAN_OPTIONS));
-
 C_ASSERT(sizeof(DOKAN_OPERATIONS) == DOKAN_OPERATIONS_V3_0_SIZE);
-C_ASSERT(sizeof(DOKAN_OPERATIONS) == 8u + 24u * sizeof(void *));
-C_ASSERT(offsetof(DOKAN_OPERATIONS, StructSize) == 0u);
-C_ASSERT(offsetof(DOKAN_OPERATIONS, Reserved0) == 4u);
-C_ASSERT(offsetof(DOKAN_OPERATIONS, ZwCreateFile) == 8u);
-C_ASSERT(offsetof(DOKAN_OPERATIONS, FindStreams) + sizeof(void *) ==
-         sizeof(DOKAN_OPERATIONS));
-
-C_ASSERT(DOKAN_DISK_FILE_SYSTEM == 0u);
-C_ASSERT(DOKAN_NETWORK_FILE_SYSTEM == 1u);
-C_ASSERT(sizeof(DOKAN_MOUNT_POINT_INFO) == DOKAN_MOUNT_POINT_INFO_V3_0_SIZE);
-C_ASSERT(sizeof(DOKAN_MOUNT_POINT_INFO) == 24u + 4u * sizeof(PVOID));
-C_ASSERT((sizeof(DOKAN_MOUNT_POINT_INFO) & 7u) == 0u);
-_Static_assert(_Alignof(DOKAN_MOUNT_POINT_INFO) == 8u,
-               "DOKAN_MOUNT_POINT_INFO must be 8-byte aligned");
-C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, StructSize) == 0u);
-C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, NextEntryOffset) == 4u);
-C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, Type) == 8u);
-C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, SessionId) == 12u);
-C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, MountOptions) == 16u);
-C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, MountPoint) == 24u);
-C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, UNCName) == 24u + sizeof(PVOID));
-C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, DeviceName) ==
-         24u + 2u * sizeof(PVOID));
-C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, ReservedPtr) ==
-         24u + 3u * sizeof(PVOID));
-C_ASSERT(offsetof(DOKAN_MOUNT_POINT_INFO, ReservedPtr) + sizeof(PVOID) ==
-         sizeof(DOKAN_MOUNT_POINT_INFO));
-
-C_ASSERT(DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED == (1u << 0));
-C_ASSERT(DOKAN_FILE_INFO_FLAG_CHILD_PROBE == (1u << 1));
-C_ASSERT(DOKAN_FILE_INFO_FLAG_NESTED == (1u << 2));
-C_ASSERT(DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE == (1u << 3));
-C_ASSERT(sizeof(DOKAN_FILE_INFO) == DOKAN_FILE_INFO_V3_0_SIZE);
-C_ASSERT(sizeof(DOKAN_FILE_INFO) == 48u + 2u * sizeof(PVOID));
-C_ASSERT((sizeof(DOKAN_FILE_INFO) & 7u) == 0u);
-_Static_assert(_Alignof(DOKAN_FILE_INFO) == 8u,
-               "DOKAN_FILE_INFO must be 8-byte aligned");
-C_ASSERT(offsetof(DOKAN_FILE_INFO, StructSize) == 0u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, Flags) == 4u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, Context) == 8u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, DokanContext) == 16u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, FcbId) == 24u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, ProcessId) == 32u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, LockKey) == 36u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, IsDirectory) == 40u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, DeletePending) == 41u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, PagingIo) == 42u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, SynchronousIo) == 43u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, Nocache) == 44u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, WriteToEndOfFile) == 45u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, CaseSensitive) == 46u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, Reserved0) == 47u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, DokanOptions) == 48u);
-C_ASSERT(offsetof(DOKAN_FILE_INFO, ReservedPtr) == 48u + sizeof(PVOID));
-C_ASSERT(offsetof(DOKAN_FILE_INFO, ReservedPtr) + sizeof(PVOID) ==
-         sizeof(DOKAN_FILE_INFO));
 // EVENT_DRIVER_INFO.DeviceName (up to 63 WCHARs + NUL) always fits with
 // "\\." (GetRawDeviceName) or "\??" + "\" (CreateMountPoint) in MAX_PATH.
 C_ASSERT(ARRAYSIZE(((PEVENT_DRIVER_INFO)0)->DeviceName) + 4u <= MAX_PATH);

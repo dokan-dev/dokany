@@ -1386,6 +1386,174 @@ typedef struct _DOKAN_MUTATION_RESULT {
 #define DOKAN_MUTATION_RESULT_V3_0_SIZE 32u
 
 /**
+ * \defgroup DOKAN_VOLUME_INFO_FLAG DOKAN_VOLUME_INFO_FLAG
+ * \brief Flags set by \ref DOKAN_OPERATIONS.GetVolumeInformation in
+ *        \ref DOKAN_VOLUME_INFORMATION.Flags.
+ */
+/** @{ */
+
+/**
+ * Indicates that \ref DOKAN_VOLUME_INFORMATION.VolumeCreationTime is populated
+ * and should be reported in \c FILE_FS_VOLUME_INFORMATION.VolumeCreationTime.
+ * When clear, \c VolumeCreationTime must remain \c 0 and \c 0 is reported.
+ */
+#define DOKAN_VOLUME_INFO_HAS_CREATION_TIME (1u << 0)
+
+/** @} */
+
+/**
+ * \struct DOKAN_VOLUME_INFORMATION
+ * \brief Extensible volume and file system metadata buffer passed to
+ *        \ref DOKAN_OPERATIONS.GetVolumeInformation.
+ *
+ * Before invoking \ref DOKAN_OPERATIONS.GetVolumeInformation, the Dokan library
+ * zero-initializes this structure, sets
+ * \ref DOKAN_VOLUME_INFORMATION.StructSize to
+ * \c sizeof(DOKAN_VOLUME_INFORMATION), and populates
+ * \ref DOKAN_VOLUME_INFORMATION.VolumeNameBuffer /
+ * \ref DOKAN_VOLUME_INFORMATION.VolumeNameSize and
+ * \ref DOKAN_VOLUME_INFORMATION.FileSystemNameBuffer /
+ * \ref DOKAN_VOLUME_INFORMATION.FileSystemNameSize with zero-initialized,
+ * library-owned \c WCHAR buffers.
+ *
+ * Callbacks must preserve \c StructSize and the four library-owned buffer
+ * pointer and capacity fields, and must not unconditionally call
+ * `ZeroMemory(VolumeInfo, sizeof(*VolumeInfo))`, which clears \c StructSize and
+ * the buffer descriptors and would write past the buffer supplied by an older
+ * 3.x library. Callbacks compiled against a newer 3.x header must check
+ * \ref DOKAN_VOLUME_INFORMATION.StructSize before reading or writing any future
+ * 3.x tail field.
+ *
+ * On \c STATUS_SUCCESS, the library rejects a modified \c StructSize, unknown
+ * \c Flags bits, a non-zero \c VolumeCreationTime when
+ * \ref DOKAN_VOLUME_INFO_HAS_CREATION_TIME is clear, any non-zero byte in
+ * \c Reserved0, modified buffer pointer/capacity fields, or a non-\c NULL name
+ * buffer lacking a terminating NUL within its \c WCHAR capacity with
+ * \c STATUS_INVALID_PARAMETER (without caching \c VolumeSerialNumber).
+ */
+typedef struct _DOKAN_VOLUME_INFORMATION {
+  /**
+   * Size of this structure, in bytes (at least
+   * \ref DOKAN_VOLUME_INFORMATION_V3_0_SIZE; initialized to
+   * \c sizeof(DOKAN_VOLUME_INFORMATION) by the loaded library). Must be
+   * preserved by the callback.
+   */
+  ULONG StructSize;
+  /**
+   * Bitmask of \ref DOKAN_VOLUME_INFO_FLAG values. Only
+   * \ref DOKAN_VOLUME_INFO_HAS_CREATION_TIME is valid in 3.0.0; unknown bits
+   * are rejected with \c STATUS_INVALID_PARAMETER.
+   */
+  ULONG Flags;
+  /**
+   * 64-bit volume serial number. Cached per mounted instance after a validated
+   * \c STATUS_SUCCESS reply: the full 64 bits are returned in
+   * \c FILE_ID_INFORMATION.VolumeSerialNumber, while the low 32 bits
+   * (`(ULONG)VolumeSerialNumber`) are returned in
+   * \c FILE_FS_VOLUME_INFORMATION.VolumeSerialNumber.
+   */
+  ULONG64 VolumeSerialNumber;
+  /**
+   * Volume creation timestamp (100-nanosecond intervals since
+   * 1601-01-01 UTC, per \c FILE_FS_VOLUME_INFORMATION) when
+   * \ref DOKAN_VOLUME_INFO_HAS_CREATION_TIME is set; must remain \c 0 when that
+   * flag is clear.
+   */
+  LARGE_INTEGER VolumeCreationTime;
+  /**
+   * Maximum length, in \c WCHAR code units, of a single file name component
+   * supported by the file system (returned in
+   * \c FILE_FS_ATTRIBUTE_INFORMATION.MaximumComponentNameLength).
+   */
+  ULONG MaximumComponentLength;
+  /**
+   * File system capability flags (such as \c FILE_CASE_PRESERVED_NAMES and
+   * \c FILE_UNICODE_ON_DISK) returned in
+   * \c FILE_FS_ATTRIBUTE_INFORMATION.FileSystemAttributes.
+   * \c FILE_READ_ONLY_VOLUME is automatically added when
+   * \ref DOKAN_OPTION_WRITE_PROTECT is set.
+   */
+  ULONG FileSystemFlags;
+  /**
+   * Library-supplied capacity of \ref VolumeNameBuffer in \c WCHAR code units,
+   * including the terminating NUL (\c 0 if and only if \ref VolumeNameBuffer is
+   * \c NULL). Must be preserved by the callback.
+   */
+  ULONG VolumeNameSize;
+  /**
+   * Library-supplied capacity of \ref FileSystemNameBuffer in \c WCHAR code
+   * units, including the terminating NUL (\c 0 if and only if
+   * \ref FileSystemNameBuffer is \c NULL). Must be preserved by the callback.
+   */
+  ULONG FileSystemNameSize;
+  /**
+   * Non-zero if the file system supports object-oriented file system objects
+   * (normalized to \c TRUE or \c FALSE in
+   * \c FILE_FS_VOLUME_INFORMATION.SupportsObjects).
+   */
+  BOOLEAN SupportsObjects;
+  /** Reserved for future 3.x use. All 7 bytes must remain \c 0. */
+  UCHAR Reserved0[7];
+  /**
+   * Optional library-owned, zero-initialized buffer receiving the
+   * NUL-terminated volume label (up to `VolumeNameSize - 1` \c WCHAR code units
+   * plus NUL), or \c NULL when \ref VolumeNameSize is \c 0. The pointer itself
+   * must be preserved by the callback.
+   */
+  LPWSTR VolumeNameBuffer;
+  /**
+   * Optional library-owned, zero-initialized buffer receiving the
+   * NUL-terminated file system name (up to `FileSystemNameSize - 1` \c WCHAR
+   * code units plus NUL), or \c NULL when \ref FileSystemNameSize is \c 0. The
+   * pointer itself must be preserved by the callback.
+   */
+  LPWSTR FileSystemNameBuffer;
+} DOKAN_VOLUME_INFORMATION, *PDOKAN_VOLUME_INFORMATION;
+
+#if defined(_WIN64) || defined(__LP64__)
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_VOLUME_INFORMATION layout
+ * (56 bytes on 32-bit targets, 64 bytes on 64-bit targets).
+ */
+#define DOKAN_VOLUME_INFORMATION_V3_0_SIZE 64u
+#else
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_VOLUME_INFORMATION layout
+ * (56 bytes on 32-bit targets, 64 bytes on 64-bit targets).
+ */
+#define DOKAN_VOLUME_INFORMATION_V3_0_SIZE 56u
+#endif
+
+/**
+ * \defgroup DOKAN_LOCK_FLAG DOKAN_LOCK_FLAG
+ * \brief Flags passed to \ref DOKAN_OPERATIONS.LockFile in \c LockFlags.
+ *
+ * Note that these bit positions are intentionally distinct from Win32
+ * \c LOCKFILE_* and WDK \c SL_* lock flags (whose exclusive and
+ * fail-immediately bits are in the opposite order); always test the
+ * \c DOKAN_LOCK_* constants rather than forwarding \c LockFlags directly.
+ */
+/** @{ */
+
+/**
+ * Request an exclusive byte-range lock. When clear, a shared lock is requested.
+ */
+#define DOKAN_LOCK_EXCLUSIVE (1u << 0)
+
+/**
+ * Fail immediately (typically with \c STATUS_LOCK_NOT_GRANTED) if the requested
+ * byte-range lock cannot be acquired without waiting. When clear, the caller
+ * requested a blocking lock wait; in 3.0.0, however,
+ * \ref DOKAN_OPERATIONS.LockFile is synchronous with no cancellation
+ * notification (#1386) and remains subject to caller cancellation and
+ * \ref DOKAN_OPTIONS.Timeout (see \ref DOKAN_OPERATIONS.LockFile for blocking
+ * caveats).
+ */
+#define DOKAN_LOCK_FAIL_IMMEDIATELY (1u << 1)
+
+/** @} */
+
+/**
  * \struct DOKAN_MOUNT_POINT_INFO
  * \brief Extensible active Dokan mount point entry returned by
  *        \ref DokanGetMountPointList.
@@ -2000,10 +2168,11 @@ typedef struct _DOKAN_FILE_INFO {
    */
   ULONG ProcessId;
   /**
-   * Byte-range lock key slot. Currently always \c 0; reserved for
-   * \ref DOKAN_OPERATIONS.LockFile and \ref DOKAN_OPERATIONS.UnlockFile and
-   * for future 3.x \ref DOKAN_OPERATIONS.ReadFile and
-   * \ref DOKAN_OPERATIONS.WriteFile user-mode lock extensions.
+   * Byte-range lock key. Mirrors the \c Key parameter during
+   * \ref DOKAN_OPERATIONS.LockFile and \ref DOKAN_OPERATIONS.UnlockFile; always
+   * \c 0 on all other callbacks in 3.0.0 (reserved for future 3.x
+   * \ref DOKAN_OPERATIONS.ReadFile and \ref DOKAN_OPERATIONS.WriteFile
+   * user-mode lock extensions, #1571).
    */
   ULONG LockKey;
   /**
@@ -2271,6 +2440,11 @@ typedef struct _DOKAN_FIND_DATA {
    * only for the duration of the \ref PFillFindData call. Passing \c NULL or
    * an empty string fails the enumeration with \c STATUS_INVALID_PARAMETER;
    * exceeding 32767 WCHARs fails with \c STATUS_NAME_TOO_LONG.
+   *
+   * Per the 3.0.0 caller contract, directory-entry \c FileName values (and
+   * \c ShortName values on the wire) must not contain \c U+0000, backslash
+   * (\c U+005C), \c '/', or \c ':' (\c "." and \c ".." remain valid whole
+   * \c FileName entries).
    */
   LPCWSTR FileName;
   /**
@@ -2306,6 +2480,11 @@ typedef struct _DOKAN_FIND_DATA {
  * during that dispatch, and overrides a \c STATUS_SUCCESS,
  * \c STATUS_MORE_ENTRIES, \c STATUS_NO_MEMORY, or
  * \c STATUS_INSUFFICIENT_RESOURCES return from the callback.
+ *
+ * Per the 3.0.0 caller contract, each submitted entry's
+ * \ref DOKAN_FIND_DATA.FileName (and any \c ShortName on the wire) must not
+ * contain \c U+0000, backslash (\c U+005C), \c '/', or \c ':' (\c "." and
+ * \c ".." remain valid whole \c FileName entries).
  *
  * \param FindData Directory entry metadata to append (with
  *        \ref DOKAN_FIND_DATA.StructSize initialized).
@@ -3200,39 +3379,83 @@ typedef struct _DOKAN_OPERATIONS {
   /**
   * \brief LockFile Dokan API callback
   *
-  * Lock file at a specific offset and data length.
+  * Lock a byte range of a file at an unsigned 64-bit offset and length.
   * This is only used if \ref DOKAN_OPTION_FILELOCK_USER_MODE is enabled.
   *
+  * Offsets and lengths are unsigned 64-bit values (values `>= 2^63` are valid
+  * in NT byte-range locking and are forwarded without truncation). \a Key is
+  * also mirrored into \ref DOKAN_FILE_INFO.LockKey for the duration of the
+  * callback. \c STATUS_PENDING (reserved for future async completion, #1386)
+  * and any other non-zero \c NT_SUCCESS return value are rejected by the
+  * library with \c STATUS_INVALID_PARAMETER.
+  *
+  * In 3.0.0, this callback is synchronous and receives no cancellation
+  * notification (#1386). Waiting when \ref DOKAN_LOCK_FAIL_IMMEDIATELY is clear
+  * pins a dispatch worker thread (blocking every pull thread prevents
+  * subsequent \ref UnlockFile or \ref Cleanup requests from being dispatched,
+  * stalling the mount and unmount). The pending IRP also remains subject to
+  * caller cancellation (completing with \c STATUS_CANCELLED) and
+  * \ref DOKAN_OPTIONS.Timeout (completing with
+  * \c STATUS_INSUFFICIENT_RESOURCES); if the callback later returns
+  * \c STATUS_SUCCESS, that reply is discarded with no automatic unlock or
+  * rollback. Implementations should therefore fail immediately on contention
+  * (for example with \c STATUS_LOCK_NOT_GRANTED) or bound any wait below
+  * \ref DOKAN_OPTIONS.Timeout (noting that caller cancellation can still
+  * complete the IRP early without notifying the callback) until cancellable
+  * async dispatch is available (#1386).
+  *
   * \param FileName File path requested by the Kernel on the FileSystem.
-  * \param ByteOffset Offset from where the lock has to be continued.
-  * \param Length Data length to lock.
+  * \param ByteOffset Unsigned 64-bit starting byte offset of the range to lock.
+  * \param Length Unsigned 64-bit length, in bytes, of the range to lock.
+  * \param Key Caller-supplied NT byte-range lock key (also mirrored in
+  *        \ref DOKAN_FILE_INFO.LockKey).
+  * \param LockFlags Bitmask of \ref DOKAN_LOCK_FLAG values
+  *        (\ref DOKAN_LOCK_EXCLUSIVE, \ref DOKAN_LOCK_FAIL_IMMEDIATELY).
   * \param DokanFileInfo Information about the file.
-  * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result.
+  * \return \c STATUS_SUCCESS on success or a failing \c NTSTATUS appropriate to
+  *         the request result (for example \c STATUS_LOCK_NOT_GRANTED).
   * \see UnlockFile
   */
   NTSTATUS(DOKAN_CALLBACK *LockFile)(
       _In_ LPCWSTR FileName,
-      _In_ LONGLONG ByteOffset,
-      _In_ LONGLONG Length,
+      _In_ ULONGLONG ByteOffset,
+      _In_ ULONGLONG Length,
+      _In_ ULONG Key,
+      _In_ ULONG LockFlags,
       _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief UnlockFile Dokan API callback
   *
-  * Unlock file at a specific offset and data length.
+  * Unlock a single previously locked byte range of a file at an unsigned
+  * 64-bit offset and length (\c IRP_MN_UNLOCK_SINGLE).
   * This is only used if \ref DOKAN_OPTION_FILELOCK_USER_MODE is enabled.
+  * (\c IRP_MN_UNLOCK_ALL and \c IRP_MN_UNLOCK_ALL_BY_KEY currently complete
+  * with \c STATUS_NOT_IMPLEMENTED without invoking this callback.)
+  *
+  * Offsets and lengths are unsigned 64-bit values (values `>= 2^63` are valid
+  * in NT byte-range locking and are forwarded without truncation). \a Key is
+  * also mirrored into \ref DOKAN_FILE_INFO.LockKey for the duration of the
+  * callback. \c STATUS_PENDING (reserved for future async completion, #1386)
+  * and any other non-zero \c NT_SUCCESS return value are rejected by the
+  * library with \c STATUS_INVALID_PARAMETER.
   *
   * \param FileName File path requested by the Kernel on the FileSystem.
-  * \param ByteOffset Offset from where the lock has to be continued.
-  * \param Length Data length to lock.
+  * \param ByteOffset Unsigned 64-bit starting byte offset of the range to
+  *        unlock.
+  * \param Length Unsigned 64-bit length, in bytes, of the range to unlock.
+  * \param Key Caller-supplied NT byte-range lock key (also mirrored in
+  *        \ref DOKAN_FILE_INFO.LockKey).
   * \param DokanFileInfo Information about the file.
-  * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result.
+  * \return \c STATUS_SUCCESS on success or a failing \c NTSTATUS appropriate to
+  *         the request result (for example \c STATUS_RANGE_NOT_LOCKED).
   * \see LockFile
   */
   NTSTATUS(DOKAN_CALLBACK *UnlockFile)(
       _In_ LPCWSTR FileName,
-      _In_ LONGLONG ByteOffset,
-      _In_ LONGLONG Length,
+      _In_ ULONGLONG ByteOffset,
+      _In_ ULONGLONG Length,
+      _In_ ULONG Key,
       _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
@@ -3264,53 +3487,75 @@ typedef struct _DOKAN_OPERATIONS {
   /**
   * \brief GetVolumeInformation Dokan API callback
   *
-  * Retrieves information about the file system and volume associated with the specified root directory.
+  * Retrieves information about the file system and volume associated with the
+  * mounted root directory by populating the library-initialized
+  * \ref DOKAN_VOLUME_INFORMATION structure \a VolumeInfo.
   *
   * Like all callbacks after \ref ZwCreateFile, GetVolumeInformation cannot
   * modify \ref DOKAN_FILE_INFO.Context. Before this method is called,
   * \ref ZwCreateFile may not be called (likewise \ref Cleanup and
   * \ref CloseFile), in which case \ref DOKAN_FILE_INFO.Context is 0.
   *
-  * VolumeName length can be anything that fit in the provided buffer.
-  * But some Windows component expect it to be no longer than 32 characters
-  * that why it is recommended to set a value under this limit.
+  * Both \ref DOKAN_VOLUME_INFORMATION.VolumeNameSize and
+  * \ref DOKAN_VOLUME_INFORMATION.FileSystemNameSize specify the corresponding
+  * buffer capacity in \c WCHAR code units, including the terminating NUL
+  * (\c 0 if and only if the matching buffer pointer is \c NULL; currently
+  * \c MAX_PATH = 260 \c WCHARs each). Always check for non-\c NULL pointers and
+  * honor the supplied capacities.
   *
-  * FileSystemName could be anything up to 10 characters.
-  * But Windows check few feature availability based on file system name.
-  * For this, it is recommended to set NTFS or FAT here.
+  * The volume label written to \c VolumeNameBuffer may be any NUL-terminated
+  * string that fits within \c VolumeNameSize, though some Windows components
+  * expect it to be no longer than 32 characters (recommended).
   *
-  * \c FILE_READ_ONLY_VOLUME is automatically added to the
-  * FileSystemFlags if \ref DOKAN_OPTION_WRITE_PROTECT was
-  * specified in DOKAN_OPTIONS when the volume was mounted.
+  * The file system name written to \c FileSystemNameBuffer may be any
+  * NUL-terminated string that fits within \c FileSystemNameSize. Because
+  * Windows checks some feature availability based on the file system name,
+  * setting \c NTFS or \c FAT is recommended.
   *
-  * The returned \p VolumeSerialNumber is cached per mounted instance and is
-  * also used to populate \c FileIdInformation::VolumeSerialNumber. If a
+  * \c FILE_READ_ONLY_VOLUME is automatically added to
+  * \ref DOKAN_VOLUME_INFORMATION.FileSystemFlags if
+  * \ref DOKAN_OPTION_WRITE_PROTECT was specified in \ref DOKAN_OPTIONS when the
+  * volume was mounted.
+  *
+  * On a validated \c STATUS_SUCCESS return, the full 64-bit
+  * \ref DOKAN_VOLUME_INFORMATION.VolumeSerialNumber is cached per mounted
+  * instance and returned in \c FILE_ID_INFORMATION.VolumeSerialNumber, while
+  * its low 32 bits are returned in
+  * \c FILE_FS_VOLUME_INFORMATION.VolumeSerialNumber.
+  * \ref DOKAN_VOLUME_INFORMATION.VolumeCreationTime (when
+  * \ref DOKAN_VOLUME_INFO_HAS_CREATION_TIME is set) and
+  * \ref DOKAN_VOLUME_INFORMATION.SupportsObjects (normalized to \c TRUE or
+  * \c FALSE) are propagated to \c FILE_FS_VOLUME_INFORMATION. If a
   * \c FileIdInformation query arrives before any volume query has succeeded,
   * Dokan may invoke \ref GetVolumeInformation lazily to populate the cache
   * using a fresh \ref DOKAN_FILE_INFO with \c Context = \c 0, \c FcbId = \c 0,
   * and \ref DOKAN_FILE_INFO_FLAG_NESTED set (which must complete
   * synchronously).
   *
-  * \param VolumeNameBuffer A pointer to a buffer that receives the name of a specified volume.
-  * \param VolumeNameSize The length of a volume name buffer.
-  * \param VolumeSerialNumber A pointer to a variable that receives the volume serial number.
-  * \param MaximumComponentLength A pointer to a variable that receives the maximum length.
-  * \param FileSystemFlags A pointer to a variable that receives flags associated with the specified file system.
-  * \param FileSystemNameBuffer A pointer to a buffer that receives the name of the file system.
-  * \param FileSystemNameSize The length of the file system name buffer.
+  * If this callback is \c NULL or returns \c STATUS_NOT_IMPLEMENTED, Dokan
+  * resets \a VolumeInfo and both name buffers and returns built-in defaults
+  * (label \c "DOKAN", serial \c 0x19831116, maximum component length \c 256,
+  * file system name \c "NTFS", \c VolumeCreationTime = \c 0,
+  * \c SupportsObjects = \c FALSE). Returning \c STATUS_PENDING (reserved for
+  * future async completion, #1386), any other non-zero \c NT_SUCCESS status,
+  * \c STATUS_BUFFER_OVERFLOW (synthesized by Dokan when the caller's query
+  * buffer cannot hold the full name), or an invalid \a VolumeInfo (see
+  * \ref DOKAN_VOLUME_INFORMATION) fails the query with
+  * \c STATUS_INVALID_PARAMETER without updating the cached serial number.
+  * Any other failing \c NTSTATUS is returned to the caller without updating the
+  * cached serial number.
+  *
+  * \param VolumeInfo Library-initialized \ref DOKAN_VOLUME_INFORMATION
+  *        receiving volume and file system metadata.
   * \param DokanFileInfo Information about the file or directory.
-  * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result.
+  * \return \c STATUS_SUCCESS on success, \c STATUS_NOT_IMPLEMENTED to use
+  *         built-in defaults, or a failing \c NTSTATUS appropriate to the
+  *         request result.
   * \see <a href="https://msdn.microsoft.com/en-us/library/windows/desktop/aa364993(v=vs.85).aspx"> GetVolumeInformation function (MSDN)</a>
   * \see GetDiskFreeSpace
   */
   NTSTATUS(DOKAN_CALLBACK *GetVolumeInformation)(
-      _Out_ LPWSTR VolumeNameBuffer,
-      _In_ DWORD VolumeNameSize,
-      _Out_ LPDWORD VolumeSerialNumber,
-      _Out_ LPDWORD MaximumComponentLength,
-      _Out_ LPDWORD FileSystemFlags,
-      _Out_ LPWSTR FileSystemNameBuffer,
-      _In_ DWORD FileSystemNameSize,
+      _Inout_ DOKAN_VOLUME_INFORMATION *VolumeInfo,
       _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
   /**

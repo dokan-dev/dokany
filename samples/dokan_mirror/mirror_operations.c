@@ -1898,13 +1898,23 @@ MirrorMoveFile(LPCWSTR FileName, LPCWSTR NewFileName, ULONG RenameFlags,
 
 // Dokan contract (LockFile / UnlockFile):
 // Invoked only when DOKAN_OPTION_FILELOCK_USER_MODE (/f) is enabled; otherwise
-// dokan3.sys manages byte-range locks in kernel mode.
-static NTSTATUS DOKAN_CALLBACK
-MirrorLockFile(LPCWSTR FileName, LONGLONG ByteOffset, LONGLONG Length,
-               const DOKAN_FILE_INFO *DokanFileInfo) {
-  MirrorDbgPrint(L"LockFile %ls\n", FileName);
-  NTSTATUS status = MirrorLockUnlockHandle(MirrorGetContext(DokanFileInfo),
-                                           ByteOffset, Length, TRUE);
+// dokan3.sys manages byte-range locks in kernel mode. Forwards directly to
+// NtLockFile / NtUnlockFile so unsigned 64-bit ranges, Key, and
+// DOKAN_LOCK_EXCLUSIVE are preserved. Because 3.0.0 callbacks are synchronous
+// without cancel notifications (#1386), MirrorLockHandle always passes
+// FailImmediately = TRUE (returning STATUS_LOCK_NOT_GRANTED on contention,
+// even when DOKAN_LOCK_FAIL_IMMEDIATELY is clear) to prevent phantom locks
+// after IRP cancellation or DOKAN_OPTIONS.Timeout, MirrorCleanup deadlocks on
+// exclusive HandleLock, promoted synchronous FILE_OBJECT deadlocks on
+// overlapped opens, and pull-thread exhaustion.
+static NTSTATUS DOKAN_CALLBACK MirrorLockFile(
+    LPCWSTR FileName, ULONGLONG ByteOffset, ULONGLONG Length, ULONG Key,
+    ULONG LockFlags, const DOKAN_FILE_INFO *DokanFileInfo) {
+  MirrorDbgPrint(L"LockFile %ls offset=%I64u len=%I64u key=0x%lx flags=0x%lx\n",
+                 FileName, ByteOffset, Length, (unsigned long)Key,
+                 (unsigned long)LockFlags);
+  NTSTATUS status = MirrorLockHandle(MirrorGetContext(DokanFileInfo),
+                                     ByteOffset, Length, Key, LockFlags);
   if (!NT_SUCCESS(status)) {
     MirrorDbgPrint(L"\tLockFile error = 0x%08lx\n\n", (unsigned long)status);
   } else {
@@ -1914,11 +1924,12 @@ MirrorLockFile(LPCWSTR FileName, LONGLONG ByteOffset, LONGLONG Length,
 }
 
 static NTSTATUS DOKAN_CALLBACK
-MirrorUnlockFile(LPCWSTR FileName, LONGLONG ByteOffset, LONGLONG Length,
-                 const DOKAN_FILE_INFO *DokanFileInfo) {
-  MirrorDbgPrint(L"UnlockFile %ls\n", FileName);
-  NTSTATUS status = MirrorLockUnlockHandle(MirrorGetContext(DokanFileInfo),
-                                           ByteOffset, Length, FALSE);
+MirrorUnlockFile(LPCWSTR FileName, ULONGLONG ByteOffset, ULONGLONG Length,
+                 ULONG Key, const DOKAN_FILE_INFO *DokanFileInfo) {
+  MirrorDbgPrint(L"UnlockFile %ls offset=%I64u len=%I64u key=0x%lx\n", FileName,
+                 ByteOffset, Length, (unsigned long)Key);
+  NTSTATUS status = MirrorUnlockHandle(MirrorGetContext(DokanFileInfo),
+                                       ByteOffset, Length, Key);
   if (!NT_SUCCESS(status)) {
     MirrorDbgPrint(L"\tUnlockFile error = 0x%08lx\n\n", (unsigned long)status);
   } else {
@@ -2334,66 +2345,62 @@ static BOOL MirrorQueryVolumeInfo(_Out_ LPDWORD MaxComponentLength,
 // Volume root resolution is cached at mount startup to avoid repeating a
 // failing subdirectory GetVolumeInformationW lookup and GetVolumePathNameW walk
 // on every query, while keeping the GetVolumeInformationW call itself live.
-static NTSTATUS DOKAN_CALLBACK MirrorGetVolumeInformation(
-    LPWSTR VolumeNameBuffer, DWORD VolumeNameSize, LPDWORD VolumeSerialNumber,
-    LPDWORD MaximumComponentLength, LPDWORD FileSystemFlags,
-    LPWSTR FileSystemNameBuffer, DWORD FileSystemNameSize,
-    const DOKAN_FILE_INFO *DokanFileInfo) {
+static NTSTATUS DOKAN_CALLBACK
+MirrorGetVolumeInformation(DOKAN_VOLUME_INFORMATION *VolumeInfo,
+                           const DOKAN_FILE_INFO *DokanFileInfo) {
   UNREFERENCED_PARAMETER(DokanFileInfo);
+  if (VolumeInfo == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
 
-  if (VolumeNameBuffer != NULL && VolumeNameSize > 0) {
-    (void)MirrorCopyString(VolumeNameBuffer, VolumeNameSize, g_VolumeName);
+  if (VolumeInfo->VolumeNameBuffer != NULL && VolumeInfo->VolumeNameSize > 0u) {
+    (void)MirrorCopyString(VolumeInfo->VolumeNameBuffer,
+                           VolumeInfo->VolumeNameSize, g_VolumeName);
   }
-  if (VolumeSerialNumber != NULL) {
-    *VolumeSerialNumber = 0x19831116;
+  VolumeInfo->VolumeSerialNumber = 0x19831116ULL;
+  VolumeInfo->MaximumComponentLength = 255u;
+  VolumeInfo->FileSystemFlags =
+      FILE_CASE_PRESERVED_NAMES | FILE_SUPPORTS_REMOTE_STORAGE |
+      FILE_UNICODE_ON_DISK | FILE_PERSISTENT_ACLS | FILE_NAMED_STREAMS;
+  if (g_CaseSensitive) {
+    VolumeInfo->FileSystemFlags |= FILE_CASE_SENSITIVE_SEARCH;
   }
-  if (MaximumComponentLength != NULL) {
-    *MaximumComponentLength = 255;
-  }
-  if (FileSystemFlags != NULL) {
-    *FileSystemFlags = FILE_CASE_PRESERVED_NAMES |
-                       FILE_SUPPORTS_REMOTE_STORAGE | FILE_UNICODE_ON_DISK |
-                       FILE_PERSISTENT_ACLS | FILE_NAMED_STREAMS;
-    if (g_CaseSensitive) {
-      *FileSystemFlags |= FILE_CASE_SENSITIVE_SEARCH;
-    }
-  }
+  // Leave DOKAN_VOLUME_INFO_HAS_CREATION_TIME clear (VolumeCreationTime = 0)
+  // and SupportsObjects = FALSE (Dokan does not support Object ID FSCTLs).
 
   DWORD fsFlags = 0;
   DWORD lastError = ERROR_SUCCESS;
   DWORD maxComponentLength = 0;
   if (!MirrorQueryVolumeInfo(&maxComponentLength, &fsFlags,
-                             FileSystemNameBuffer, FileSystemNameSize,
-                             &lastError)) {
+                             VolumeInfo->FileSystemNameBuffer,
+                             VolumeInfo->FileSystemNameSize, &lastError)) {
     MirrorDbgPrint(
         L"GetVolumeInformation: unable to query underlying fs,"
         L" using defaults. Last error = %lu\n",
         lastError);
 
-    // File system name could be anything up to 10 characters, though Windows
-    // checks feature availability based on NTFS/FAT names.
-    if (FileSystemNameBuffer != NULL && FileSystemNameSize > 0) {
-      (void)MirrorCopyString(FileSystemNameBuffer, FileSystemNameSize, L"NTFS");
+    // Any NUL-terminated name fitting in FileSystemNameSize WCHARs is allowed,
+    // though Windows checks feature availability based on NTFS/FAT names.
+    if (VolumeInfo->FileSystemNameBuffer != NULL &&
+        VolumeInfo->FileSystemNameSize > 0u) {
+      (void)MirrorCopyString(VolumeInfo->FileSystemNameBuffer,
+                             VolumeInfo->FileSystemNameSize, L"NTFS");
     }
     return STATUS_SUCCESS;
   }
 
-  if (MaximumComponentLength != NULL) {
-    *MaximumComponentLength = maxComponentLength;
-    MirrorDbgPrint(L"GetVolumeInformation: max component length %lu\n",
-                   *MaximumComponentLength);
-  }
-  if (FileSystemNameBuffer != NULL) {
+  VolumeInfo->MaximumComponentLength = maxComponentLength;
+  MirrorDbgPrint(L"GetVolumeInformation: max component length %lu\n",
+                 VolumeInfo->MaximumComponentLength);
+  if (VolumeInfo->FileSystemNameBuffer != NULL) {
     MirrorDbgPrint(L"GetVolumeInformation: file system name %ls\n",
-                   FileSystemNameBuffer);
+                   VolumeInfo->FileSystemNameBuffer);
   }
-  if (FileSystemFlags != NULL) {
-    *FileSystemFlags &= fsFlags;
-    MirrorDbgPrint(
-        L"GetVolumeInformation: got file system flags 0x%08lx,"
-        L" returning 0x%08lx\n",
-        fsFlags, *FileSystemFlags);
-  }
+  VolumeInfo->FileSystemFlags &= fsFlags;
+  MirrorDbgPrint(
+      L"GetVolumeInformation: got file system flags 0x%08lx,"
+      L" returning 0x%08lx\n",
+      fsFlags, VolumeInfo->FileSystemFlags);
 
   return STATUS_SUCCESS;
 }

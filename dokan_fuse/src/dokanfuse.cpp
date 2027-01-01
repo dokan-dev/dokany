@@ -37,6 +37,11 @@ static_assert(sizeof(DOKAN_MUTATION_RESULT) == 32u &&
                   sizeof(DOKAN_MUTATION_RESULT) ==
                       DOKAN_MUTATION_RESULT_V3_0_SIZE,
               "DOKAN_MUTATION_RESULT ABI size mismatch");
+static_assert(sizeof(DOKAN_VOLUME_INFORMATION) ==
+                      (sizeof(void *) == 8 ? 64u : 56u) &&
+                  sizeof(DOKAN_VOLUME_INFORMATION) ==
+                      DOKAN_VOLUME_INFORMATION_V3_0_SIZE,
+              "DOKAN_VOLUME_INFORMATION ABI size mismatch");
 static_assert(sizeof(DOKAN_FILE_INFORMATION) == 80u &&
                   sizeof(DOKAN_FILE_INFORMATION) ==
                       DOKAN_FILE_INFORMATION_V3_0_SIZE,
@@ -447,27 +452,41 @@ FuseMoveFile(LPCWSTR FileName,  // existing file name
 }
 
 static NTSTATUS DOKAN_CALLBACK
-FuseLockFile(LPCWSTR FileName, LONGLONG ByteOffset, LONGLONG Length,
-             const DOKAN_FILE_INFO *DokanFileInfo) {
+FuseLockFile(LPCWSTR FileName, ULONGLONG ByteOffset, ULONGLONG Length,
+             ULONG Key, ULONG LockFlags, const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "LockFile: %ls\n", FileName);
 
+  if ((LockFlags & ~(DOKAN_LOCK_EXCLUSIVE | DOKAN_LOCK_FAIL_IMMEDIATELY)) != 0u)
+    return STATUS_INVALID_PARAMETER;
+  // POSIX struct flock and impl_file_lock cannot represent NT lock keys,
+  // zero-length ranges, or overflowing/unsigned-high ranges, and the built-in
+  // fallback supports only exclusive non-blocking locks. Reject upfront with
+  // STATUS_NOT_SUPPORTED because errno_to_ntstatus_error maps EINVAL to
+  // STATUS_NOT_IMPLEMENTED.
+  if (!impl->supports_lock_range(ByteOffset, Length, Key) ||
+      !impl->supports_lock_flags(LockFlags))
+    return STATUS_NOT_SUPPORTED;
+
   impl_chain_guard guard(impl, DokanFileInfo->ProcessId);
-  return errno_to_ntstatus_error(
-      impl->lock_file(FileName, ByteOffset, Length, DokanFileInfo));
+  return errno_to_ntstatus_error(impl->lock_file(
+      FileName, ByteOffset, Length, Key, LockFlags, DokanFileInfo));
 }
 
 static NTSTATUS DOKAN_CALLBACK
-FuseUnlockFile(LPCWSTR FileName, LONGLONG ByteOffset, LONGLONG Length,
-               const DOKAN_FILE_INFO *DokanFileInfo) {
+FuseUnlockFile(LPCWSTR FileName, ULONGLONG ByteOffset, ULONGLONG Length,
+               ULONG Key, const DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "UnlockFile: %ls\n", FileName);
 
+  if (!impl->supports_lock_range(ByteOffset, Length, Key))
+    return STATUS_NOT_SUPPORTED;
+
   impl_chain_guard guard(impl, DokanFileInfo->ProcessId);
   return errno_to_ntstatus_error(
-      impl->unlock_file(FileName, ByteOffset, Length, DokanFileInfo));
+      impl->unlock_file(FileName, ByteOffset, Length, Key, DokanFileInfo));
 }
 
 static NTSTATUS DOKAN_CALLBACK
@@ -578,21 +597,25 @@ static NTSTATUS DOKAN_CALLBACK FuseGetDiskFreeSpace(
                                 TotalNumberOfFreeBytes, DokanFileInfo));
 }
 
-static NTSTATUS DOKAN_CALLBACK GetVolumeInformation(
-    LPWSTR VolumeNameBuffer, DWORD VolumeNameSize, LPDWORD VolumeSerialNumber,
-    LPDWORD MaximumComponentLength, LPDWORD FileSystemFlags,
-    LPWSTR FileSystemNameBuffer, DWORD FileSystemNameSize,
-    const DOKAN_FILE_INFO *DokanFileInfo) {
+static NTSTATUS DOKAN_CALLBACK
+GetVolumeInformation(DOKAN_VOLUME_INFORMATION *VolumeInfo,
+                     const DOKAN_FILE_INFO *DokanFileInfo) {
+  if (VolumeInfo == nullptr) return STATUS_INVALID_PARAMETER;
+
   impl_fuse_context *impl = the_impl;
   if (impl->debug())
     FPRINTF(stderr, "GetVolumeInformation\n");
 
   impl_chain_guard guard(impl, DokanFileInfo->ProcessId);
-  *VolumeSerialNumber = 0;
-  *MaximumComponentLength = 255;
-  return errno_to_ntstatus_error(impl->get_volume_information(
-      VolumeNameBuffer, VolumeNameSize, FileSystemNameBuffer,
-      FileSystemNameSize, DokanFileInfo, FileSystemFlags));
+  VolumeInfo->VolumeSerialNumber = 0;
+  VolumeInfo->MaximumComponentLength = 255;
+  DWORD fsFlags = 0;
+  const int rc = impl->get_volume_information(
+      VolumeInfo->VolumeNameBuffer, VolumeInfo->VolumeNameSize,
+      VolumeInfo->FileSystemNameBuffer, VolumeInfo->FileSystemNameSize,
+      DokanFileInfo, &fsFlags);
+  VolumeInfo->FileSystemFlags = fsFlags;
+  return errno_to_ntstatus_error(rc);
 }
 
 static NTSTATUS DOKAN_CALLBACK
