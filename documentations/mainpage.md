@@ -6,6 +6,9 @@ Dokany.
 
 We recommend you take a look at [our wiki](https://github.com/dokan-dev/dokany/wiki) for
 an introduction of how to use the library. You may find mirror samples using Dokan API or Fuse API [here](https://github.com/dokan-dev/dokany/tree/master/samples) useful.
+When upgrading an existing Dokan 2.x file system, language binding, or
+standalone wire client, see the
+[Dokan 2.x to 3.0 Migration Guide](migration-3.0.md).
 
 
 ## How to create file systems
@@ -15,14 +18,15 @@ an introduction of how to use the library. You may find mirror samples using Dok
 To create a file system, an application needs to include the standalone public
 header `dokan/dokan.h` (which requires only `<windows.h>` and `<ntstatus.h>`,
 with no WDK or internal Dokan headers) and implement functions in the
-DOKAN_OPERATIONS structure (declared in dokan.h). Once implemented,
-the  \ref DokanMain function can be invoked with DOKAN_OPERATIONS as a parameter
-in order to mount the file system. The semantics of functions in
-DOKAN_OPERATIONS are similar to corresponding Windows APIs with the same
-name. The parameters for these functions are therefore the same as for
-their counterpart Windows APIs. These functions are called from many
-threads so they need to be thread-safe, otherwise many problems may
-occur.
+DOKAN_OPERATIONS structure (declared in dokan.h). After initializing the
+library with \ref DokanInit, invoke \ref DokanMain (or
+\ref DokanCreateFileSystem) with \ref DOKAN_OPTIONS and \ref DOKAN_OPERATIONS
+to mount the file system, and pair each successful \ref DokanInit with
+\ref DokanShutdown. The semantics of functions in DOKAN_OPERATIONS are modeled
+on the corresponding Windows/NT APIs, using `StructSize`-versioned Dokan
+structures and a trailing \ref DOKAN_FILE_INFO parameter. These functions are
+called from many threads so they need to be thread-safe, otherwise many
+problems may occur.
 
 These functions are typically invoked in this sequence:
 
@@ -37,7 +41,16 @@ DOKAN_OPERATIONS.Cleanup is called when the last user-mode handle for the file
 object is closed via \c CloseHandle; see "Dokan File Info Life Time" below for
 exceptions where \c CloseFile runs without a prior \c Cleanup.
 
-Each function should return \c STATUS_SUCCESS when the operation succeeds, otherwise if an error occurs, return the proper and most precise \c NTSTATUS (https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55).
+Except for \ref DOKAN_OPERATIONS.Cleanup and \ref DOKAN_OPERATIONS.CloseFile
+(which return \c VOID), each function should return \c STATUS_SUCCESS when the
+operation succeeds, or the most precise failing \c NTSTATUS
+(https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55).
+\c STATUS_PENDING is reserved for future asynchronous completion and, along with
+other non-zero \c NT_SUCCESS statuses, is rejected with
+\c STATUS_INVALID_PARAMETER on \ref DOKAN_OPERATIONS.ZwCreateFile,
+\ref DOKAN_OPERATIONS.WriteFile, \ref DOKAN_OPERATIONS.SetAllocationSize,
+\ref DOKAN_OPERATIONS.GetVolumeInformation, \ref DOKAN_OPERATIONS.LockFile, and
+\ref DOKAN_OPERATIONS.UnlockFile.
 For example, when ZwCreateFile can't open a file (Win32 error \c ERROR_FILE_NOT_FOUND), it should return \c STATUS_OBJECT_NAME_NOT_FOUND.
 Dokan has an exported helper that can be used to convert Win32 Error to \c NTSTATUS with \ref DokanNtStatusFromWin32.
 
@@ -123,7 +136,11 @@ For each directory entry, file system applications should call the function Fill
 function pointer to FindFiles, FindFilesWithPattern) with the
 \ref DOKAN_FIND_DATA structure (zero-initialized with `StructSize` set to
 `sizeof(DOKAN_FIND_DATA)`) filled with directory information:
-\c FillFindData( &dokanFindData, DokanFileInfo ).  \ref DOKAN_FIND_DATA.FileName
+`FillFindData(&dokanFindData, DokanFileInfo)`. Both \ref PFillFindData and
+\ref PFillFindStreamData return \c NTSTATUS (\c STATUS_SUCCESS to continue,
+\c STATUS_BUFFER_OVERFLOW to stop when the output buffer is full, or an
+\c NT_ERROR status on invalid input or allocation failure).
+\ref DOKAN_FIND_DATA.FileName
 (and \ref DOKAN_STREAM_DATA.StreamName for \ref DOKAN_OPERATIONS.FindStreams) is
 a pointer to a NUL-terminated string copied by the fill callback before
 returning, so the buffer only needs to remain valid for the duration of that
@@ -138,15 +155,37 @@ exported can be used to process wildcard matching.
 
 ### Mounting
 
-As stated above, the file system can be mounted by invoking \ref DokanMain function or \ref DokanCreateFileSystem.
-The function \ref DokanMain blocks until the file system is unmounted while \ref DokanCreateFileSystem only blocks until the file system is mounted.
-File system applications should fill \ref DOKAN_OPTIONS struct to describe the future device and \ref DOKAN_OPERATIONS with function pointers for file system operations (such as ZwCreateFile, ReadFile, CloseFile, ...) before passing these parameters to one of the functions.
-Functions in \ref DOKAN_OPERATIONS struct need to be thread-safe, because they are called in several threads (unless the \ref DOKAN_OPTIONS.SingleThread is used) with different execution contexts.
+Call \ref DokanInit (passing \c NULL for defaults or a zero-initialized
+\ref DOKAN_INIT_OPTIONS with `StructSize` set) before mounting, and pair each
+successful call with \ref DokanShutdown after all mounts are closed. Both
+functions are reference-counted and return an `int` \ref DokanMainResult status
+code instead of raising SEH exceptions.
 
-\ref DokanMain can instantly return a \ref DokanMainResult status in case of mount failure.
-\ref DokanCreateFileSystem will provide a \ref DOKAN_HANDLE that can be used with \ref DokanWaitForFileSystemClosed to wait until the filesystem is unmount or with \ref DokanIsFileSystemRunning to check if the filesystem is still running. \ref DokanCloseHandle will trigger an unmount and wait for it to be completed.
+The file system can then be mounted by invoking \ref DokanMain or
+\ref DokanCreateFileSystem. \ref DokanMain blocks until the file system is
+unmounted, while \ref DokanCreateFileSystem returns once the file system is
+mounted (or fails). Zero-initialize \ref DOKAN_OPTIONS and
+\ref DOKAN_OPERATIONS, set `StructSize` on both (`sizeof(DOKAN_OPTIONS)` and
+`sizeof(DOKAN_OPERATIONS)`), set `Version` to \ref DOKAN_VERSION, and fill in
+the mount parameters and callback pointers. Both functions take `const` pointers
+and deep-copy the inputs into a library-owned snapshot without mutating caller
+memory. Functions in \ref DOKAN_OPERATIONS need to be thread-safe because they
+are called from multiple threads with different execution contexts
+(\ref DOKAN_OPTIONS.SingleThread limits normal event dispatch to one
+non-batching pull worker, while \ref DOKAN_OPERATIONS.Mounted still runs on the
+caller thread after dispatch is armed and can overlap I/O).
 
- \ref DOKAN_OPTIONS.Options with \ref DOKAN_OPTION flags describe the behavior of the device.
+\ref DokanMain immediately returns a \ref DokanMainResult status on mount
+failure. \ref DokanCreateFileSystem provides an opaque \ref DOKAN_HANDLE that
+can be used with \ref DokanGetActiveFeatures to inspect negotiated
+\ref DOKAN_FEATURE bits, \ref DokanWaitForFileSystemClosed to wait until the
+file system is unmounted, or \ref DokanIsFileSystemRunning to check whether it
+is still running. \ref DokanCloseHandle triggers an unmount and waits for it to
+complete (call it only after \ref DokanCreateFileSystem and all other external
+calls using the handle have returned).
+
+\ref DOKAN_OPTIONS.Options with \ref DOKAN_OPTION flags describe the behavior
+of the device.
 
 ### Unmounting
 

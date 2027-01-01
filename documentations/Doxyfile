@@ -1030,6 +1030,7 @@ WARN_LOGFILE           =
 # public C library API documentation.
 
 INPUT                  = mainpage.md \
+                         migration-3.0.md \
                          ../dokan/dokan.h \
                          ../dokan/fileinfo.h
 
