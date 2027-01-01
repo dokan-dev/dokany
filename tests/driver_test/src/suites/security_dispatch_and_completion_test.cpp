@@ -1587,8 +1587,8 @@ TEST(SecurityDispatchAndCompletionSuite,
     }
 
     // (3) Conditional-create dispositions report SD_ASSIGN_FAILED and reject
-    // raw FILE_CREATED replies, while FILE_OPENED / FILE_OVERWRITTEN replies
-    // succeed.
+    // raw FILE_CREATED replies, while FILE_OPENED / FILE_OVERWRITTEN /
+    // FILE_SUPERSEDED replies succeed (matching live NTFS).
     struct CondCase {
       const wchar_t *suffix;
       ULONG disposition;
@@ -1607,6 +1607,8 @@ TEST(SecurityDispatchAndCompletionSuite,
          static_cast<ULONG>(nt::kFileOpened), STATUS_SUCCESS, false},
         {L"\\sd_overwrite_if_overwritten.bin", nt::kFileOverwriteIf,
          static_cast<ULONG>(nt::kFileOverwritten), STATUS_SUCCESS, false},
+        {L"\\sd_supersede_superseded.bin", nt::kFileSupersede,
+         static_cast<ULONG>(nt::kFileSuperseded), STATUS_SUCCESS, false},
     };
     for (const CondCase &tc : kCondCases) {
       SCOPED_TRACE(fstest::core::WideToUtf8(tc.suffix));
@@ -1755,29 +1757,33 @@ TEST(SecurityDispatchAndCompletionSuite,
   slot_guard.Disarm();
 }
 
+struct DllSdObservedCreate {
+  std::wstring path;
+  ULONG disposition = 0u;
+  ULONG param_flags = 0u;
+  NTSTATUS sd_assign_status = STATUS_SUCCESS;
+  bool sd_is_null = false;
+  ULONG file_info_flags = 0u;
+};
+
+struct DllSdForcedCreateAttempt {
+  std::wstring path;
+  ULONG64 sentinel = 0u;
+  ULONG64 fcb_id = 0u;
+  int cleanups = 0;
+  int closes = 0;
+  DOKAN_FILE_INFO cleanup_info{};
+  DOKAN_FILE_INFO close_info{};
+};
+
 struct DllSdAssignStats {
   std::atomic<int> file_create_seen{0};
   std::atomic<int> missing_post_creates{0};
-  std::atomic<int> oom_res_probe_failed{0};
-  std::atomic<int> oom_mem_probe_failed{0};
-  std::atomic<int> oom_supersede_calls{0};
-  std::atomic<int> race_probe_denied{0};
-  std::atomic<int> race_post_creates{0};
-  std::atomic<int> race_cleanup_hooks{0};
-  std::atomic<int> race_closes{0};
-  std::atomic<uint64_t> race_node_id{0};
-  std::atomic<uint64_t> race_fcb_id{0};
-  std::atomic<int> exist_probe_creates{0};
-  std::atomic<int> exist_probe_cleanups{0};
-  std::atomic<int> exist_probe_closes{0};
-  std::atomic<int> exist_supersede_creates{0};
-  std::mutex info_mu;
-  DOKAN_FILE_INFO race_cleanup_info{};
-  DOKAN_FILE_INFO race_close_info{};
-  DOKAN_FILE_INFO exist_probe_create_info{};
-  DOKAN_FILE_INFO exist_probe_cleanup_info{};
-  DOKAN_FILE_INFO exist_probe_close_info{};
-  DOKAN_FILE_INFO exist_supersede_info{};
+  std::atomic<int> nested_creates_seen{0};
+  std::mutex mu;
+  ULONG64 next_sentinel = 0x5DA5000000000001ULL;
+  std::vector<DllSdObservedCreate> observed;
+  std::vector<DllSdForcedCreateAttempt> forced;
 };
 
 void ExpectFreshRetiredFileInfo(const DOKAN_FILE_INFO &info,
@@ -1798,107 +1804,78 @@ void ExpectFreshRetiredFileInfo(const DOKAN_FILE_INFO &info,
 
 void RecordDllSdAssignTeardown(const OpContext &ctx, DllSdAssignStats *stats,
                                DWORD self_pid, bool is_cleanup) {
-  if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid) {
+  if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
+      ctx.file_info->Context == 0u) {
     return;
   }
-  if (ctx.normalized_path == L"\\DLL_SD_EXIST_SUPERSEDE.BIN" &&
-      (ctx.file_info->Flags & DOKAN_FILE_INFO_FLAG_NESTED) != 0u) {
-    std::lock_guard<std::mutex> lock(stats->info_mu);
+  std::lock_guard<std::mutex> lock(stats->mu);
+  for (DllSdForcedCreateAttempt &att : stats->forced) {
+    if (att.sentinel != ctx.file_info->Context) {
+      continue;
+    }
     if (is_cleanup) {
-      stats->exist_probe_cleanup_info = *ctx.file_info;
-      stats->exist_probe_cleanups.fetch_add(1, std::memory_order_release);
+      ++att.cleanups;
+      att.cleanup_info = *ctx.file_info;
     } else {
-      stats->exist_probe_close_info = *ctx.file_info;
-      stats->exist_probe_closes.fetch_add(1, std::memory_order_release);
+      ++att.closes;
+      att.close_info = *ctx.file_info;
     }
     return;
   }
-  const uint64_t target = stats->race_node_id.load(std::memory_order_acquire);
-  if (target == 0 || ctx.file_info->Context != target) {
-    return;
-  }
-  std::lock_guard<std::mutex> lock(stats->info_mu);
-  if (is_cleanup) {
-    stats->race_cleanup_info = *ctx.file_info;
-    stats->race_cleanup_hooks.fetch_add(1, std::memory_order_release);
-  } else {
-    stats->race_close_info = *ctx.file_info;
-    stats->race_closes.fetch_add(1, std::memory_order_release);
-  }
-}
-
-bool IsDllSdAssignExistenceProbe(const OpContext &ctx) {
-  // Matches DokanPrepareSdAssignFailedCreate's FILE_OPEN probe (when the caller
-  // omits FILE_OPEN_REPARSE_POINT), excluding minifilter metadata probes such
-  // as fileinfo.sys's 0x100180 / 0x4140 open (#1703).
-  return ctx.create_disposition == fstest::nt::kFileOpen &&
-         ctx.desired_access == FILE_READ_ATTRIBUTES && ctx.create_options == 0u;
-}
-
-bool TryInjectProbeStatus(const OpContext &ctx, std::wstring_view target_path,
-                          NTSTATUS injected_status, std::atomic<int> *counter,
-                          NTSTATUS *status_out) {
-  if (ctx.normalized_path != target_path || !IsDllSdAssignExistenceProbe(ctx)) {
-    return false;
-  }
-  // Fail every matching probe so a synchronous fileinfo.sys
-  // FltReissueSynchronousIo retry of the failed FILE_SUPERSEDE observes the
-  // same injected probe status (#1703). FILE_SUPERSEDE itself is never
-  // intercepted here, so any fallthrough still increments oom_supersede_calls
-  // and creates the node.
-  counter->fetch_add(1, std::memory_order_acq_rel);
-  *status_out = injected_status;
-  return true;
-}
-
-bool HandleRaceSupersedeCreateHook(const OpContext &ctx,
-                                   DllSdAssignStats *stats,
-                                   NTSTATUS *status_out) {
-  if (ctx.normalized_path != L"\\DLL_SD_RACE_SUPERSEDE.BIN" ||
-      ctx.create_disposition != fstest::nt::kFileOpen) {
-    return false;
-  }
-  if (stats->race_post_creates.load(std::memory_order_acquire) > 0) {
-    // After the first FILE_SUPERSEDE creates and retires the node with
-    // DeletePending == FALSE, hide that leftover node from fileinfo.sys's
-    // post-failure FILE_OPEN probe and from the DLL probe of a synchronous
-    // FltReissueSynchronousIo retry (#1703) so this test isolates the
-    // single-attempt rollback. Without this guard on a non-removable volume,
-    // the reissued FILE_SUPERSEDE sees the leftover node and succeeds with
-    // FILE_SUPERSEDED until ZwCreateFile receives the SD-failure flag directly.
-    *status_out = STATUS_OBJECT_NAME_NOT_FOUND;
-    return true;
-  }
-  if (!IsDllSdAssignExistenceProbe(ctx)) {
-    return false;
-  }
-  stats->race_probe_denied.fetch_add(1, std::memory_order_acq_rel);
-  *status_out = STATUS_ACCESS_DENIED;
-  return true;
 }
 
 bool HandleDllSdAssignCreateHook(const OpContext &ctx, DllSdAssignStats *stats,
                                  DWORD self_pid, NTSTATUS *status_out) {
-  if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid) {
+  if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid ||
+      ctx.create_params == nullptr) {
     return false;
+  }
+  if ((ctx.file_info->Flags & DOKAN_FILE_INFO_FLAG_NESTED) != 0u) {
+    stats->nested_creates_seen.fetch_add(1, std::memory_order_relaxed);
   }
   if (ctx.normalized_path == L"\\DLL_SD_MISS_CREATE.BIN") {
     stats->file_create_seen.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
-  if ((ctx.normalized_path == L"\\DLL_SD_OOM_RES_SUPERSEDE.BIN" ||
-       ctx.normalized_path == L"\\DLL_SD_OOM_MEM_SUPERSEDE.BIN") &&
-      ctx.create_disposition == fstest::nt::kFileSupersede) {
-    stats->oom_supersede_calls.fetch_add(1, std::memory_order_relaxed);
+  const bool is_cond = ctx.create_disposition == fstest::nt::kFileOpenIf ||
+                       ctx.create_disposition == fstest::nt::kFileOverwriteIf ||
+                       ctx.create_disposition == fstest::nt::kFileSupersede;
+  if (!is_cond || ctx.normalized_path.rfind(L"\\DLL_SD_", 0) != 0) {
     return false;
   }
-  return TryInjectProbeStatus(ctx, L"\\DLL_SD_OOM_RES_SUPERSEDE.BIN",
-                              STATUS_INSUFFICIENT_RESOURCES,
-                              &stats->oom_res_probe_failed, status_out) ||
-         TryInjectProbeStatus(ctx, L"\\DLL_SD_OOM_MEM_SUPERSEDE.BIN",
-                              STATUS_NO_MEMORY, &stats->oom_mem_probe_failed,
-                              status_out) ||
-         HandleRaceSupersedeCreateHook(ctx, stats, status_out);
+  {
+    std::lock_guard<std::mutex> lock(stats->mu);
+    stats->observed.push_back(DllSdObservedCreate{
+        ctx.normalized_path,
+        ctx.create_disposition,
+        ctx.create_params->Flags,
+        ctx.create_params->SdAssignStatus,
+        ctx.security_context != nullptr &&
+            ctx.security_context->AccessState.SecurityDescriptor == nullptr,
+        ctx.file_info->Flags,
+    });
+  }
+  if (ctx.normalized_path.rfind(L"\\DLL_SD_FORCE_", 0) != 0) {
+    return false;
+  }
+  // Simulate a callback ignoring DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED and
+  // returning STATUS_SUCCESS + FILE_CREATED on every attempt (including any
+  // synchronous fileinfo.sys FltReissueSynchronousIo retry, #1703).
+  ULONG64 sentinel = 0u;
+  {
+    std::lock_guard<std::mutex> lock(stats->mu);
+    sentinel = stats->next_sentinel++;
+    DllSdForcedCreateAttempt att;
+    att.path = ctx.normalized_path;
+    att.sentinel = sentinel;
+    att.fcb_id = ctx.file_info->FcbId;
+    stats->forced.push_back(std::move(att));
+  }
+  ctx.mutable_file_info->Context = sentinel;
+  ctx.create_result->Flags = DOKAN_CREATE_RESULT_HAS_INFORMATION;
+  ctx.create_result->Information = FILE_CREATED;
+  *status_out = STATUS_SUCCESS;
+  return true;
 }
 
 void InstallDllSdAssignHooks(const std::shared_ptr<ControllableFs> &fs,
@@ -1910,30 +1887,9 @@ void InstallDllSdAssignHooks(const std::shared_ptr<ControllableFs> &fs,
   });
   fs->SetHook(
       FsOp::kPostCreate, [stats, self_pid](const OpContext &ctx, NTSTATUS *) {
-        if (ctx.file_info == nullptr || ctx.file_info->ProcessId != self_pid) {
-          return false;
-        }
-        if (ctx.normalized_path.rfind(L"\\DLL_SD_MISS_", 0) == 0 ||
-            ctx.normalized_path.rfind(L"\\DLL_SD_OOM_", 0) == 0) {
+        if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+            ctx.normalized_path.rfind(L"\\DLL_SD_MISS_", 0) == 0) {
           stats->missing_post_creates.fetch_add(1, std::memory_order_relaxed);
-        } else if (ctx.normalized_path == L"\\DLL_SD_EXIST_SUPERSEDE.BIN" &&
-                   (ctx.file_info->Flags & DOKAN_FILE_INFO_FLAG_NESTED) != 0u) {
-          std::lock_guard<std::mutex> lock(stats->info_mu);
-          stats->exist_probe_create_info = *ctx.file_info;
-          stats->exist_probe_creates.fetch_add(1, std::memory_order_release);
-        } else if (ctx.normalized_path == L"\\DLL_SD_EXIST_SUPERSEDE.BIN" &&
-                   ctx.create_disposition == fstest::nt::kFileSupersede) {
-          std::lock_guard<std::mutex> lock(stats->info_mu);
-          stats->exist_supersede_info = *ctx.file_info;
-          stats->exist_supersede_creates.fetch_add(1,
-                                                   std::memory_order_release);
-        } else if (ctx.normalized_path == L"\\DLL_SD_RACE_SUPERSEDE.BIN" &&
-                   ctx.create_disposition == fstest::nt::kFileSupersede) {
-          stats->race_fcb_id.store(ctx.file_info->FcbId,
-                                   std::memory_order_release);
-          stats->race_node_id.store(ctx.file_info->Context,
-                                    std::memory_order_release);
-          stats->race_post_creates.fetch_add(1, std::memory_order_release);
         }
         return false;
       });
@@ -1951,13 +1907,24 @@ void InstallDllSdAssignHooks(const std::shared_ptr<ControllableFs> &fs,
               });
 }
 
-// Verifies the dokan3.dll DispatchCreate bridge for
-// DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED: missing targets fail with
-// STATUS_INVALID_OWNER without creating orphan files or opening leaked handles,
-// missing parents and hard probe errors (STATUS_INSUFFICIENT_RESOURCES,
-// STATUS_NO_MEMORY) propagate without calling FILE_SUPERSEDE, existing targets
-// open with the expected Information, and a FILE_SUPERSEDE that creates after
-// STATUS_ACCESS_DENIED retires its handle locally before OpenTable insert.
+bool HasObservedDllSdCreate(const std::vector<DllSdObservedCreate> &observed,
+                            std::wstring_view path, ULONG disposition) {
+  for (const DllSdObservedCreate &obs : observed) {
+    if (obs.path == path && obs.disposition == disposition) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Verifies direct DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED delivery through
+// dokan3.dll DispatchCreate (no interim nested existence probe): original
+// conditional dispositions are preserved with SdAssignStatus and NULL
+// SecurityDescriptor, missing targets fail with STATUS_INVALID_OWNER without
+// creating orphans, missing parents fail with STATUS_OBJECT_PATH_NOT_FOUND,
+// existing targets (including FILE_SUPERSEDE, matching live NTFS) succeed, and
+// a callback returning FILE_CREATED anyway is rejected locally with
+// STATUS_INVALID_OWNER and retired once with OPEN_CANCELLED.
 TEST(SecurityDispatchAndCompletionSuite,
      CreateSecurityDescriptorAssignFailureViaDllLeavesNoOrphan) {
   namespace nt = fstest::nt;
@@ -1979,8 +1946,8 @@ TEST(SecurityDispatchAndCompletionSuite,
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
   auto stats = std::make_shared<DllSdAssignStats>();
-  fs->ClearCleanupRecords();
-  InstallDllSdAssignHooks(fs, stats, ::GetCurrentProcessId());
+  const DWORD self_pid = ::GetCurrentProcessId();
+  InstallDllSdAssignHooks(fs, stats, self_pid);
 
   const std::wstring prefix =
       L"\\??\\" + std::wstring(1, mount.mount_point()[0]) + L":";
@@ -2021,9 +1988,11 @@ TEST(SecurityDispatchAndCompletionSuite,
        STATUS_OBJECT_PATH_NOT_FOUND},
       {L"\\dll_sd_no_parent\\child_supersede.bin", nt::kFileSupersede,
        STATUS_OBJECT_PATH_NOT_FOUND},
-      {L"\\dll_sd_oom_res_supersede.bin", nt::kFileSupersede,
-       STATUS_INSUFFICIENT_RESOURCES},
-      {L"\\dll_sd_oom_mem_supersede.bin", nt::kFileSupersede, STATUS_NO_MEMORY},
+      {L"\\dll_sd_force_open_if.bin", nt::kFileOpenIf, STATUS_INVALID_OWNER},
+      {L"\\dll_sd_force_overwrite_if.bin", nt::kFileOverwriteIf,
+       STATUS_INVALID_OWNER},
+      {L"\\dll_sd_force_supersede.bin", nt::kFileSupersede,
+       STATUS_INVALID_OWNER},
   };
   for (const FailCase &tc : kFailCases) {
     SCOPED_TRACE(fstest::core::WideToUtf8(tc.suffix));
@@ -2039,9 +2008,6 @@ TEST(SecurityDispatchAndCompletionSuite,
   }
   EXPECT_EQ(stats->file_create_seen.load(std::memory_order_relaxed), 0);
   EXPECT_EQ(stats->missing_post_creates.load(std::memory_order_relaxed), 0);
-  EXPECT_GE(stats->oom_res_probe_failed.load(std::memory_order_acquire), 1);
-  EXPECT_GE(stats->oom_mem_probe_failed.load(std::memory_order_acquire), 1);
-  EXPECT_EQ(stats->oom_supersede_calls.load(std::memory_order_relaxed), 0);
 
   struct ExistingCase {
     const wchar_t *suffix;
@@ -2075,71 +2041,61 @@ TEST(SecurityDispatchAndCompletionSuite,
     EXPECT_EQ(bytes, tc.expected_bytes);
   }
 
-  // Simulate a probe returning STATUS_ACCESS_DENIED followed by FILE_SUPERSEDE
-  // creating a new node (concurrent unlink race): DispatchCreate must retire
-  // the handle locally with DeletePending == FALSE and fail with
-  // STATUS_INVALID_OWNER instead of leaking an OpenTable entry.
+  EXPECT_EQ(stats->nested_creates_seen.load(std::memory_order_relaxed), 0);
   {
-    NTSTATUS st = STATUS_UNSUCCESSFUL;
-    ULONG_PTR info = 0;
-    fstest::core::UniqueHandle handle;
-    ASSERT_NO_FATAL_FAILURE(open_with_bad_sd(L"\\dll_sd_race_supersede.bin",
-                                             nt::kFileSupersede, &st, &info,
-                                             &handle));
-    EXPECT_EQ(st, STATUS_INVALID_OWNER) << fstest::core::FormatNtStatus(st);
-    EXPECT_FALSE(handle.valid());
-    EXPECT_EQ(stats->race_probe_denied.load(std::memory_order_acquire), 1);
-    EXPECT_EQ(stats->race_post_creates.load(std::memory_order_acquire), 1);
-    EXPECT_EQ(stats->race_cleanup_hooks.load(std::memory_order_acquire), 1);
-    EXPECT_EQ(stats->race_closes.load(std::memory_order_acquire), 1);
-    const uint64_t race_fcb_id =
-        stats->race_fcb_id.load(std::memory_order_acquire);
-    EXPECT_NE(race_fcb_id, 0u);
-    const DWORD self_pid = ::GetCurrentProcessId();
-    const int probe_creates =
-        stats->exist_probe_creates.load(std::memory_order_acquire);
-    EXPECT_GE(probe_creates, 1);
-    EXPECT_EQ(stats->exist_probe_cleanups.load(std::memory_order_acquire),
-              probe_creates);
-    EXPECT_EQ(stats->exist_probe_closes.load(std::memory_order_acquire),
-              probe_creates);
-    EXPECT_GE(stats->exist_supersede_creates.load(std::memory_order_acquire),
-              1);
-    {
-      std::lock_guard<std::mutex> lock(stats->info_mu);
-      ExpectFreshRetiredFileInfo(stats->race_cleanup_info, race_fcb_id,
-                                 DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED, self_pid);
-      ExpectFreshRetiredFileInfo(stats->race_close_info, race_fcb_id,
-                                 DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED, self_pid);
-      EXPECT_EQ(stats->exist_probe_create_info.StructSize,
-                sizeof(DOKAN_FILE_INFO));
-      EXPECT_EQ(stats->exist_probe_create_info.Flags,
-                DOKAN_FILE_INFO_FLAG_NESTED);
-      EXPECT_NE(stats->exist_probe_create_info.DokanContext, 0u);
-      const ULONG64 probe_fcb_id = stats->exist_probe_create_info.FcbId;
-      EXPECT_NE(probe_fcb_id, 0u);
-      ExpectFreshRetiredFileInfo(stats->exist_probe_cleanup_info, probe_fcb_id,
-                                 DOKAN_FILE_INFO_FLAG_NESTED, self_pid);
-      ExpectFreshRetiredFileInfo(stats->exist_probe_close_info, probe_fcb_id,
-                                 DOKAN_FILE_INFO_FLAG_NESTED, self_pid);
-      EXPECT_EQ(stats->exist_supersede_info.Flags, 0u);
-      EXPECT_EQ(stats->exist_supersede_info.FcbId, probe_fcb_id);
+    std::lock_guard<std::mutex> lock(stats->mu);
+    struct ExpectedObserved {
+      const wchar_t *path;
+      ULONG disposition;
+    };
+    const ExpectedObserved kExpectedObserved[] = {
+        {L"\\DLL_SD_MISS_OPEN_IF.BIN", nt::kFileOpenIf},
+        {L"\\DLL_SD_MISS_OVERWRITE_IF.BIN", nt::kFileOverwriteIf},
+        {L"\\DLL_SD_MISS_SUPERSEDE.BIN", nt::kFileSupersede},
+        {L"\\DLL_SD_NO_PARENT\\CHILD_OPEN_IF.BIN", nt::kFileOpenIf},
+        {L"\\DLL_SD_NO_PARENT\\CHILD_SUPERSEDE.BIN", nt::kFileSupersede},
+        {L"\\DLL_SD_FORCE_OPEN_IF.BIN", nt::kFileOpenIf},
+        {L"\\DLL_SD_FORCE_OVERWRITE_IF.BIN", nt::kFileOverwriteIf},
+        {L"\\DLL_SD_FORCE_SUPERSEDE.BIN", nt::kFileSupersede},
+        {L"\\DLL_SD_EXIST_OPEN_IF.BIN", nt::kFileOpenIf},
+        {L"\\DLL_SD_EXIST_OVERWRITE_IF.BIN", nt::kFileOverwriteIf},
+        {L"\\DLL_SD_EXIST_SUPERSEDE.BIN", nt::kFileSupersede},
+    };
+    EXPECT_GE(stats->observed.size(), std::size(kExpectedObserved));
+    for (const ExpectedObserved &exp : kExpectedObserved) {
+      EXPECT_TRUE(
+          HasObservedDllSdCreate(stats->observed, exp.path, exp.disposition))
+          << fstest::core::WideToUtf8(exp.path) << " disp=" << exp.disposition;
     }
-    const uint64_t race_id =
-        stats->race_node_id.load(std::memory_order_acquire);
-    ASSERT_NE(race_id, 0u);
-    int race_cleanups = 0;
-    for (const CleanupRecord &rec : fs->SnapshotCleanupRecords()) {
-      if (rec.node_id == race_id) {
-        ++race_cleanups;
-        EXPECT_FALSE(rec.delete_pending);
-        EXPECT_EQ(rec.remaining_open_handles, 0);
+    for (const DllSdObservedCreate &obs : stats->observed) {
+      SCOPED_TRACE(fstest::core::WideToUtf8(obs.path));
+      EXPECT_EQ(obs.param_flags, DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED);
+      EXPECT_EQ(obs.sd_assign_status, STATUS_INVALID_OWNER);
+      EXPECT_TRUE(obs.sd_is_null);
+      EXPECT_EQ(obs.file_info_flags, 0u);
+    }
+    for (const wchar_t *forced_key :
+         {L"\\DLL_SD_FORCE_OPEN_IF.BIN", L"\\DLL_SD_FORCE_OVERWRITE_IF.BIN",
+          L"\\DLL_SD_FORCE_SUPERSEDE.BIN"}) {
+      SCOPED_TRACE(fstest::core::WideToUtf8(forced_key));
+      int count = 0;
+      for (const DllSdForcedCreateAttempt &att : stats->forced) {
+        if (att.path != forced_key) {
+          continue;
+        }
+        ++count;
+        EXPECT_NE(att.fcb_id, 0u);
+        EXPECT_EQ(att.cleanups, 1);
+        EXPECT_EQ(att.closes, 1);
+        ExpectFreshRetiredFileInfo(att.cleanup_info, att.fcb_id,
+                                   DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED,
+                                   self_pid);
+        ExpectFreshRetiredFileInfo(att.close_info, att.fcb_id,
+                                   DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED,
+                                   self_pid);
       }
+      EXPECT_GE(count, 1);
     }
-    EXPECT_EQ(race_cleanups, 1);
-    std::vector<uint8_t> race_bytes;
-    ASSERT_TRUE(fs->ReadNodeBytes(L"\\dll_sd_race_supersede.bin", &race_bytes));
-    EXPECT_TRUE(race_bytes.empty());
   }
 
   fs->ClearHooks();
@@ -2531,21 +2487,22 @@ TEST(SecurityDispatchAndCompletionSuite,
       abort_guard.armed = false;
     }
 
-    // While require_on_max_allowed remains false (until dokan3.dll populates
-    // GrantedAccess in #1424), MAXIMUM_ALLOWED with flag clear and
-    // GrantedAccess == 0 still succeeds.
-    {
+    // With require_on_max_allowed enabled (#1424), MAXIMUM_ALLOWED (bare or
+    // mixed) omitting DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS is rejected with
+    // STATUS_INVALID_PARAMETER and emits DOKAN_IRP_ORPHAN_CREATE (0x21).
+    for (const ACCESS_MASK desired :
+         {static_cast<ACCESS_MASK>(MAXIMUM_ALLOWED),
+          static_cast<ACCESS_MASK>(MAXIMUM_ALLOWED | FILE_READ_DATA)}) {
+      SCOPED_TRACE(desired);
       RawCreateSdOutcome out;
       ReleaseSessionOnAbort abort_guard{&stop_guard};
       ASSERT_TRUE(RunRawCreateWithSd(
           session.disk_handle(), &stop_guard,
-          MakeGrantedAccessCreateReq(prefix, L"\\ga_legacy_max.bin",
-                                     MAXIMUM_ALLOWED, kShareAll, 0u, 0u,
-                                     ++next_ctx),
+          MakeGrantedAccessCreateReq(prefix, L"\\ga_missing_max.bin", desired,
+                                     kShareAll, 0u, 0u, ++next_ctx),
           timeout_ms, &out));
-      EXPECT_EQ(out.client_status, STATUS_SUCCESS)
-          << fstest::core::FormatNtStatus(out.client_status);
-      EXPECT_TRUE(out.orphan_frames.empty());
+      ASSERT_NO_FATAL_FAILURE(ExpectRejectedCreateWithOrphan(
+          out, mount_id, STATUS_INVALID_PARAMETER));
       CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &out.handle,
                               timeout_ms);
       abort_guard.armed = false;

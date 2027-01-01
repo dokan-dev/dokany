@@ -65,13 +65,18 @@ struct stream_entry_snapshot {
 
 struct create_request {
   LPCWSTR filename = nullptr;
-  PDOKAN_IO_SECURITY_CONTEXT security_context = nullptr;
+  const DOKAN_IO_SECURITY_CONTEXT *security_context = nullptr;
   ACCESS_MASK desired_access = 0;
   ULONG file_attributes = 0;
   ULONG share_access = 0;
   ULONG create_disposition = 0;
   ULONG create_options = 0;
+  LONGLONG allocation_size = 0;
+  ULONG allocation_unit_size = 4096;
+  bool sd_assign_failed = false;
+  NTSTATUS sd_assign_status = STATUS_SUCCESS;
   bool is_directory_hint = false;
+  bool is_child_probe = false;
   bool request_case_sensitive = false;
 
   bool wants_directory() const {
@@ -88,13 +93,13 @@ struct create_request {
   }
 };
 
-// Returns true for NT create dispositions where returning
-// STATUS_OBJECT_NAME_COLLISION from ZwCreateFile signals Dokan that an existing
-// object was opened (FILE_OPENED / FILE_OVERWRITTEN / FILE_SUPERSEDED).
-inline bool disposition_uses_collision_for_existing_open(ULONG disposition) {
-  return disposition == FILE_OPEN_IF || disposition == FILE_OVERWRITE_IF ||
-         disposition == FILE_SUPERSEDE;
-}
+// Metadata returned by fs_filenodes::open_or_create on STATUS_SUCCESS.
+struct create_outcome {
+  bool is_directory = false;
+  ULONG information = FILE_OPENED;
+  LONGLONG end_of_file = 0;
+  LONGLONG allocation_size = 0;
+};
 
 // Per-open context internal to filenodes_create.cpp.
 struct open_context;
@@ -108,7 +113,7 @@ class fs_filenodes {
   fs_filenodes& operator=(const fs_filenodes&) = delete;
 
   NTSTATUS open_or_create(const create_request &req, scoped_handle opener_token,
-                          bool *is_directory_out,
+                          create_outcome *outcome_out,
                           std::unique_ptr<open_handle> *handle_out);
 
   // When unpromoted_open_cancelled is true (caller verified
@@ -116,9 +121,11 @@ class fs_filenodes {
   // DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE is clear) and
   // kernel_delete_pending is false, clears handle->opened_delete_on_close
   // before updating node/stream delete state while preserving any
-  // delete-pending state set by another handle.
+  // delete-pending state set by another handle. Trims excess preallocation back
+  // to allocation_unit-aligned EndOfFile when the final open handle on a data
+  // stream closes ([MS-FSA] 2.1.5.5).
   void cleanup_handle(open_handle *handle, bool kernel_delete_pending,
-                      bool unpromoted_open_cancelled);
+                      bool unpromoted_open_cancelled, ULONG allocation_unit);
 
   NTSTATUS set_disposition(open_handle* handle, ULONG disposition_flags);
 

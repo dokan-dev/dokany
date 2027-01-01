@@ -126,30 +126,6 @@
             "C000001E"
           ]
         },
-        "OpenCreateParameters.FileAllocationSizeTest": {
-          "reason": "dokan3.sys CREATE_CONTEXT and DokanDispatchCreate do not forward Irp->Overlay.AllocationSize to user mode on create (#898)",
-          "expected_statuses": [
-            "C0000014"
-          ]
-        },
-        "OpenCreateParameters.OverwriteAlwaysAllocTest": {
-          "reason": "dokan3.sys does not forward create-time AllocationSize on FILE_OVERWRITE_IF (#898)",
-          "expected_statuses": [
-            "C0000014"
-          ]
-        },
-        "OpenCreateParameters.OverwriteFileAllocTest": {
-          "reason": "dokan3.sys does not forward create-time AllocationSize on FILE_OVERWRITE (#898)",
-          "expected_statuses": [
-            "C0000014"
-          ]
-        },
-        "OpenCreateParameters.SupersedeFileAllocTest": {
-          "reason": "dokan3.sys does not forward create-time AllocationSize on FILE_SUPERSEDE (#898)",
-          "expected_statuses": [
-            "C0000014"
-          ]
-        },
         "SectionsCaching.DataImageCoherencyTest": {
           "reason": "dokan3.sys does not implement FSCTL_FILESYSTEM_GET_STATISTICS required by SectionsCaching statistics verification",
           "expected_statuses": [

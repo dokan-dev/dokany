@@ -233,6 +233,31 @@ extern "C" {
 #define FILE_MAXIMUM_DISPOSITION 0x00000005
 #endif
 
+#ifndef FILE_SUPERSEDED
+/** Create result information: an existing file was superseded. */
+#define FILE_SUPERSEDED 0x00000000
+#endif
+#ifndef FILE_OPENED
+/** Create result information: an existing file or directory was opened. */
+#define FILE_OPENED 0x00000001
+#endif
+#ifndef FILE_CREATED
+/** Create result information: a new file or directory was created. */
+#define FILE_CREATED 0x00000002
+#endif
+#ifndef FILE_OVERWRITTEN
+/** Create result information: an existing file was overwritten. */
+#define FILE_OVERWRITTEN 0x00000003
+#endif
+#ifndef FILE_EXISTS
+/** Create result information: the target object already exists. */
+#define FILE_EXISTS 0x00000004
+#endif
+#ifndef FILE_DOES_NOT_EXIST
+/** Create result information: the target object does not exist. */
+#define FILE_DOES_NOT_EXIST 0x00000005
+#endif
+
 #ifndef FILE_DIRECTORY_FILE
 /** Create option: target must be a directory. */
 #define FILE_DIRECTORY_FILE 0x00000001
@@ -786,8 +811,8 @@ typedef struct _DOKAN_UNICODE_STRING {
   USHORT Length;
   /** Allocated capacity, in bytes, of \ref Buffer. */
   USHORT MaximumLength;
-  /** Pointer to the UTF-16 character buffer. */
-  PWSTR Buffer;
+  /** Read-only pointer to the UTF-16 character buffer. */
+  PCWSTR Buffer;
 } DOKAN_UNICODE_STRING, *PDOKAN_UNICODE_STRING;
 
 /**
@@ -812,8 +837,11 @@ typedef struct _DOKAN_ACCESS_STATE {
   ACCESS_MASK PreviouslyGrantedAccess;
   /** Original access rights requested by the caller. */
   ACCESS_MASK OriginalDesiredAccess;
-  /** Optional security descriptor for newly created objects, or \c NULL. */
-  PSECURITY_DESCRIPTOR SecurityDescriptor;
+  /**
+   * Optional read-only self-relative security descriptor for newly created
+   * objects, or \c NULL.
+   */
+  const VOID *SecurityDescriptor;
   /** Counted UTF-16 object name from the kernel \c ACCESS_STATE. */
   DOKAN_UNICODE_STRING ObjectName;
   /** Counted UTF-16 object type name from the kernel \c ACCESS_STATE. */
@@ -831,6 +859,241 @@ typedef struct _DOKAN_IO_SECURITY_CONTEXT {
   /** Access rights requested for the create operation. */
   ACCESS_MASK DesiredAccess;
 } DOKAN_IO_SECURITY_CONTEXT, *PDOKAN_IO_SECURITY_CONTEXT;
+
+/**
+ * \defgroup DOKAN_CREATE_PARAM_FLAG DOKAN_CREATE_PARAM_FLAG
+ * \brief Flags set by the Dokan library in \ref DOKAN_CREATE_PARAMS.Flags.
+ */
+/** @{ */
+
+/**
+ * Set on conditional-create dispositions (\c FILE_OPEN_IF,
+ * \c FILE_OVERWRITE_IF, and \c FILE_SUPERSEDE) when kernel \c SeAssignSecurity
+ * failed on the caller's explicit creator security descriptor.
+ * \ref DOKAN_CREATE_PARAMS.SdAssignStatus carries the failing \c NTSTATUS and
+ * \ref DOKAN_ACCESS_STATE.SecurityDescriptor is \c NULL.
+ *
+ * When this flag is set, the file system must return
+ * \ref DOKAN_CREATE_PARAMS.SdAssignStatus without creating a new object (after
+ * normal path/parent and disposition checks), while allowing opens of existing
+ * objects to succeed and retain their existing security descriptor (including
+ * \c FILE_SUPERSEDE returning \c FILE_SUPERSEDED, matching NTFS). In Dokan
+ * 3.0.0, both \c dokan3.dll and \c dokan3.sys reject any \c FILE_CREATED reply
+ * (including a newly created alternate data stream on an existing file) with
+ * \ref DOKAN_CREATE_PARAMS.SdAssignStatus; see
+ * \ref DOKAN_OPERATIONS.ZwCreateFile for details.
+ */
+#define DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED (1u << 0)
+
+/*
+ * Reserved 3.x DOKAN_CREATE_PARAMS.Flags bits (comment-only; always 0 in 3.0.0;
+ * SDK-level bitmask, distinct from wire CREATE_CONTEXT.CreateFlags):
+ *   bit 1: DOKAN_CREATE_PARAM_KERNEL_REQUESTOR (#149)
+ *   bit 2: DOKAN_CREATE_PARAM_RAW_SD (#316)
+ *   bit 3: DOKAN_CREATE_PARAM_FORCE_ACCESS_CHECK (#149)
+ *   bits 4..31: unassigned upstream 3.x pool
+ */
+
+/** @} */
+
+/**
+ * \struct DOKAN_CREATE_PARAMS
+ * \brief Extensible read-only input parameters passed to
+ *        \ref DOKAN_OPERATIONS.ZwCreateFile.
+ *
+ * Populated by the Dokan library for the duration of a single
+ * \ref DOKAN_OPERATIONS.ZwCreateFile call (48 bytes on Win32, 56 bytes on x64
+ * and ARM64, zero implicit padding). Callbacks compiled against a newer 3.x
+ * header must check \ref DOKAN_CREATE_PARAMS.StructSize before reading any
+ * future 3.x tail field.
+ */
+typedef struct _DOKAN_CREATE_PARAMS {
+  /**
+   * Size of this structure, in bytes (at least
+   * \ref DOKAN_CREATE_PARAMS_V3_0_SIZE; initialized to
+   * \c sizeof(DOKAN_CREATE_PARAMS) by the loaded library).
+   */
+  ULONG StructSize;
+  /** Bitmask of \ref DOKAN_CREATE_PARAM_FLAG values. */
+  ULONG Flags;
+  /**
+   * Requested \c ACCESS_MASK for the object. Its \c MAXIMUM_ALLOWED bit is kept
+   * aligned with the effective remaining mask
+   * (\ref DOKAN_ACCESS_STATE.RemainingDesiredAccess, or
+   * \ref DOKAN_IO_SECURITY_CONTEXT.DesiredAccess when both
+   * \c RemainingDesiredAccess and
+   * \ref DOKAN_ACCESS_STATE.PreviouslyGrantedAccess are \c 0) by \c dokan3.sys
+   * and \c dokan3.dll.
+   */
+  ACCESS_MASK DesiredAccess;
+  /**
+   * Bitmask of \c FILE_ATTRIBUTE_* flags to apply when creating, overwriting,
+   * or superseding a file (\c 0 on \c SL_OPEN_TARGET_DIRECTORY parent opens and
+   * child existence probes).
+   */
+  ULONG FileAttributes;
+  /** Bitmask of \c FILE_SHARE_* flags (or \c 0 for exclusive access). */
+  ULONG ShareAccess;
+  /**
+   * NT create disposition (\c FILE_SUPERSEDE through \c FILE_OVERWRITE_IF;
+   * always \c FILE_OPEN on \c SL_OPEN_TARGET_DIRECTORY parent opens and child
+   * existence probes, and downgraded from \c FILE_OPEN_IF to \c FILE_OPEN on
+   * write-protected mounts).
+   */
+  ULONG CreateDisposition;
+  /** NT create options (\c FILE_VALID_OPTION_FLAGS subset). */
+  ULONG CreateOptions;
+  /**
+   * Failing \c NTSTATUS from kernel \c SeAssignSecurity when
+   * \ref DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED is set in \ref Flags;
+   * \c STATUS_SUCCESS otherwise.
+   */
+  NTSTATUS SdAssignStatus;
+  /**
+   * Initial allocation size, in bytes, from \c IRP->Overlay.AllocationSize for
+   * newly created, overwritten, or superseded files (\c 0 on
+   * \c SL_OPEN_TARGET_DIRECTORY parent opens and child existence probes).
+   * Ignored by NTFS on directory creation and on existing \c FILE_OPEN /
+   * \c FILE_OPEN_IF opens; negative values are rejected by \c dokan3.dll with
+   * \c STATUS_INVALID_PARAMETER before calling
+   * \ref DOKAN_OPERATIONS.ZwCreateFile.
+   */
+  LARGE_INTEGER AllocationSize;
+  /**
+   * Read-only security context for this create request (non-\c NULL when
+   * invoked by \c dokan3.dll; valid only for the duration of the callback).
+   */
+  const DOKAN_IO_SECURITY_CONTEXT *SecurityContext;
+  /** Reserved for future 3.x use. Always \c NULL in 3.0.0. */
+  PVOID ReservedPtr;
+} DOKAN_CREATE_PARAMS, *PDOKAN_CREATE_PARAMS;
+
+#if defined(_WIN64) || defined(__LP64__)
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_CREATE_PARAMS layout
+ * (48 bytes on 32-bit targets, 56 bytes on 64-bit targets).
+ */
+#define DOKAN_CREATE_PARAMS_V3_0_SIZE 56u
+#else
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_CREATE_PARAMS layout
+ * (48 bytes on 32-bit targets, 56 bytes on 64-bit targets).
+ */
+#define DOKAN_CREATE_PARAMS_V3_0_SIZE 48u
+#endif
+
+/**
+ * \defgroup DOKAN_CREATE_RESULT_FLAG DOKAN_CREATE_RESULT_FLAG
+ * \brief Validity flags set by the file system in
+ *        \ref DOKAN_CREATE_RESULT.Flags.
+ */
+/** @{ */
+
+/**
+ * Indicates that \ref DOKAN_CREATE_RESULT.Information was populated by the file
+ * system. Required on \c FILE_OPEN_IF, \c FILE_OVERWRITE_IF, and
+ * \c FILE_SUPERSEDE; optional on \c FILE_OPEN, \c FILE_CREATE, and
+ * \c FILE_OVERWRITE (when clear, \ref DOKAN_CREATE_RESULT.Information must
+ * remain \c 0 and defaults to \c FILE_OPENED, \c FILE_CREATED, or
+ * \c FILE_OVERWRITTEN).
+ */
+#define DOKAN_CREATE_RESULT_HAS_INFORMATION (1u << 0)
+
+/**
+ * Indicates that \ref DOKAN_CREATE_RESULT.GrantedAccess was populated by the
+ * file system. Required on \c MAXIMUM_ALLOWED opens and forbidden when
+ * \c MAXIMUM_ALLOWED is clear (in which case
+ * \ref DOKAN_CREATE_RESULT.GrantedAccess must remain \c 0).
+ */
+#define DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS (1u << 1)
+
+/**
+ * Indicates that \ref DOKAN_CREATE_RESULT.EndOfFile and
+ * \ref DOKAN_CREATE_RESULT.AllocationSize were populated by the file system.
+ * When set, both values must be non-negative (do not pass
+ * \ref DOKAN_ALLOCATION_SIZE_ZERO; literal \c 0 is unambiguous). When clear,
+ * both fields must remain \c 0.
+ */
+#define DOKAN_CREATE_RESULT_HAS_SIZES (1u << 2)
+
+/*
+ * Reserved 3.x DOKAN_CREATE_RESULT.Flags bits (comment-only; must be 0 in
+ * 3.0.0):
+ *   bits 3..31: unassigned upstream 3.x pool
+ */
+
+/** @} */
+
+/**
+ * \struct DOKAN_CREATE_RESULT
+ * \brief Extensible output structure populated by
+ *        \ref DOKAN_OPERATIONS.ZwCreateFile on \c STATUS_SUCCESS.
+ *
+ * The Dokan library zero-initializes this structure (32 bytes on Win32, x64,
+ * and ARM64, zero implicit padding) and sets
+ * \ref DOKAN_CREATE_RESULT.StructSize to \c sizeof(DOKAN_CREATE_RESULT) before
+ * calling \ref DOKAN_OPERATIONS.ZwCreateFile (using a separate scratch instance
+ * for any \c SL_OPEN_TARGET_DIRECTORY child existence probe). Callbacks must
+ * preserve \ref DOKAN_CREATE_RESULT.StructSize and must not unconditionally
+ * call `ZeroMemory(Result, sizeof(*Result))`, which clears \c StructSize and
+ * would write past the buffer supplied by an older 3.x library; callbacks
+ * compiled against a newer 3.x header must check
+ * \ref DOKAN_CREATE_RESULT.StructSize before reading or writing any future 3.x
+ * tail field.
+ */
+typedef struct _DOKAN_CREATE_RESULT {
+  /**
+   * Size of this structure, in bytes (at least
+   * \ref DOKAN_CREATE_RESULT_V3_0_SIZE; initialized to
+   * \c sizeof(DOKAN_CREATE_RESULT) by the loaded library). Must be preserved by
+   * the callback; modifying it is rejected with \c STATUS_INVALID_PARAMETER
+   * when \ref DOKAN_OPERATIONS.ZwCreateFile returns \c STATUS_SUCCESS.
+   */
+  ULONG StructSize;
+  /**
+   * Bitmask of \ref DOKAN_CREATE_RESULT_FLAG values. Unknown bits are rejected
+   * with \c STATUS_INVALID_PARAMETER when \ref DOKAN_OPERATIONS.ZwCreateFile
+   * returns \c STATUS_SUCCESS.
+   */
+  ULONG Flags;
+  /**
+   * NT create outcome (\c FILE_SUPERSEDED, \c FILE_OPENED, \c FILE_CREATED, or
+   * \c FILE_OVERWRITTEN) matching \ref DOKAN_CREATE_PARAMS.CreateDisposition
+   * when \ref DOKAN_CREATE_RESULT_HAS_INFORMATION is set; must remain \c 0 when
+   * that flag is clear.
+   */
+  ULONG Information;
+  /**
+   * Effective access mask granted on a \c MAXIMUM_ALLOWED open when
+   * \ref DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS is set; must remain \c 0 when
+   * that flag is clear. See \ref DOKAN_OPERATIONS.ZwCreateFile for validation
+   * rules.
+   */
+  ACCESS_MASK GrantedAccess;
+  /**
+   * Logical file size (end-of-file offset), in bytes, when
+   * \ref DOKAN_CREATE_RESULT_HAS_SIZES is set (must be `>= 0`); must remain
+   * \c 0 when that flag is clear.
+   */
+  LARGE_INTEGER EndOfFile;
+  /**
+   * Raw allocation size, in bytes, when \ref DOKAN_CREATE_RESULT_HAS_SIZES is
+   * set (must be `>= 0`; literal \c 0 reports zero, and
+   * \ref DOKAN_ALLOCATION_SIZE_ZERO is rejected with
+   * \c STATUS_INVALID_PARAMETER); must remain \c 0 when that flag is clear.
+   * For non-directory, non-\c SL_OPEN_TARGET_DIRECTORY opens, \c dokan3.sys
+   * clamps its cached FCB header \c AllocationSize to at least \ref EndOfFile
+   * and skips stale non-destructive replies if the FCB size epoch advanced
+   * while the create was in flight.
+   */
+  LARGE_INTEGER AllocationSize;
+} DOKAN_CREATE_RESULT, *PDOKAN_CREATE_RESULT;
+
+/**
+ * Size, in bytes, of the Dokan 3.0.0 \ref DOKAN_CREATE_RESULT layout
+ * (32 bytes on Win32, x64, and ARM64).
+ */
+#define DOKAN_CREATE_RESULT_V3_0_SIZE 32u
 
 /**
  * \struct DOKAN_MOUNT_POINT_INFO
@@ -1332,8 +1595,11 @@ typedef struct _DOKAN_OPTIONS {
 /**
  * Set on the isolated scratch \ref DOKAN_FILE_INFO used for the non-destructive
  * \c SL_OPEN_TARGET_DIRECTORY child existence probe
- * (\ref DOKAN_OPERATIONS.ZwCreateFile and, when the probe succeeds, its
- * immediate \ref DOKAN_OPERATIONS.Cleanup and \ref DOKAN_OPERATIONS.CloseFile).
+ * (\ref DOKAN_OPERATIONS.ZwCreateFile and, when the probe returns
+ * \c STATUS_SUCCESS or returns a rejected non-zero \c NT_SUCCESS status with a
+ * non-zero \c Context, its immediate \ref DOKAN_OPERATIONS.Cleanup and
+ * \ref DOKAN_OPERATIONS.CloseFile; \ref DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED is
+ * also set on that teardown when the probe result or status is rejected).
  * \ref DOKAN_FILE_INFO.FcbId is always \c 0 on these calls, and the probe is
  * never published as an open handle. \ref DOKAN_FILE_INFO.DokanContext is valid
  * only during the probe's \ref DOKAN_OPERATIONS.ZwCreateFile (for
@@ -1347,10 +1613,9 @@ typedef struct _DOKAN_OPTIONS {
 /**
  * Set when the Dokan library invokes a callback internally while dispatching
  * another request (such as the lazy \ref DOKAN_OPERATIONS.GetVolumeInformation
- * call for \c FileIdInformation, the \c FILE_ATTRIBUTE_READONLY
+ * call for \c FileIdInformation, or the \c FILE_ATTRIBUTE_READONLY
  * \ref DOKAN_OPERATIONS.GetFileInformation check before
- * \ref DOKAN_OPERATIONS.SetFileDisposition, or a library-issued nested
- * existence probe and its immediate teardown). Callbacks carrying this flag
+ * \ref DOKAN_OPERATIONS.SetFileDisposition). Callbacks carrying this flag
  * must complete synchronously (they cannot be claimed for asynchronous
  * completion in future 3.x releases).
  */
@@ -1533,6 +1798,10 @@ typedef struct _DOKAN_FILE_INFO {
  * structs safe by default). Set AllocationSize.QuadPart to
  * DOKAN_ALLOCATION_SIZE_ZERO to report a literal 0-byte AllocationSize on a
  * non-empty file (for example, cloud placeholders or sparse files).
+ * This sentinel applies only to \ref DOKAN_FILE_INFORMATION,
+ * \ref DOKAN_FIND_DATA, and \ref DOKAN_STREAM_DATA; do not pass it in
+ * \ref DOKAN_CREATE_RESULT.AllocationSize (set
+ * \ref DOKAN_CREATE_RESULT_HAS_SIZES with literal \c 0 instead).
  *
  * Note: the current \c dokan3.sys driver copies reported \c AllocationSize
  * directly into \c AdvancedFCBHeader.AllocationSize (\c sys/fileinfo.c), which
@@ -1894,9 +2163,94 @@ typedef struct _DOKAN_OPERATIONS {
   *
   * CreateFile is called each time a request is made on a file system object.
   *
-  * When \c FILE_OPEN_IF, \c FILE_OVERWRITE_IF, or \c FILE_SUPERSEDE successfully opens an
-  * existing file, \c STATUS_OBJECT_NAME_COLLISION should be returned instead of \c STATUS_SUCCESS .
-  * This will inform Dokan that the file has been opened and not created during the request.
+  * Always return \c STATUS_SUCCESS when an open or create succeeds. Unlike
+  * Dokan 2.x, \c STATUS_OBJECT_NAME_COLLISION is always treated as a failure
+  * status (including for \c FILE_OPEN_IF, \c FILE_OVERWRITE_IF, and
+  * \c FILE_SUPERSEDE). \c STATUS_PENDING is reserved for future asynchronous
+  * completion (#1386) and, along with any other non-zero \c NT_SUCCESS status
+  * (such as \c STATUS_REPARSE), is rejected with \c STATUS_INVALID_PARAMETER in
+  * 3.0.0; if \ref DOKAN_FILE_INFO.Context is non-zero on such a return, the
+  * library retires it locally via \ref Cleanup and a fresh \ref CloseFile with
+  * \ref DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED and \c DeletePending = \c FALSE.
+  *
+  * On \c STATUS_SUCCESS, \c dokan3.dll validates \a Result before publishing
+  * the open:
+  * - **Outcome (\ref DOKAN_CREATE_RESULT_HAS_INFORMATION):** Required when
+  *   \ref DOKAN_CREATE_PARAMS.CreateDisposition is \c FILE_OPEN_IF
+  *   (\c FILE_OPENED or \c FILE_CREATED), \c FILE_OVERWRITE_IF
+  *   (\c FILE_OVERWRITTEN or \c FILE_CREATED), or \c FILE_SUPERSEDE
+  *   (\c FILE_SUPERSEDED or \c FILE_CREATED). On \c FILE_OPEN, \c FILE_CREATE,
+  *   and \c FILE_OVERWRITE, setting the flag requires \c FILE_OPENED,
+  *   \c FILE_CREATED, or \c FILE_OVERWRITTEN respectively; omitting it requires
+  *   \ref DOKAN_CREATE_RESULT.Information to remain \c 0 and defaults to that
+  *   matching value.
+  * - **Granted access (\ref DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS):** Required
+  *   whenever \c MAXIMUM_ALLOWED is set in \ref DOKAN_CREATE_PARAMS.DesiredAccess
+  *   (validated against \ref DOKAN_ACCESS_STATE.RemainingDesiredAccess, or
+  *   \c DesiredAccess when both \c RemainingDesiredAccess and
+  *   \ref DOKAN_ACCESS_STATE.PreviouslyGrantedAccess are \c 0) and forbidden
+  *   when \c MAXIMUM_ALLOWED is clear (\ref DOKAN_CREATE_RESULT.GrantedAccess
+  *   must remain \c 0 when the flag is clear). When set, \c GrantedAccess must
+  *   contain no \c MAXIMUM_ALLOWED or \c GENERIC_* bits, must stay within
+  *   `FILE_ALL_ACCESS | ((RemainingDesiredAccess | PreviouslyGrantedAccess) & ACCESS_SYSTEM_SECURITY)`
+  *   (otherwise rejected with \c STATUS_INVALID_PARAMETER), and
+  *   `GrantedAccess | PreviouslyGrantedAccess` must be non-zero and cover every
+  *   explicitly requested bit in `RemainingDesiredAccess & ~MAXIMUM_ALLOWED`
+  *   after mapping any \c GENERIC_* bits (otherwise rejected with
+  *   \c STATUS_ACCESS_DENIED). In addition, \c dokan3.sys checks
+  *   \c SeSecurityPrivilege for newly granted \c ACCESS_SYSTEM_SECURITY
+  *   (failing with \c STATUS_PRIVILEGE_NOT_HELD). ACL-less file systems
+  *   explicitly report \c FILE_ALL_ACCESS (or read-only mapped rights such as
+  *   `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE` when write-protected, failing
+  *   mixed opens whose explicit write bits cannot be granted) only when
+  *   \c MAXIMUM_ALLOWED is set.
+  * - **Initial sizes (\ref DOKAN_CREATE_RESULT_HAS_SIZES):** Optional. When
+  *   set, both \ref DOKAN_CREATE_RESULT.EndOfFile and
+  *   \ref DOKAN_CREATE_RESULT.AllocationSize must be `>= 0` (do not pass
+  *   \ref DOKAN_ALLOCATION_SIZE_ZERO); when clear, both must remain \c 0.
+  *   Validated on every \c STATUS_SUCCESS return and ignored by \c dokan3.sys
+  *   for directories and \c SL_OPEN_TARGET_DIRECTORY parent opens.
+  * - **Security-descriptor assignment failure
+  *   (\ref DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED):** When set in
+  *   \ref DOKAN_CREATE_PARAMS.Flags, return
+  *   \ref DOKAN_CREATE_PARAMS.SdAssignStatus only when the request would create
+  *   a new object (after normal path/parent and disposition checks). Opening an
+  *   existing object under \c FILE_OPEN_IF, \c FILE_OVERWRITE_IF, or
+  *   \c FILE_SUPERSEDE succeeds and preserves the existing object's security
+  *   descriptor (verified against NTFS on Windows 11 build 26300, where
+  *   \c FILE_SUPERSEDE with an unassignable owner or elevated mandatory label
+  *   succeeds with \c FILE_SUPERSEDED, truncates to 0 bytes, and leaves the
+  *   existing security descriptor unchanged, while a \c NULL present creator
+  *   SACL or a creator SACL containing an audit ACE causes the kernel to add
+  *   \c ACCESS_SYSTEM_SECURITY to the requested access mask and require
+  *   \c SeSecurityPrivilege even on existing opens). In 3.0.0, \c FILE_CREATE
+  *   fails at kernel dispatch before user-mode existence checks (after kernel
+  *   delete-pending and open-FCB \c UncleanCount != 0 collision checks),
+  *   and both \c dokan3.dll and \c dokan3.sys reject any \c FILE_CREATED reply
+  *   with \c SdAssignStatus (including creating a new alternate data stream on
+  *   an existing file, where NTFS skips \c SeAssignSecurity; raw creator
+  *   security-descriptor forwarding is reserved for a future 3.x release,
+  *   #316).
+  * - **Validation failure retirement:** On any post-callback validation failure
+  *   after \c STATUS_SUCCESS (including when \c Context is \c 0), \c dokan3.dll
+  *   retires the unpublished open locally via \ref Cleanup and a fresh
+  *   \ref CloseFile with \ref DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED,
+  *   \c DeletePending = \c FALSE, and \c DokanContext = \c 0, does not publish
+  *   the open, and completes the create with the failing status
+  *   (\c SdAssignStatus, \c STATUS_ACCESS_DENIED, or
+  *   \c STATUS_INVALID_PARAMETER).
+  *
+  * For \c SL_OPEN_TARGET_DIRECTORY, when both \ref Cleanup and \ref CloseFile
+  * are provided, \c dokan3.dll first probes the child on isolated scratch
+  * \ref DOKAN_CREATE_PARAMS, \ref DOKAN_CREATE_RESULT,
+  * \ref DOKAN_IO_SECURITY_CONTEXT (\c DesiredAccess and
+  * \c RemainingDesiredAccess set to \c FILE_READ_ATTRIBUTES,
+  * \c PreviouslyGrantedAccess = \c 0, \c SecurityDescriptor = \c NULL,
+  * \c OriginalDesiredAccess preserved), and \ref DOKAN_FILE_INFO
+  * (\c FcbId = \c 0, \ref DOKAN_FILE_INFO_FLAG_CHILD_PROBE), then opens the
+  * parent directory with \c CreateDisposition = \c FILE_OPEN. If either
+  * \ref Cleanup or \ref CloseFile is \c NULL, the child probe is skipped and a
+  * successful parent open reports \c FILE_EXISTS.
   *
   * If the file is a directory, CreateFile is also called.
   * In this case, CreateFile should return \c STATUS_SUCCESS when that directory
@@ -1914,26 +2268,20 @@ typedef struct _DOKAN_OPERATIONS {
   * in \ref DOKAN_OPERATIONS.CloseFile.
   *
   * \param FileName File path requested by the Kernel on the FileSystem.
-  * \param SecurityContext SecurityContext, see https://msdn.microsoft.com/en-us/library/windows/hardware/ff550613(v=vs.85).aspx
-  * \param DesiredAccess Specifies an <a href="https://msdn.microsoft.com/en-us/library/windows/hardware/ff540466(v=vs.85).aspx">ACCESS_MASK</a> value that determines the requested access to the object.
-  * \param FileAttributes Specifies one or more FILE_ATTRIBUTE_XXX flags, which represent the file attributes to set if a file is created or overwritten.
-  * \param ShareAccess Type of share access, which is specified as zero or any combination of FILE_SHARE_* flags.
-  * \param CreateDisposition Specifies the action to perform if the file does or does not exist.
-  * \param CreateOptions Specifies the options to apply when the driver creates or opens the file.
+  * \param Params Read-only create parameters populated by the Dokan library.
+  * \param Result Library-initialized create result to populate on
+  *        \c STATUS_SUCCESS (preserve \ref DOKAN_CREATE_RESULT.StructSize).
   * \param DokanFileInfo Information about the file or directory.
-  * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result.
+  * \return \c STATUS_SUCCESS on success or a failing \c NTSTATUS appropriate to
+  *         the request result.
   * \see <a href="https://msdn.microsoft.com/en-us/library/windows/hardware/ff566424(v=vs.85).aspx">See ZwCreateFile for more information about the parameters of this callback (MSDN).</a>
   * \see DokanMapKernelToUserCreateFileFlags
   */
   NTSTATUS(DOKAN_CALLBACK *ZwCreateFile)(
       _In_ LPCWSTR FileName,
-      _In_ PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
-      _In_ ACCESS_MASK DesiredAccess,
-      _In_ ULONG FileAttributes,
-      _In_ ULONG ShareAccess,
-      _In_ ULONG CreateDisposition,
-      _In_ ULONG CreateOptions,
-      _Inout_ PDOKAN_FILE_INFO DokanFileInfo);
+      _In_ const DOKAN_CREATE_PARAMS *Params,
+      _Inout_ DOKAN_CREATE_RESULT *Result,
+      _Inout_ DOKAN_FILE_INFO *DokanFileInfo);
 
   /**
   * \brief Cleanup Dokan API callback
@@ -1976,8 +2324,10 @@ typedef struct _DOKAN_OPERATIONS {
   * \ref DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED is set in
   * \ref DOKAN_FILE_INFO.Flags in two situations:
   * - **Synthetic retirement of an orphaned or rejected \c IRP_MJ_CREATE**
-  *   (including a \c FILE_SUPERSEDE create rejected locally before open-table
-  *   publication when kernel security-descriptor assignment failed): Cleanup is
+  *   (including a \ref ZwCreateFile return rejected locally before open-table
+  *   publication, such as an invalid \ref DOKAN_CREATE_RESULT, a
+  *   \c FILE_CREATED reply under \ref DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED, or a
+  *   non-zero \c NT_SUCCESS return with non-zero \c Context): Cleanup is
   *   called (unless already started for that open) followed by \ref CloseFile,
   *   both with \ref DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED,
   *   \c DeletePending = \c FALSE, \c DokanContext = \c 0,
@@ -2015,13 +2365,14 @@ typedef struct _DOKAN_OPERATIONS {
   * \ref DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE is set so user-mode state
   * stays aligned with the driver's FCB-level promotion.
   *
-  * When an \c SL_OPEN_TARGET_DIRECTORY child existence probe succeeds, Cleanup
-  * runs immediately on a fresh descriptor with
-  * \ref DOKAN_FILE_INFO_FLAG_CHILD_PROBE, \c FcbId = \c 0,
+  * When an \c SL_OPEN_TARGET_DIRECTORY child existence probe returns
+  * \c STATUS_SUCCESS (or a rejected non-zero \c NT_SUCCESS status with a
+  * non-zero \c Context), Cleanup runs immediately on a fresh descriptor with
+  * \ref DOKAN_FILE_INFO_FLAG_CHILD_PROBE (combined with
+  * \ref DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED if the probe status or
+  * \ref DOKAN_CREATE_RESULT was rejected), \c FcbId = \c 0,
   * \c DokanContext = \c 0, \c DeletePending = \c FALSE, and
-  * \c CaseSensitive = \c FALSE (and any library-issued nested existence probe
-  * likewise retires with \ref DOKAN_FILE_INFO_FLAG_NESTED and
-  * \c DokanContext = \c 0). Do not call \ref DokanResetTimeout or
+  * \c CaseSensitive = \c FALSE. Do not call \ref DokanResetTimeout or
   * \ref DokanOpenRequestorToken from synthetic Cleanup calls (where
   * \c DokanContext is \c 0).
   *
@@ -2073,10 +2424,9 @@ typedef struct _DOKAN_OPERATIONS {
   *   \ref Unmounted without splitting its \ref Cleanup and CloseFile pair).
   * - On \c SL_OPEN_TARGET_DIRECTORY child-probe teardown, \c FcbId is \c 0,
   *   \c ProcessId is the originating create's process ID, and \c Flags is
-  *   \ref DOKAN_FILE_INFO_FLAG_CHILD_PROBE.
-  * - On teardown of a library-issued nested existence probe, \c ProcessId is
-  *   the originating create's process ID and \c Flags is
-  *   \ref DOKAN_FILE_INFO_FLAG_NESTED.
+  *   \ref DOKAN_FILE_INFO_FLAG_CHILD_PROBE (or
+  *   `DOKAN_FILE_INFO_FLAG_CHILD_PROBE | DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED`
+  *   when the probe status or \ref DOKAN_CREATE_RESULT was rejected).
   *
   * Do not call \ref DokanResetTimeout or \ref DokanOpenRequestorToken from
   * CloseFile.
@@ -2669,7 +3019,7 @@ typedef struct _DOKAN_OPERATIONS {
   */
   NTSTATUS(DOKAN_CALLBACK *GetFileSecurity)(
       _In_ LPCWSTR FileName,
-      _In_ PSECURITY_INFORMATION SecurityInformation,
+      _In_ SECURITY_INFORMATION SecurityInformation,
       _Out_opt_ PSECURITY_DESCRIPTOR SecurityDescriptor,
       _In_ ULONG BufferLength,
       _Out_ PULONG LengthNeeded,
@@ -2682,8 +3032,8 @@ typedef struct _DOKAN_OPERATIONS {
   *
   * \since Supported since version 0.6.0. The version must be specified in \ref DOKAN_OPTIONS.Version.
   * \param FileName File path requested by the Kernel on the FileSystem.
-  * \param SecurityInformation Structure that identifies the contents of the security descriptor pointed by \a SecurityDescriptor param.
-  * \param SecurityDescriptor A pointer to a SECURITY_DESCRIPTOR structure.
+  * \param SecurityInformation A \c SECURITY_INFORMATION bitmask that identifies the contents of the security descriptor pointed to by \a SecurityDescriptor.
+  * \param SecurityDescriptor Read-only pointer to a self-relative \c SECURITY_DESCRIPTOR structure.
   * \param BufferLength Specifies the size, in bytes, of the buffer.
   * \param DokanFileInfo Information about the file or directory.
   * \return \c STATUS_SUCCESS on success or NTSTATUS appropriate to the request result.
@@ -2692,8 +3042,8 @@ typedef struct _DOKAN_OPERATIONS {
   */
   NTSTATUS(DOKAN_CALLBACK *SetFileSecurity)(
       _In_ LPCWSTR FileName,
-      _In_ PSECURITY_INFORMATION SecurityInformation,
-      _In_ PSECURITY_DESCRIPTOR SecurityDescriptor,
+      _In_ SECURITY_INFORMATION SecurityInformation,
+      _In_ const VOID *SecurityDescriptor,
       _In_ ULONG BufferLength,
       _In_ const DOKAN_FILE_INFO *DokanFileInfo);
 
@@ -3297,10 +3647,13 @@ DokanReleaseMountPointList(_In_opt_ const DOKAN_MOUNT_POINT_INFO *list);
  * \c FILE_SUPERSEDE semantics must inspect \a CreateDisposition directly (for
  * example, forwarding to \c NtCreateFile).
  *
- * \param DesiredAccess DesiredAccess from \ref DOKAN_OPERATIONS.ZwCreateFile.
- * \param FileAttributes FileAttributes from \ref DOKAN_OPERATIONS.ZwCreateFile.
- * \param CreateOptions CreateOptions from \ref DOKAN_OPERATIONS.ZwCreateFile.
- * \param CreateDisposition CreateDisposition from \ref
+ * \param DesiredAccess \ref DOKAN_CREATE_PARAMS.DesiredAccess from \ref
+ * DOKAN_OPERATIONS.ZwCreateFile.
+ * \param FileAttributes \ref DOKAN_CREATE_PARAMS.FileAttributes from \ref
+ * DOKAN_OPERATIONS.ZwCreateFile.
+ * \param CreateOptions \ref DOKAN_CREATE_PARAMS.CreateOptions from \ref
+ * DOKAN_OPERATIONS.ZwCreateFile.
+ * \param CreateDisposition \ref DOKAN_CREATE_PARAMS.CreateDisposition from \ref
  * DOKAN_OPERATIONS.ZwCreateFile.
  * \param outDesiredAccess New <a
  * href="https://msdn.microsoft.com/en-us/library/windows/desktop/aa363858(v=vs.85).aspx">CreateFile</a>

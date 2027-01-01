@@ -285,7 +285,9 @@ struct DirectHandle {
 
 NTSTATUS DirectOpen(const DOKAN_OPERATIONS &ops, const DOKAN_OPTIONS *opts,
                     LPCWSTR path, ACCESS_MASK access, ULONG disposition,
-                    ULONG create_options, DirectHandle *out) {
+                    ULONG create_options, DirectHandle *out,
+                    LONGLONG allocation_size = 0,
+                    DOKAN_CREATE_RESULT *result_out = nullptr) {
   out->Reset();
   out->path = path;
   DOKAN_IO_SECURITY_CONTEXT sec{};
@@ -299,15 +301,25 @@ NTSTATUS DirectOpen(const DOKAN_OPERATIONS &ops, const DOKAN_OPTIONS *opts,
   info.IsDirectory =
       static_cast<UCHAR>((create_options & FILE_DIRECTORY_FILE) != 0u);
   info.DokanOptions = opts;
-  const ULONG attrs = (create_options & FILE_DIRECTORY_FILE) != 0u
-                          ? FILE_ATTRIBUTE_DIRECTORY
-                          : FILE_ATTRIBUTE_NORMAL;
-  const NTSTATUS st = ops.ZwCreateFile(path, &sec, access, attrs, kShareAll,
-                                       disposition, create_options, &info);
-  if (st >= 0 ||
-      (st == STATUS_OBJECT_NAME_COLLISION &&
-       (disposition == FILE_OPEN_IF || disposition == FILE_OVERWRITE_IF ||
-        disposition == FILE_SUPERSEDE))) {
+  DOKAN_CREATE_PARAMS params{};
+  params.StructSize = sizeof(params);
+  params.DesiredAccess = access;
+  params.FileAttributes = (create_options & FILE_DIRECTORY_FILE) != 0u
+                              ? FILE_ATTRIBUTE_DIRECTORY
+                              : FILE_ATTRIBUTE_NORMAL;
+  params.ShareAccess = kShareAll;
+  params.CreateDisposition = disposition;
+  params.CreateOptions = create_options;
+  params.SdAssignStatus = STATUS_SUCCESS;
+  params.AllocationSize.QuadPart = allocation_size;
+  params.SecurityContext = &sec;
+  DOKAN_CREATE_RESULT result{};
+  result.StructSize = sizeof(result);
+  const NTSTATUS st = ops.ZwCreateFile(path, &params, &result, &info);
+  if (result_out != nullptr) {
+    *result_out = result;
+  }
+  if (st == STATUS_SUCCESS) {
     out->ops = &ops;
     out->opts = opts;
     out->ctx = info.Context;
@@ -517,6 +529,35 @@ class SampleOpenCancelSuite : public ::testing::Test {
   }
 };
 
+bool StartCapturedMemfs(memfs::memfs *fs, DOKAN_OPTIONS *opts_out,
+                        DOKAN_OPERATIONS *ops_out) {
+  bool captured = false;
+  {
+    std::lock_guard<std::mutex> lock(g_shim.mu);
+    g_shim.create_fs_hook = [&](const DOKAN_OPTIONS *opts,
+                                const DOKAN_OPERATIONS *ops,
+                                DOKAN_HANDLE *instance) {
+      *opts_out = *opts;
+      opts_out->MountPoint = L"M:\\";
+      opts_out->UNCName = nullptr;
+      *ops_out = *ops;
+      captured = true;
+      *instance = nullptr;
+      return DOKAN_SUCCESS;
+    };
+  }
+  try {
+    fs->start();
+  } catch (...) {
+    std::lock_guard<std::mutex> lock(g_shim.mu);
+    g_shim.create_fs_hook = nullptr;
+    throw;
+  }
+  std::lock_guard<std::mutex> lock(g_shim.mu);
+  g_shim.create_fs_hook = nullptr;
+  return captured;
+}
+
 TEST_F(SampleOpenCancelSuite,
        MemfsDirectOpenCancelledClearsOnlyUnpromotedHandleDeleteOnClose) {
   ScopedShimReset shim_reset;
@@ -524,28 +565,219 @@ TEST_F(SampleOpenCancelSuite,
 
   DOKAN_OPTIONS captured_opts{};
   DOKAN_OPERATIONS captured_ops{};
-  bool captured = false;
-  {
-    std::lock_guard<std::mutex> lock(g_shim.mu);
-    g_shim.create_fs_hook = [&](const DOKAN_OPTIONS *opts,
-                                const DOKAN_OPERATIONS *ops,
-                                DOKAN_HANDLE *instance) {
-      captured_opts = *opts;
-      captured_opts.MountPoint = L"M:\\";
-      captured_opts.UNCName = nullptr;
-      captured_ops = *ops;
-      captured = true;
-      *instance = nullptr;
-      return DOKAN_SUCCESS;
-    };
-  }
-
   memfs::memfs fs;
-  ASSERT_NO_THROW(fs.start());
+  bool captured = false;
+  ASSERT_NO_THROW(captured =
+                      StartCapturedMemfs(&fs, &captured_opts, &captured_ops));
   ASSERT_TRUE(captured);
   ASSERT_NO_FATAL_FAILURE(RunDirectOpenCancelMatrix(
       captured_ops, &captured_opts, /*expect_cancel_survives=*/true,
       /*include_named_stream=*/true));
+}
+
+TEST_F(SampleOpenCancelSuite,
+       MemfsDirectMaxAllowedRejectsUnsupportedExplicitBitWithoutOrphan) {
+  ScopedShimReset shim_reset;
+  g_shim.use_process_token.store(true, std::memory_order_release);
+
+  DOKAN_OPTIONS captured_opts{};
+  DOKAN_OPERATIONS captured_ops{};
+  memfs::memfs fs;
+  bool captured = false;
+  ASSERT_NO_THROW(captured =
+                      StartCapturedMemfs(&fs, &captured_opts, &captured_ops));
+  ASSERT_TRUE(captured);
+
+  constexpr ACCESS_MASK kUnsupportedBit = 0x00000200u;
+  static_assert((FILE_ALL_ACCESS & kUnsupportedBit) == 0u);
+  for (bool is_dir : {false, true}) {
+    const wchar_t *path = is_dir ? L"\\bad_max_dir" : L"\\bad_max_file.bin";
+    const ULONG create_opts =
+        is_dir ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE;
+    SCOPED_TRACE(is_dir ? "dir" : "file");
+    DirectHandle h;
+    EXPECT_EQ(DirectOpen(captured_ops, &captured_opts, path,
+                         MAXIMUM_ALLOWED | kUnsupportedBit, FILE_CREATE,
+                         create_opts, &h),
+              STATUS_ACCESS_DENIED);
+    EXPECT_FALSE(h.open);
+    EXPECT_EQ(DirectProbeStatus(captured_ops, &captured_opts, path, is_dir),
+              STATUS_OBJECT_NAME_NOT_FOUND);
+  }
+}
+
+TEST_F(SampleOpenCancelSuite,
+       MemfsDirectCleanupTrimsExcessAllocationOnLastStreamHandle) {
+  ScopedShimReset shim_reset;
+  g_shim.use_process_token.store(true, std::memory_order_release);
+
+  DOKAN_OPTIONS captured_opts{};
+  DOKAN_OPERATIONS captured_ops{};
+  memfs::memfs fs;
+  bool captured = false;
+  ASSERT_NO_THROW(captured =
+                      StartCapturedMemfs(&fs, &captured_opts, &captured_ops));
+  ASSERT_TRUE(captured);
+  ASSERT_NE(captured_ops.WriteFile, nullptr);
+  ASSERT_NE(captured_ops.GetFileInformation, nullptr);
+  ASSERT_NE(captured_ops.SetAllocationSize, nullptr);
+  // Match dokan3.dll's resolved default geometry (512-byte allocation unit).
+  captured_opts.SectorSize = 512u;
+  captured_opts.AllocationUnitSize = 512u;
+
+  constexpr ACCESS_MASK kRwAccess =
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES;
+  const auto query_info = [&](const DirectHandle &h,
+                              DOKAN_FILE_INFORMATION *fi_out) {
+    *fi_out = DOKAN_FILE_INFORMATION{};
+    fi_out->StructSize = sizeof(*fi_out);
+    const DOKAN_FILE_INFO info = h.MakeInfo(0u, FALSE);
+    return captured_ops.GetFileInformation(h.path.c_str(), fi_out, &info);
+  };
+  const uint8_t payload[5120]{};
+
+  // (1) Create with 65536 preallocation, write 5120 bytes: closing the first
+  // handle while a second handle stays open preserves 65536; closing the last
+  // handle trims AllocationSize to 5120 without altering timestamps.
+  LONGLONG last_write_before = 0;
+  LONGLONG change_before = 0;
+  {
+    DirectHandle h1;
+    DOKAN_CREATE_RESULT create_res{};
+    ASSERT_EQ(DirectOpen(captured_ops, &captured_opts, L"\\trim.bin", kRwAccess,
+                         FILE_CREATE, FILE_NON_DIRECTORY_FILE, &h1, 65536,
+                         &create_res),
+              STATUS_SUCCESS);
+    EXPECT_NE(create_res.Flags & DOKAN_CREATE_RESULT_HAS_SIZES, 0u);
+    EXPECT_EQ(create_res.EndOfFile.QuadPart, 0);
+    EXPECT_EQ(create_res.AllocationSize.QuadPart, 65536);
+
+    DWORD written = 0u;
+    const DOKAN_FILE_INFO w_info = h1.MakeInfo(0u, FALSE);
+    ASSERT_EQ(captured_ops.WriteFile(L"\\trim.bin", payload,
+                                     static_cast<DWORD>(sizeof(payload)),
+                                     &written, 0, &w_info),
+              STATUS_SUCCESS);
+    ASSERT_EQ(written, 5120u);
+
+    DirectHandle h2;
+    ASSERT_EQ(DirectOpen(captured_ops, &captured_opts, L"\\trim.bin",
+                         FILE_READ_ATTRIBUTES, FILE_OPEN,
+                         FILE_NON_DIRECTORY_FILE, &h2),
+              STATUS_SUCCESS);
+    h1.CleanupAndClose(0u, FALSE, 0u);
+
+    DOKAN_FILE_INFORMATION fi{};
+    ASSERT_EQ(query_info(h2, &fi), STATUS_SUCCESS);
+    EXPECT_EQ(fi.EndOfFile.QuadPart, 5120);
+    EXPECT_EQ(fi.AllocationSize.QuadPart, 65536);
+    last_write_before = fi.LastWriteTime.QuadPart;
+    change_before = fi.ChangeTime.QuadPart;
+    h2.CleanupAndClose(0u, FALSE, 0u);
+  }
+  {
+    DirectHandle h3;
+    DOKAN_CREATE_RESULT reopen_res{};
+    ASSERT_EQ(
+        DirectOpen(captured_ops, &captured_opts, L"\\trim.bin", kRwAccess,
+                   FILE_OPEN, FILE_NON_DIRECTORY_FILE, &h3, 0, &reopen_res),
+        STATUS_SUCCESS);
+    EXPECT_EQ(reopen_res.EndOfFile.QuadPart, 5120);
+    EXPECT_EQ(reopen_res.AllocationSize.QuadPart, 5120);
+    DOKAN_FILE_INFORMATION fi{};
+    ASSERT_EQ(query_info(h3, &fi), STATUS_SUCCESS);
+    EXPECT_EQ(fi.EndOfFile.QuadPart, 5120);
+    EXPECT_EQ(fi.AllocationSize.QuadPart, 5120);
+    EXPECT_EQ(fi.LastWriteTime.QuadPart, last_write_before);
+    EXPECT_EQ(fi.ChangeTime.QuadPart, change_before);
+
+    // (2) Named ADS trims independently while the base stream stays open with
+    // SetAllocationSize preallocation; closing the base stream then trims it.
+    const DOKAN_FILE_INFO s_info = h3.MakeInfo(0u, FALSE);
+    ASSERT_EQ(captured_ops.SetAllocationSize(L"\\trim.bin", 65536, &s_info),
+              STATUS_SUCCESS);
+    DirectHandle ads;
+    DOKAN_CREATE_RESULT ads_create_res{};
+    ASSERT_EQ(DirectOpen(captured_ops, &captured_opts, L"\\trim.bin:ads",
+                         kRwAccess, FILE_CREATE, FILE_NON_DIRECTORY_FILE, &ads,
+                         65536, &ads_create_res),
+              STATUS_SUCCESS);
+    EXPECT_NE(ads_create_res.Flags & DOKAN_CREATE_RESULT_HAS_SIZES, 0u);
+    EXPECT_EQ(ads_create_res.AllocationSize.QuadPart, 65536);
+    ads.CleanupAndClose(0u, FALSE, 0u);
+
+    DOKAN_CREATE_RESULT ads_res{};
+    ASSERT_EQ(DirectOpen(captured_ops, &captured_opts, L"\\trim.bin:ads",
+                         FILE_READ_ATTRIBUTES, FILE_OPEN,
+                         FILE_NON_DIRECTORY_FILE, &ads, 0, &ads_res),
+              STATUS_SUCCESS);
+    EXPECT_NE(ads_res.Flags & DOKAN_CREATE_RESULT_HAS_SIZES, 0u);
+    EXPECT_EQ(ads_res.EndOfFile.QuadPart, 0);
+    EXPECT_EQ(ads_res.AllocationSize.QuadPart, 0);
+    ads.CleanupAndClose(0u, FALSE, 0u);
+
+    ASSERT_EQ(query_info(h3, &fi), STATUS_SUCCESS);
+    EXPECT_EQ(fi.AllocationSize.QuadPart, 65536);
+    h3.CleanupAndClose(0u, FALSE, 0u);
+  }
+  {
+    DirectHandle h4;
+    DOKAN_CREATE_RESULT reopen_res{};
+    ASSERT_EQ(DirectOpen(captured_ops, &captured_opts, L"\\trim.bin",
+                         FILE_READ_ATTRIBUTES, FILE_OPEN,
+                         FILE_NON_DIRECTORY_FILE, &h4, 0, &reopen_res),
+              STATUS_SUCCESS);
+    EXPECT_EQ(reopen_res.AllocationSize.QuadPart, 5120);
+    h4.CleanupAndClose(0u, FALSE, 0u);
+  }
+
+  // (3) Unaligned write rounds trimmed AllocationSize up to AllocationUnitSize.
+  {
+    DirectHandle h;
+    ASSERT_EQ(
+        DirectOpen(captured_ops, &captured_opts, L"\\trim_unaligned.bin",
+                   kRwAccess, FILE_CREATE, FILE_NON_DIRECTORY_FILE, &h, 65536),
+        STATUS_SUCCESS);
+    DWORD written = 0u;
+    const DOKAN_FILE_INFO w_info = h.MakeInfo(0u, FALSE);
+    ASSERT_EQ(captured_ops.WriteFile(L"\\trim_unaligned.bin", payload, 100u,
+                                     &written, 0, &w_info),
+              STATUS_SUCCESS);
+    ASSERT_EQ(written, 100u);
+    h.CleanupAndClose(0u, FALSE, 0u);
+
+    DOKAN_CREATE_RESULT reopen_res{};
+    ASSERT_EQ(DirectOpen(captured_ops, &captured_opts, L"\\trim_unaligned.bin",
+                         FILE_READ_ATTRIBUTES, FILE_OPEN,
+                         FILE_NON_DIRECTORY_FILE, &h, 0, &reopen_res),
+              STATUS_SUCCESS);
+    EXPECT_EQ(reopen_res.EndOfFile.QuadPart, 100);
+    EXPECT_EQ(reopen_res.AllocationSize.QuadPart, 512);
+    h.CleanupAndClose(0u, FALSE, 0u);
+  }
+
+  // (4) CloseFile-only fallback (no prior Cleanup) also trims preallocation.
+  {
+    DirectHandle h;
+    DOKAN_CREATE_RESULT create_res{};
+    ASSERT_EQ(DirectOpen(captured_ops, &captured_opts, L"\\trim_close_only.bin",
+                         kRwAccess, FILE_CREATE, FILE_NON_DIRECTORY_FILE, &h,
+                         65536, &create_res),
+              STATUS_SUCCESS);
+    EXPECT_NE(create_res.Flags & DOKAN_CREATE_RESULT_HAS_SIZES, 0u);
+    EXPECT_EQ(create_res.AllocationSize.QuadPart, 65536);
+    h.CloseOnly(DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+
+    DOKAN_CREATE_RESULT reopen_res{};
+    ASSERT_EQ(DirectOpen(captured_ops, &captured_opts, L"\\trim_close_only.bin",
+                         FILE_READ_ATTRIBUTES, FILE_OPEN,
+                         FILE_NON_DIRECTORY_FILE, &h, 0, &reopen_res),
+              STATUS_SUCCESS);
+    EXPECT_NE(reopen_res.Flags & DOKAN_CREATE_RESULT_HAS_SIZES, 0u);
+    EXPECT_EQ(reopen_res.EndOfFile.QuadPart, 0);
+    EXPECT_EQ(reopen_res.AllocationSize.QuadPart, 0);
+    h.CleanupAndClose(0u, FALSE, 0u);
+  }
 }
 
 TEST_F(SampleOpenCancelSuite,
@@ -647,22 +879,20 @@ bool IsMatchingTargetCreate(LiveCancelHook *hook, LPCWSTR path,
 }
 
 NTSTATUS DOKAN_CALLBACK LiveWrapCreate(LPCWSTR path,
-                                       PDOKAN_IO_SECURITY_CONTEXT sec,
-                                       ACCESS_MASK access, ULONG attrs,
-                                       ULONG share, ULONG disp, ULONG opts,
-                                       PDOKAN_FILE_INFO info) {
+                                       const DOKAN_CREATE_PARAMS *params,
+                                       DOKAN_CREATE_RESULT *result,
+                                       DOKAN_FILE_INFO *info) {
   LiveCancelHook *hook = g_active_live_hook.load(std::memory_order_acquire);
   hook->saw_any_create.store(true, std::memory_order_release);
-  if (!IsMatchingTargetCreate(hook, path, access, opts, info)) {
-    return hook->orig.ZwCreateFile(path, sec, access, attrs, share, disp, opts,
-                                   info);
+  if (!IsMatchingTargetCreate(hook, path, params->DesiredAccess,
+                              params->CreateOptions, info)) {
+    return hook->orig.ZwCreateFile(path, params, result, info);
   }
   if (hook->parked_once.exchange(true, std::memory_order_acq_rel)) {
     // Fail minifilter reissues of a cancelled FILE_DELETE_ON_CLOSE open.
     return STATUS_CANCELLED;
   }
-  const NTSTATUS rc = hook->orig.ZwCreateFile(path, sec, access, attrs, share,
-                                              disp, opts, info);
+  const NTSTATUS rc = hook->orig.ZwCreateFile(path, params, result, info);
   if (rc == STATUS_SUCCESS) {
     hook->create_fcb_id.store(info->FcbId, std::memory_order_release);
     hook->tracked_ctx.store(info->Context, std::memory_order_release);

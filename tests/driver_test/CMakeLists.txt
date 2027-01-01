@@ -89,10 +89,12 @@ set(DRIVER_TEST_SUITE_SOURCES
 # not inherit WIN32_LEAN_AND_MEAN (which hides NTSTATUS) from ntfs_helpers.
 add_library(dokan_event_result_obj OBJECT
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/cleanup.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/create.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/dokan_event_result.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/security.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/setfile.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../dokan/volume.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../sys/core/create_rules.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../sys/core/path_rules.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../sys/core/wire_validate.c")
 target_compile_definitions(dokan_event_result_obj PRIVATE

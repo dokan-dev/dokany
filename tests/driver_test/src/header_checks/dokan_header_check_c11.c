@@ -656,6 +656,124 @@ _Static_assert(_Generic(((DOKAN_OPERATIONS *)0)->FindStreams,
                        default: 0) == 1,
                "DOKAN_OPERATIONS.FindStreams signature");
 
+// Fixed non-extensible NT-mirror security structs and transitive constness.
+_Static_assert(sizeof(DOKAN_UNICODE_STRING) == (sizeof(void *) == 8 ? 16u : 8u),
+               "DOKAN_UNICODE_STRING size");
+_Static_assert(_Generic(((DOKAN_UNICODE_STRING *)0)->Buffer,
+                       PCWSTR: 1,
+                       default: 0) == 1,
+               "DOKAN_UNICODE_STRING.Buffer must be PCWSTR");
+_Static_assert(sizeof(DOKAN_ACCESS_STATE) == (sizeof(void *) == 8 ? 64u : 40u),
+               "DOKAN_ACCESS_STATE size");
+_Static_assert(_Generic(((DOKAN_ACCESS_STATE *)0)->SecurityDescriptor,
+                       const VOID *: 1,
+                       default: 0) == 1,
+               "DOKAN_ACCESS_STATE.SecurityDescriptor must be const VOID *");
+_Static_assert(sizeof(DOKAN_IO_SECURITY_CONTEXT) ==
+                   (sizeof(void *) == 8 ? 72u : 44u),
+               "DOKAN_IO_SECURITY_CONTEXT size");
+
+// DOKAN_CREATE_PARAMS layout (48 B on Win32, 56 B on x64/ARM64, 0 padding).
+_Static_assert(DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED == (1u << 0),
+               "DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED");
+_Static_assert(sizeof(DOKAN_CREATE_PARAMS) == (sizeof(void *) == 8 ? 56u : 48u),
+               "DOKAN_CREATE_PARAMS size");
+_Static_assert(DOKAN_CREATE_PARAMS_V3_0_SIZE == sizeof(DOKAN_CREATE_PARAMS),
+               "DOKAN_CREATE_PARAMS_V3_0_SIZE");
+_Static_assert(offsetof(DOKAN_CREATE_PARAMS, StructSize) == 0u,
+               "DOKAN_CREATE_PARAMS.StructSize offset");
+_Static_assert(offsetof(DOKAN_CREATE_PARAMS, Flags) == 4u,
+               "DOKAN_CREATE_PARAMS.Flags offset");
+_Static_assert(offsetof(DOKAN_CREATE_PARAMS, DesiredAccess) == 8u,
+               "DOKAN_CREATE_PARAMS.DesiredAccess offset");
+_Static_assert(offsetof(DOKAN_CREATE_PARAMS, FileAttributes) == 12u,
+               "DOKAN_CREATE_PARAMS.FileAttributes offset");
+_Static_assert(offsetof(DOKAN_CREATE_PARAMS, ShareAccess) == 16u,
+               "DOKAN_CREATE_PARAMS.ShareAccess offset");
+_Static_assert(offsetof(DOKAN_CREATE_PARAMS, CreateDisposition) == 20u,
+               "DOKAN_CREATE_PARAMS.CreateDisposition offset");
+_Static_assert(offsetof(DOKAN_CREATE_PARAMS, CreateOptions) == 24u,
+               "DOKAN_CREATE_PARAMS.CreateOptions offset");
+_Static_assert(offsetof(DOKAN_CREATE_PARAMS, SdAssignStatus) == 28u,
+               "DOKAN_CREATE_PARAMS.SdAssignStatus offset");
+_Static_assert(offsetof(DOKAN_CREATE_PARAMS, AllocationSize) == 32u,
+               "DOKAN_CREATE_PARAMS.AllocationSize offset");
+_Static_assert(offsetof(DOKAN_CREATE_PARAMS, SecurityContext) == 40u,
+               "DOKAN_CREATE_PARAMS.SecurityContext offset");
+_Static_assert(offsetof(DOKAN_CREATE_PARAMS, ReservedPtr) ==
+                   40u + sizeof(void *),
+               "DOKAN_CREATE_PARAMS.ReservedPtr offset");
+_Static_assert(offsetof(DOKAN_CREATE_PARAMS, ReservedPtr) + sizeof(PVOID) ==
+                   sizeof(DOKAN_CREATE_PARAMS),
+               "DOKAN_CREATE_PARAMS zero tail padding");
+_Static_assert(_Generic(((DOKAN_CREATE_PARAMS *)0)->SdAssignStatus,
+                       NTSTATUS: 1,
+                       default: 0) == 1,
+               "DOKAN_CREATE_PARAMS.SdAssignStatus must be NTSTATUS");
+_Static_assert(_Generic(((DOKAN_CREATE_PARAMS *)0)->AllocationSize,
+                       LARGE_INTEGER: 1,
+                       default: 0) == 1,
+               "DOKAN_CREATE_PARAMS.AllocationSize must be LARGE_INTEGER");
+_Static_assert(_Generic(((DOKAN_CREATE_PARAMS *)0)->SecurityContext,
+                       const DOKAN_IO_SECURITY_CONTEXT *: 1,
+                       default: 0) == 1,
+               "DOKAN_CREATE_PARAMS.SecurityContext must be const pointer");
+_Static_assert(_Generic(((DOKAN_CREATE_PARAMS *)0)->ReservedPtr,
+                       PVOID: 1,
+                       default: 0) == 1,
+               "DOKAN_CREATE_PARAMS.ReservedPtr must be PVOID");
+
+// DOKAN_CREATE_RESULT layout (32 B on Win32/x64/ARM64, 0 padding).
+_Static_assert(DOKAN_CREATE_RESULT_HAS_INFORMATION == (1u << 0),
+               "DOKAN_CREATE_RESULT_HAS_INFORMATION");
+_Static_assert(DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS == (1u << 1),
+               "DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS");
+_Static_assert(DOKAN_CREATE_RESULT_HAS_SIZES == (1u << 2),
+               "DOKAN_CREATE_RESULT_HAS_SIZES");
+_Static_assert(sizeof(DOKAN_CREATE_RESULT) == 32u, "DOKAN_CREATE_RESULT size");
+_Static_assert(DOKAN_CREATE_RESULT_V3_0_SIZE == sizeof(DOKAN_CREATE_RESULT),
+               "DOKAN_CREATE_RESULT_V3_0_SIZE");
+_Static_assert(offsetof(DOKAN_CREATE_RESULT, StructSize) == 0u,
+               "DOKAN_CREATE_RESULT.StructSize offset");
+_Static_assert(offsetof(DOKAN_CREATE_RESULT, Flags) == 4u,
+               "DOKAN_CREATE_RESULT.Flags offset");
+_Static_assert(offsetof(DOKAN_CREATE_RESULT, Information) == 8u,
+               "DOKAN_CREATE_RESULT.Information offset");
+_Static_assert(offsetof(DOKAN_CREATE_RESULT, GrantedAccess) == 12u,
+               "DOKAN_CREATE_RESULT.GrantedAccess offset");
+_Static_assert(offsetof(DOKAN_CREATE_RESULT, EndOfFile) == 16u,
+               "DOKAN_CREATE_RESULT.EndOfFile offset");
+_Static_assert(offsetof(DOKAN_CREATE_RESULT, AllocationSize) == 24u,
+               "DOKAN_CREATE_RESULT.AllocationSize offset");
+_Static_assert(offsetof(DOKAN_CREATE_RESULT, AllocationSize) +
+                       sizeof(LARGE_INTEGER) ==
+                   sizeof(DOKAN_CREATE_RESULT),
+               "DOKAN_CREATE_RESULT zero tail padding");
+_Static_assert(_Generic(((DOKAN_CREATE_RESULT *)0)->GrantedAccess,
+                       ACCESS_MASK: 1,
+                       default: 0) == 1,
+               "DOKAN_CREATE_RESULT.GrantedAccess must be ACCESS_MASK");
+
+_Static_assert(
+    _Generic(((DOKAN_OPERATIONS *)0)->ZwCreateFile,
+            NTSTATUS(__stdcall *)(LPCWSTR, const DOKAN_CREATE_PARAMS *,
+                                  DOKAN_CREATE_RESULT *, DOKAN_FILE_INFO *): 1,
+            default: 0) == 1,
+    "DOKAN_OPERATIONS.ZwCreateFile signature");
+_Static_assert(_Generic(((DOKAN_OPERATIONS *)0)->GetFileSecurity,
+                       NTSTATUS(__stdcall *)(LPCWSTR, SECURITY_INFORMATION,
+                                             PSECURITY_DESCRIPTOR, ULONG,
+                                             PULONG,
+                                             const DOKAN_FILE_INFO *): 1,
+                       default: 0) == 1,
+               "DOKAN_OPERATIONS.GetFileSecurity signature");
+_Static_assert(_Generic(((DOKAN_OPERATIONS *)0)->SetFileSecurity,
+                       NTSTATUS(__stdcall *)(LPCWSTR, SECURITY_INFORMATION,
+                                             const VOID *, ULONG,
+                                             const DOKAN_FILE_INFO *): 1,
+                       default: 0) == 1,
+               "DOKAN_OPERATIONS.SetFileSecurity signature");
+
 // DOKAN_OPERATIONS layout (104 B on Win32, 200 B on x64/ARM64, 0 tail padding).
 _Static_assert(sizeof(DOKAN_OPERATIONS) == (sizeof(void *) == 8 ? 200u : 104u),
                "DOKAN_OPERATIONS size");
@@ -776,7 +894,13 @@ _Static_assert(DOKAN_IRP_TIMEOUT_DEFAULT_MS == 15000u,
 _Static_assert(DOKAN_IRP_TIMEOUT_MIN_MS == 15000u, "DOKAN_IRP_TIMEOUT_MIN_MS");
 _Static_assert(DOKAN_IRP_TIMEOUT_MAX_MS == 300000u, "DOKAN_IRP_TIMEOUT_MAX_MS");
 
-// Additive NT create-option constants match WDK values.
+// Additive NT create-information and create-option constants match WDK values.
+_Static_assert(FILE_SUPERSEDED == 0x00000000, "FILE_SUPERSEDED");
+_Static_assert(FILE_OPENED == 0x00000001, "FILE_OPENED");
+_Static_assert(FILE_CREATED == 0x00000002, "FILE_CREATED");
+_Static_assert(FILE_OVERWRITTEN == 0x00000003, "FILE_OVERWRITTEN");
+_Static_assert(FILE_EXISTS == 0x00000004, "FILE_EXISTS");
+_Static_assert(FILE_DOES_NOT_EXIST == 0x00000005, "FILE_DOES_NOT_EXIST");
 _Static_assert(FILE_COMPLETE_IF_OPLOCKED == 0x00000100,
                "FILE_COMPLETE_IF_OPLOCKED");
 _Static_assert(FILE_OPEN_FOR_BACKUP_INTENT == 0x00004000,
@@ -803,6 +927,10 @@ _Static_assert(_Alignof(DOKAN_ACCESS_STATE) == sizeof(void *),
                "DOKAN_ACCESS_STATE alignment");
 _Static_assert(_Alignof(DOKAN_IO_SECURITY_CONTEXT) == sizeof(void *),
                "DOKAN_IO_SECURITY_CONTEXT alignment");
+_Static_assert(_Alignof(DOKAN_CREATE_PARAMS) == 8,
+               "DOKAN_CREATE_PARAMS alignment");
+_Static_assert(_Alignof(DOKAN_CREATE_RESULT) == 8,
+               "DOKAN_CREATE_RESULT alignment");
 _Static_assert(_Alignof(DOKAN_MOUNT_POINT_INFO) == 8,
                "DOKAN_MOUNT_POINT_INFO alignment");
 _Static_assert(_Alignof(DOKAN_BASIC_INFORMATION) == 8,

@@ -440,6 +440,14 @@ void file_stream::truncate_to_zero_locked() {
   valid_data_length = 0;
 }
 
+void file_stream::trim_excess_allocation_locked(ULONG allocation_unit) {
+  const LONGLONG aligned_eof = align_allocation_size(
+      static_cast<LONGLONG>(data.size()), allocation_unit);
+  if (allocation_size > aligned_eof) {
+    allocation_size = aligned_eof;
+  }
+}
+
 void file_stream::get_sizes_locked(LONGLONG* eof_out,
                                    LONGLONG* dokan_alloc_out) const {
   const LONGLONG eof = static_cast<LONGLONG>(data.size());
@@ -643,7 +651,7 @@ NTSTATUS filenode::query_security(SECURITY_INFORMATION security_information,
 }
 
 NTSTATUS filenode::set_security(SECURITY_INFORMATION security_information,
-                                PSECURITY_DESCRIPTOR modification,
+                                const VOID *modification,
                                 ACCESS_MASK granted_access, HANDLE opener_token,
                                 const std::atomic<uint8_t> &frozen_times_mask) {
   if (modification == nullptr) {

@@ -41,8 +41,14 @@ Each function should return \c STATUS_SUCCESS when the operation succeeds, other
 For example, when ZwCreateFile can't open a file (Win32 error \c ERROR_FILE_NOT_FOUND), it should return \c STATUS_OBJECT_NAME_NOT_FOUND.
 Dokan has an exported helper that can be used to convert Win32 Error to \c NTSTATUS with \ref DokanNtStatusFromWin32.
 
-There is a case with DOKAN_OPERATIONS.ZwCreateFile that should return \c STATUS_OBJECT_NAME_COLLISION instead of \c STATUS_SUCCESS when the
-param CreationDisposition is \c CREATE_ALWAYS or \c OPEN_ALWAYS and the file requested successfully opened already existed. 
+In \ref DOKAN_OPERATIONS.ZwCreateFile, always return \c STATUS_SUCCESS when an
+open or create succeeds and report the outcome in
+\ref DOKAN_CREATE_RESULT.Information with
+\ref DOKAN_CREATE_RESULT_HAS_INFORMATION set in \ref DOKAN_CREATE_RESULT.Flags
+(required for \c FILE_OPEN_IF, \c FILE_OVERWRITE_IF, and \c FILE_SUPERSEDE,
+for example \c FILE_OPENED, \c FILE_OVERWRITTEN, or \c FILE_SUPERSEDED when an
+existing object was opened, or \c FILE_CREATED when a new object was created).
+\c STATUS_OBJECT_NAME_COLLISION is always treated as a failure status.
 
 Note: when applications make use of memory mapped files, WriteFile or ReadFile
 functions may be invoked concurrently with or after Cleanup in order to complete

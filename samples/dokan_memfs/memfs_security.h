@@ -101,8 +101,11 @@ bool can_bypass_traverse(HANDLE imp_token, bool backup_intent);
 // Maps GENERIC_* bits using the standard file/directory GENERIC_MAPPING.
 ACCESS_MASK map_generic_file_access(ACCESS_MASK desired_access);
 
-// Resolves the handle's granted access for a newly created file or directory.
-ACCESS_MASK resolve_create_granted_access(ACCESS_MASK desired_access);
+// Resolves the handle's granted access for a newly created file or directory,
+// returning STATUS_ACCESS_DENIED when MAXIMUM_ALLOWED is combined with explicit
+// non-SACL bits outside FILE_ALL_ACCESS.
+NTSTATUS resolve_create_granted_access(ACCESS_MASK desired_access,
+                                       ACCESS_MASK *granted_access_out);
 
 // Returns the handle rights required to query or modify security_information.
 ACCESS_MASK required_access_for_query_security(
@@ -113,14 +116,12 @@ ACCESS_MASK required_access_for_set_security(
 // Validates that the owner SID in modification is assignable by imp_token
 // (TokenUser, a TokenGroups entry with SE_GROUP_OWNER, or enabled
 // SeRestorePrivilege), returning STATUS_INVALID_OWNER otherwise.
-NTSTATUS validate_owner_assignable(HANDLE imp_token,
-                                   PSECURITY_DESCRIPTOR modification);
+NTSTATUS validate_owner_assignable(HANDLE imp_token, const VOID *modification);
 
 // Validates that any mandatory label ACE in modification does not exceed
 // imp_token's integrity level unless SeRelabelPrivilege is enabled, returning
 // STATUS_INVALID_LABEL otherwise.
-NTSTATUS validate_label_assignable(HANDLE imp_token,
-                                   PSECURITY_DESCRIPTOR modification);
+NTSTATUS validate_label_assignable(HANDLE imp_token, const VOID *modification);
 
 // Self-relative Win32 security descriptor managed by the Private Object
 // Security API (CreatePrivateObjectSecurityEx / GetPrivateObjectSecurity /
@@ -139,7 +140,7 @@ class security_descriptor {
   // Creates a child descriptor inheriting from parent_sd (merged with optional
   // creator_sd) using imp_token for default owner/group and CO/CG expansion.
   NTSTATUS init_for_child(PSECURITY_DESCRIPTOR parent_sd,
-                          PSECURITY_DESCRIPTOR creator_sd, bool is_directory,
+                          const VOID *creator_sd, bool is_directory,
                           HANDLE imp_token);
 
   NTSTATUS query(SECURITY_INFORMATION security_information,
@@ -147,7 +148,7 @@ class security_descriptor {
                  PULONG length_needed) const;
 
   NTSTATUS update(SECURITY_INFORMATION security_information,
-                  PSECURITY_DESCRIPTOR modification, HANDLE imp_token);
+                  const VOID *modification, HANDLE imp_token);
 
   // Checks whether imp_token is granted a single specific right against this
   // descriptor (used for FILE_TRAVERSE, FILE_ADD_*, FILE_DELETE_CHILD, DELETE).

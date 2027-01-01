@@ -113,6 +113,8 @@ class impl_fuse_context {
 
   int resolve_symlink(const std::string &name, std::string *res);
   int check_and_resolve(std::string *name);
+  NTSTATUS resolve_sd_assign_missing_status(LPCWSTR file_name,
+                                            NTSTATUS sd_assign_status);
 
   typedef int (*PWalkDirectoryWithSetFuseContext)(
       const DOKAN_FILE_INFO *DokanFileInfo, void *buf, const char *name,
@@ -152,9 +154,9 @@ class impl_fuse_context {
   int delete_directory(LPCWSTR file_name,
                        const DOKAN_FILE_INFO *dokan_file_info);
 
-  win_error create_file(LPCWSTR file_name, DWORD access_mode, DWORD share_mode,
-                        DWORD creation_disposition, DWORD flags_and_attributes,
-                        ULONG CreateOptions, PDOKAN_FILE_INFO dokan_file_info);
+  win_error create_file(LPCWSTR file_name, const DOKAN_CREATE_PARAMS *params,
+                        DWORD effective_access, DOKAN_CREATE_RESULT *result,
+                        PDOKAN_FILE_INFO dokan_file_info);
 
   int close_file(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info);
 

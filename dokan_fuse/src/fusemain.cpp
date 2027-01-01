@@ -226,11 +226,131 @@ int truncate_opened_file(const struct fuse_operations &ops,
   return ops.truncate(target, 0);
 }
 
+void set_create_result_sizes(DOKAN_CREATE_RESULT *result, LONGLONG eof,
+                             const DOKAN_FILE_INFO *dokan_file_info) {
+  if (eof < 0) {
+    return;
+  }
+  LONGLONG alloc = eof;
+  const LONGLONG unit =
+      (dokan_file_info->DokanOptions != nullptr)
+          ? static_cast<LONGLONG>(
+                dokan_file_info->DokanOptions->AllocationUnitSize)
+          : 0;
+  if (unit > 0) {
+    const LONGLONG rem = alloc % unit;
+    if (rem > 0) {
+      const LONGLONG pad = unit - rem;
+      alloc = (alloc > MAXLONGLONG - pad) ? MAXLONGLONG : (alloc + pad);
+    }
+  }
+  result->EndOfFile.QuadPart = eof;
+  result->AllocationSize.QuadPart = alloc;
+  result->Flags |= DOKAN_CREATE_RESULT_HAS_SIZES;
+}
+
+void populate_opened_file_sizes(const struct fuse_operations &ops,
+                                const std::string &fallback_name,
+                                DOKAN_CREATE_RESULT *result,
+                                const DOKAN_FILE_INFO *dokan_file_info) {
+  // Query the opened handle via fgetattr rather than reusing the pre-open
+  // path-based getattr result so a concurrent replacement cannot publish stale
+  // sizes; leave optional HAS_SIZES clear when fgetattr is unavailable.
+  if (!ops.fgetattr) {
+    return;
+  }
+  impl_file_handle::scoped_use hndl(get_file_handle(dokan_file_info));
+  if (!hndl) {
+    return;
+  }
+  std::shared_ptr<const std::string> opened_name = hndl->get_name();
+  const char *target =
+      opened_name ? opened_name->c_str() : fallback_name.c_str();
+  fuse_file_info finfo(hndl->make_finfo());
+  struct FUSE_STAT opened_st = {0};
+  if (ops.fgetattr(target, &opened_st, &finfo) == 0 &&
+      (opened_st.st_mode & S_IFMT) != S_IFDIR) {
+    set_create_result_sizes(result, static_cast<LONGLONG>(opened_st.st_size),
+                            dokan_file_info);
+  }
+}
+
+ULONG existing_file_information(DWORD creation_disposition) {
+  if (creation_disposition == FILE_SUPERSEDE) {
+    return FILE_SUPERSEDED;
+  }
+  if (creation_disposition == FILE_OVERWRITE ||
+      creation_disposition == FILE_OVERWRITE_IF) {
+    return FILE_OVERWRITTEN;
+  }
+  return FILE_OPENED;
+}
+
+bool is_creating_disposition(DWORD creation_disposition) {
+  return creation_disposition == FILE_CREATE ||
+         creation_disposition == FILE_SUPERSEDE ||
+         creation_disposition == FILE_OPEN_IF ||
+         creation_disposition == FILE_OVERWRITE_IF;
+}
+
+win_error create_missing_file(impl_fuse_context *ctx, LPCWSTR file_name,
+                              const DOKAN_CREATE_PARAMS *params,
+                              DWORD effective_access, int stat_res,
+                              DOKAN_CREATE_RESULT *result,
+                              PDOKAN_FILE_INFO dokan_file_info) {
+  if (dokan_file_info->IsDirectory) {
+    return -EINVAL;  // We can't create directories using CreateFile
+  }
+  const DWORD disp = params->CreateDisposition;
+  if ((params->Flags & DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED) != 0 &&
+      is_creating_disposition(disp)) {
+    if (stat_res == -ENOENT) {
+      return win_error(static_cast<int>(ctx->resolve_sd_assign_missing_status(
+                           file_name, params->SdAssignStatus)),
+                       true);
+    }
+    return win_error(stat_res);
+  }
+  const int res = ctx->do_create_file(file_name, disp, params->ShareAccess,
+                                      effective_access, dokan_file_info);
+  if (res == 0) {
+    result->Information = FILE_CREATED;
+    result->Flags |= DOKAN_CREATE_RESULT_HAS_INFORMATION;
+    set_create_result_sizes(result, 0, dokan_file_info);
+  }
+  return res;
+}
+
+win_error open_existing_directory_entry(impl_fuse_context *ctx,
+                                        LPCWSTR file_name,
+                                        const DOKAN_CREATE_PARAMS *params,
+                                        DOKAN_CREATE_RESULT *result,
+                                        PDOKAN_FILE_INFO dokan_file_info) {
+  // TODO: add access control
+  dokan_file_info->IsDirectory = TRUE;
+  if ((params->CreateOptions & FILE_NON_DIRECTORY_FILE) != 0) {
+    return -ENOENT;
+  }
+  if (params->CreateDisposition == FILE_CREATE) {
+    return win_error(static_cast<int>(STATUS_OBJECT_NAME_COLLISION), true);
+  }
+  if (is_truncating_disposition(params->CreateDisposition)) {
+    return win_error(static_cast<int>(STATUS_FILE_IS_A_DIRECTORY), true);
+  }
+  const int res = ctx->do_open_dir(file_name, dokan_file_info);
+  if (res == 0) {
+    result->Information = FILE_OPENED;
+    result->Flags |= DOKAN_CREATE_RESULT_HAS_INFORMATION;
+  }
+  return res;
+}
+
 win_error finalize_existing_file_open(impl_fuse_context *ctx,
                                       const struct fuse_operations &ops,
                                       LPCWSTR file_name,
                                       const std::string &resolved_name,
                                       DWORD creation_disposition,
+                                      DOKAN_CREATE_RESULT *result,
                                       PDOKAN_FILE_INFO dokan_file_info) {
   if (is_truncating_disposition(creation_disposition)) {
     const int trunc_res =
@@ -241,11 +361,8 @@ win_error finalize_existing_file_open(impl_fuse_context *ctx,
       return trunc_res;
     }
   }
-  if (creation_disposition == FILE_OVERWRITE_IF ||
-      creation_disposition == FILE_OPEN_IF ||
-      creation_disposition == FILE_SUPERSEDE) {
-    return win_error(STATUS_OBJECT_NAME_COLLISION, true);
-  }
+  result->Information = existing_file_information(creation_disposition);
+  result->Flags |= DOKAN_CREATE_RESULT_HAS_INFORMATION;
   return 0;
 }
 
@@ -678,11 +795,44 @@ int impl_fuse_context::delete_directory(
   return ret;
 }
 
-win_error impl_fuse_context::create_file(LPCWSTR file_name, DWORD access_mode,
-                                         DWORD share_mode,
-                                         DWORD creation_disposition,
-                                         DWORD flags_and_attributes,
-                                         ULONG CreateOptions,
+NTSTATUS impl_fuse_context::resolve_sd_assign_missing_status(
+    LPCWSTR file_name, NTSTATUS sd_assign_status) {
+  if (!ops_.getattr) {
+    return sd_assign_status;
+  }
+  std::string fname = unixify(wchar_to_utf8_cstr(file_name));
+  while (fname.size() > 1 && fname.back() == '/') {
+    fname.pop_back();
+  }
+  const std::string::size_type slash = fname.find_last_of('/');
+  if (slash == std::string::npos || fname == "/") {
+    return sd_assign_status;
+  }
+  std::string parent = (slash == 0) ? "/" : fname.substr(0, slash);
+  struct FUSE_STAT parent_st = {0};
+  int rc = ops_.getattr(parent.c_str(), &parent_st);
+  if (rc == 0 && S_ISLNK(parent_st.st_mode)) {
+    rc = resolve_symlink(parent, &parent);
+    if (rc == 0) {
+      rc = ops_.getattr(parent.c_str(), &parent_st);
+    }
+  }
+  if (rc == -ENOENT || rc == -ENOTDIR) {
+    return STATUS_OBJECT_PATH_NOT_FOUND;
+  }
+  if (rc < 0) {
+    return errno_to_ntstatus_error(rc);
+  }
+  if ((parent_st.st_mode & S_IFMT) != S_IFDIR) {
+    return STATUS_OBJECT_PATH_NOT_FOUND;
+  }
+  return sd_assign_status;
+}
+
+win_error impl_fuse_context::create_file(LPCWSTR file_name,
+                                         const DOKAN_CREATE_PARAMS *params,
+                                         DWORD effective_access,
+                                         DOKAN_CREATE_RESULT *result,
                                          PDOKAN_FILE_INFO dokan_file_info) {
   std::string fname = unixify(wchar_to_utf8_cstr(file_name));
   dokan_file_info->Context = 0;
@@ -690,51 +840,56 @@ win_error impl_fuse_context::create_file(LPCWSTR file_name, DWORD access_mode,
   if (!ops_.getattr)
     return -EINVAL;
 
+  const DWORD creation_disposition = params->CreateDisposition;
+
   struct FUSE_STAT stbuf = {0};
   // Check if the target file/directory exists
-  if (ops_.getattr(fname.c_str(), &stbuf) < 0) {
-    // Nope.
-    if (dokan_file_info->IsDirectory)
-      return -EINVAL; // We can't create directories using CreateFile
-    return do_create_file(file_name, creation_disposition, share_mode,
-                          access_mode, dokan_file_info);
-  } else {
-    if (S_ISLNK(stbuf.st_mode)) {
-      // Get link's target
-      CHECKED(resolve_symlink(fname, &fname));
-      CHECKED(ops_.getattr(fname.c_str(), &stbuf));
-    }
+  const int stat_res = ops_.getattr(fname.c_str(), &stbuf);
+  if (stat_res < 0) {
+    return create_missing_file(this, file_name, params, effective_access,
+                               stat_res, result, dokan_file_info);
+  }
 
-    if ((stbuf.st_mode & S_IFDIR) == S_IFDIR) {
-      // Existing directory
-      // TODO: add access control
-      dokan_file_info->IsDirectory = TRUE;
-      if (CreateOptions & FILE_NON_DIRECTORY_FILE)
-        return -ENOENT;
-      return do_open_dir(file_name, dokan_file_info);
+  if (S_ISLNK(stbuf.st_mode)) {
+    // Get link's target
+    CHECKED(resolve_symlink(fname, &fname));
+    CHECKED(ops_.getattr(fname.c_str(), &stbuf));
+  }
+
+  if ((stbuf.st_mode & S_IFDIR) == S_IFDIR) {
+    return open_existing_directory_entry(this, file_name, params, result,
+                                         dokan_file_info);
+  }
+
+  // Existing file
+  if (creation_disposition == FILE_CREATE) {
+    return win_error(static_cast<int>(STATUS_OBJECT_NAME_COLLISION), true);
+  }
+  // Open before truncating so a missing/failing open or share conflict does
+  // not discard existing file contents; check truncate support upfront so
+  // we do not open a handle that cannot be truncated.
+  const bool truncating = is_truncating_disposition(creation_disposition);
+  if (truncating && !ops_.ftruncate && !ops_.truncate) {
+    return -EINVAL;
+  }
+
+  const int res = do_open_file(file_name, params->ShareAccess, effective_access,
+                               dokan_file_info);
+  if (res != 0) {
+    return res;
+  }
+
+  const win_error fin = finalize_existing_file_open(this, ops_, file_name,
+                                                    fname, creation_disposition,
+                                                    result, dokan_file_info);
+  if (static_cast<long>(fin) == STATUS_SUCCESS) {
+    if (truncating) {
+      set_create_result_sizes(result, 0, dokan_file_info);
     } else {
-      // Existing file
-      if (creation_disposition == FILE_CREATE) {
-        return win_error(STATUS_OBJECT_NAME_COLLISION, true);
-      }
-      // Open before truncating so a missing/failing open or share conflict does
-      // not discard existing file contents; check truncate support upfront so
-      // we do not open a handle that cannot be truncated.
-      if (is_truncating_disposition(creation_disposition) && !ops_.ftruncate &&
-          !ops_.truncate) {
-        return -EINVAL;
-      }
-
-      int res =
-          do_open_file(file_name, share_mode, access_mode, dokan_file_info);
-      if (res != 0) {
-        return res;
-      }
-
-      return finalize_existing_file_open(this, ops_, file_name, fname,
-                                         creation_disposition, dokan_file_info);
+      populate_opened_file_sizes(ops_, fname, result, dokan_file_info);
     }
   }
+  return fin;
 }
 
 int impl_fuse_context::close_file(LPCWSTR file_name,

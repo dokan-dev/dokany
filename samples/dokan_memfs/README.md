@@ -96,12 +96,25 @@ ordinary non-delete cleanups operate directly on the pinned `open_handle`
   another handle; it does not roll back creation of a newly created object (such
   as an orphaned `FILE_CREATE` or `FILE_OPEN_IF` create), leaving it in place
   like an orphaned create without `FILE_DELETE_ON_CLOSE`.
-- **Create Dispositions & `STATUS_OBJECT_NAME_COLLISION`:**
-  For `FILE_OPEN_IF`, `FILE_OVERWRITE_IF`, and `FILE_SUPERSEDE`, returning
-  `STATUS_OBJECT_NAME_COLLISION` with a valid `Context` tells Dokan that an
-  existing object was opened (completing with `FILE_OPENED` /
-  `FILE_OVERWRITTEN` / `FILE_SUPERSEDED`). Access and share-mode validation
-  synthesizes `DELETE` for `FILE_SUPERSEDE` and `FILE_WRITE_DATA` for
+- **Create Dispositions, `DOKAN_CREATE_RESULT`, & `SdAssignStatus`:**
+  `memfs_createfile` returns `STATUS_SUCCESS` on every successful open or create
+  and populates `DOKAN_CREATE_RESULT.Information` with
+  `DOKAN_CREATE_RESULT_HAS_INFORMATION` (`FILE_OPENED`, `FILE_CREATED`,
+  `FILE_OVERWRITTEN`, or `FILE_SUPERSEDED`), `GrantedAccess` with
+  `DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS` on `MAXIMUM_ALLOWED` opens (stripping
+  `FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_DELETE_CHILD` on existing
+  `FILE_ATTRIBUTE_READONLY` files, including `FILE_SUPERSEDE`, and passing
+  resolved `granted_access` into share-mode checks), and raw non-negative
+  `EndOfFile` / `AllocationSize` with `DOKAN_CREATE_RESULT_HAS_SIZES` for
+  non-directory opens. Initial `Params->AllocationSize` is rounded up to
+  `AllocationUnitSize` on new files, new named streams, overwrites, and
+  supersedes (negative values fail `STATUS_INVALID_PARAMETER`; directories and
+  existing `FILE_OPEN` / `FILE_OPEN_IF` opens ignore it). When
+  `DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED` is set, existing objects (including
+  `FILE_SUPERSEDE`) still open and retain their existing security descriptor,
+  while creating a new file, directory, or named stream fails with
+  `Params->SdAssignStatus` without inserting an orphan. Access and share-mode
+  validation synthesizes `DELETE` for `FILE_SUPERSEDE` and `FILE_WRITE_DATA` for
   `FILE_OVERWRITE*` without recording transient synthesized rights in the share
   table per `[MS-FSA]` 2.1.5.1.2.1-2.1.5.1.2.2; as a result, `FILE_OVERWRITE*`
   always fails `STATUS_ACCESS_DENIED` on `FILE_ATTRIBUTE_READONLY` files,
@@ -123,7 +136,11 @@ ordinary non-delete cleanups operate directly on the pinned `open_handle`
   streams.
 - **Independent `AllocationSize`, `EndOfFile`, and `ValidDataLength`:**
   Each `file_stream` tracks `AllocationSize` and monotonic `ValidDataLength`
-  (`0 <= VDL <= EOF`) independently of `data.size()`. `GetFileInformation`,
+  (`0 <= VDL <= EOF`) independently of `data.size()`. Closing the final open
+  handle on a data stream trims any excess `AllocationSize` (from create-time
+  `Params->AllocationSize` or `SetAllocationSize`) back to
+  `AllocationUnitSize`-aligned `EndOfFile` per `[MS-FSA]` 2.1.5.5 without
+  shrinking `data` or modifying timestamps. `GetFileInformation`,
   `FindFiles`, and `FindStreams` encode `AllocationSize == 0` with
   `EndOfFile > 0` as `DOKAN_ALLOCATION_SIZE_ZERO` so `dokan3.dll` does not
   auto-align `EndOfFile`.

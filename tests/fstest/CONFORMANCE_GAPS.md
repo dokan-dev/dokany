@@ -57,9 +57,8 @@ counts and modifiers live in the JSON manifests under `baselines/`.
 | :--- | :--- | :--- | :--- |
 | [GAP-04](#gap-04-path-keyed-fcb-aliasing-on-mapped-rename) | Path-Keyed FCB Aliasing on Mapped Rename | `mirror` | Semantic Bug |
 | [GAP-05](#gap-05-deleting-image-mapped-and-user-mapped-files) | Deleting Image-Mapped and User-Mapped Files | `memfs`, `mirror` | Semantic Bug |
-| [GAP-06](#gap-06-maximum-allowed-granted-access-not-narrowed) | `MAXIMUM_ALLOWED` Granted Access Not Narrowed | `memfs`, `mirror` | Semantic Bug |
 | [GAP-08](#gap-08-mapped-view-coherence-and-no-buffering-alignment) | Mapped-View Coherence and `NO_BUFFERING` Alignment | `memfs`, `mirror` | Semantic Bug |
-| [GAP-09](#gap-09-initial-allocationsize-and-directory-read-write-status) | Initial `AllocationSize` and Directory Read-Write Status | `memfs`, `mirror` | Semantic Bug |
+| [GAP-09](#gap-09-directory-read-write-status) | Directory Read-Write Status | `memfs`, `mirror` | Semantic Bug |
 | [GAP-11](#gap-11-oplock-breaks-batch-ordering-and-allocationsize) | Oplock Breaks, Batch Ordering, and `AllocationSize` | `memfs`, `mirror` | Semantic Bug |
 | [GAP-12](#gap-12-directory-enumeration-classes-wildcards-and-ex-flags) | Directory Enumeration Classes, Wildcards, and Ex Flags | `memfs`, `mirror` | Semantic Bug |
 | [GAP-13](#gap-13-file-info-queries-change-notify-and-mount-manager) | File Info Queries, Change Notify, and Mount Manager | `memfs`, `mirror`, `mirror_unc` | Semantic Bug |
@@ -76,10 +75,8 @@ counts and modifiers live in the JSON manifests under `baselines/`.
 | [GAP-36](#gap-36-memfs-reports-directory-flag-on-directory-named-data-streams) | `memfs` Reports Directory Flag on Directory Named `$DATA` Streams | `memfs` | Semantic Bug |
 | [GAP-37](#gap-37-base-file-deletepending-not-visible-on-open-named-data-streams) | Base-File `DeletePending` Not Visible on Open Named `$DATA` Streams | `memfs`, `mirror` | Semantic Bug |
 | [GAP-38](#gap-38-file_create-short-circuit-on-open-directories) | `FILE_CREATE` Short-Circuit on Open Directories | `memfs`, `mirror` | Semantic Bug |
-| [GAP-39](#gap-39-memfs-maximum_allowed-ignores-share-mode-enforcement) | `memfs` `MAXIMUM_ALLOWED` Ignores Share-Mode Enforcement | `memfs` | Semantic Bug |
 | [GAP-42](#gap-42-non-empty-directory-delete-on-close-marks-sibling-handles-pending) | Non-Empty Directory Delete-on-Close Marks Sibling Handles Pending | `memfs`, `mirror` | Semantic Bug |
 | [GAP-45](#gap-45-synchronous-append-writes-corrupt-currentbyteoffset) | Synchronous Append Writes Corrupt `CurrentByteOffset` | `memfs`, `mirror` | Semantic Bug |
-| [GAP-46](#gap-46-memfs-does-not-trim-excess-preallocation-on-close) | `memfs` Does Not Trim Excess Preallocation on Close | `memfs` | Semantic Bug |
 | [GAP-47](#gap-47-filefsvolumeinformation-hardcodes-zero-volumecreationtime) | `FileFsVolumeInformation` Hardcodes Zero `VolumeCreationTime` | `memfs`, `mirror` | Semantic Bug |
 | [GAP-49](#gap-49-setsecurity-reuses-handle-open-token-instead-of-caller-token) | `SetSecurity` Reuses Handle-Open Token Instead of Caller Token | `memfs`, `mirror` | Semantic Bug |
 | [GAP-50](#gap-50-memfs-non-i30-index_allocation-status) | `memfs` Non-`$I30` `$INDEX_ALLOCATION` Status | `memfs` | Semantic Bug |
@@ -248,44 +245,6 @@ instead of failing `STATUS_CANNOT_DELETE`, tracked in #1338).
   (`memfs`, `mirror`)
 - `DeleteTest.DispositionInfoExForceImageSectionCheck` (`mirror`)
 
-### GAP-06: Maximum-Allowed Granted Access Not Narrowed
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`, `mirror`
-- **Tracking Issue:**
-  [#1424](https://github.com/dokan-dev/dokany/issues/1424)
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.1.2 (Open of an Existing File)][ms-fsa-open-existing] and
-[`ZwCreateFile`][wdk-zwcreatefile], opening an existing file with
-`MAXIMUM_ALLOWED` must grant only rights permitted by the object's DACL and
-must strip `FILE_WRITE_DATA` and `FILE_APPEND_DATA` when
-`FILE_ATTRIBUTE_READONLY` is set, with the narrowed effective mask reported by
-`FileAccessInformation`.
-
-**Observed Dokan Behavior:**
-`EVENT_INFORMATION.Operation.Create` (`sys/public.h`) defines `GrantedAccess`
-and `DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS`, and `DokanCompleteCreate`
-(`sys/create.c`) validates and consumes them (updating
-`AccessState->PreviouslyGrantedAccess`, clearing `RemainingDesiredAccess`, and
-reconciling `Fcb->ShareAccess`), but `dokan3.dll` (`dokan/create.c`) and
-`DOKAN_OPERATIONS::ZwCreateFile` do not yet populate them (and
-`require_on_max_allowed` remains `false` in `sys/create.c`), so neither `memfs`
-nor `mirror` can yet narrow `MAXIMUM_ALLOWED` granted access to DACL-permitted
-rights or strip write/append bits on read-only files. (All other
-`FILE_SUPERSEDE`, `FILE_DELETE_ON_CLOSE`, read-only `FILE_APPEND_DATA`, and
-delete-pending parent rules previously tracked here are now enforced in user
-mode by both `memfs` and `mirror`.)
-
-**Covered Tests:**
-
-- `CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo`
-  (`memfs`, `mirror`)
-- `CreateOpenTest.MaximumAllowedReadOnlyRejectsWritableMappingAndNarrowsShare`
-  (`memfs`, `mirror`)
-- `SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights`
-  (`memfs`, `mirror`)
-
 ### GAP-08: Mapped-View Coherence and No-Buffering Alignment
 
 - **Severity:** Semantic Bug
@@ -341,45 +300,25 @@ offsets on `mirror_unc` (resolving
   (`memfs`, `mirror`)
 - `DataIoTest.MemoryMappedWriteFileVisibleInView` (`memfs`, `mirror`)
 
-### GAP-09: Initial `AllocationSize` and Directory Read-Write Status
+### GAP-09: Directory Read-Write Status
 
 - **Severity:** Semantic Bug
 - **Affected Targets:** `memfs`, `mirror`
-- **Tracking Issue:**
-  [#898](https://github.com/dokan-dev/dokany/issues/898)
-  (initial `AllocationSize`)
 
 **NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.1.1–2.1.5.1.2 (`AllocationSize`)][ms-fsa-open-existing],
-[`ZwCreateFile`][wdk-zwcreatefile], and
-[MS-FSA 2.1.5.3 / 2.1.5.4 (Read / Write)][ms-fsa-events], creating a file with
-a non-zero `AllocationSize` preallocates space independently above `EndOfFile`,
-and `ReadFile` / `WriteFile` on a directory handle fail with
-`STATUS_INVALID_DEVICE_REQUEST` (`ERROR_INVALID_FUNCTION`) without modifying
-the directory.
+Per [MS-FSA 2.1.5.3 / 2.1.5.4 (Read / Write)][ms-fsa-events], `ReadFile` and
+`WriteFile` on a directory handle fail with `STATUS_INVALID_DEVICE_REQUEST`
+(`ERROR_INVALID_FUNCTION`) without modifying the directory.
 
 **Observed Dokan Behavior:**
-Although the Dokan v3.0 `DOKAN_OPERATIONS` ABI (`dokan/dokan.h`) carries
-NT-native `DOKAN_FILE_INFORMATION` (`ChangeTime`, independent
-`AllocationSize`), atomic `SetFileBasicInformation`, and optional
-`SetValidDataLength` (with central `SeManageVolumePrivilege` capture in
-`dokan/create.c` and validation in `dokan/setfile.c`), and both `mirror`
-(`samples/dokan_mirror/mirror_operations.c`) and `memfs`
-(`samples/dokan_memfs/`) persist independent `ChangeTime` and `AllocationSize`
-and implement `SetValidDataLength`, and `dokan3.sys` now carries create-time
-`Irp->Overlay.AllocationSize` in `CREATE_CONTEXT.AllocationSize`
-(`sys/public.h`, `sys/create.c`), `dokan3.dll` `DispatchCreate`
-(`dokan/create.c`) and `DOKAN_OPERATIONS::ZwCreateFile` still do not surface it
-to user-mode filesystems. In addition, `DokanInitializeFcb`
-(`sys/util/fcb.c:56`) still initializes `ValidDataLength` to `MAXLONGLONG`,
-and `DokanDispatchRead` (`sys/read.c:142`) / `DokanDispatchWrite`
-(`sys/write.c:75`) return `STATUS_INVALID_PARAMETER` instead of
-`STATUS_INVALID_DEVICE_REQUEST` (`ERROR_INVALID_FUNCTION`) on directory
-handles.
+`DokanDispatchRead` (`sys/read.c`) and `DokanDispatchWrite` (`sys/write.c`)
+return `STATUS_INVALID_PARAMETER` instead of `STATUS_INVALID_DEVICE_REQUEST`
+(`ERROR_INVALID_FUNCTION`) on directory handles. (Create-time initial
+`AllocationSize`, formerly tracked here under #898, is now surfaced via
+`DOKAN_CREATE_PARAMS.AllocationSize` and honored by both `mirror` and `memfs`.)
 
 **Covered Tests:**
 
-- `CreateOpenTest.NtCreateFileInitialAllocationSize` (`memfs`, `mirror`)
 - `DataIoTest.ReadOnDirectoryHandleFailsInvalidFunction` (`memfs`, `mirror`)
 - `DataIoTest.WriteOnDirectoryHandleFailsInvalidFunction` (`memfs`, `mirror`)
 
@@ -433,16 +372,23 @@ the reply sets `DOKAN_WRITE_REPLY_HAS_SIZES` (not yet supplied by
 `dokan/write.c`), and `DokanCheckLockPreconditions` (`sys/lock.c`) gates
 `DokanCheckOplock` on `DokanLockNeedsOplockCheck`
 (`ByteOffset < AllocationSize`) on kernel-lock mounts, so a byte-range lock
-at offset `>= 4096` on a larger file skips the Read oplock break even while the
-FCB stays live (without requiring FCB GC) unless a host minifilter first
-updates `AllocationSize` via `FileStandardInformation` /
-`FileNetworkOpenInformation` / `FileAllInformation`, a
-`FileAllocationInformation` completion (`sys/fileinfo.c`), a
-`FileEndOfFileInformation` completion carrying `DOKAN_SETFILE_REPLY_HAS_SIZES`
-(`sys/fileinfo.c`, otherwise leaving `AllocationSize` unchanged), or a
-successful file create carrying `DOKAN_CREATE_REPLY_HAS_SIZES` (`sys/create.c`;
-neither `HAS_SIZES` flag is yet supplied by `dokan3.dll`) --
-deferred to the kernel metadata cache (#1390, #1411).
+at offset `>= AllocationSize` (`4096` initially, or the create-time
+`AllocationSize` such as `0` after an empty create, overwrite, or supersede
+reporting `DOKAN_CREATE_RESULT_HAS_SIZES`) on a subsequently grown file skips
+the Read oplock break even while the FCB stays live (without requiring FCB GC)
+unless a host minifilter first updates `AllocationSize` via
+`FileStandardInformation` / `FileNetworkOpenInformation` /
+`FileAllInformation`, a `FileAllocationInformation` completion
+(`sys/fileinfo.c`), a `FileEndOfFileInformation` completion carrying
+`DOKAN_SETFILE_REPLY_HAS_SIZES` (`sys/fileinfo.c`, otherwise leaving
+`AllocationSize` unchanged), or a subsequent file create carrying
+`DOKAN_CREATE_REPLY_HAS_SIZES` (`sys/create.c`; now marshaled by
+`dokan/create.c` whenever a filesystem sets `DOKAN_CREATE_RESULT_HAS_SIZES`,
+and applied by `sys/create.c` on non-destructive opens when `Fcb->SizeEpoch`
+has not advanced and unconditionally on overwrite/supersede, while
+`DOKAN_SETFILE_REPLY_HAS_SIZES` and `DOKAN_WRITE_REPLY_HAS_SIZES` are not yet
+supplied by `dokan3.dll`) -- deferred to the kernel metadata cache (#1390,
+#1411).
 
 Three additional paths share these defects: `DokanDispatchCreate` /
 `DokanEvaluateCreateOplockState` (`sys/create.c`) handles only
@@ -458,12 +404,17 @@ invoking `FsRtlOplockBreakH` likewise fails to break legacy Filter oplocks; and
 not updated by `DokanAdvanceFcbSizesMax` (`sys/write.c`) unless
 `DOKAN_WRITE_REPLY_HAS_SIZES` is set (not yet supplied by `dokan/write.c`), by
 `DokanCompleteCreate` (`sys/create.c`) unless `DOKAN_CREATE_REPLY_HAS_SIZES` is
-set, or by `FileEndOfFileInformation` unless `DOKAN_SETFILE_REPLY_HAS_SIZES` is
-set (neither yet supplied by `dokan3.dll`), and otherwise refreshed only by
+set (now marshaled by `dokan/create.c` when supplied by the filesystem;
+published by `sys/create.c` on non-destructive opens only when
+`Fcb->SizeEpoch` has not advanced, and unconditionally on overwrite/supersede),
+or by `FileEndOfFileInformation` unless `DOKAN_SETFILE_REPLY_HAS_SIZES` is set
+(not yet supplied by `dokan3.dll`), and otherwise refreshed only by
 `DokanCompleteQueryInformation` or `FileAllocationInformation` completion in
 `DokanCompleteSetInformation` (`sys/fileinfo.c`), allowing shared oplock
-requests to succeed over locks at offset `>= 4096` unless a host minifilter
-queries file size first.
+requests to succeed over locks at or above the stale cached `AllocationSize`
+(`4096` initially, or `0` after an empty create/truncate reporting `HAS_SIZES`
+until `DOKAN_WRITE_REPLY_HAS_SIZES` is supplied or a reopen or size query
+refreshes it).
 
 **Covered Tests:**
 
@@ -595,7 +546,9 @@ delete-pending, `DokanInitializeFcb` (`sys/util/fcb.c:62`) initializes
 `FILE_NOTIFY_CHANGE_STREAM_SIZE`, remapped by `DokanNotifyReportChangeForVcb` at
 `sys/dokan.c:540-541`) on sub-4 KiB file and alternate-stream growth unless the
 reply sets `DOKAN_WRITE_REPLY_GROWTH_KNOWN` and `DOKAN_WRITE_REPLY_EOF_EXTENDED`
-(not yet supplied by `dokan/write.c`) or a host minifilter first updates
+(not yet supplied by `dokan/write.c`), a create reply publishes `FileSize` via
+`DOKAN_CREATE_REPLY_HAS_SIZES` (`dokan/create.c`, `sys/create.c`; gated on
+`Fcb->SizeEpoch` for non-destructive opens), or a host minifilter first updates
 `FileSize` via `FileStandardInformation` (`sys/fileinfo.c`, tracked in #1555),
 `DokanCompleteSetInformation`
 (`sys/fileinfo.c:977-980, 988-991`) unconditionally emits
@@ -1237,37 +1190,6 @@ therefore report `STATUS_OBJECT_NAME_COLLISION` instead of
 - `CreateOpenTest.CreateNewOnOpenDirectoryReturnsIsADirectory`
   (`memfs`, `mirror`)
 
-### GAP-39: `memfs` `MAXIMUM_ALLOWED` Ignores Share-Mode Enforcement
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.1.2 (Open of an Existing File)][ms-fsa-open-existing] and
-[`ZwCreateFile`][wdk-zwcreatefile] (verified against NTFS on Windows 10 build
-19045 and Windows 11 build 26200), `MAXIMUM_ALLOWED` resolves to the caller's
-effective rights prior to share-mode validation, so it conflicts with an open
-`share_access = 0` data handle and records a matching share reservation on both
-open and `FILE_CREATE`.
-
-**Observed Dokan Behavior:**
-In `memfs`, `acquire_open_handle_locked`
-(`samples/dokan_memfs/filenodes_create.cpp:105-107`) passes raw
-`ctx->req.desired_access` (carrying unexpanded `MAXIMUM_ALLOWED`) instead of
-`granted_access` into `share_access_table::check_and_acquire`
-(`samples/dokan_memfs/filenode.cpp:39-42, 164-199`). Because `MAXIMUM_ALLOWED`
-is absent from the read, write, and delete share masks, `memfs` bypasses both
-conflict checks and reservations. At dispatch, `dokan3.sys` forwards unexpanded
-`DesiredAccess` to `DokanCheckShareAccess` and `IoSetShareAccess` /
-`IoUpdateShareAccess` (`sys/create.c`), and `DokanCompleteCreate` reconciles
-`Fcb->ShareAccess` only when `DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS` is set
-(which `dokan3.dll` does not yet populate); `mirror` passes today by delegating
-share checks on backing NTFS handles.
-
-**Covered Tests:**
-
-- `CreateOpenTest.MaximumAllowedEnforcesShareMode` (`memfs`)
-
 ### GAP-42: Non-Empty Directory Delete-on-Close Marks Sibling Handles Pending
 
 - **Severity:** Semantic Bug
@@ -1337,30 +1259,6 @@ append writes still bypass locks at EOF and whole-file locks such as
 **Covered Tests:**
 
 - `DataIoTest.SyncAppendWriteAdvancesFilePositionToNewEof` (`memfs`, `mirror`)
-
-### GAP-46: `memfs` Does Not Trim Excess Preallocation on Close
-
-- **Severity:** Semantic Bug
-- **Affected Targets:** `memfs`
-
-**NTFS Specification (Microsoft proof):**
-Per [MS-FSA 2.1.5.15.1 (`FileAllocationInformation`) and 2.1.5.5
-(Cleanup)][ms-fsa-events] (verified against NTFS on Windows 10 build 19045 and
-Windows 11 build 26200), closing the final open handle to a file with excess
-preallocation trims `AllocationSize` back to the cluster-aligned `EndOfFile`.
-
-**Observed Dokan Behavior:**
-`file_stream::set_allocation_size` (`samples/dokan_memfs/filenode.cpp:392-403`)
-stores the aligned preallocation size in `allocation_size`, and neither
-`fs_filenodes::cleanup_handle` (`samples/dokan_memfs/filenodes.cpp`) nor
-`release_and_update_delete_state_locked`
-(`samples/dokan_memfs/filenodes.cpp:205`) truncates unused preallocation back
-to aligned data length when the last handle closes. `mirror` passes by closing
-the backing NTFS handle during cleanup.
-
-**Covered Tests:**
-
-- `DataIoTest.FileAllocationInfoExcessPreallocationTrimmedOnClose` (`memfs`)
 
 ### GAP-47: `FileFsVolumeInformation` Hardcodes Zero `VolumeCreationTime`
 

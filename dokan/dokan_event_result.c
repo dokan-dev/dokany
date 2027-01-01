@@ -614,14 +614,14 @@ static BOOL DecodeEventContextUnicodeString(
   }
   OutString->Length = strLen;
   OutString->MaximumLength = maxLen;
-  OutString->Buffer = (PWSTR)((PCHAR)EventContext + Offset + hdrSize);
+  OutString->Buffer = (PCWSTR)((const CHAR *)EventContext + Offset + hdrSize);
   *OutSpan = hdrSize + (ULONG)maxLen;
   return TRUE;
 }
 
 static BOOL DecodeCreateSecurityDescriptor(
-    _Inout_ PEVENT_CONTEXT EventContext, _In_ ULONG Offset, _In_ ULONG Length,
-    _Outptr_result_maybenull_ PSECURITY_DESCRIPTOR *OutSd) {
+    _In_ const EVENT_CONTEXT *EventContext, _In_ ULONG Offset,
+    _In_ ULONG Length, _Outptr_result_maybenull_ const VOID **OutSd) {
   *OutSd = NULL;
   const VOID *sdRaw = NULL;
   if (!DokanResolveEventContextSlice(EventContext, Offset, Length,
@@ -639,7 +639,7 @@ static BOOL DecodeCreateSecurityDescriptor(
   if ((sdHeader.Control & SE_SELF_RELATIVE) == 0) {
     return FALSE;
   }
-  *OutSd = (PSECURITY_DESCRIPTOR)((PCHAR)EventContext + Offset);
+  *OutSd = sdRaw;
   return TRUE;
 }
 
@@ -663,7 +663,7 @@ BOOL DokanDecodeCreateEventPayload(
       (NT_SUCCESS(createCtx->SdAssignStatus) || sdLen != 0u)) {
     return FALSE;
   }
-  PSECURITY_DESCRIPTOR sdPtr = NULL;
+  const VOID *sdPtr = NULL;
   if (!DecodeCreateSecurityDescriptor(EventContext, sdOff, sdLen, &sdPtr)) {
     return FALSE;
   }

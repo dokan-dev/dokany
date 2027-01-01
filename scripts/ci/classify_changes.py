@@ -163,6 +163,7 @@ CODEQL_FSTEST_EXACT_INPUTS: frozenset[str] = frozenset({
 # CodeQL run (public headers, shared dokan/fstest sources, build scripts).
 CODEQL_DRIVER_TEST_EXACT_INPUTS: frozenset[str] = frozenset({
     'dokan/cleanup.c',
+    'dokan/create.c',
     'dokan/dokan.h',
     'dokan/dokanc.h',
     'dokan/dokani.h',
@@ -205,6 +206,8 @@ CODEQL_DRIVER_TEST_EXACT_INPUTS: frozenset[str] = frozenset({
     'samples/dokan_mirror/mirror_security.h',
     'sys/public.h',
     'sys/core/core_types.h',
+    'sys/core/create_rules.h',
+    'sys/core/create_rules.c',
     'sys/core/path_rules.h',
     'sys/core/path_rules.c',
     'sys/core/wire_validate.h',

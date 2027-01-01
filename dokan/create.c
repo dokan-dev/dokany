@@ -22,25 +22,66 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "dokani.h"
 #include "dokan_pool.h"
+#include "core/create_rules.h"
 
 #include <assert.h>
+#include <stddef.h>
+
+#define DOKAN_CREATE_RESULT_VALID_FLAGS  \
+  (DOKAN_CREATE_RESULT_HAS_INFORMATION | \
+   DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS | DOKAN_CREATE_RESULT_HAS_SIZES)
 
 C_ASSERT(sizeof(DOKAN_FILE_INFO) == (sizeof(void *) == 8 ? 64 : 56));
 C_ASSERT(FIELD_OFFSET(DOKAN_FILE_INFO, CaseSensitive) == 46);
 
-BOOL CreateSuccesStatusCheck(NTSTATUS status, ULONG disposition) {
-  if (NT_SUCCESS(status))
-    return TRUE;
+C_ASSERT(sizeof(DOKAN_UNICODE_STRING) == (sizeof(void *) == 8 ? 16u : 8u));
+_Static_assert(_Alignof(DOKAN_UNICODE_STRING) == sizeof(void *),
+               "DOKAN_UNICODE_STRING must be pointer-aligned");
+C_ASSERT(sizeof(DOKAN_ACCESS_STATE) == (sizeof(void *) == 8 ? 64u : 40u));
+_Static_assert(_Alignof(DOKAN_ACCESS_STATE) == sizeof(void *),
+               "DOKAN_ACCESS_STATE must be pointer-aligned");
+C_ASSERT(sizeof(DOKAN_IO_SECURITY_CONTEXT) ==
+         (sizeof(void *) == 8 ? 72u : 44u));
+_Static_assert(_Alignof(DOKAN_IO_SECURITY_CONTEXT) == sizeof(void *),
+               "DOKAN_IO_SECURITY_CONTEXT must be pointer-aligned");
 
-  // In case OPEN_ALWAYS & CREATE_ALWAYS are successfully opening an
-  // existing file, STATUS_OBJECT_NAME_COLLISION is returned instead of STATUS_SUCCESS.
-  if (status == STATUS_OBJECT_NAME_COLLISION &&
-    (disposition == FILE_OPEN_IF || disposition == FILE_SUPERSEDE ||
-      disposition == FILE_OVERWRITE_IF))
-    return TRUE;
+C_ASSERT(DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED == (1u << 0));
+C_ASSERT(sizeof(DOKAN_CREATE_PARAMS) == DOKAN_CREATE_PARAMS_V3_0_SIZE);
+C_ASSERT(sizeof(DOKAN_CREATE_PARAMS) == (sizeof(void *) == 8 ? 56u : 48u));
+C_ASSERT((sizeof(DOKAN_CREATE_PARAMS) & 7u) == 0u);
+_Static_assert(_Alignof(DOKAN_CREATE_PARAMS) == 8u,
+               "DOKAN_CREATE_PARAMS must be 8-byte aligned");
+C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, StructSize) == 0u);
+C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, Flags) == 4u);
+C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, DesiredAccess) == 8u);
+C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, FileAttributes) == 12u);
+C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, ShareAccess) == 16u);
+C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, CreateDisposition) == 20u);
+C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, CreateOptions) == 24u);
+C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, SdAssignStatus) == 28u);
+C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, AllocationSize) == 32u);
+C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, SecurityContext) == 40u);
+C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, ReservedPtr) == 40u + sizeof(void *));
+C_ASSERT(offsetof(DOKAN_CREATE_PARAMS, ReservedPtr) + sizeof(PVOID) ==
+         sizeof(DOKAN_CREATE_PARAMS));
 
-  return FALSE;
-}
+C_ASSERT(DOKAN_CREATE_RESULT_HAS_INFORMATION == (1u << 0));
+C_ASSERT(DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS == (1u << 1));
+C_ASSERT(DOKAN_CREATE_RESULT_HAS_SIZES == (1u << 2));
+C_ASSERT(sizeof(DOKAN_CREATE_RESULT) == DOKAN_CREATE_RESULT_V3_0_SIZE);
+C_ASSERT(sizeof(DOKAN_CREATE_RESULT) == 32u);
+C_ASSERT((sizeof(DOKAN_CREATE_RESULT) & 7u) == 0u);
+_Static_assert(_Alignof(DOKAN_CREATE_RESULT) == 8u,
+               "DOKAN_CREATE_RESULT must be 8-byte aligned");
+C_ASSERT(offsetof(DOKAN_CREATE_RESULT, StructSize) == 0u);
+C_ASSERT(offsetof(DOKAN_CREATE_RESULT, Flags) == 4u);
+C_ASSERT(offsetof(DOKAN_CREATE_RESULT, Information) == 8u);
+C_ASSERT(offsetof(DOKAN_CREATE_RESULT, GrantedAccess) == 12u);
+C_ASSERT(offsetof(DOKAN_CREATE_RESULT, EndOfFile) == 16u);
+C_ASSERT(offsetof(DOKAN_CREATE_RESULT, AllocationSize) == 24u);
+C_ASSERT(offsetof(DOKAN_CREATE_RESULT, AllocationSize) +
+             sizeof(LARGE_INTEGER) ==
+         sizeof(DOKAN_CREATE_RESULT));
 
 // Reject literal "." and ".." path components per [MS-FSA 2.1.5.1]. Win32
 // canonicalizes "." and ".." before calling the kernel, so literal segments
@@ -206,10 +247,177 @@ static VOID DokanRetireUnpublishedOpen(_In_ const DOKAN_INSTANCE *Instance,
   }
 }
 
+static VOID DokanInitCreateResult(_Out_ DOKAN_CREATE_RESULT *Result) {
+  RtlZeroMemory(Result, sizeof(*Result));
+  Result->StructSize = (ULONG)sizeof(*Result);
+}
+
+static BOOL DokanDispositionMayCreate(_In_ ULONG Disposition) {
+  return Disposition == FILE_CREATE || Disposition == FILE_OPEN_IF ||
+         Disposition == FILE_OVERWRITE_IF || Disposition == FILE_SUPERSEDE;
+}
+
+static VOID DokanResolveEffectiveCreateAccess(
+    _In_ const DOKAN_IO_SECURITY_CONTEXT *SecurityContext,
+    _Out_ ACCESS_MASK *OutRemaining, _Out_opt_ ACCESS_MASK *OutPrev) {
+  ACCESS_MASK remaining = SecurityContext->AccessState.RemainingDesiredAccess;
+  const ACCESS_MASK prev = SecurityContext->AccessState.PreviouslyGrantedAccess;
+  if (remaining == 0u && prev == 0u) {
+    remaining = SecurityContext->DesiredAccess;
+  }
+  *OutRemaining = remaining;
+  if (OutPrev != NULL) {
+    *OutPrev = prev;
+  }
+}
+
+static VOID DokanInitCreateParams(
+    _Out_ DOKAN_CREATE_PARAMS *Params, _In_ const CREATE_CONTEXT *CreateCtx,
+    _In_ const DOKAN_IO_SECURITY_CONTEXT *SecurityContext,
+    _In_ ULONG CallDisposition, _In_ ULONG Options,
+    _In_ BOOL OpenTargetDirectory) {
+  ACCESS_MASK remaining = 0u;
+  DokanResolveEffectiveCreateAccess(SecurityContext, &remaining, NULL);
+  RtlZeroMemory(Params, sizeof(*Params));
+  Params->StructSize = (ULONG)sizeof(*Params);
+  // Keep MAXIMUM_ALLOWED in Params->DesiredAccess aligned with the effective
+  // remaining mask validated by DokanValidateCreateGrantedAccess (matching
+  // sys/create.c and also covering RemainingDesiredAccess setting
+  // MAXIMUM_ALLOWED when SecurityContext->DesiredAccess does not).
+  Params->DesiredAccess =
+      (SecurityContext->DesiredAccess & ~(ACCESS_MASK)MAXIMUM_ALLOWED) |
+      (remaining & MAXIMUM_ALLOWED);
+  Params->FileAttributes = OpenTargetDirectory ? 0u : CreateCtx->FileAttributes;
+  Params->ShareAccess = CreateCtx->ShareAccess;
+  Params->CreateDisposition = CallDisposition;
+  Params->CreateOptions = Options;
+  Params->SdAssignStatus = STATUS_SUCCESS;
+  Params->SecurityContext = SecurityContext;
+  if (!OpenTargetDirectory) {
+    Params->AllocationSize = CreateCtx->AllocationSize;
+    if ((CreateCtx->CreateFlags & DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED) != 0u &&
+        DokanDispositionMayCreate(CallDisposition)) {
+      assert(!NT_SUCCESS(CreateCtx->SdAssignStatus));
+      Params->Flags |= DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED;
+      Params->SdAssignStatus = CreateCtx->SdAssignStatus;
+    }
+  }
+}
+
+static BOOL DokanResolveCreateInformation(_In_ ULONG Disposition,
+                                          _In_ BOOL HasInformation,
+                                          _In_ ULONG ReportedInfo,
+                                          _Out_ PULONG OutInfo) {
+  *OutInfo = 0u;
+  if (!HasInformation) {
+    if (ReportedInfo != 0u) {
+      return FALSE;
+    }
+    switch (Disposition) {
+      case FILE_OPEN:
+        *OutInfo = FILE_OPENED;
+        return TRUE;
+      case FILE_CREATE:
+        *OutInfo = FILE_CREATED;
+        return TRUE;
+      case FILE_OVERWRITE:
+        *OutInfo = FILE_OVERWRITTEN;
+        return TRUE;
+      default:
+        return FALSE;
+    }
+  }
+
+  BOOL valid = FALSE;
+  switch (Disposition) {
+    case FILE_OPEN:
+      valid = (ReportedInfo == FILE_OPENED);
+      break;
+    case FILE_CREATE:
+      valid = (ReportedInfo == FILE_CREATED);
+      break;
+    case FILE_OVERWRITE:
+      valid = (ReportedInfo == FILE_OVERWRITTEN);
+      break;
+    case FILE_OPEN_IF:
+      valid = (ReportedInfo == FILE_OPENED || ReportedInfo == FILE_CREATED);
+      break;
+    case FILE_OVERWRITE_IF:
+      valid =
+          (ReportedInfo == FILE_OVERWRITTEN || ReportedInfo == FILE_CREATED);
+      break;
+    case FILE_SUPERSEDE:
+      valid = (ReportedInfo == FILE_SUPERSEDED || ReportedInfo == FILE_CREATED);
+      break;
+    default:
+      return FALSE;
+  }
+  if (!valid) {
+    return FALSE;
+  }
+  *OutInfo = ReportedInfo;
+  return TRUE;
+}
+
+static NTSTATUS DokanValidateCreateGrantedAccess(
+    _In_ const DOKAN_IO_SECURITY_CONTEXT *SecurityContext,
+    _In_ const DOKAN_CREATE_RESULT *Result) {
+  ACCESS_MASK remaining = 0u;
+  ACCESS_MASK prev = 0u;
+  DokanResolveEffectiveCreateAccess(SecurityContext, &remaining, &prev);
+  if ((remaining & DOKAN_CORE_GENERIC_ACCESS_MASK) != 0u) {
+    GENERIC_MAPPING mapping = {FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+                               FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    MapGenericMask(&remaining, &mapping);
+  }
+  const bool hasGranted =
+      (Result->Flags & DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS) != 0u;
+  return (NTSTATUS)DokanCoreValidateCreateGrantedAccess(
+      hasGranted, (uint32_t)Result->GrantedAccess, (uint32_t)remaining,
+      (uint32_t)prev, /*require_on_max_allowed=*/true);
+}
+
+static NTSTATUS DokanValidateCreateResult(
+    _In_ const DOKAN_CREATE_PARAMS *Params,
+    _In_ const DOKAN_CREATE_RESULT *Result, _Out_ PULONG OutInformation) {
+  *OutInformation = 0u;
+  if (Result->StructSize != (ULONG)sizeof(*Result)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if ((Result->Flags & ~DOKAN_CREATE_RESULT_VALID_FLAGS) != 0u) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  const BOOL hasInfo =
+      (Result->Flags & DOKAN_CREATE_RESULT_HAS_INFORMATION) != 0u;
+  if (!DokanResolveCreateInformation(Params->CreateDisposition, hasInfo,
+                                     Result->Information, OutInformation)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if ((Result->Flags & DOKAN_CREATE_RESULT_HAS_SIZES) != 0u) {
+    if (Result->EndOfFile.QuadPart < 0 || Result->AllocationSize.QuadPart < 0) {
+      return STATUS_INVALID_PARAMETER;
+    }
+  } else if (Result->EndOfFile.QuadPart != 0 ||
+             Result->AllocationSize.QuadPart != 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  // Match DokanCompleteCreate (sys/create.c) and live NTFS: when
+  // SeAssignSecurity failed on a conditional create, reject FILE_CREATED with
+  // SdAssignStatus while allowing FILE_OPENED, FILE_OVERWRITTEN, and
+  // FILE_SUPERSEDED on existing objects.
+  if ((Params->Flags & DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED) != 0u &&
+      *OutInformation == FILE_CREATED) {
+    assert(!NT_SUCCESS(Params->SdAssignStatus));
+    return Params->SdAssignStatus;
+  }
+  return DokanValidateCreateGrantedAccess(Params->SecurityContext, Result);
+}
+
 // Non-destructive SL_OPEN_TARGET_DIRECTORY child existence probe per
-// [MS-FSA 2.1.5.1.2]. Runs on an isolated scratch DOKAN_FILE_INFO (FcbId = 0,
-// CHILD_PROBE) that is never inserted into OpenTable and never touches the
-// parent directory open's descriptor. DokanContext stays valid only during the
+// [MS-FSA 2.1.5.1.2]. Runs on isolated scratch DOKAN_IO_SECURITY_CONTEXT,
+// DOKAN_CREATE_PARAMS, DOKAN_CREATE_RESULT, and DOKAN_FILE_INFO (FcbId = 0,
+// CHILD_PROBE) that are never inserted into OpenTable and never touch the
+// parent directory open's descriptors. DokanContext stays valid only during the
 // probe ZwCreateFile call (for DokanOpenRequestorToken / DokanResetTimeout).
 static NTSTATUS DokanProbeTargetDirectoryChild(
     _In_ PDOKAN_IO_EVENT IoEvent, _In_ LPCWSTR ChildFileName,
@@ -222,27 +430,57 @@ static NTSTATUS DokanProbeTargetDirectoryChild(
     return STATUS_SUCCESS;
   }
 
-  // Copy the security context and override only DesiredAccess so callers
-  // inspecting AccessState.OriginalDesiredAccess still observe the original
-  // request's access mask.
+  // Override DesiredAccess, RemainingDesiredAccess, PreviouslyGrantedAccess,
+  // and SecurityDescriptor so a parent MAXIMUM_ALLOWED or creator SD never
+  // leaks into the probe, while preserving AccessState.OriginalDesiredAccess.
   DOKAN_IO_SECURITY_CONTEXT probeSecurity = *SecurityContext;
   probeSecurity.DesiredAccess = FILE_READ_ATTRIBUTES;
-  const DWORD probeOptions = OrigOptions & FILE_OPEN_REPARSE_POINT;
+  probeSecurity.AccessState.RemainingDesiredAccess = FILE_READ_ATTRIBUTES;
+  probeSecurity.AccessState.PreviouslyGrantedAccess = 0u;
+  probeSecurity.AccessState.SecurityDescriptor = NULL;
+
+  DOKAN_CREATE_PARAMS probeParams;
+  RtlZeroMemory(&probeParams, sizeof(probeParams));
+  probeParams.StructSize = (ULONG)sizeof(probeParams);
+  probeParams.DesiredAccess = FILE_READ_ATTRIBUTES;
+  probeParams.ShareAccess =
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  probeParams.CreateDisposition = FILE_OPEN;
+  probeParams.CreateOptions = OrigOptions & FILE_OPEN_REPARSE_POINT;
+  probeParams.SdAssignStatus = STATUS_SUCCESS;
+  probeParams.SecurityContext = &probeSecurity;
+
+  DOKAN_CREATE_RESULT probeResult;
+  DokanInitCreateResult(&probeResult);
+
   DOKAN_FILE_INFO probeInfo;
   DokanInitProbeFileInfo(&probeInfo, IoEvent, /*FcbId=*/0,
                          DOKAN_FILE_INFO_FLAG_CHILD_PROBE);
 
-  NTSTATUS probeStatus =
-      ops->ZwCreateFile(ChildFileName, &probeSecurity, FILE_READ_ATTRIBUTES,
-                        /*FileAttributes=*/0,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        FILE_OPEN, probeOptions, &probeInfo);
+  const NTSTATUS probeStatus =
+      ops->ZwCreateFile(ChildFileName, &probeParams, &probeResult, &probeInfo);
+  const ULONG pid = IoEvent->EventContext->ProcessId;
 
-  if (CreateSuccesStatusCheck(probeStatus, FILE_OPEN)) {
+  if (NT_SUCCESS(probeStatus) && probeStatus != STATUS_SUCCESS) {
+    if (probeInfo.Context != 0) {
+      DokanRetireUnpublishedOpen(instance, ChildFileName, &probeInfo,
+                                 /*FcbId=*/0, pid,
+                                 DOKAN_FILE_INFO_FLAG_CHILD_PROBE |
+                                     DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+    }
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (probeStatus == STATUS_SUCCESS) {
+    ULONG probeInfoCode = 0u;
+    const NTSTATUS validateStatus =
+        DokanValidateCreateResult(&probeParams, &probeResult, &probeInfoCode);
+    const ULONG retireFlags = NT_SUCCESS(validateStatus)
+                                  ? DOKAN_FILE_INFO_FLAG_CHILD_PROBE
+                                  : (DOKAN_FILE_INFO_FLAG_CHILD_PROBE |
+                                     DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
     DokanRetireUnpublishedOpen(instance, ChildFileName, &probeInfo,
-                               /*FcbId=*/0, IoEvent->EventContext->ProcessId,
-                               DOKAN_FILE_INFO_FLAG_CHILD_PROBE);
-    return STATUS_SUCCESS;
+                               /*FcbId=*/0, pid, retireFlags);
+    return validateStatus;
   }
   if (probeStatus == STATUS_OBJECT_NAME_NOT_FOUND) {
     DbgPrint("SL_OPEN_TARGET_DIRECTORY file not found\n");
@@ -257,146 +495,182 @@ static NTSTATUS DokanProbeTargetDirectoryChild(
   return STATUS_SUCCESS;
 }
 
-// Interim 3.0 bridge (#316): when kernel SeAssignSecurity failed on a
-// conditional create, avoid creating an orphan object (and an unnecessary
-// inline 0x21 rollback when DokanCompleteCreate rejects FILE_CREATED) until
-// ZwCreateFile exposes DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED directly to
-// filesystems.
-// Returns STATUS_SUCCESS when dispatch should proceed with *CallDisposition, or
-// a failing NTSTATUS to abort before calling ZwCreateFile.
-static NTSTATUS DokanPrepareSdAssignFailedCreate(
-    PDOKAN_IO_EVENT IoEvent, LPCWSTR FileName,
-    const DOKAN_IO_SECURITY_CONTEXT *SecurityContext, DWORD OrigOptions,
-    ULONG Disposition, PULONG CallDisposition) {
-  if ((IoEvent->EventContext->Flags & SL_OPEN_TARGET_DIRECTORY) != 0) {
-    *CallDisposition = FILE_OPEN;
-    return STATUS_SUCCESS;
+static VOID DokanStripLastPathComponent(_Inout_z_ WCHAR *FileName) {
+  BOOL found = FALSE;
+  size_t lastSep = 0;
+  for (size_t i = 0; FileName[i] != L'\0'; ++i) {
+    if ((FileName[i] == L'\\' || FileName[i] == L'/') &&
+        FileName[i + 1] != L'\0') {
+      lastSep = i;
+      found = TRUE;
+    }
   }
-  *CallDisposition = Disposition;
-  const CREATE_CONTEXT *createCtx = &IoEvent->EventContext->Operation.Create;
-  if ((createCtx->CreateFlags & DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED) == 0u) {
-    return STATUS_SUCCESS;
+  if (!found) {
+    return;
   }
-  const NTSTATUS sdAssignStatus = createCtx->SdAssignStatus;
-  assert(!NT_SUCCESS(sdAssignStatus));
-
-  if (Disposition == FILE_CREATE) {
-    return sdAssignStatus;
+  if (lastSep == 0) {
+    FileName[0] = L'\\';
+    FileName[1] = L'\0';
+  } else {
+    FileName[lastSep] = L'\0';
   }
-  if (Disposition == FILE_OPEN_IF) {
-    *CallDisposition = FILE_OPEN;
-    return STATUS_SUCCESS;
-  }
-  if (Disposition == FILE_OVERWRITE_IF) {
-    *CallDisposition = FILE_OVERWRITE;
-    return STATUS_SUCCESS;
-  }
-  if (Disposition != FILE_SUPERSEDE) {
-    return STATUS_SUCCESS;
-  }
-
-  const DOKAN_OPERATIONS *ops = IoEvent->DokanInstance->DokanOperations;
-  if (ops->Cleanup == NULL || ops->CloseFile == NULL) {
-    return STATUS_SUCCESS;
-  }
-
-  // FILE_SUPERSEDE has no non-creating disposition, so probe existence first
-  // without mutating the caller's security context or creating the target.
-  DOKAN_IO_SECURITY_CONTEXT probeSecurity = *SecurityContext;
-  probeSecurity.DesiredAccess = FILE_READ_ATTRIBUTES;
-  probeSecurity.AccessState.RemainingDesiredAccess = FILE_READ_ATTRIBUTES;
-  probeSecurity.AccessState.PreviouslyGrantedAccess = 0;
-  probeSecurity.AccessState.OriginalDesiredAccess = FILE_READ_ATTRIBUTES;
-  const DWORD probeOptions = OrigOptions & FILE_OPEN_REPARSE_POINT;
-  DOKAN_FILE_INFO probeInfo;
-  DokanInitProbeFileInfo(&probeInfo, IoEvent, createCtx->FcbId,
-                         DOKAN_FILE_INFO_FLAG_NESTED);
-  NTSTATUS probeStatus = ops->ZwCreateFile(
-      FileName, &probeSecurity, FILE_READ_ATTRIBUTES, /*FileAttributes=*/0,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
-      probeOptions, &probeInfo);
-
-  if (CreateSuccesStatusCheck(probeStatus, FILE_OPEN)) {
-    DokanRetireUnpublishedOpen(
-        IoEvent->DokanInstance, FileName, &probeInfo, createCtx->FcbId,
-        IoEvent->EventContext->ProcessId, DOKAN_FILE_INFO_FLAG_NESTED);
-    return STATUS_SUCCESS;
-  }
-  if (probeStatus == STATUS_OBJECT_NAME_NOT_FOUND) {
-    return sdAssignStatus;
-  }
-  // Only proceed to FILE_SUPERSEDE when the probe status indicates the target
-  // may already exist and requires FILE_SUPERSEDE's own access or sharing check
-  // (for example, DELETE without FILE_READ_ATTRIBUTES). Propagate all other
-  // probe failures (including STATUS_NO_MEMORY, STATUS_INSUFFICIENT_RESOURCES,
-  // path/name errors, and STATUS_DELETE_PENDING) so these hard failures never
-  // trigger a creating callback.
-  if (probeStatus == STATUS_ACCESS_DENIED ||
-      probeStatus == STATUS_SHARING_VIOLATION) {
-    return STATUS_SUCCESS;
-  }
-  return probeStatus;
 }
 
-static BOOL DokanFinalizeSdAssignFailedCreate(PDOKAN_IO_EVENT IoEvent,
-                                              LPCWSTR FileName,
-                                              ULONG OrigDisposition,
-                                              ULONG CallDisposition,
-                                              NTSTATUS *Status) {
-  if ((IoEvent->EventContext->Flags & SL_OPEN_TARGET_DIRECTORY) != 0) {
-    return TRUE;
+static BOOL DokanCreateMayWriteData(
+    _In_ const DOKAN_IO_SECURITY_CONTEXT *SecurityContext,
+    _In_ const DOKAN_CREATE_RESULT *Result) {
+  if ((Result->Flags & DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS) != 0u) {
+    const ACCESS_MASK combined =
+        Result->GrantedAccess |
+        SecurityContext->AccessState.PreviouslyGrantedAccess;
+    return (combined & FILE_WRITE_DATA) != 0u;
   }
-  const CREATE_CONTEXT *createCtx = &IoEvent->EventContext->Operation.Create;
-  if ((createCtx->CreateFlags & DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED) == 0u) {
-    return TRUE;
-  }
-  const NTSTATUS sdAssignStatus = createCtx->SdAssignStatus;
-  assert(!NT_SUCCESS(sdAssignStatus));
+  return ((SecurityContext->DesiredAccess |
+           SecurityContext->AccessState.PreviouslyGrantedAccess) &
+          (FILE_WRITE_DATA | GENERIC_WRITE | GENERIC_ALL)) != 0u;
+}
 
-  if ((OrigDisposition == FILE_OPEN_IF ||
-       OrigDisposition == FILE_OVERWRITE_IF) &&
-      *Status == STATUS_OBJECT_NAME_NOT_FOUND) {
-    *Status = sdAssignStatus;
-    return FALSE;
-  }
-  // If FILE_SUPERSEDE still created a new object (for example, after a
-  // concurrent unlink or when Cleanup/CloseFile are not both supplied), retire
-  // the handle locally before OpenTable publication because
-  // DokanCompleteCreate rejects FILE_CREATED replies on SD_ASSIGN_FAILED.
-  if (CallDisposition == FILE_SUPERSEDE && NT_SUCCESS(*Status)) {
-    DokanRetireUnpublishedOpen(IoEvent->DokanInstance, FileName,
-                               &IoEvent->DokanFileInfo, createCtx->FcbId,
-                               IoEvent->EventContext->ProcessId,
-                               DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+typedef struct _DOKAN_CREATE_DISPATCH_STATE {
+  LPCWSTR FileName;
+  LPCWSTR OrigFileName;
+  const DOKAN_IO_SECURITY_CONTEXT *SecurityContext;
+  ULONG CallDisposition;
+  DWORD Options;
+  DWORD OrigOptions;
+  BOOL OpenTargetDirectory;
+  BOOL ChildExisted;
+  ULONG ResolvedInfo;
+  DOKAN_CREATE_RESULT Result;
+} DOKAN_CREATE_DISPATCH_STATE;
+
+static NTSTATUS DokanFinalizeCreateCallback(
+    _Inout_ PDOKAN_IO_EVENT IoEvent, _In_ const DOKAN_CREATE_PARAMS *Params,
+    _In_ NTSTATUS CallbackStatus, _Inout_ DOKAN_CREATE_DISPATCH_STATE *State) {
+  const ULONG64 fcbId = IoEvent->EventContext->Operation.Create.FcbId;
+  const ULONG pid = IoEvent->EventContext->ProcessId;
+  // Reject STATUS_PENDING (reserved for future async completion, #1386) and any
+  // other non-zero NT_SUCCESS status to match DokanCoreNormalizeCreateReply.
+  if (NT_SUCCESS(CallbackStatus) && CallbackStatus != STATUS_SUCCESS) {
+    if (IoEvent->DokanFileInfo.Context != 0) {
+      DokanRetireUnpublishedOpen(IoEvent->DokanInstance, State->FileName,
+                                 &IoEvent->DokanFileInfo, fcbId, pid,
+                                 DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+    }
     IoEvent->DokanFileInfo.Context = 0;
     IoEvent->DokanFileInfo.DeletePending = FALSE;
-    *Status = sdAssignStatus;
-    return FALSE;
+    return STATUS_INVALID_PARAMETER;
   }
-  return TRUE;
+  if (CallbackStatus == STATUS_SUCCESS) {
+    const NTSTATUS validateStatus =
+        DokanValidateCreateResult(Params, &State->Result, &State->ResolvedInfo);
+    if (!NT_SUCCESS(validateStatus)) {
+      DokanRetireUnpublishedOpen(IoEvent->DokanInstance, State->FileName,
+                                 &IoEvent->DokanFileInfo, fcbId, pid,
+                                 DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+      IoEvent->DokanFileInfo.Context = 0;
+      IoEvent->DokanFileInfo.DeletePending = FALSE;
+      return validateStatus;
+    }
+    return STATUS_SUCCESS;
+  }
+  if (State->OpenTargetDirectory) {
+    if (CallbackStatus == STATUS_OBJECT_NAME_NOT_FOUND) {
+      return STATUS_OBJECT_PATH_NOT_FOUND;
+    }
+    if (CallbackStatus == STATUS_NOT_A_DIRECTORY) {
+      return STATUS_INVALID_PARAMETER;
+    }
+  }
+  return CallbackStatus;
 }
 
-static ULONG DokanCreateSuccessInformation(ULONG Disposition, NTSTATUS Status) {
-  if (Disposition == FILE_OVERWRITE) {
-    return FILE_OVERWRITTEN;
+static NTSTATUS DokanInvokeAndValidateCreate(
+    _Inout_ PDOKAN_IO_EVENT IoEvent,
+    _Inout_ DOKAN_CREATE_DISPATCH_STATE *State) {
+  State->ChildExisted = TRUE;
+  State->ResolvedInfo = 0u;
+  DokanInitCreateResult(&State->Result);
+
+  const DOKAN_OPERATIONS *ops = IoEvent->DokanInstance->DokanOperations;
+  if (ops->ZwCreateFile == NULL) {
+    return STATUS_NOT_IMPLEMENTED;
   }
-  if (Disposition != FILE_CREATE && Disposition != FILE_OPEN_IF &&
-      Disposition != FILE_OVERWRITE_IF && Disposition != FILE_SUPERSEDE) {
-    return FILE_OPENED;
+  if ((State->OrigOptions & FILE_NON_DIRECTORY_FILE) != 0 &&
+      (State->OrigOptions & FILE_DIRECTORY_FILE) != 0) {
+    return STATUS_INVALID_PARAMETER;
   }
-  if (Status != STATUS_OBJECT_NAME_COLLISION) {
-    return FILE_CREATED;
+
+  if (State->OpenTargetDirectory) {
+    if (State->OrigFileName == NULL) {
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    const NTSTATUS probeStatus = DokanProbeTargetDirectoryChild(
+        IoEvent, State->OrigFileName, State->SecurityContext,
+        State->OrigOptions, &State->ChildExisted);
+    IoEvent->DokanFileInfo.IsDirectory = TRUE;
+    if (!NT_SUCCESS(probeStatus)) {
+      return probeStatus;
+    }
   }
-  if (Disposition == FILE_OPEN_IF) {
-    return FILE_OPENED;
+
+  const CREATE_CONTEXT *createCtx = &IoEvent->EventContext->Operation.Create;
+  DOKAN_CREATE_PARAMS createParams;
+  DokanInitCreateParams(&createParams, createCtx, State->SecurityContext,
+                        State->CallDisposition, State->Options,
+                        State->OpenTargetDirectory);
+  if (createParams.AllocationSize.QuadPart < 0) {
+    return STATUS_INVALID_PARAMETER;
   }
-  if (Disposition == FILE_OVERWRITE_IF) {
-    return FILE_OVERWRITTEN;
+  // Defense-in-depth: dokan3.sys rejects FILE_CREATE at dispatch when
+  // SeAssignSecurity fails.
+  if ((createParams.Flags & DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED) != 0u &&
+      State->CallDisposition == FILE_CREATE) {
+    return createParams.SdAssignStatus;
   }
-  if (Disposition == FILE_SUPERSEDE) {
-    return FILE_SUPERSEDED;
+
+  PDOKAN_FILENAME_SLOT preparedName = DokanFilenameTablePrepare(
+      &IoEvent->DokanInstance->FileNameTable, State->FileName);
+  if (preparedName == NULL) {
+    return STATUS_INSUFFICIENT_RESOURCES;
   }
-  return FILE_CREATED;
+  // Publish before ZwCreateFile (matching kernel DokanGetFCB lifetime) so a
+  // concurrent rename of the file or an ancestor updates this slot while
+  // ZwCreateFile runs; failed creates detach on fail:.
+  IoEvent->DokanOpenInfo->NameSlot = DokanFilenameTableCommit(
+      &IoEvent->DokanInstance->FileNameTable, preparedName);
+
+  const NTSTATUS status = ops->ZwCreateFile(
+      State->FileName, &createParams, &State->Result, &IoEvent->DokanFileInfo);
+  return DokanFinalizeCreateCallback(IoEvent, &createParams, status, State);
+}
+
+static VOID DokanMarshalCreateReply(_Inout_ PEVENT_INFORMATION EventResult,
+                                    _In_ const DOKAN_CREATE_RESULT *Result,
+                                    _In_ ULONG ResolvedInfo,
+                                    _In_ BOOL IsDirectory,
+                                    _In_ BOOL OpenTargetDirectory,
+                                    _In_ BOOL ChildExisted) {
+  ULONG replyFlags = 0u;
+  EventResult->Status = STATUS_SUCCESS;
+  if (OpenTargetDirectory) {
+    EventResult->Operation.Create.Information =
+        ChildExisted ? FILE_EXISTS : FILE_DOES_NOT_EXIST;
+  } else {
+    EventResult->Operation.Create.Information = ResolvedInfo;
+  }
+  if (IsDirectory) {
+    replyFlags |= DOKAN_CREATE_REPLY_DIRECTORY;
+  }
+  if ((Result->Flags & DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS) != 0u) {
+    replyFlags |= DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS;
+    EventResult->Operation.Create.GrantedAccess = Result->GrantedAccess;
+  }
+  if ((Result->Flags & DOKAN_CREATE_RESULT_HAS_SIZES) != 0u) {
+    replyFlags |= DOKAN_CREATE_REPLY_HAS_SIZES;
+    EventResult->Operation.Create.EndOfFile = Result->EndOfFile;
+    EventResult->Operation.Create.AllocationSize = Result->AllocationSize;
+  }
+  EventResult->Operation.Create.Flags = replyFlags;
 }
 
 VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
@@ -409,7 +683,6 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
   DOKAN_IO_SECURITY_CONTEXT ioSecurityContext;
   ZeroMemory(&ioSecurityContext, sizeof(ioSecurityContext));
   WCHAR *fileName = NULL;
-  BOOL childExisted = TRUE;
   BOOL openTargetDirectory =
       (IoEvent->EventContext->Flags & SL_OPEN_TARGET_DIRECTORY) != 0;
   WCHAR *origFileName = NULL;
@@ -481,23 +754,7 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
     options &= ~(DWORD)(FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE);
 
     DbgPrint("SL_OPEN_TARGET_DIRECTORY specified\n");
-
-    // Strip the last section of the file path.
-    WCHAR *lastP = NULL;
-    for (WCHAR *p = fileName; *p; p++) {
-      if ((*p == L'\\' || *p == L'/') && p[1]) {
-        lastP = p;
-      }
-    }
-
-    if (lastP) {
-      *lastP = L'\0';
-    }
-
-    if (!fileName[0]) {
-      fileName[0] = L'\\';
-      fileName[1] = L'\0';
-    }
+    DokanStripLastPathComponent(fileName);
   } else if (options & FILE_DIRECTORY_FILE) {
     // To open directory (even if this flag is not specified, a directory can
     // still be opened).
@@ -507,91 +764,34 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
   DbgPrint("###Create file handle = 0x%p, eventID = %04d, event Info = 0x%p\n",
            IoEvent->DokanOpenInfo, currentEventId, IoEvent);
 
-  if (openTargetDirectory && origFileName == NULL) {
-    status = STATUS_INSUFFICIENT_RESOURCES;
-  } else if (IoEvent->DokanInstance->DokanOperations->ZwCreateFile) {
-    if ((origOptions & FILE_NON_DIRECTORY_FILE) &&
-        (origOptions & FILE_DIRECTORY_FILE)) {
-      status = STATUS_INVALID_PARAMETER;
-    } else {
-      status = STATUS_SUCCESS;
-      if (openTargetDirectory) {
-        status = DokanProbeTargetDirectoryChild(IoEvent, origFileName,
-                                                &ioSecurityContext, origOptions,
-                                                &childExisted);
-        IoEvent->DokanFileInfo.IsDirectory = TRUE;
-      }
-      if (!NT_SUCCESS(status)) {
-        goto fail;
-      }
-
-      status = DokanPrepareSdAssignFailedCreate(IoEvent, fileName,
-                                                &ioSecurityContext, origOptions,
-                                                disposition, &callDisposition);
-      if (!NT_SUCCESS(status)) {
-        goto fail;
-      }
-
-      PDOKAN_FILENAME_SLOT preparedName = DokanFilenameTablePrepare(
-          &IoEvent->DokanInstance->FileNameTable, fileName);
-      if (preparedName == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        goto fail;
-      }
-      // Publish before ZwCreateFile (matching kernel DokanGetFCB lifetime) so a
-      // concurrent rename of the file or an ancestor updates this slot while
-      // ZwCreateFile runs; failed creates detach on fail:.
-      IoEvent->DokanOpenInfo->NameSlot = DokanFilenameTableCommit(
-          &IoEvent->DokanInstance->FileNameTable, preparedName);
-
-      status = IoEvent->DokanInstance->DokanOperations->ZwCreateFile(
-          fileName, &ioSecurityContext, ioSecurityContext.DesiredAccess,
-          openTargetDirectory
-              ? 0
-              : IoEvent->EventContext->Operation.Create.FileAttributes,
-          IoEvent->EventContext->Operation.Create.ShareAccess, callDisposition,
-          options, &IoEvent->DokanFileInfo);
-
-      if (!DokanFinalizeSdAssignFailedCreate(IoEvent, fileName, disposition,
-                                             callDisposition, &status)) {
-        goto fail;
-      }
-
-      if (openTargetDirectory) {
-        if (status == STATUS_OBJECT_NAME_NOT_FOUND) {
-          status = STATUS_OBJECT_PATH_NOT_FOUND;
-        } else if (status == STATUS_NOT_A_DIRECTORY) {
-          status = STATUS_INVALID_PARAMETER;
-        }
-      }
-    }
-  } else {
-    status = STATUS_NOT_IMPLEMENTED;
-  }
-
-  // save the information about this access in DOKAN_OPEN_INFO
-  IoEvent->DokanOpenInfo->IsDirectory = IoEvent->DokanFileInfo.IsDirectory;
-  IoEvent->DokanOpenInfo->UserContext = IoEvent->DokanFileInfo.Context;
-
-  if (!CreateSuccesStatusCheck(status, callDisposition)) {
-    if (openTargetDirectory) {
-      DbgPrint("SL_OPEN_TARGET_DIRECTORY specified\n");
-    }
+  DOKAN_CREATE_DISPATCH_STATE dispatchState;
+  RtlZeroMemory(&dispatchState, sizeof(dispatchState));
+  dispatchState.FileName = fileName;
+  dispatchState.OrigFileName = origFileName;
+  dispatchState.SecurityContext = &ioSecurityContext;
+  dispatchState.CallDisposition = callDisposition;
+  dispatchState.Options = options;
+  dispatchState.OrigOptions = origOptions;
+  dispatchState.OpenTargetDirectory = openTargetDirectory;
+  status = DokanInvokeAndValidateCreate(IoEvent, &dispatchState);
+  if (status != STATUS_SUCCESS) {
     goto fail;
   }
 
+  // Save the validated information about this access in DOKAN_OPEN_INFO.
+  IoEvent->DokanOpenInfo->IsDirectory = IoEvent->DokanFileInfo.IsDirectory;
+  IoEvent->DokanOpenInfo->UserContext = IoEvent->DokanFileInfo.Context;
+
   if (!openTargetDirectory && !IoEvent->DokanFileInfo.IsDirectory &&
       IoEvent->DokanInstance->DokanOperations->SetValidDataLength != NULL &&
-      (ioSecurityContext.DesiredAccess &
-       (FILE_WRITE_DATA | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED)) !=
-          0) {
+      DokanCreateMayWriteData(&ioSecurityContext, &dispatchState.Result)) {
     IoEvent->DokanOpenInfo->HasManageVolumePrivilege =
         DokanCaptureManageVolumePrivilege(IoEvent);
   }
 
-  // Publish only after all immutable per-open fields are initialized; failed
-  // creates never enter OpenTable, and insertion cannot fail on an initialized
-  // mount instance.
+  // Publish only after all validation passes and immutable per-open fields are
+  // initialized; failed or rejected creates never enter OpenTable, and
+  // insertion cannot fail on an initialized mount instance.
   IoEvent->DokanOpenInfo->TableEntry.CreateSerialNumber =
       IoEvent->EventContext->SerialNumber;
   IoEvent->DokanOpenInfo->CreateProcessId = IoEvent->EventContext->ProcessId;
@@ -600,19 +800,10 @@ VOID DispatchCreate(PDOKAN_IO_EVENT IoEvent) {
       &IoEvent->DokanInstance->OpenTable, &IoEvent->DokanOpenInfo->TableEntry);
   assert(IoEvent->EventResult->Context != 0);
 
-  IoEvent->EventResult->Status = STATUS_SUCCESS;
-  if (openTargetDirectory) {
-    IoEvent->EventResult->Operation.Create.Information =
-        childExisted ? FILE_EXISTS : FILE_DOES_NOT_EXIST;
-  } else {
-    IoEvent->EventResult->Operation.Create.Information =
-        DokanCreateSuccessInformation(callDisposition, status);
-  }
-
-  if (IoEvent->DokanFileInfo.IsDirectory) {
-    IoEvent->EventResult->Operation.Create.Flags |=
-        DOKAN_CREATE_REPLY_DIRECTORY;
-  }
+  DokanMarshalCreateReply(IoEvent->EventResult, &dispatchState.Result,
+                          dispatchState.ResolvedInfo,
+                          IoEvent->DokanFileInfo.IsDirectory != 0,
+                          openTargetDirectory, dispatchState.ChildExisted);
   goto cleanup;
 
 fail:
@@ -628,9 +819,7 @@ fail:
   }
 
 cleanup:
-  if (origFileName) {
-    free(origFileName);
-  }
+  free(origFileName);
 
   IoEvent->EventResult->Flags |= DOKAN_EVENT_INFO_CREATE_REPLY;
   if (!NT_SUCCESS(IoEvent->EventResult->Status)) {

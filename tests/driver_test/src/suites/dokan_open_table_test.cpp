@@ -749,15 +749,6 @@ std::shared_ptr<OpenTrackerState> TrackerFromInfo(const DOKAN_FILE_INFO *info) {
       ControllableFs::UserDataFromInfo(info));
 }
 
-bool IsCreateSuccess(NTSTATUS status, ULONG disposition) noexcept {
-  if (status >= 0) {
-    return true;
-  }
-  return status == STATUS_OBJECT_NAME_COLLISION &&
-         (disposition == FILE_OPEN_IF || disposition == FILE_SUPERSEDE ||
-          disposition == FILE_OVERWRITE_IF);
-}
-
 class ScopedTrackedOp {
  public:
   ScopedTrackedOp(OpenTrackerState *state, const DOKAN_FILE_INFO *info)
@@ -811,18 +802,17 @@ class ScopedTrackedOp {
   bool unknown_ = false;
 };
 
-NTSTATUS DOKAN_CALLBACK TrackCreate(
-    LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
-    ACCESS_MASK desired_access, ULONG file_attributes, ULONG share_access,
-    ULONG create_disposition, ULONG create_options, PDOKAN_FILE_INFO info) {
+NTSTATUS DOKAN_CALLBACK TrackCreate(LPCWSTR file_name,
+                                    const DOKAN_CREATE_PARAMS *params,
+                                    DOKAN_CREATE_RESULT *result,
+                                    DOKAN_FILE_INFO *info) {
   auto state = TrackerFromInfo(info);
-  const NTSTATUS status = state->orig_ops.ZwCreateFile(
-      file_name, security_context, desired_access, file_attributes,
-      share_access, create_disposition, create_options, info);
-  if (!IsCreateSuccess(status, create_disposition) ||
+  const NTSTATUS status =
+      state->orig_ops.ZwCreateFile(file_name, params, result, info);
+  if (status != STATUS_SUCCESS ||
       !state->armed.load(std::memory_order_acquire) ||
       info->ProcessId != state->self_pid ||
-      (create_options & FILE_NO_INTERMEDIATE_BUFFERING) == 0 ||
+      (params->CreateOptions & FILE_NO_INTERMEDIATE_BUFFERING) == 0 ||
       state->target_key.empty() ||
       ControllableFs::NormalizeKey(file_name) != state->target_key) {
     return status;
@@ -933,7 +923,7 @@ NTSTATUS DOKAN_CALLBACK TrackGetFileInfo(LPCWSTR file_name,
 }
 
 NTSTATUS DOKAN_CALLBACK TrackGetFileSecurity(
-    LPCWSTR file_name, PSECURITY_INFORMATION security_info,
+    LPCWSTR file_name, SECURITY_INFORMATION security_info,
     PSECURITY_DESCRIPTOR security_descriptor, ULONG buffer_length,
     PULONG length_needed, const DOKAN_FILE_INFO *info) {
   auto state = TrackerFromInfo(info);

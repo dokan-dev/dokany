@@ -44,7 +44,7 @@ struct open_context {
   // open_handle by acquire_open_handle_locked on success, otherwise closed when
   // ctx ends.
   scoped_handle opener_token;
-  bool *is_directory_out = nullptr;
+  create_outcome *outcome_out = nullptr;
   std::unique_ptr<open_handle> *handle_out = nullptr;
 };
 
@@ -64,9 +64,59 @@ bool is_overwrite_or_supersede(ULONG disposition) {
   return is_overwrite_disposition(disposition) || disposition == FILE_SUPERSEDE;
 }
 
-NTSTATUS existing_open_success_status(ULONG disposition) {
-  if (disposition_uses_collision_for_existing_open(disposition)) {
-    return STATUS_OBJECT_NAME_COLLISION;
+ULONG existing_open_information(ULONG disposition) {
+  if (disposition == FILE_SUPERSEDE) {
+    return FILE_SUPERSEDED;
+  }
+  if (is_overwrite_disposition(disposition)) {
+    return FILE_OVERWRITTEN;
+  }
+  return FILE_OPENED;
+}
+
+void record_stream_outcome_locked(const file_stream &stream, ULONG information,
+                                  create_outcome *outcome) {
+  outcome->information = information;
+  outcome->end_of_file = static_cast<LONGLONG>(stream.data.size());
+  outcome->allocation_size = stream.allocation_size;
+}
+
+void apply_initial_allocation_locked(const create_request &req,
+                                     file_stream *stream) {
+  if (req.allocation_size > 0) {
+    stream->allocation_size = file_stream::align_allocation_size(
+        req.allocation_size, req.allocation_unit_size);
+  }
+}
+
+// Matches NTFS (verified on Windows 11 build 26300): MAXIMUM_ALLOWED on an
+// existing FILE_ATTRIBUTE_READONLY file strips FILE_WRITE_DATA,
+// FILE_APPEND_DATA, and FILE_DELETE_CHILD (0x001F01FF -> 0x001F01B9), including
+// on FILE_SUPERSEDE (evaluated before clearing FILE_ATTRIBUTE_READONLY).
+NTSTATUS narrow_readonly_max_allowed(const create_request &req,
+                                     DWORD existing_attrs,
+                                     ACCESS_MASK *granted_access) {
+  if ((existing_attrs & FILE_ATTRIBUTE_READONLY) == 0 ||
+      (req.desired_access & MAXIMUM_ALLOWED) == 0) {
+    return STATUS_SUCCESS;
+  }
+  constexpr ACCESS_MASK kReadOnlyStrippedMask =
+      FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_DELETE_CHILD;
+  *granted_access &= ~kReadOnlyStrippedMask;
+  ACCESS_MASK remaining = req.desired_access;
+  ACCESS_MASK prev = 0;
+  if (req.security_context != nullptr) {
+    const DOKAN_ACCESS_STATE &as = req.security_context->AccessState;
+    if (as.RemainingDesiredAccess != 0 || as.PreviouslyGrantedAccess != 0) {
+      remaining = as.RemainingDesiredAccess;
+      prev = as.PreviouslyGrantedAccess;
+    }
+  }
+  const ACCESS_MASK required = map_generic_file_access(remaining) &
+                               ~static_cast<ACCESS_MASK>(MAXIMUM_ALLOWED);
+  const ACCESS_MASK combined = *granted_access | prev;
+  if ((required & ~combined) != 0 || combined == 0) {
+    return STATUS_ACCESS_DENIED;
   }
   return STATUS_SUCCESS;
 }
@@ -104,8 +154,7 @@ NTSTATUS acquire_open_handle_locked(const std::shared_ptr<filenode> &target,
                                     open_context *ctx) {
   uint8_t reservation = 0;
   const NTSTATUS share_status = stream->share_access.check_and_acquire(
-      ctx->req.desired_access, synthesized_access, ctx->req.share_access,
-      &reservation);
+      granted_access, synthesized_access, ctx->req.share_access, &reservation);
   if (share_status != STATUS_SUCCESS) {
     return share_status;
   }
@@ -123,21 +172,9 @@ NTSTATUS acquire_open_handle_locked(const std::shared_ptr<filenode> &target,
     ++stream->plain_base_open_handles;
   }
   ++target->total_open_handles;
-  *ctx->is_directory_out = is_directory_open;
+  ctx->outcome_out->is_directory = is_directory_open;
   *ctx->handle_out = std::move(new_handle);
   return STATUS_SUCCESS;
-}
-
-bool is_target_directory_probe(const create_request &req) {
-  if (req.desired_access != FILE_READ_ATTRIBUTES) {
-    return false;
-  }
-  if (req.security_context == nullptr) {
-    return true;
-  }
-  return map_generic_file_access(
-             req.security_context->AccessState.OriginalDesiredAccess) !=
-         FILE_READ_ATTRIBUTES;
 }
 
 // Reconciles an unconfirmed speculative delete_pending flag on a regular file.
@@ -157,7 +194,7 @@ void reconcile_unconfirmed_delete_pending_locked(
     return;
   }
   if (ctx.parsed.kind != stream_kind::kDefaultData ||
-      ctx.parsed.explicit_stream_syntax || is_target_directory_probe(ctx.req)) {
+      ctx.parsed.explicit_stream_syntax || ctx.req.is_child_probe) {
     return;
   }
   auto def_it = target->streams.find(std::wstring());
@@ -204,7 +241,10 @@ ACCESS_MASK compute_parent_granted_rights(
 NTSTATUS init_child_security(const std::shared_ptr<filenode> &parent,
                              const open_context &ctx, bool is_directory,
                              filenode *child) {
-  PSECURITY_DESCRIPTOR creator_sd =
+  if (ctx.req.sd_assign_failed) {
+    return ctx.req.sd_assign_status;
+  }
+  const VOID *creator_sd =
       ctx.req.security_context != nullptr
           ? ctx.req.security_context->AccessState.SecurityDescriptor
           : nullptr;
@@ -285,7 +325,10 @@ NTSTATUS open_existing_directory_locked(const std::shared_ptr<filenode> &target,
   if (status != STATUS_SUCCESS) {
     return status;
   }
-  return existing_open_success_status(ctx->req.create_disposition);
+  ctx->outcome_out->information = FILE_OPENED;
+  ctx->outcome_out->end_of_file = 0;
+  ctx->outcome_out->allocation_size = 0;
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS open_existing_data_stream_locked(
@@ -322,6 +365,11 @@ NTSTATUS open_existing_data_stream_locked(
     if (attr_status != STATUS_SUCCESS) {
       return attr_status;
     }
+    const NTSTATUS ro_status = narrow_readonly_max_allowed(
+        ctx->req, target->attributes, &granted_access);
+    if (ro_status != STATUS_SUCCESS) {
+      return ro_status;
+    }
   }
 
   const NTSTATUS status = acquire_open_handle_locked(
@@ -332,6 +380,7 @@ NTSTATUS open_existing_data_stream_locked(
 
   if (is_overwrite_or_supersede(ctx->req.create_disposition)) {
     stream->truncate_to_zero_locked();
+    apply_initial_allocation_locked(ctx->req, stream.get());
     // File attributes belong to the base file, not individual alternate data
     // streams: overwriting or superseding a named stream truncates only that
     // stream and leaves existing base attributes intact (only ARCHIVE is set
@@ -344,7 +393,10 @@ NTSTATUS open_existing_data_stream_locked(
     target->apply_data_modification_locked(/*frozen_mask=*/0,
                                            last_access_updates_enabled);
   }
-  return existing_open_success_status(ctx->req.create_disposition);
+  record_stream_outcome_locked(
+      *stream, existing_open_information(ctx->req.create_disposition),
+      ctx->outcome_out);
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS open_or_create_named_stream_locked(
@@ -383,13 +435,22 @@ NTSTATUS open_or_create_named_stream_locked(
     }
   }
 
+  // In Dokan 3.0.0, dokan3.dll and dokan3.sys reject every FILE_CREATED reply
+  // when DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED is set; return SdAssignStatus
+  // before inserting the stream so no orphan alternate stream is left behind.
+  if (ctx->req.sd_assign_failed) {
+    return ctx->req.sd_assign_status;
+  }
+
   auto new_stream = std::make_shared<file_stream>(ctx->parsed.stream_name);
+  apply_initial_allocation_locked(ctx->req, new_stream.get());
   const NTSTATUS status =
       acquire_open_handle_locked(target, new_stream, open_kind::kNamedStream,
                                  /*synthesized_access=*/0, granted_access, ctx);
   if (status != STATUS_SUCCESS) {
     return status;
   }
+  record_stream_outcome_locked(*new_stream, FILE_CREATED, ctx->outcome_out);
   target->streams.emplace(stream_key, std::move(new_stream));
   target->apply_data_modification_locked(/*frozen_mask=*/0,
                                          last_access_updates_enabled);
@@ -427,14 +488,21 @@ NTSTATUS create_new_directory_locked(const std::shared_ptr<filenode> &parent,
   }
   new_dir->parent = parent;
 
-  const ACCESS_MASK granted_access =
-      resolve_create_granted_access(ctx->req.desired_access);
+  ACCESS_MASK granted_access = 0;
+  const NTSTATUS grant_status =
+      resolve_create_granted_access(ctx->req.desired_access, &granted_access);
+  if (grant_status != STATUS_SUCCESS) {
+    return grant_status;
+  }
   const NTSTATUS status = acquire_open_handle_locked(
       new_dir, new_dir->dir_share_stream, open_kind::kDirectory,
       /*synthesized_access=*/0, granted_access, ctx);
   if (status != STATUS_SUCCESS) {
     return status;
   }
+  ctx->outcome_out->information = FILE_CREATED;
+  ctx->outcome_out->end_of_file = 0;
+  ctx->outcome_out->allocation_size = 0;
   parent->children.emplace(child_map_key, std::move(new_dir));
   return STATUS_SUCCESS;
 }
@@ -470,14 +538,20 @@ NTSTATUS create_new_file_locked(const std::shared_ptr<filenode> &parent,
     opened_stream = new_file->streams.at(std::wstring());
   }
 
-  const ACCESS_MASK granted_access =
-      resolve_create_granted_access(ctx->req.desired_access);
+  apply_initial_allocation_locked(ctx->req, opened_stream.get());
+  ACCESS_MASK granted_access = 0;
+  const NTSTATUS grant_status =
+      resolve_create_granted_access(ctx->req.desired_access, &granted_access);
+  if (grant_status != STATUS_SUCCESS) {
+    return grant_status;
+  }
   const NTSTATUS status =
       acquire_open_handle_locked(new_file, opened_stream, kind,
                                  /*synthesized_access=*/0, granted_access, ctx);
   if (status != STATUS_SUCCESS) {
     return status;
   }
+  record_stream_outcome_locked(*opened_stream, FILE_CREATED, ctx->outcome_out);
   parent->children.emplace(child_map_key, std::move(new_file));
   return STATUS_SUCCESS;
 }
@@ -544,13 +618,7 @@ NTSTATUS fs_filenodes::create_new_node_locked(
   const std::wstring key = child_key(ctx->parsed.components.back());
   if (!mount_case_sensitive_ &&
       parent->children.find(key) != parent->children.end()) {
-    // Dokan treats STATUS_OBJECT_NAME_COLLISION as a successful existing-open
-    // signal for FILE_OPEN_IF / FILE_OVERWRITE_IF / FILE_SUPERSEDE; only
-    // return it for FILE_CREATE when no handle is created.
-    if (ctx->req.create_disposition == FILE_CREATE) {
-      return STATUS_OBJECT_NAME_COLLISION;
-    }
-    return STATUS_ACCESS_DENIED;
+    return STATUS_OBJECT_NAME_COLLISION;
   }
 
   const uint64_t new_index = next_file_index_.fetch_add(1);
@@ -602,14 +670,17 @@ NTSTATUS fs_filenodes::open_or_create_locked(bool exact_case, bool allow_create,
 
 NTSTATUS fs_filenodes::open_or_create(
     const create_request &req, scoped_handle opener_token,
-    bool *is_directory_out, std::unique_ptr<open_handle> *handle_out) {
-  if (req.filename == nullptr || is_directory_out == nullptr ||
+    create_outcome *outcome_out, std::unique_ptr<open_handle> *handle_out) {
+  if (req.filename == nullptr || outcome_out == nullptr ||
       handle_out == nullptr) {
     return STATUS_INVALID_PARAMETER;
   }
+  *outcome_out = create_outcome{};
   handle_out->reset();
 
-  if (req.create_disposition > FILE_MAXIMUM_DISPOSITION) {
+  if (req.create_disposition > FILE_MAXIMUM_DISPOSITION ||
+      req.allocation_size < 0 ||
+      (req.sd_assign_failed && req.sd_assign_status >= 0)) {
     return STATUS_INVALID_PARAMETER;
   }
 
@@ -648,7 +719,7 @@ NTSTATUS fs_filenodes::open_or_create(
                    imp_token.get(),
                    bypass_traverse,
                    std::move(opener_token),
-                   is_directory_out,
+                   outcome_out,
                    handle_out};
 
   const bool exact_case = mount_case_sensitive_ || req.request_case_sensitive;

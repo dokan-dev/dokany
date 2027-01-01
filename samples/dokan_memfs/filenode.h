@@ -153,6 +153,7 @@ struct file_stream {
   bool is_named_stream_locked() const { return !canonical_name.empty(); }
   NTSTATUS resize_data_locked(uint64_t target);
   void truncate_to_zero_locked();
+  void trim_excess_allocation_locked(ULONG allocation_unit);
   void get_sizes_locked(LONGLONG* eof_out, LONGLONG* dokan_alloc_out) const;
   void get_sizes(LONGLONG* eof_out, LONGLONG* dokan_alloc_out) const;
 
@@ -213,8 +214,8 @@ struct filenode {
                           PSECURITY_DESCRIPTOR out_buffer, ULONG buffer_length,
                           PULONG length_needed) const;
   NTSTATUS set_security(SECURITY_INFORMATION security_information,
-                        PSECURITY_DESCRIPTOR modification,
-                        ACCESS_MASK granted_access, HANDLE opener_token,
+                        const VOID *modification, ACCESS_MASK granted_access,
+                        HANDLE opener_token,
                         const std::atomic<uint8_t> &frozen_times_mask);
 
   // True if stream is this directory's index stream (lock-free: identity
