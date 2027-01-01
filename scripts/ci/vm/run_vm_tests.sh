@@ -262,9 +262,37 @@ qemu_monitor_query() {
     | tr -d '\r' || true
 }
 
+print_host_kvm_diagnostics() {
+  local kvm_amd_params="${KVM_AMD_SYSFS:-/sys/module/kvm_amd}/parameters"
+  local param val
+  printf 'Host CPU: %s\n' "$(host_cpu_model 2>/dev/null || echo '<unknown>')"
+  printf 'QEMU CPU: %s\n' "$QEMU_RUN_CPU"
+  printf 'Kernel: %s\n' "$(uname -r 2>/dev/null || echo '<unknown>')"
+  printf 'QEMU version:\n'
+  qemu-system-x86_64 --version 2>&1 || true
+  printf '\n--- lsmod | grep kvm ---\n'
+  if command -v lsmod >/dev/null 2>&1; then
+    lsmod 2>/dev/null | grep -i kvm || echo "(no kvm modules listed)"
+  elif [[ -r /proc/modules ]]; then
+    grep -i kvm /proc/modules || echo "(no kvm modules listed)"
+  else
+    echo "(lsmod unavailable)"
+  fi
+  printf '\n--- /sys/module/kvm_amd/parameters/* ---\n'
+  if [[ -d "$kvm_amd_params" ]]; then
+    for param in "$kvm_amd_params"/*; do
+      [[ -f "$param" ]] || continue
+      val="$(tr '\n' ' ' 2>/dev/null < "$param" || echo '<unreadable>')"
+      printf '%s=%s\n' "${param##*/}" "${val% }"
+    done
+  else
+    echo "(kvm_amd parameters not present)"
+  fi
+}
+
 collect_boot_stall_diagnostics() {
   local context="$1" diag_file="$RESULTS_DIR/boot-stall-diag.txt"
-  local snap param val
+  local snap
   local -a monitor_cmds=(
     "info status"
     "info cpus"
@@ -281,29 +309,7 @@ collect_boot_stall_diagnostics() {
     printf '=== Boot/SSH Stall Diagnostics (%s) ===\n' "$context"
     printf 'Host UTC: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf 'Shard: %s\n' "$SHARD"
-    printf 'Host CPU: %s\n' "$(host_cpu_model 2>/dev/null || echo '<unknown>')"
-    printf 'QEMU CPU: %s\n' "$QEMU_RUN_CPU"
-    printf 'Kernel: %s\n' "$(uname -r 2>/dev/null || echo '<unknown>')"
-    printf 'QEMU version:\n'
-    qemu-system-x86_64 --version 2>&1 || true
-    printf '\n--- lsmod | grep kvm ---\n'
-    if command -v lsmod >/dev/null 2>&1; then
-      lsmod 2>/dev/null | grep -i kvm || echo "(no kvm modules listed)"
-    elif [[ -r /proc/modules ]]; then
-      grep -i kvm /proc/modules || echo "(no kvm modules listed)"
-    else
-      echo "(lsmod unavailable)"
-    fi
-    printf '\n--- /sys/module/kvm_amd/parameters/* ---\n'
-    if [[ -d /sys/module/kvm_amd/parameters ]]; then
-      for param in /sys/module/kvm_amd/parameters/*; do
-        [[ -f "$param" ]] || continue
-        val="$(tr '\n' ' ' < "$param" 2>/dev/null || echo '<unreadable>')"
-        printf '%s=%s\n' "${param##*/}" "${val% }"
-      done
-    else
-      echo "(kvm_amd parameters not present)"
-    fi
+    print_host_kvm_diagnostics
 
     for snap in 1 2; do
       if [[ $snap -eq 2 ]] && (( BOOT_STALL_DIAG_DELAY > 0 )); then
@@ -527,6 +533,8 @@ collect_failure_diagnostics() {
   {
     printf '=== Host Context ===\nHost UTC: %s\nShard: %s\nTest exit code: %s\nDump check rc: %s\nNMI injected: %s\nSystem reset used: %s\nDump collected: %s\nMinidump collected: %s\n' \
       "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SHARD" "$test_rc" "$dump_rc" "$NMI_INJECTED" "$SYSTEM_RESET_USED" "$DUMP_COLLECTED" "$MINIDUMP_COLLECTED"
+    print_host_kvm_diagnostics || true
+    printf '\n'
     # shellcheck disable=SC2029 # diag_cmd expands locally (PS_BYPASS + regex-validated ISO-8601 timestamp).
     timeout 45 ssh "${SSH_OPTS[@]}" Administrator@127.0.0.1 "$diag_cmd"
   } > "$diag_file" 2>&1 || true
@@ -534,6 +542,11 @@ collect_failure_diagnostics() {
 
 has_hv_crash_log() {
   [[ -s "$QEMU_CRASH_LOG" ]] && grep -Fq 'HV crash parameters:' "$QEMU_CRASH_LOG"
+}
+
+log_crash_host_diagnostics() {
+  log "Host KVM diagnostics (guest crash):"
+  print_host_kvm_diagnostics || true
 }
 
 # Prints concise C: free space, pagefile, CrashControl, and dump-related System events directly to
@@ -664,9 +677,12 @@ collect_results() {
     done
   fi
 
+  local host_diag_logged=false
   if has_hv_crash_log; then
     log "Hyper-V crash MSR entries ($QEMU_CRASH_LOG):"
     grep -F 'HV crash parameters:' "$QEMU_CRASH_LOG" | tail -n 10 || true
+    log_crash_host_diagnostics
+    host_diag_logged=true
   fi
 
   if [[ "$guest_up" != true ]]; then
@@ -700,6 +716,12 @@ collect_results() {
     exit 0
   " > "$BUGCHECK_LOG" || dump_rc=$?
   cat "$BUGCHECK_LOG"
+  if [[ "$host_diag_logged" != true ]] && {
+    [[ $dump_rc -eq 42 || $dump_rc -eq 43 ]] || grep -q '[^[:space:]]' "$BUGCHECK_LOG"
+  }; then
+    log_crash_host_diagnostics
+    host_diag_logged=true
+  fi
 
   if [[ "$SHARD" == "installer" ]]; then
     mkdir -p "$RESULTS_DIR/installer-logs" "$RESULTS_DIR/installer-results"

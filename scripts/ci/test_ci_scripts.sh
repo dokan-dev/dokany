@@ -210,6 +210,9 @@ case "$cmd" in
     exit "${MOCK_GUEST_EXIT_CODE:-0}"
     ;;
   *'C:\Windows\MEMORY.DMP'*)
+    if [[ -n "${MOCK_BUGCHECK_EVENT:-}" ]]; then
+      printf '%s\n' "$MOCK_BUGCHECK_EVENT"
+    fi
     if [[ "${MOCK_HAS_DUMP:-0}" == "1" ]]; then
       exit 42
     elif [[ -n "${MOCK_MINIDUMP_NAME:-}" ]]; then
@@ -309,7 +312,13 @@ chmod +x "$MOCK_BIN"/*
 STATE_3A="$VM_TEST_DIR/state-3a"
 RES_3A="$VM_TEST_DIR/results-3a"
 MOCK_KVM_AMD="$VM_TEST_DIR/mock-kvm-amd"
-mkdir -p "$STATE_3A" "$RES_3A" "$MOCK_KVM_AMD"
+mkdir -p "$STATE_3A" "$RES_3A" "$MOCK_KVM_AMD/parameters"
+printf 'N\n' > "$MOCK_KVM_AMD/parameters/avic"
+printf 'Y\n' > "$MOCK_KVM_AMD/parameters/npt"
+if [[ $EUID -ne 0 ]]; then
+  printf 'hidden\n' > "$MOCK_KVM_AMD/parameters/restricted"
+  chmod 000 "$MOCK_KVM_AMD/parameters/restricted"
+fi
 OUT_3A="$VM_TEST_DIR/out-3a.log"
 PATH="$MOCK_BIN:$PATH" \
   KVM_AMD_SYSFS="$VM_TEST_DIR/no-kvm-amd" \
@@ -420,6 +429,13 @@ if grep -Fq 'hv_time' "$STATE_3A_AMD/qemu_args"; then
   cat "$STATE_3A_AMD/qemu_args" >&2
   exit 1
 fi
+if grep -Fq 'Host KVM diagnostics (guest crash):' "$OUT_3A_AMD" \
+    || grep -Fq -- '--- /sys/module/kvm_amd/parameters/* ---' "$OUT_3A_AMD" \
+    || [[ -e "$RES_3A_AMD/guest_diagnostics.txt" ]]; then
+  echo "FAIL (3a-amd): clean green run unexpectedly emitted crash host KVM diagnostics" >&2
+  cat "$OUT_3A_AMD" >&2
+  exit 1
+fi
 grep -Fq 'cache=unsafe,discard=unmap' "$STATE_3A/qemu_args" || {
   echo "FAIL (3a): expected cache=unsafe,discard=unmap on throw-away overlay in qemu args" >&2
   cat "$STATE_3A/qemu_args" >&2
@@ -506,6 +522,7 @@ for expected in \
     "boot attempt 1/4" \
     "QEMU emulator version 10.2.1 (stub)" \
     "kvm_amd" \
+    "(kvm_amd parameters not present)" \
     "QEMU Monitor Snapshot 1" \
     "QEMU Monitor Snapshot 2" \
     "stub-out: info status" \
@@ -565,6 +582,12 @@ grep -Fq 'QEMU CPU: host,hv_relaxed,hv_crash' "$RES_3B/boot-stall-diag.txt" || {
   cat "$RES_3B/boot-stall-diag.txt" >&2
   exit 1
 }
+if ! grep -Fxq 'avic=N' "$RES_3B/boot-stall-diag.txt" \
+    || ! grep -Fxq 'npt=Y' "$RES_3B/boot-stall-diag.txt"; then
+  echo "FAIL (3b): boot-stall-diag.txt missing mock kvm_amd parameters" >&2
+  cat "$RES_3B/boot-stall-diag.txt" >&2
+  exit 1
+fi
 for n in 1 2 3 4; do
   [[ -s "$RES_3B/no-ssh-boot-attempt-${n}.ppm" ]] || {
     echo "FAIL (3b): no-ssh-boot-attempt-${n}.ppm missing" >&2
@@ -768,11 +791,21 @@ if [[ -f "$STATE_3G/installer_cmds" ]]; then
   cat "$STATE_3G/installer_cmds" >&2
   exit 1
 fi
+if grep -Fq 'Host KVM diagnostics (guest crash):' "$OUT_3G"; then
+  echo "FAIL (3g): non-crash staging failure unexpectedly logged guest-crash host KVM diagnostics" >&2
+  cat "$OUT_3G" >&2
+  exit 1
+fi
+grep -Fq "Kernel: $(uname -r)" "$RES_3G/guest_diagnostics-All.txt" || {
+  echo "FAIL (3g): guest_diagnostics-All.txt missing host kernel context" >&2
+  cat "$RES_3G/guest_diagnostics-All.txt" >&2
+  exit 1
+}
 # 3h. Wedged post-crash guest without HV crash MSR entry: preserves distinct pre-NMI, hang, post-NMI,
 # and reset-attempt screenshots, waits for hd0 info blockstats writes to quiesce before each system_reset,
 # retries system_reset on the same persisted overlay (without restarting QEMU), and recovers MEMORY.DMP.7z
 # and guest_tests.log.
-# Launch 3h-3n concurrently (disjoint state/results dirs and SSH ports) to keep suite latency low.
+# Launch 3h-3p concurrently (disjoint state/results dirs and SSH ports) to keep suite latency low.
 # Use BOOT_ATTEMPT_TIMEOUT=10 on MOCK_SUCCEED_ON_BOOT=1 cases so the first SSH probe cannot race
 # the backgrounded qemu-system-x86_64 stub writing qemu_starts across a 1-second clock boundary.
 STATE_3H="$VM_TEST_DIR/state-3h"
@@ -781,6 +814,7 @@ mkdir -p "$STATE_3H" "$RES_3H"
 OUT_3H="$VM_TEST_DIR/out-3h.log"
 PATH="$MOCK_BIN:$PATH" \
   SSH_PORT=2231 \
+  KVM_AMD_SYSFS="$MOCK_KVM_AMD" \
   MOCK_STATE="$STATE_3H" \
   MOCK_SUCCEED_ON_BOOT=1 \
   MOCK_GUEST_EXIT_CODE=255 \
@@ -805,6 +839,7 @@ mkdir -p "$STATE_3I" "$RES_3I"
 OUT_3I="$VM_TEST_DIR/out-3i.log"
 PATH="$MOCK_BIN:$PATH" \
   SSH_PORT=2232 \
+  KVM_AMD_SYSFS="$MOCK_KVM_AMD" \
   MOCK_STATE="$STATE_3I" \
   MOCK_SUCCEED_ON_BOOT=1 \
   MOCK_GUEST_EXIT_CODE=255 \
@@ -872,6 +907,7 @@ mkdir -p "$STATE_3L" "$RES_3L"
 OUT_3L="$VM_TEST_DIR/out-3l.log"
 PATH="$MOCK_BIN:$PATH" \
   SSH_PORT=2235 \
+  KVM_AMD_SYSFS="$MOCK_KVM_AMD" \
   MOCK_STATE="$STATE_3L" \
   MOCK_SUCCEED_ON_BOOT=1 \
   MOCK_GUEST_EXIT_CODE=255 \
@@ -924,6 +960,43 @@ PATH="$MOCK_BIN:$PATH" \
   ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3N" shard1 > "$OUT_3N" 2>&1 &
 pid_3n=$!
 
+STATE_3O="$VM_TEST_DIR/state-3o"
+RES_3O="$VM_TEST_DIR/results-3o"
+mkdir -p "$STATE_3O" "$RES_3O"
+OUT_3O="$VM_TEST_DIR/out-3o.log"
+PATH="$MOCK_BIN:$PATH" \
+  SSH_PORT=2238 \
+  KVM_AMD_SYSFS="$MOCK_KVM_AMD" \
+  MOCK_STATE="$STATE_3O" \
+  MOCK_SUCCEED_ON_BOOT=1 \
+  MOCK_GUEST_EXIT_CODE=255 \
+  MOCK_HAS_DUMP=1 \
+  MOCK_HV_CRASH_LINE="HV crash parameters: (0xc4 0x120010 0x0 0x0 0x0)" \
+  BOOT_ATTEMPT_TIMEOUT=10 \
+  BOOT_STALL_DIAG_DELAY=0 \
+  POST_CRASH_SSH_TIMEOUT=1 \
+  POST_NMI_SSH_TIMEOUT=1 \
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3O" shard2 > "$OUT_3O" 2>&1 &
+pid_3o=$!
+
+STATE_3P="$VM_TEST_DIR/state-3p"
+RES_3P="$VM_TEST_DIR/results-3p"
+mkdir -p "$STATE_3P" "$RES_3P"
+OUT_3P="$VM_TEST_DIR/out-3p.log"
+PATH="$MOCK_BIN:$PATH" \
+  SSH_PORT=2239 \
+  KVM_AMD_SYSFS="$MOCK_KVM_AMD" \
+  MOCK_STATE="$STATE_3P" \
+  MOCK_SUCCEED_ON_BOOT=1 \
+  MOCK_GUEST_EXIT_CODE=1 \
+  MOCK_BUGCHECK_EVENT="Message : The computer has rebooted from a bugcheck." \
+  BOOT_ATTEMPT_TIMEOUT=10 \
+  BOOT_STALL_DIAG_DELAY=0 \
+  POST_CRASH_SSH_TIMEOUT=1 \
+  POST_NMI_SSH_TIMEOUT=1 \
+  ./scripts/ci/vm/run_vm_tests.sh "$MOCK_IMG" "$MOCK_PAY" "$RES_3P" shard2 > "$OUT_3P" 2>&1 &
+pid_3p=$!
+
 rc_3h=0
 wait "$pid_3h" || rc_3h=$?
 rc_3i=0
@@ -938,6 +1011,51 @@ rc_3m=0
 wait "$pid_3m" || rc_3m=$?
 rc_3n=0
 wait "$pid_3n" || rc_3n=$?
+rc_3o=0
+wait "$pid_3o" || rc_3o=$?
+rc_3p=0
+wait "$pid_3p" || rc_3p=$?
+assert_mock_host_kvm_diag() {
+  local case_id="$1" target="$2" expect_header="${3:-0}" count expected
+  count="$(grep -Fc 'Host KVM diagnostics (guest crash):' "$target" || true)"
+  if [[ "$count" != "$expect_header" ]]; then
+    echo "FAIL ($case_id): expected $expect_header crash host KVM diagnostics header(s) in $target, got $count" >&2
+    cat "$target" >&2
+    exit 1
+  fi
+  count="$(grep -Fc -- '--- /sys/module/kvm_amd/parameters/* ---' "$target" || true)"
+  if [[ "$count" != "1" ]]; then
+    echo "FAIL ($case_id): expected 1 kvm_amd parameters block in $target, got $count" >&2
+    cat "$target" >&2
+    exit 1
+  fi
+  for expected in \
+      "Kernel: $(uname -r)" \
+      "QEMU emulator version 10.2.1 (stub)" \
+      "--- lsmod | grep kvm ---" \
+      "kvm_amd               204800  0" \
+      "avic=N" \
+      "npt=Y"; do
+    grep -Fxq -- "$expected" "$target" || {
+      echo "FAIL ($case_id): $target missing line '$expected'" >&2
+      cat "$target" >&2
+      exit 1
+    }
+  done
+  if [[ $EUID -ne 0 ]]; then
+    grep -Fxq 'restricted=<unreadable>' "$target" || {
+      echo "FAIL ($case_id): $target missing 'restricted=<unreadable>'" >&2
+      cat "$target" >&2
+      exit 1
+    }
+    if grep -Fq "$MOCK_KVM_AMD/parameters/restricted" "$target" \
+        || grep -Fq 'Permission denied' "$target"; then
+      echo "FAIL ($case_id): $target leaked open error for unreadable kvm_amd parameter" >&2
+      cat "$target" >&2
+      exit 1
+    fi
+  fi
+}
 if [[ $rc_3h -eq 0 ]]; then
   echo "FAIL (3h): expected non-zero exit for shard2 after crash recovery" >&2
   cat "$OUT_3H" >&2
@@ -969,6 +1087,7 @@ done
 [[ ! -e "$RES_3H/MINIDUMP.DMP.7z" && ! -e "$STATE_3H/missing_dump_diag_ran" ]] || { echo "FAIL (3h): unexpected minidump fallback or missing-dump diagnostics when MEMORY.DMP succeeded" >&2; exit 1; }
 [[ -s "$RES_3H/guest_tests.log" ]] || { echo "FAIL (3h): guest_tests.log was not recovered" >&2; exit 1; }
 [[ ! -e "$RES_3H/no-ssh-reset-attempt-2.ppm" ]] || { echo "FAIL (3h): unexpected screenshot for successful reset attempt 2" >&2; exit 1; }
+assert_mock_host_kvm_diag "3h" "$OUT_3H" 1
 python3 -B - "$RES_3H" "$STATE_3H/monitor_cmds" <<'PY'
 import os, sys
 res_dir, mon_log = sys.argv[1], sys.argv[2]
@@ -1038,6 +1157,7 @@ grep -Fq 'HV crash parameters: (0xdeaddead 0x0 0x0 0x0 0x0)' "$OUT_3I" || {
   cat "$OUT_3I" >&2
   exit 1
 }
+assert_mock_host_kvm_diag "3i" "$OUT_3I" 1
 
 # 3i-off. Explicit hv_crash=off override is preserved without appending a duplicate flag.
 STATE_3I_OFF="$VM_TEST_DIR/state-3i-off"
@@ -1418,6 +1538,11 @@ grep -Fq 'Minidump collected:    true' "$OUT_3L" || {
   cat "$OUT_3L" >&2
   exit 1
 }
+[[ ! -e "$RES_3L/boot-stall-diag.txt" ]] || {
+  echo "FAIL (3l): unexpected boot-stall-diag.txt on clean-reboot minidump case" >&2
+  exit 1
+}
+assert_mock_host_kvm_diag "3l" "$OUT_3L" 1
 
 # 3m. Unsafe minidump filename from the guest is rejected before calling scp.
 if [[ $rc_3m -eq 0 ]]; then
@@ -1446,6 +1571,55 @@ if grep -Fq 'Windows wrote no MEMORY.DMP.' "$OUT_3N"; then
   echo "FAIL (3n): must not claim Windows wrote no MEMORY.DMP when dump_rc=42" >&2
   cat "$OUT_3N" >&2
   exit 1
+fi
+
+# 3o. Spontaneous guest crash with clean reboot (HV crash MSR + MEMORY.DMP, no SSH stall or NMI)
+# logs host KVM diagnostics once to stdout and records them in guest_diagnostics.txt without
+# creating boot-stall-diag.txt or querying the QEMU monitor.
+if [[ $rc_3o -eq 0 ]]; then
+  echo "FAIL (3o): expected non-zero exit after spontaneous guest crash" >&2
+  cat "$OUT_3O" >&2
+  exit 1
+fi
+[[ -s "$RES_3O/MEMORY.DMP.7z" && -s "$RES_3O/guest_diagnostics.txt" ]] || {
+  echo "FAIL (3o): expected MEMORY.DMP.7z and guest_diagnostics.txt" >&2
+  cat "$OUT_3O" >&2
+  exit 1
+}
+[[ ! -e "$RES_3O/boot-stall-diag.txt" && ! -e "$STATE_3O/nmi_sent" && ! -e "$STATE_3O/reset_count" && ! -e "$STATE_3O/monitor_cmds" ]] || {
+  echo "FAIL (3o): expected no boot-stall-diag.txt, NMI, system_reset, or monitor commands on clean reboot" >&2
+  cat "$OUT_3O" >&2
+  exit 1
+}
+grep -Fq 'HV crash parameters: (0xc4 0x120010 0x0 0x0 0x0)' "$OUT_3O" || {
+  echo "FAIL (3o): missing HV crash parameters output on spontaneous crash" >&2
+  cat "$OUT_3O" >&2
+  exit 1
+}
+assert_mock_host_kvm_diag "3o" "$OUT_3O" 1
+assert_mock_host_kvm_diag "3o-diag" "$RES_3O/guest_diagnostics.txt" 0
+
+# 3p. Dumpless bugcheck reported only via WER Event 1001 (no HV crash MSR entry, dump_rc=0)
+# still logs host KVM diagnostics once and records them in guest_diagnostics.txt.
+if [[ $rc_3p -eq 0 ]]; then
+  echo "FAIL (3p): expected non-zero exit after dumpless bugcheck" >&2
+  cat "$OUT_3P" >&2
+  exit 1
+fi
+[[ ! -e "$RES_3P/boot-stall-diag.txt" && ! -e "$RES_3P/MEMORY.DMP.7z" && ! -e "$RES_3P/MINIDUMP.DMP.7z" ]] || {
+  echo "FAIL (3p): expected no boot-stall-diag.txt or dump archives" >&2
+  cat "$OUT_3P" >&2
+  exit 1
+}
+[[ -s "$RES_3P/guest_diagnostics.txt" ]] || {
+  echo "FAIL (3p): expected guest_diagnostics.txt" >&2
+  cat "$OUT_3P" >&2
+  exit 1
+}
+assert_mock_host_kvm_diag "3p" "$OUT_3P" 1
+assert_mock_host_kvm_diag "3p-diag" "$RES_3P/guest_diagnostics.txt" 0
+if [[ $EUID -ne 0 ]]; then
+  chmod 600 "$MOCK_KVM_AMD/parameters/restricted"
 fi
 
 echo "run_vm_tests.sh boot retry, idle watchdog, crash reset recovery, installer shard, & monitor stall diagnostics unit tests passed."
