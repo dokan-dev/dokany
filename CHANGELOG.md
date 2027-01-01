@@ -7,6 +7,40 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Added
 
+- Documentation - Add the Dokan 2.x-to-3.0 C/C++, FFI, and standalone wire-ABI
+  migration guide (`documentations/migration-3.0.md`), including the draft PR
+  #1405 rebase checklist and Gate 1/2 freeze checklist, register it in
+  `documentations/Doxyfile`, and sync `documentations/mainpage.md` (#1381,
+  #1382).
+- Library / CI / Testing - Add `DokanGetActiveFeatures`,
+  `DOKAN_INIT_OPTIONS`, `DOKAN_LOG_CALLBACK`, `DOKAN_LOG_LEVEL_*`,
+  `DOKAN_INIT_FLAG_{DEBUG,STDERR}`, `DOKAN_OPTION_POSIX_UNLINK_RENAME`
+  (`1ULL << 13`), `DOKAN_OPTION_{VALID_STANDARD_MASK,PRIVATE_MASK}`,
+  `DOKAN_FEATURE_{NETWORK_FS,OPTIONAL_FSCTLS,PRIVATE_MASK}`,
+  `DOKAN_IRP_TIMEOUT_{DEFAULT,MIN,MAX}_MS` (`15000u`/`15000u`/`300000u`),
+  `#ifndef`-guarded NT `FILE_*` create-option and
+  `FILE_SUPERSEDED`..`FILE_DOES_NOT_EXIST` constants,
+  `DOKAN_NEXT_MOUNT_POINT_INFO`, and `PCDOKAN_MOUNT_POINT_INFO` in
+  `dokan/dokan.h`. Add Gate 2 compile-time ABI assertions in
+  `dokan/dokan_abi_static_asserts.c` (checked in CI under `/Zp1` +
+  `DOKAN_REQUIRE_ZP1` + `/WX` on Win32, x64, and ARM64), C11/C++20 header
+  checks in `tests/driver_test/`, and `scripts/ci/check_dokan_exports.py`
+  enforcing 26 public `dokan3.lib` exports plus 6 `PRIVATE` exports (32 in
+  `dokan3.dll`) across Win32, x64, and ARM64 (#1729, #1730, #1731, #1732,
+  #1735, #1738, #851, #1382, #1395, #1398, #1659).
+- Kernel / CI - Publish `DOKAN_DEBUG_*` and `DOKAN_DEBUG_VALID_MASK` (`0x7u`),
+  `DOKAN_FEATURE_{NETWORK_FS,OPTIONAL_FSCTLS}` (reported from active build
+  gates via `DokanGetSupportedFeatures()`),
+  `DOKAN_{MIN,MAX}_{SECTOR,ALLOCATION_UNIT}_SIZE`,
+  `DOKAN_DRIVER_INFO_UNC_REGISTER_FAILED` (`64u`),
+  `DOKAN_MAX_SELF_RELATIVE_SD_BYTES` (`131220u`), `*_V3_0_SIZE` constants, and
+  comment-only `3.x` slot reservations (`0x815..0x81C`, `DOKAN_EVENT_*` bits
+  `14..18`, `DOKAN_FEATURE_*` bits `2..30`, `DOKAN_IRP_*` `0x22`) in
+  `sys/public.h`. Expand `sys/abi_static_asserts.c` to pin all 15 full 32-bit
+  FSCTL `CTL_CODE`s, all 14 `DOKAN_EVENT_*` bits, and all wire struct layouts,
+  with CI compile checks under user-mode `/Zp1` (Win32/x64/ARM64) and
+  kernel-mode `NTDDI_WIN10_FE` (x64/ARM64) (#1711, #1714, #1718, #1721, #1724,
+  #1726, #1381, #1388, #1401).
 - Kernel / Library / Control / Testing / CI - Add privileged, rebootless driver
   unload via `FSCTL_UNLOAD` (`0x814`, `0x00092050`, gated behind
   `DOKAN_ENABLE_OPTIONAL_FSCTLS`), `DokanDriverUnload()` in `dokan3.dll`, and
@@ -60,6 +94,244 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Changed
 
+- **Breaking (3.0 API/ABI)** - Library / Control / FUSE / Samples / Testing -
+  Finalize and lock the Gate 2 userland SDK ABI in `dokan/dokan.h`,
+  `dokan/dokanc.h`, and `dokan/dokan.def` (superseding earlier `[Unreleased]`
+  pre-freeze sizes and `DOKAN_VERSION = 300`; see
+  `documentations/migration-3.0.md`) (#1382, #1398):
+  - **Header hygiene and opaque handle (#1729):** Wrap all public structs in
+    `#pragma pack(push, 8)` / `pack(pop)`, rename `_EXPORTING` to
+    `DOKAN_EXPORTING`, change `DOKAN_HANDLE` from `VOID *` to
+    `struct DOKAN_HANDLE__ *`, parenthesize negative `DOKAN_*` return codes
+    (marking `DOKAN_DRIVE_LETTER_ERROR` `-2` reserved/unused), and require
+    `DokanUnregisterWaitForFileSystemClosed` for wait handles returned by
+    `DokanRegisterWaitForFileSystemClosed`.
+  - **Lifecycle, logging, and `PRIVATE` exports (#1730, #851, #1395):** Change
+    `DokanInit(const DOKAN_INIT_OPTIONS *)` (`16`/`24` B, `NULL` for defaults,
+    validated on every call and applied on `0 -> 1`) and `DokanShutdown(VOID)`
+    to `SRWLOCK`-serialized, reference-counted `int` `DOKAN_*` returns with
+    `SetLastError` (no SEH `RaiseException`), adding
+    `DOKAN_NOT_INITIALIZED_ERROR` (`-8`), `DOKAN_INVALID_PARAMETER_ERROR`
+    (`-9`), and `DOKAN_RESOURCE_ERROR` (`-10`). Mark the 6 non-SDK control
+    exports (`DokanServiceInstall`, `DokanServiceDelete`,
+    `DokanNetworkProviderInstall`, `DokanNetworkProviderUninstall`,
+    `DokanSetDebugMode`, `DokanDriverUnload`) `PRIVATE` in `dokan/dokan.def`
+    (resolved via `GetProcAddress` in `dokanctl`), guard `NT_SUCCESS`, and
+    gate internal log helpers in `dokan/dokanc.h` under `DOKAN_EXPORTING`.
+  - **Packed version, `DOKAN_OPTIONS`, and `DOKAN_OPERATIONS` (#1731, #851,
+    #1388, #1392, #1394, #1395, #1659):** Widen `DOKAN_OPTIONS.Version` to
+    `ULONG` with cast-free `DOKAN_MAKE_VERSION` and
+    `DOKAN_VERSION_{MAJOR,MINOR,PATCH}` (`DOKAN_VERSION` and
+    `DOKAN_MINIMUM_COMPATIBLE_VERSION` = `0x00030000u`; accepts newer `3.x`
+    minor/patch, rejects other majors with `DOKAN_VERSION_ERROR`), updating
+    `dokanctl /v` and standalone `scripts/set_assembly_version.ps1`. Relayout
+    `DOKAN_OPTIONS` (`88`/`112` B, align 8) with `StructSize`,
+    `RequestedFeatures`, `RequiredFeatures`, `LogLevel`, `Reserved0[3]`,
+    `const VOID *VolumeSecurityDescriptor` (replacing the inline 16 KiB array;
+    requires a valid self-relative descriptor with a present, non-`NULL` DACL,
+    DACL-only apply), `LogCallback`, `LogContext`, and `ReservedPtr`, and
+    prepend `StructSize` + `Reserved0` to `DOKAN_OPERATIONS` (`104`/`200` B;
+    ignores complete unknown trailing callback pointers, rejects partial
+    tails). Change `DokanMain` and `DokanCreateFileSystem` to accept `const`
+    pointers and deep-copy them into a library-owned snapshot, populate
+    `*DokanInstance` before `Mounted`, decouple `DOKAN_OPTION_STDERR` from
+    `DOKAN_OPTION_DEBUG` without mutating `DokanInit` globals, reject unknown
+    standard `Options` bits (`14..55`) and invalid geometry with
+    `DOKAN_INVALID_PARAMETER_ERROR`, and gate `FILE_RENAME_POSIX_SEMANTICS` on
+    `DOKAN_OPTION_POSIX_UNLINK_RENAME` (enabled in `dokan_mirror` and
+    `dokan_memfs`).
+  - **`DOKAN_MOUNT_POINT_INFO` arena and dynamic strings (#1732, #136, #1328,
+    #1388, #1394):** Replace the fixed-array `DOKAN_MOUNT_POINT_INFO` with a
+    single-allocation, 8-byte-aligned `LPCWSTR` arena (`40`/`56` B; walk via
+    `DOKAN_NEXT_MOUNT_POINT_INFO`, no `list[i]`; non-`NULL` empty-list
+    sentinel when `*nbRead == 0`). Update `DokanGetMountPointList` and
+    `DokanReleaseMountPointList` to `const` pointers, expose
+    `DOKAN_DISK_FILE_SYSTEM` (`0u`) / `DOKAN_NETWORK_FILE_SYSTEM` (`1u`),
+    translate `MountOptions` from `DOKAN_EVENT_*` to `DOKAN_OPTION_*`, and
+    strip leading `\DosDevices\` prefixes (`\DosDevices\X:` -> `X:\`). Replace
+    fixed `DOKAN_INSTANCE` string arrays with heap-allocated `PWSTR`s (up to
+    `32754` `MountPoint` and `32766` `UNCName` `WCHAR`s), and drop
+    `sys/public.h` and `../sys` from `dokan_np`.
+  - **`DOKAN_FILE_INFO` and probe/nested isolation (#1733, #1401, #1461,
+    #1571, #1660):** Relayout `DOKAN_FILE_INFO` (`56`/`64` B, align 8) with
+    `StructSize`, `Flags` (`DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED`,
+    `DOKAN_FILE_INFO_FLAG_CHILD_PROBE`, `DOKAN_FILE_INFO_FLAG_NESTED`,
+    `DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE`), `FcbId`, `LockKey`,
+    `Reserved0`, `const DOKAN_OPTIONS *DokanOptions`, and `ReservedPtr`, moving
+    directory fill state off `ProcessingContext` onto internal
+    `DOKAN_IO_EVENT`. Isolate `SL_OPEN_TARGET_DIRECTORY` child probes
+    (`FcbId = 0`, `CHILD_PROBE`, `DokanContext` valid only during probe
+    `ZwCreateFile`) and tag nested `GetVolumeInformation` /
+    `GetFileInformation` calls with `NESTED`. Update `dokan_mirror` and
+    `dokan_memfs` to clear latched per-handle `FILE_DELETE_ON_CLOSE` on
+    `OPEN_CANCELLED` when `DeletePending == FALSE` and
+    `HANDLE_DELETE_ON_CLOSE` is clear.
+  - **Metadata structs and `NTSTATUS` fillers (#1734):** Add `StructSize` at
+    offset 0 (zero implicit padding) to `DOKAN_BASIC_INFORMATION` (`40` B),
+    `DOKAN_FILE_INFORMATION` (`80` B, `_Inout_`, adding `Flags` and
+    `DOKAN_FILE_INFO_HAS_EFFECTIVE_ACCESS` to preserve literal `0` and default
+    to `FILE_ALL_ACCESS` when clear), `DOKAN_FIND_DATA` (`80`/`88` B), and
+    `DOKAN_STREAM_DATA` (`32`/`40` B), validating `StructSize`, `Flags`,
+    `ReservedPtr`, and zero tails on `DOKAN_FIND_DATA` and `DOKAN_STREAM_DATA`
+    (and `Flags` plus unflagged `EffectiveAccess` on `DOKAN_FILE_INFORMATION`).
+    Unify `PFillFindData` and `PFillFindStreamData` on `NTSTATUS` with
+    `const DOKAN_FILE_INFO *`, and drop `PVOID FindStreamContext` from
+    `FindStreams`.
+  - **`ZwCreateFile` and security callbacks (#1735, #149, #316, #898, #1386,
+    #1424):** Replace the 8-argument `ZwCreateFile` with `FileName`,
+    `const DOKAN_CREATE_PARAMS *` (`48`/`56` B), `DOKAN_CREATE_RESULT *`
+    (`32` B), and `DOKAN_FILE_INFO *`, removing
+    `STATUS_OBJECT_NAME_COLLISION`-as-success in favor of explicit
+    `Information` + `DOKAN_CREATE_RESULT_HAS_INFORMATION` (required on
+    `FILE_OPEN_IF`, `FILE_OVERWRITE_IF`, and `FILE_SUPERSEDE`), forwarding
+    `AllocationSize` and `DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED` /
+    `SdAssignStatus`, supporting optional `DOKAN_CREATE_RESULT_HAS_SIZES`,
+    rejecting non-zero `NT_SUCCESS` (including `STATUS_PENDING`), and
+    enforcing mandatory `DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS` (wire
+    `DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS`) on `MAXIMUM_ALLOWED` opens in
+    both `dokan3.dll` and `dokan3.sys` (retiring rejected opens with
+    `OPEN_CANCELLED` / `0x21`). Tighten `DOKAN_UNICODE_STRING.Buffer` to
+    `PCWSTR` and `DOKAN_ACCESS_STATE.SecurityDescriptor` to `const VOID *`,
+    and pass `SECURITY_INFORMATION` by value to `GetFileSecurity` and
+    `SetFileSecurity` (`const VOID *SecurityDescriptor` on `SetFileSecurity`).
+  - **`WriteFile`, `Cleanup`, and `SetAllocationSize` (#1737, #1555, #1642,
+    #1643):** Replace `WriteFile`'s `LPDWORD NumberOfBytesWritten` with
+    `DOKAN_WRITE_RESULT *` (`40` B, placed after `Offset`), add
+    `DOKAN_MUTATION_RESULT *` (`32` B) to `VOID Cleanup` (reporting
+    `DOKAN_CLEANUP_OUTCOME_*` `0u..3u` while outward `IRP_MJ_CLEANUP` stays
+    `STATUS_SUCCESS`) and `SetAllocationSize`
+    (`DOKAN_MUTATION_RESULT_HAS_SIZES`), normalize `CloseFile` to `VOID`,
+    reject non-zero `NT_SUCCESS` (including `STATUS_PENDING`) on `WriteFile`
+    and `SetAllocationSize`, and require `DOKAN_WRITE_RESULT_HAS_END_OFFSET`
+    (wire `DOKAN_WRITE_REPLY_HAS_END_OFFSET`) on non-empty non-paging
+    `FILE_WRITE_TO_END_OF_FILE` writes in both `dokan3.dll` and `dokan3.sys`
+    (via `DokanCoreValidateIoReply` in `sys/core/irp_math.c`).
+  - **`GetVolumeInformation` and `LockFile`/`UnlockFile` (#1738, #1353):**
+    Replace the 8-argument `GetVolumeInformation` with
+    `(DOKAN_VOLUME_INFORMATION *, const DOKAN_FILE_INFO *)` (`56`/`64` B;
+    64-bit `VolumeSerialNumber` cached per instance,
+    `DOKAN_VOLUME_INFO_HAS_CREATION_TIME`, `SupportsObjects`, `WCHAR`-counted
+    buffers; rejects non-zero `NT_SUCCESS` and `STATUS_BUFFER_OVERFLOW`). Widen
+    `LockFile` and `UnlockFile` `ByteOffset`/`Length` to `ULONGLONG`, add
+    `ULONG Key` (mirrored into `DOKAN_FILE_INFO.LockKey`) and `LockFile`
+    `LockFlags` (`DOKAN_LOCK_EXCLUSIVE`, `DOKAN_LOCK_FAIL_IMMEDIATELY`,
+    translated without leaking WDK `SL_*`), reject non-zero `NT_SUCCESS`, and
+    document the 3.0.0 directory-entry name caller contract (no `U+0000`,
+    backslash, `'/'`, or `':'`).
+- **Breaking (3.0 Wire ABI)** - Kernel / Library / Testing - Finalize and lock
+  the Gate 1 architecture-invariant wire ABI in `sys/public.h` across Win32
+  (WoW64), x64, and ARM64 (superseding earlier `[Unreleased]` pre-freeze
+  layouts and mount-flag rejection behavior from #1675; see
+  `documentations/migration-3.0.md`) (#1381, #1388):
+  - **Wire hygiene and prefix copies (#1711, #1401):** Wrap `sys/public.h`
+    structs in `#pragma pack(push, 8)` / `pack(pop)`, guard
+    `DOKAN_DRIVER_VERSION` (`0x0000300u`, opaque unsigned epoch compared with
+    `!=`), reject `FSCTL_SET_DEBUG_MODE` bits outside `0x7u`, copy the largest
+    complete known version prefix in `FSCTL_GET_VOLUME_METRICS` (`72` B),
+    encode `EVENT_MOUNT_POINT_INFO.Type` (`48` B) as `0u`/`1u`, and enforce
+    the `SerialNumber == 0` no-reply rule in `dokan3.dll`.
+  - **`EVENT_START` / `EVENT_DRIVER_INFO` negotiation (#1714, #879, #1401,
+    #1638):** Expand `EVENT_START` to `96` B (`SectorSize`,
+    `AllocationUnitSize`, `RequiredFeatures`) and `EVENT_DRIVER_INFO` to
+    `184` B (`ActiveFeatures`, `DetailStatus`, `Reserved1`). Add the two-tier
+    `FSCTL_EVENT_START` failure channel (Tier 1 direct IRP failure for
+    undersized/malformed/overlapping framing, invalid
+    `VolumeSecurityDescriptor` including missing `SE_DACL_PRESENT` or `NULL`
+    DACL, `STATUS_ACCESS_DENIED`, and pre-publication runtime errors; Tier 2
+    `STATUS_SUCCESS` + `DOKAN_START_FAILED` + `DetailStatus` +
+    `SupportedFeatures` with zeroed device fields for negotiation/semantic
+    failures, including empty `MountPoint`, unknown standard `Flags`, non-zero
+    unknown tail, `NETWORK` or `CURRENT_SESSION` with `MOUNT_MANAGER`, and
+    non-empty `UNCName` on non-network mounts), masking bits `56..63` before
+    standard checks and propagating `DetailStatus` via `SetLastError` in
+    `dokan3.dll`.
+  - **Per-mount geometry, POSIX rename gate, and open-by-ID (#1718, #149,
+    #1401, #1638, #1659):** Validate and propagate `SectorSize` (power of two
+    in `[512, 32768]`) and `AllocationUnitSize` (power of two in
+    `[512, 32 MiB]`, `>= SectorSize`) to disk and network
+    `DEVICE_OBJECT::SectorSize`, disk geometry, pre-start size queries, and
+    `DokanSetPositionInformation`. Add `DOKAN_EVENT_POSIX_UNLINK_RENAME`
+    (`1ULL << 13`), rejecting `FILE_RENAME_POSIX_SEMANTICS` when unset and
+    `FILE_DISPOSITION_POSIX_SEMANTICS` unconditionally with
+    `STATUS_NOT_SUPPORTED`. Reject `FILE_OPEN_BY_FILE_ID` with
+    `STATUS_NOT_IMPLEMENTED` in `DokanDispatchCreate` before path logging or
+    dispatch.
+  - **Strict-FIFO pull floor (#1720):** On `FSCTL_EVENT_PROCESS_N_PULL`
+    (`0x812`), require `OutputBufferLength == 0` or
+    `>= EVENT_CONTEXT_MAX_SIZE` (32 KiB) when `DOKAN_EVENT_INFO_NO_PULL` (added
+    in #1726) is clear, rejecting shortfalls with `STATUS_BUFFER_TOO_SMALL`
+    (`Information == 0`) before applying replies or arming `HasEventWait`, and
+    switch `DokanPullEventsLocked` to strict FIFO without queue rotation.
+  - **64-bit `SerialNumber` and 128-byte frames (#1721, #1390, #1391, #1401,
+    #1461):** Widen `SerialNumber` to `ULONG64`, shrink `EVENT_CONTEXT` from
+    `176` to `128` B (`40` B header + `88` B `Operation`, adding `HeaderSize`,
+    `Reserved0`, `EventFlags`, narrowing `Flags` to `UCHAR`), and relayout
+    `EVENT_INFORMATION` (`136` B, `128` B header: rename `StructSize` to
+    `Length`, move `Context` to offset 64, reserve `MetadataOffset` /
+    `MetadataBytes` and `Reserved[6]`). Reject duplicate/unsorted batch
+    serials and non-zero reserved fields before detaching any IRP, restrict
+    `NONBLOCKING` and non-zero `PullEventTimeoutMs` to frame 0 of `0x812`
+    (zero on `0x806`/`0x80B`/`0x80C` and trailing frames), and relax
+    `FSCTL_GET_ACCESS_TOKEN` output length to `>= 128` B.
+  - **Unified offsets, `CREATE_CONTEXT`, and 64-byte batch (#1722, #149, #316,
+    #898, #1401, #1571, #1665):** Make every `EVENT_CONTEXT` payload offset
+    relative to `EVENT_CONTEXT` (`>= HeaderSize` when present, `0` iff
+    absent), expand `CREATE_CONTEXT` to `88` B (`AllocationSize`,
+    `SecurityDescriptorLength`, `CreateFlags` with
+    `DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED`, `SdAssignStatus`, `Reserved0`),
+    handle `SeAssignSecurity` by disposition (skip on `FILE_OPEN` /
+    `FILE_OVERWRITE`, fail `FILE_CREATE` at dispatch, reject `FILE_CREATED`
+    replies under `SD_ASSIGN_FAILED`), remove implicit padding from all
+    sub-contexts (including `ULONGLONG` `LOCK_CONTEXT` ranges, `LOG_CONTEXT`,
+    and `STAGED_CONTEXT`), restrict `FileFlags` to the closed 5-bit
+    `DOKAN_EVENT_FILE_FLAGS_MASK` (`0x1F0u`), and 64-byte-align
+    `DOKAN_IO_BATCH` (`EventContext[0]` at offset 64).
+  - **Typed reply arms and strict `BufferLength` (#1724, #1175, #1401, #1403,
+    #1424, #1555, #1642, #1643, #1661):** Require
+    `BufferLength <= Length - 128` unconditionally (`0` on `0x806`, `0x80B`,
+    `0x80C`, `SerialNumber == 0` frames, `IRP_MJ_WRITE`, and
+    `IRP_MJ_QUERY_SECURITY` `STATUS_BUFFER_OVERFLOW`). Add typed `Create`,
+    `Read`, `Write`, `SetFile`, `Cleanup`, `Security`, `Directory`,
+    `ResetTimeout`, and `AccessToken` arms in `EVENT_INFORMATION.Operation`,
+    moving write counts to `Operation.Write.BytesWritten` (dropping the
+    `0 <= reported < written` append shim) and security overflow sizes to
+    `Operation.Security.LengthNeeded` (requiring `> QuerySecurity.Length` and
+    `[20, 131220]`), removing `Operation.Read.CurrentByteOffset` and the
+    `Operation.Delete.DeletePending` echo (branching on validated request
+    delete intent; `DOKAN_SETFILE_REPLY_HAS_SIZES = 1u`), and snapshotting
+    reply fields across deferred writes and POSIX renames.
+  - **Inline-only `0x21` orphan-create retirement (#1726, #1401, #1461,
+    #1639):** Add `DOKAN_EVENT_INFO_CREATE_REPLY` (`2u`, required on every
+    `IRP_MJ_CREATE` reply, forbidden elsewhere; `Context == 0` enforced on
+    `0x812` for non-create, failed-create, and `SerialNumber == 0` frames),
+    `DOKAN_EVENT_INFO_NO_PULL` (`4u`, frame 0 of `0x812` only, mutually
+    exclusive with `NONBLOCKING`, bypassing the 32 KiB pull floor), and
+    no-reply `DOKAN_IRP_ORPHAN_CREATE` (`0x21`, pinned to `128` B with
+    `ORPHAN_CREATE_CONTEXT`). Require `OutputBufferLength >= C * 128` for `C`
+    raw-`NT_SUCCESS` create replies (including `Context == 0` and
+    `STATUS_PENDING`) and rewrite orphaned creates in place with zero pool
+    allocations, retiring them in `dokan3.dll` via `Cleanup` + `CloseFile`
+    (retiring `driver_test` `GAP-06`). Forward `FO_FILE_OPEN_CANCELLED` as
+    report-only `DOKAN_CLEANUP_FLAG_OPEN_CANCELLED` (`2u`), and document
+    non-elevated `DOKAN_EVENT_MOUNT_MANAGER` global-namespace delegation and
+    the 3.0.0 directory-entry name caller contract.
+- Kernel - Consume `EVENT_INFORMATION.Operation` reply fields in completion
+  handlers (#1727, #1381, #1401, #1424, #1642, #1643): validate and apply
+  `DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS` on `MAXIMUM_ALLOWED` opens (checking
+  `SeSecurityPrivilege` with `SL_FORCE_ACCESS_CHECK` for newly granted
+  `ACCESS_SYSTEM_SECURITY`, reconciling `Fcb->ShareAccess`, and re-checking
+  writable user sections and active `SEC_IMAGE` mappings via
+  `MmFlushImageSection`), apply `DOKAN_CREATE_REPLY_HAS_SIZES` and
+  `DOKAN_SETFILE_REPLY_HAS_SIZES` under `Fcb->SizeLock`, emit
+  `DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE` (`1u`) with provisional
+  delete-pending tracking, and apply `Operation.Cleanup.Outcome` while keeping
+  outward `IRP_MJ_CLEANUP` at `STATUS_SUCCESS`.
+- Kernel - Replace fixed `DOKAN_CONTROL` `WCHAR` arrays (`MountPoint`,
+  `UNCName`, `DeviceName`) with owned, NUL-terminated `NonPagedPoolNx`
+  `UNICODE_STRING` fields, lifting `FSCTL_EVENT_START` limits to `32754` raw
+  mount-point `WCHAR`s (`65508` B) and `32766` `UNCName` `WCHAR`s (`65532` B)
+  and global `FSCTL_EVENT_RELEASE` normalization to `32766` normalized `WCHAR`s
+  (#1728, #1381, #1394, #1401).
 - **Breaking (3.0 API/ABI)** - Kernel / Library / FUSE / Samples / Docs /
   Testing - Make per-open `DOKAN_FILE_INFO.Context` and kernel
   `DokanCCB::UserContext` write-once in `ZwCreateFile` / `IRP_MJ_CREATE`
@@ -492,6 +764,20 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - FUSE / Build - Decouple Cygwin and MSYS2 builds and installer components (`BuildCygwin` / `BuildMsys2`), migrate 64-bit MSYS2 (`x64/Msys2/libdokanfuse3.dll`) from deprecated `MINGW64` (`msvcrt.dll`) to `UCRT64` (`ucrtbase.dll`) while keeping `Win32/Msys2` on `MINGW32` (#1362), and make `fuse.pc` relocatable via `${pcfiledir}`.
 
 ### Removed
+
+- **Breaking (3.0 API/ABI)** - Library - Remove `DokanUseStdErr` and
+  `DokanDebugMode` from `dokan/dokan.def` and `dokan/dokanc.h`, move
+  unexported `DokanMountPointsCleanUp` to internal `dokan/dokani.h`, remove
+  `DOKAN_EXCEPTION_*` macros, and remove `DOKAN_FILE_INFO.ProcessingContext`
+  (#1730, #1733, #1382, #1395, #1398).
+- **Breaking (3.0 Wire ABI)** - Kernel - Remove `DOKAN_SUPPORTED_FEATURES`,
+  `DRIVER_FUNC_INSTALL`, `DRIVER_FUNC_REMOVE`, `DOKAN_USED`,
+  `DOKAN_DEVICE_MAX`, `UNMOUNT_CONTEXT`, `WRITE_MAX_SIZE`,
+  `DOKAN_FILE_DELETED`, `DIRECTORY_CONTEXT.SearchPatternBase`,
+  `EVENT_INFORMATION.Operation.Read.CurrentByteOffset`, and
+  `EVENT_INFORMATION.Operation.Delete` from `sys/public.h`, and move
+  `DOKAN_LOG_MESSAGE` and kernel-internal CCB/FCB flags into `sys/` internal
+  headers (#1711, #1721, #1722, #1724, #1381, #1388).
 - Breaking / Kernel - Remove the special magic filenames
   `DOKAN_KEEPALIVE_FILE_NAME` and `DOKAN_NOTIFICATION_FILE_NAME`, along with
   `g_KeepAliveFileName`, `g_NotificationFileName`, `IsDokanProcessFiles`,
@@ -509,6 +795,32 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Library / Network Provider / FUSE / Samples - Preserve caller-defined
+  `WIN32_NO_STATUS` when including `dokan/dokan.h`, emit
+  `FILE_NOTIFY_CHANGE_EA` (`0x00000080`) from `DokanNotifyXAttrUpdate`
+  (retiring `driver_test` `GAP-13`), change `DokanNtStatusFromWin32`'s
+  unmapped fallback from `STATUS_ACCESS_DENIED` to `NTSTATUS_FROM_WIN32` for
+  `1..0xFFFF` and `STATUS_UNSUCCESSFUL` above `0xFFFF`, map
+  `FILE_OPEN_NO_RECALL` in `DokanMapKernelToUserCreateFileFlags`, and return
+  `WAIT_FAILED` (`ERROR_INVALID_HANDLE`) from
+  `DokanWaitForFileSystemClosed(NULL, ...)` (#1729, #1382). Claim
+  `UnmountedCalled` before releasing the device on startup
+  `CreateThreadpoolWork` failure (#1731), fix a 2-byte out-of-bounds
+  `CopyMemory` length in `NPGetConnection` (#1732), propagate failing
+  `NTSTATUS` and zero the `FILE_FS_VOLUME_INFORMATION` fixed header (including
+  padding byte 17) in `DokanFsVolumeInformation` (#1738), open before
+  truncating on `FILE_OVERWRITE`/`FILE_OVERWRITE_IF`/`FILE_SUPERSEDE` in
+  `dokan_fuse` (#1722), and trim excess `dokan_memfs` stream preallocation on
+  final handle close (#1735).
+- Kernel - Access `g_Debug` atomically via `InterlockedExchange` and
+  `ReadNoFence` (#1711), log counted directory search patterns with `%wZ` in
+  `sys/directory.c` (#1722), and harden `DokanAllocateUnicodeString` /
+  `DokanDuplicateUnicodeString` (`sys/util/str.c`), reject over-cap
+  `IOCTL_MOUNTDEV_LINK_CREATED` names with `STATUS_NAME_TOO_LONG` while
+  keeping `MountControl.MountPoint` and `Dcb->MountPoint` in sync, and pack
+  `TargetVolumeName` before `SourceVolumeName` in `DokanSendVolumeMountPoint`
+  to avoid `STATUS_INTEGER_OVERFLOW` on `32752..32754`-`WCHAR` directory mount
+  points (#1728, #1394, #1401).
 - Library / Testing - Release the kernel mount and retire remaining
   `DOKAN_IO_BATCH` references on three user-mode out-of-memory teardown paths in
   `dokan/dokan.c` and `dokan/dokan_event_result.c` (no kernel or public ABI
@@ -575,7 +887,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   helpers), and remove the racy post-`InterlockedOr`/`InterlockedAnd` `ASSERT`s
   in `DokanSetFlag` and `DokanClearFlag` (`sys/dokan.h`) (#1691).
 - Kernel - Cap queued `DOKAN_IRP_LOG_MESSAGE` events per DCB at
-  `DOKAN_LOG_MAX_ENTRY_CACHED` (1024) via `DokanDCB::QueuedLogEventCount`
+  `DOKAN_LOG_MAX_ENTRY_CACHED` (1024, drop-newest) via
+  `DokanDCB::QueuedLogEventCount`
   without capping non-log IRP events, synchronize the active logging-volume
   count under `g_DokanLogEntryList.Resource` to remove the sticky
   `g_DokanDriverLogCacheEnabled` flag and drain cached global (`Vcb == NULL`)
@@ -662,7 +975,9 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
   `STATUS_INSUFFICIENT_RESOURCES` and other invalid replies with
   `STATUS_INVALID_PARAMETER`, allowing zero-length `STATUS_BUFFER_OVERFLOW`
   only when the caller buffer is smaller than `sizeof(FILE_FS_*_INFORMATION)`,
-  and routing cached `Dcb->VolumeLabel` overrides through
+  requiring an even `VolumeLabelLength` capped at 65,534 bytes
+  (`UINT16_MAX - 1`) on `FileFsVolumeInformation` `STATUS_BUFFER_OVERFLOW`
+  replies, and routing cached `Dcb->VolumeLabel` overrides through
   `DokanCorePlanFsVarStringOutput` while zeroing the trailing output slice. In
   `dokan/volume.c`, return `STATUS_BUFFER_OVERFLOW` with the full
   `VolumeLabelLength` and byte-granular prefix copy in
