@@ -199,12 +199,12 @@ on `kvm_amd` hosts to avoid a nested-AMD-SVM `int1` `#DB` `RIP+0` livelock in
 Windows PatchGuard `0x109`/`0x115`, and enables `hv_vpindex,hv_tlbflush` on all
 hosts for paravirtualized TLB shootdowns to speed up Driver Verifier runs and
 reduce `0xE1` IPI exposure), and
-(on test failures) `guest_diagnostics.txt` (recent `System` split into
-non-`Dokan3` and `Dokan3`, `Application`, `TaskScheduler` lifecycle,
-`WMI-Activity`, and `/U`-redacted `ifstest.exe` Security `4688` events bounded
-from the initial test boot via `-SinceBootUtc` when available, live test and
-maintenance processes, key services and `fltmc filters`, and trampoline state)
-are uploaded as `vm-logs-<os>-<shard>`.
+(on test failures) `guest_diagnostics.txt` (host kernel/QEMU/`kvm_amd` context,
+recent `System` split into non-`Dokan3` and `Dokan3`, `Application`,
+`TaskScheduler` lifecycle, `WMI-Activity`, and `/U`-redacted `ifstest.exe`
+Security `4688` events bounded from the initial test boot via `-SinceBootUtc`
+when available, live test and maintenance processes, key services and
+`fltmc filters`, and trampoline state) are uploaded as `vm-logs-<os>-<shard>`.
 
 ## Crashes and hangs
 
@@ -212,6 +212,11 @@ are uploaded as `vm-logs-<os>-<shard>`.
   Test VMs set `CrashControl\AlwaysKeepMemoryDump=1` at runtime (alongside
   `ClearPageFileAtShutdown=0`) so Windows keeps `MEMORY.DMP` even on the 20 GiB
   Server Core disks.
+  `run_vm_tests.sh` also logs the host kernel, QEMU version, loaded KVM modules,
+  and `kvm_amd` parameters once per crash (when `HV crash parameters:` is
+  recorded, a dump or minidump is found, or a WER `1001` bugcheck event is
+  present), even when the guest reboots cleanly without creating
+  `boot-stall-diag.txt`.
   On `server2016`,
   [`vm/os/server2016.provision.ps1`](vm/os/server2016.provision.ps1) bakes
   `CrashControl\DisplayDisabled=1` (read by `winload.exe` at boot),
