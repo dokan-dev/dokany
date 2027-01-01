@@ -2084,12 +2084,13 @@ static NTSTATUS DokanValidateAndApplyCreateReplyAccess(
     RtlMapGenericMask(&remaining, IoGetFileObjectGenericMapping());
   }
 
-  // Keep require_on_max_allowed = false until dokan3.dll populates
-  // GrantedAccess on MAXIMUM_ALLOWED opens (#1424).
+  // Require DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS whenever remaining includes
+  // MAXIMUM_ALLOWED (#1424); omitting it fails with STATUS_INVALID_PARAMETER
+  // and triggers DOKAN_IRP_ORPHAN_CREATE retirement.
   const NTSTATUS validateStatus =
       (NTSTATUS)DokanCoreValidateCreateGrantedAccess(
           hasGrantedAccess != FALSE, (uint32_t)granted, (uint32_t)remaining,
-          (uint32_t)prev, /*require_on_max_allowed=*/false);
+          (uint32_t)prev, /*require_on_max_allowed=*/true);
   if (!NT_SUCCESS(validateStatus)) {
     DOKAN_LOG_FINE_IRP(
         RequestContext,

@@ -5,6 +5,7 @@
 #include "utils.h"
 #include "fusemain.h"
 #include "dokanfuse.h"
+#include <cerrno>
 #include <cstring>
 #include <stdio.h>
 
@@ -22,6 +23,13 @@
   reinterpret_cast<impl_fuse_context *>(                                       \
       DokanFileInfo->DokanOptions->GlobalContext)
 
+static_assert(sizeof(DOKAN_CREATE_PARAMS) ==
+                      (sizeof(void *) == 8 ? 56u : 48u) &&
+                  sizeof(DOKAN_CREATE_PARAMS) == DOKAN_CREATE_PARAMS_V3_0_SIZE,
+              "DOKAN_CREATE_PARAMS ABI size mismatch");
+static_assert(sizeof(DOKAN_CREATE_RESULT) == 32u &&
+                  sizeof(DOKAN_CREATE_RESULT) == DOKAN_CREATE_RESULT_V3_0_SIZE,
+              "DOKAN_CREATE_RESULT ABI size mismatch");
 static_assert(sizeof(DOKAN_FILE_INFORMATION) == 80u &&
                   sizeof(DOKAN_FILE_INFORMATION) ==
                       DOKAN_FILE_INFORMATION_V3_0_SIZE,
@@ -181,41 +189,155 @@ void DebugConstantBit(const char *name, DWORD value, Constant *cs) {
   fprintf(stderr, "\n");
 }
 
-static NTSTATUS DOKAN_CALLBACK
-FuseCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
-               ACCESS_MASK DesiredAccess, ULONG FileAttributes,
-               ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions,
-               PDOKAN_FILE_INFO DokanFileInfo) {
+static ACCESS_MASK FuseMapGenericAccess(ACCESS_MASK access) {
+  ACCESS_MASK mapped =
+      access & ~static_cast<ACCESS_MASK>(GENERIC_READ | GENERIC_WRITE |
+                                         GENERIC_EXECUTE | GENERIC_ALL);
+  if ((access & GENERIC_READ) != 0) mapped |= FILE_GENERIC_READ;
+  if ((access & GENERIC_WRITE) != 0) mapped |= FILE_GENERIC_WRITE;
+  if ((access & GENERIC_EXECUTE) != 0) mapped |= FILE_GENERIC_EXECUTE;
+  if ((access & GENERIC_ALL) != 0) mapped |= FILE_ALL_ACCESS;
+  return mapped;
+}
+
+static NTSTATUS FuseResolveMaxAllowed(const DOKAN_CREATE_PARAMS *Params,
+                                      const DOKAN_FILE_INFO *DokanFileInfo,
+                                      ACCESS_MASK *GrantedOut) {
+  const bool write_protected =
+      DokanFileInfo->DokanOptions != nullptr &&
+      (DokanFileInfo->DokanOptions->Options & DOKAN_OPTION_WRITE_PROTECT) != 0;
+  ACCESS_MASK granted =
+      write_protected
+          ? static_cast<ACCESS_MASK>(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
+          : static_cast<ACCESS_MASK>(FILE_ALL_ACCESS);
+  ACCESS_MASK remaining = Params->DesiredAccess;
+  ACCESS_MASK prev = 0;
+  if (Params->SecurityContext != nullptr) {
+    const DOKAN_ACCESS_STATE &as = Params->SecurityContext->AccessState;
+    if (as.RemainingDesiredAccess != 0 || as.PreviouslyGrantedAccess != 0) {
+      remaining = as.RemainingDesiredAccess;
+      prev = as.PreviouslyGrantedAccess;
+    }
+  }
+  if (((remaining | prev) & ACCESS_SYSTEM_SECURITY) != 0) {
+    granted |= ACCESS_SYSTEM_SECURITY;
+  }
+  const ACCESS_MASK required = FuseMapGenericAccess(remaining) &
+                               ~static_cast<ACCESS_MASK>(MAXIMUM_ALLOWED);
+  if ((required & ~(granted | prev)) != 0) {
+    return STATUS_ACCESS_DENIED;
+  }
+  *GrantedOut = granted;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS FuseCreateOrOpenDirectory(impl_fuse_context *impl,
+                                          LPCWSTR FileName,
+                                          const DOKAN_CREATE_PARAMS *Params,
+                                          DOKAN_CREATE_RESULT *Result,
+                                          DOKAN_FILE_INFO *DokanFileInfo) {
+  const ULONG disp = Params->CreateDisposition;
+  const bool sd_failed =
+      (Params->Flags & DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED) != 0;
+  if (disp == FILE_OPEN) {
+    const int rc = impl->open_directory(FileName, DokanFileInfo);
+    if (rc == 0) {
+      Result->Information = FILE_OPENED;
+      Result->Flags |= DOKAN_CREATE_RESULT_HAS_INFORMATION;
+    }
+    return errno_to_ntstatus_error(rc);
+  }
+  if (disp == FILE_CREATE) {
+    if (sd_failed) {
+      return Params->SdAssignStatus;
+    }
+    const int rc = impl->create_directory(FileName, DokanFileInfo);
+    if (rc == 0) {
+      Result->Information = FILE_CREATED;
+      Result->Flags |= DOKAN_CREATE_RESULT_HAS_INFORMATION;
+    }
+    return errno_to_ntstatus_error(rc);
+  }
+  if (disp != FILE_OPEN_IF) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (sd_failed) {
+    const int rc = impl->open_directory(FileName, DokanFileInfo);
+    if (rc == -ENOENT) {
+      return impl->resolve_sd_assign_missing_status(FileName,
+                                                    Params->SdAssignStatus);
+    }
+    if (rc == 0) {
+      Result->Information = FILE_OPENED;
+      Result->Flags |= DOKAN_CREATE_RESULT_HAS_INFORMATION;
+    }
+    return errno_to_ntstatus_error(rc);
+  }
+  int rc = impl->create_directory(FileName, DokanFileInfo);
+  if (rc == 0) {
+    Result->Information = FILE_CREATED;
+    Result->Flags |= DOKAN_CREATE_RESULT_HAS_INFORMATION;
+    return STATUS_SUCCESS;
+  }
+  if (rc == -EEXIST) {
+    rc = impl->open_directory(FileName, DokanFileInfo);
+    if (rc == 0) {
+      Result->Information = FILE_OPENED;
+      Result->Flags |= DOKAN_CREATE_RESULT_HAS_INFORMATION;
+    }
+  }
+  return errno_to_ntstatus_error(rc);
+}
+
+static NTSTATUS DOKAN_CALLBACK FuseCreateFile(LPCWSTR FileName,
+                                              const DOKAN_CREATE_PARAMS *Params,
+                                              DOKAN_CREATE_RESULT *Result,
+                                              DOKAN_FILE_INFO *DokanFileInfo) {
   impl_fuse_context *impl = the_impl;
 
   if (impl->debug()) {
     FPRINTF(stderr, "CreateFile: %ls\n", FileName);
-    DebugConstantBit("\tDesiredAccess", DesiredAccess, cAccessMode);
-    DebugConstantBit("\tShareAccess", ShareAccess, cShareMode);
-    DebugConstant("\tDisposition", CreateDisposition, cDisposition);
-    FPRINTF(stderr, "\tAttributes: " PRIuULONG " (0x" PRIxULONG ")\n", FileAttributes,
-             FileAttributes);
-    FPRINTF(stderr, "\tOptions: " PRIuULONG " (0x" PRIxULONG ")\n", CreateOptions, CreateOptions);
+    DebugConstantBit("\tDesiredAccess", Params->DesiredAccess, cAccessMode);
+    DebugConstantBit("\tShareAccess", Params->ShareAccess, cShareMode);
+    DebugConstant("\tDisposition", Params->CreateDisposition, cDisposition);
+    FPRINTF(stderr, "\tAttributes: " PRIuULONG " (0x" PRIxULONG ")\n",
+            Params->FileAttributes, Params->FileAttributes);
+    FPRINTF(stderr, "\tOptions: " PRIuULONG " (0x" PRIxULONG ")\n",
+            Params->CreateOptions, Params->CreateOptions);
     fflush(stderr);
+  }
+
+  if (Params->AllocationSize.QuadPart < 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  const bool has_max_allowed = (Params->DesiredAccess & MAXIMUM_ALLOWED) != 0;
+  ACCESS_MASK granted_access = 0;
+  DWORD effective_access = Params->DesiredAccess;
+  if (has_max_allowed) {
+    const NTSTATUS access_status =
+        FuseResolveMaxAllowed(Params, DokanFileInfo, &granted_access);
+    if (access_status != STATUS_SUCCESS) {
+      return access_status;
+    }
+    effective_access = granted_access;
   }
 
   impl_chain_guard guard(impl, DokanFileInfo->ProcessId);
 
-  if ((CreateOptions & FILE_DIRECTORY_FILE) == FILE_DIRECTORY_FILE) {
-
-    if (CreateDisposition == FILE_CREATE || CreateDisposition == FILE_OPEN_IF) {
-      return errno_to_ntstatus_error(
-          impl->create_directory(FileName, DokanFileInfo));
-    } else if (CreateDisposition == FILE_OPEN) {
-
-      return errno_to_ntstatus_error(
-          impl->open_directory(FileName, DokanFileInfo));
-    }
+  NTSTATUS status;
+  if ((Params->CreateOptions & FILE_DIRECTORY_FILE) == FILE_DIRECTORY_FILE) {
+    status = FuseCreateOrOpenDirectory(impl, FileName, Params, Result,
+                                       DokanFileInfo);
+  } else {
+    status = impl->create_file(FileName, Params, effective_access, Result,
+                               DokanFileInfo);
   }
-
-  return impl->create_file(FileName, DesiredAccess, ShareAccess,
-                           CreateDisposition, FileAttributes, CreateOptions,
-                           DokanFileInfo);
+  if (status == STATUS_SUCCESS && has_max_allowed) {
+    Result->GrantedAccess = granted_access;
+    Result->Flags |= DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS;
+  }
+  return status;
 }
 
 static void DOKAN_CALLBACK FuseCloseFile(LPCWSTR FileName,

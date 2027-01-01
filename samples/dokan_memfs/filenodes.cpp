@@ -580,7 +580,8 @@ void fs_filenodes::cleanup_delete_directory_handle(open_handle *handle,
 
 void fs_filenodes::cleanup_handle(open_handle *handle,
                                   bool kernel_delete_pending,
-                                  bool unpromoted_open_cancelled) {
+                                  bool unpromoted_open_cancelled,
+                                  ULONG allocation_unit) {
   if (handle == nullptr || handle->node == nullptr ||
       handle->stream == nullptr) {
     return;
@@ -613,6 +614,13 @@ void fs_filenodes::cleanup_handle(open_handle *handle,
     release_and_update_delete_state_locked(
         handle, kernel_delete_pending, clear_delete_on_close, kAllowBaseDelete,
         last_access_updates_enabled_);
+    // Trim unused preallocation once the final handle on a data stream closes
+    // ([MS-FSA] 2.1.5.5), covering both create-time AllocationSize and
+    // FileAllocationInformation without shrinking data for post-cleanup
+    // PagingIo.
+    if (!handle->is_directory_base_handle() && stream->open_handles == 0) {
+      stream->trim_excess_allocation_locked(allocation_unit);
+    }
     need_tree_cleanup = !node->unlinked && node->delete_pending &&
                         node->total_open_handles == 0;
   }

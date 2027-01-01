@@ -161,13 +161,65 @@ void CopyWideStringTrunc(LPWSTR dst, DWORD dst_chars, std::wstring_view src) {
   dst[copy_len] = L'\0';
 }
 
-// Dokan treats STATUS_OBJECT_NAME_COLLISION as a successful open of an existing
-// object for these dispositions (matching CreateSuccesStatusCheck in
-// dokan/create.c).
-bool ReportsCollisionOnExistingOpen(ULONG create_disposition) noexcept {
-  return create_disposition == FILE_OPEN_IF ||
-         create_disposition == FILE_OVERWRITE_IF ||
-         create_disposition == FILE_SUPERSEDE;
+ULONG ExistingOpenInformation(ULONG create_disposition) noexcept {
+  if (create_disposition == FILE_SUPERSEDE) {
+    return FILE_SUPERSEDED;
+  }
+  if (create_disposition == FILE_OVERWRITE ||
+      create_disposition == FILE_OVERWRITE_IF) {
+    return FILE_OVERWRITTEN;
+  }
+  return FILE_OPENED;
+}
+
+NTSTATUS ResolveMaxAllowedAccess(const DOKAN_CREATE_PARAMS *params,
+                                 const DOKAN_FILE_INFO *info,
+                                 bool existing_readonly_file,
+                                 bool *has_granted_out,
+                                 ACCESS_MASK *granted_out) noexcept {
+  *has_granted_out = false;
+  *granted_out = 0u;
+  if ((params->DesiredAccess & MAXIMUM_ALLOWED) == 0u) {
+    return STATUS_SUCCESS;
+  }
+  const bool write_protected =
+      info->DokanOptions != nullptr &&
+      (info->DokanOptions->Options & DOKAN_OPTION_WRITE_PROTECT) != 0u;
+  ACCESS_MASK granted =
+      write_protected
+          ? static_cast<ACCESS_MASK>(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
+          : static_cast<ACCESS_MASK>(FILE_ALL_ACCESS);
+  if (existing_readonly_file) {
+    granted &= ~static_cast<ACCESS_MASK>(FILE_WRITE_DATA | FILE_APPEND_DATA |
+                                         FILE_DELETE_CHILD);
+  }
+  ACCESS_MASK remaining = params->DesiredAccess;
+  ACCESS_MASK prev = 0u;
+  if (params->SecurityContext != nullptr) {
+    const DOKAN_ACCESS_STATE &as = params->SecurityContext->AccessState;
+    if (as.RemainingDesiredAccess != 0u || as.PreviouslyGrantedAccess != 0u) {
+      remaining = as.RemainingDesiredAccess;
+      prev = as.PreviouslyGrantedAccess;
+    }
+  }
+  if (((remaining | prev) & ACCESS_SYSTEM_SECURITY) != 0u) {
+    granted |= ACCESS_SYSTEM_SECURITY;
+  }
+  if ((remaining &
+       (GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL)) != 0u) {
+    GENERIC_MAPPING mapping{FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+                            FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    ::MapGenericMask(&remaining, &mapping);
+  }
+  const ACCESS_MASK required =
+      remaining & ~static_cast<ACCESS_MASK>(MAXIMUM_ALLOWED);
+  const ACCESS_MASK combined = granted | prev;
+  if ((required & ~combined) != 0u || combined == 0u) {
+    return STATUS_ACCESS_DENIED;
+  }
+  *has_granted_out = true;
+  *granted_out = granted;
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS CheckMoveReplaceTarget(ULONG rename_flags, bool src_is_dir,
@@ -639,8 +691,12 @@ ControllableFs::Node *ControllableFs::ResolveNodeLocked(
 }
 
 NTSTATUS ControllableFs::OpenExistingNodeLocked(
-    Node *node, ULONG file_attributes, ULONG create_disposition, bool want_dir,
-    bool want_non_dir, PDOKAN_FILE_INFO info) {
+    Node *node, const DOKAN_CREATE_PARAMS *params, bool want_dir,
+    bool want_non_dir, DOKAN_CREATE_RESULT *result, DOKAN_FILE_INFO *info) {
+  const ULONG create_disposition = params->CreateDisposition;
+  const bool is_truncating = create_disposition == FILE_SUPERSEDE ||
+                             create_disposition == FILE_OVERWRITE ||
+                             create_disposition == FILE_OVERWRITE_IF;
   if (want_dir && !node->is_directory) {
     return STATUS_NOT_A_DIRECTORY;
   }
@@ -650,17 +706,32 @@ NTSTATUS ControllableFs::OpenExistingNodeLocked(
   if (create_disposition == FILE_CREATE) {
     return STATUS_OBJECT_NAME_COLLISION;
   }
+  if (node->is_directory && is_truncating) {
+    return want_dir ? STATUS_INVALID_PARAMETER : STATUS_FILE_IS_A_DIRECTORY;
+  }
+
+  const bool existing_ro_file =
+      !node->is_directory && (node->attributes & FILE_ATTRIBUTE_READONLY) != 0u;
+  bool has_granted = false;
+  ACCESS_MASK granted = 0u;
+  const NTSTATUS access_status = ResolveMaxAllowedAccess(
+      params, info, existing_ro_file, &has_granted, &granted);
+  if (access_status != STATUS_SUCCESS) {
+    return access_status;
+  }
+
   if (node->is_directory) {
     info->IsDirectory = TRUE;
-  } else if (create_disposition == FILE_SUPERSEDE ||
-             create_disposition == FILE_OVERWRITE ||
-             create_disposition == FILE_OVERWRITE_IF) {
+  } else if (is_truncating) {
     node->data.clear();
-    node->allocation_size = 0;
+    node->allocation_size = (params->AllocationSize.QuadPart > 0)
+                                ? params->AllocationSize.QuadPart
+                                : 0;
     const LARGE_INTEGER now = CurrentFileTime();
     node->last_write_time = now;
     node->change_time = now;
-    const ULONG clean_attrs = file_attributes & ~FILE_ATTRIBUTE_DIRECTORY;
+    const ULONG clean_attrs =
+        params->FileAttributes & ~FILE_ATTRIBUTE_DIRECTORY;
     if (clean_attrs != 0) {
       node->attributes = (create_disposition == FILE_SUPERSEDE)
                              ? clean_attrs
@@ -670,14 +741,22 @@ NTSTATUS ControllableFs::OpenExistingNodeLocked(
   ++node->open_handles;
   ++node->context_refs;
   info->Context = node->id;
-  return ReportsCollisionOnExistingOpen(create_disposition)
-             ? STATUS_OBJECT_NAME_COLLISION
-             : STATUS_SUCCESS;
+  result->Information = ExistingOpenInformation(create_disposition);
+  result->Flags |= DOKAN_CREATE_RESULT_HAS_INFORMATION;
+  if (has_granted) {
+    result->GrantedAccess = granted;
+    result->Flags |= DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS;
+  }
+  return STATUS_SUCCESS;
 }
 
-NTSTATUS ControllableFs::CreateNewNodeLocked(
-    const std::wstring &display, const std::wstring &key, ULONG file_attributes,
-    ULONG create_disposition, bool want_dir, PDOKAN_FILE_INFO info) {
+NTSTATUS ControllableFs::CreateNewNodeLocked(const std::wstring &display,
+                                             const std::wstring &key,
+                                             const DOKAN_CREATE_PARAMS *params,
+                                             bool want_dir,
+                                             DOKAN_CREATE_RESULT *result,
+                                             DOKAN_FILE_INFO *info) {
+  const ULONG create_disposition = params->CreateDisposition;
   const auto parent_it = path_index_.find(ParentKey(key));
   if (parent_it == path_index_.end() ||
       !nodes_.at(parent_it->second).is_directory) {
@@ -686,6 +765,17 @@ NTSTATUS ControllableFs::CreateNewNodeLocked(
   if (create_disposition == FILE_OPEN || create_disposition == FILE_OVERWRITE) {
     return STATUS_OBJECT_NAME_NOT_FOUND;
   }
+  if ((params->Flags & DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED) != 0u) {
+    return params->SdAssignStatus;
+  }
+  bool has_granted = false;
+  ACCESS_MASK granted = 0u;
+  const NTSTATUS access_status = ResolveMaxAllowedAccess(
+      params, info, /*existing_readonly_file=*/false, &has_granted, &granted);
+  if (access_status != STATUS_SUCCESS) {
+    return access_status;
+  }
+  const ULONG file_attributes = params->FileAttributes;
   const LARGE_INTEGER now = CurrentFileTime();
   Node node;
   node.id = next_node_id_++;
@@ -696,6 +786,9 @@ NTSTATUS ControllableFs::CreateNewNodeLocked(
   } else {
     node.attributes =
         (file_attributes != 0) ? file_attributes : FILE_ATTRIBUTE_ARCHIVE;
+    if (params->AllocationSize.QuadPart > 0) {
+      node.allocation_size = params->AllocationSize.QuadPart;
+    }
   }
   node.creation_time = now;
   node.last_access_time = now;
@@ -709,15 +802,23 @@ NTSTATUS ControllableFs::CreateNewNodeLocked(
   path_index_.emplace(key, id);
   info->IsDirectory = static_cast<UCHAR>(want_dir);
   info->Context = id;
+  result->Information = FILE_CREATED;
+  result->Flags |= DOKAN_CREATE_RESULT_HAS_INFORMATION;
+  if (has_granted) {
+    result->GrantedAccess = granted;
+    result->Flags |= DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS;
+  }
   return STATUS_SUCCESS;
 }
 
-NTSTATUS ControllableFs::HandleCreate(
-    LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
-    ACCESS_MASK desired_access, ULONG file_attributes, ULONG share_access,
-    ULONG create_disposition, ULONG create_options, PDOKAN_FILE_INFO info) {
-  UNREFERENCED_PARAMETER(share_access);
+NTSTATUS ControllableFs::HandleCreate(LPCWSTR file_name,
+                                      const DOKAN_CREATE_PARAMS *params,
+                                      DOKAN_CREATE_RESULT *result,
+                                      DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kCreate)]);
+  if (params == nullptr || result == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
 
   auto run_create_hook = [&](FsOp op, NTSTATUS *status_out) {
     OpHook hook = LookupHook(op);
@@ -725,11 +826,13 @@ NTSTATUS ControllableFs::HandleCreate(
       return false;
     }
     OpContext ctx = MakeOpContext(op, file_name, info);
-    ctx.security_context = security_context;
+    ctx.security_context = params->SecurityContext;
+    ctx.create_params = params;
+    ctx.create_result = result;
     ctx.mutable_file_info = info;
-    ctx.desired_access = desired_access;
-    ctx.create_options = create_options;
-    ctx.create_disposition = create_disposition;
+    ctx.desired_access = params->DesiredAccess;
+    ctx.create_options = params->CreateOptions;
+    ctx.create_disposition = params->CreateDisposition;
     return hook(ctx, status_out);
   };
 
@@ -737,12 +840,16 @@ NTSTATUS ControllableFs::HandleCreate(
   if (run_create_hook(FsOp::kCreate, &hook_status)) {
     return hook_status;
   }
+  if (params->AllocationSize.QuadPart < 0) {
+    return STATUS_INVALID_PARAMETER;
+  }
 
   const std::wstring display =
       NormalizeDisplayPath(file_name != nullptr ? file_name : L"");
   const std::wstring key = NormalizeKey(display);
-  const bool want_dir = (create_options & FILE_DIRECTORY_FILE) != 0;
-  const bool want_non_dir = (create_options & FILE_NON_DIRECTORY_FILE) != 0;
+  const bool want_dir = (params->CreateOptions & FILE_DIRECTORY_FILE) != 0;
+  const bool want_non_dir =
+      (params->CreateOptions & FILE_NON_DIRECTORY_FILE) != 0;
 
   NTSTATUS status = STATUS_SUCCESS;
   {
@@ -751,19 +858,14 @@ NTSTATUS ControllableFs::HandleCreate(
         IsVolumeRootAliasKey(key) ? std::wstring(L"\\") : key;
     const auto existing = path_index_.find(lookup_key);
     if (existing != path_index_.end()) {
-      status = OpenExistingNodeLocked(&nodes_.at(existing->second),
-                                      file_attributes, create_disposition,
-                                      want_dir, want_non_dir, info);
+      status = OpenExistingNodeLocked(&nodes_.at(existing->second), params,
+                                      want_dir, want_non_dir, result, info);
     } else {
-      status = CreateNewNodeLocked(display, key, file_attributes,
-                                   create_disposition, want_dir, info);
+      status =
+          CreateNewNodeLocked(display, key, params, want_dir, result, info);
     }
   }
-  const bool create_succeeded =
-      fstest::nt::NtSuccess(status) ||
-      (status == STATUS_OBJECT_NAME_COLLISION &&
-       ReportsCollisionOnExistingOpen(create_disposition));
-  if (create_succeeded) {
+  if (status == STATUS_SUCCESS) {
     NTSTATUS ignored_status = status;
     static_cast<void>(run_create_hook(FsOp::kPostCreate, &ignored_status));
   }
@@ -1255,15 +1357,11 @@ NTSTATUS ControllableFs::HandleUnmounted(const DOKAN_FILE_INFO *info) {
 }
 
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkCreate(
-    LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
-    ACCESS_MASK desired_access, ULONG file_attributes, ULONG share_access,
-    ULONG create_disposition, ULONG create_options, PDOKAN_FILE_INFO info) {
+    LPCWSTR file_name, const DOKAN_CREATE_PARAMS *params,
+    DOKAN_CREATE_RESULT *result, DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
-  return (self != nullptr)
-             ? self->HandleCreate(file_name, security_context, desired_access,
-                                  file_attributes, share_access,
-                                  create_disposition, create_options, info)
-             : STATUS_DEVICE_REMOVED;
+  return (self != nullptr) ? self->HandleCreate(file_name, params, result, info)
+                           : STATUS_DEVICE_REMOVED;
 }
 
 void DOKAN_CALLBACK ControllableFs::ThunkCleanup(LPCWSTR file_name,
@@ -1315,7 +1413,7 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetFileInfo(
 }
 
 NTSTATUS ControllableFs::HandleGetFileSecurity(
-    LPCWSTR file_name, PSECURITY_INFORMATION security_info,
+    LPCWSTR file_name, SECURITY_INFORMATION security_info,
     PSECURITY_DESCRIPTOR security_descriptor, ULONG buffer_length,
     PULONG length_needed, const DOKAN_FILE_INFO *info) {
   UNREFERENCED_PARAMETER(security_info);
@@ -1343,7 +1441,7 @@ ControllableFs::ThunkFindFiles(LPCWSTR file_name, PFillFindData fill_find_data,
 }
 
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkGetFileSecurity(
-    LPCWSTR file_name, PSECURITY_INFORMATION security_info,
+    LPCWSTR file_name, SECURITY_INFORMATION security_info,
     PSECURITY_DESCRIPTOR security_descriptor, ULONG buffer_length,
     PULONG length_needed, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);

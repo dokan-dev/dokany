@@ -88,17 +88,17 @@ ULONG get_allocation_unit_size(const DOKAN_FILE_INFO *dokan_file_info) {
 // taking any store lock (failing closed with STATUS_ACCESS_DENIED on failure),
 // delegates access checking, inheritance, and share validation to fs_filenodes,
 // and stores an owned open_handle* in dokan_file_info->Context on every
-// successful open/create. For FILE_OPEN_IF, FILE_OVERWRITE_IF, and
-// FILE_SUPERSEDE, returning STATUS_OBJECT_NAME_COLLISION signals Dokan that an
-// existing object was opened (completing with FILE_OPENED / FILE_OVERWRITTEN /
-// FILE_SUPERSEDED).
-static NTSTATUS DOKAN_CALLBACK
-memfs_createfile(LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
-                 ACCESS_MASK desired_access, ULONG file_attributes,
-                 ULONG share_access, ULONG create_disposition,
-                 ULONG create_options, PDOKAN_FILE_INFO dokan_file_info) {
-  fs_filenodes* fs = get_fs(dokan_file_info);
-  if (fs == nullptr) {
+// successful open/create. Always returns STATUS_SUCCESS on success and reports
+// the explicit outcome in result->Information (with
+// DOKAN_CREATE_RESULT_HAS_INFORMATION), effective granted access on
+// MAXIMUM_ALLOWED opens (with DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS), and
+// non-negative raw stream sizes for non-directory opens (with
+// DOKAN_CREATE_RESULT_HAS_SIZES; never DOKAN_ALLOCATION_SIZE_ZERO).
+static NTSTATUS DOKAN_CALLBACK memfs_createfile(
+    LPCWSTR file_name, const DOKAN_CREATE_PARAMS *params,
+    DOKAN_CREATE_RESULT *result, DOKAN_FILE_INFO *dokan_file_info) {
+  fs_filenodes *fs = get_fs(dokan_file_info);
+  if (fs == nullptr || params == nullptr || result == nullptr) {
     return STATUS_INVALID_PARAMETER;
   }
 
@@ -111,30 +111,46 @@ memfs_createfile(LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
 
   create_request req;
   req.filename = file_name;
-  req.security_context = security_context;
-  req.desired_access = desired_access;
-  req.file_attributes = file_attributes;
-  req.share_access = share_access;
-  req.create_disposition = create_disposition;
-  req.create_options = create_options;
+  req.security_context = params->SecurityContext;
+  req.desired_access = params->DesiredAccess;
+  req.file_attributes = params->FileAttributes;
+  req.share_access = params->ShareAccess;
+  req.create_disposition = params->CreateDisposition;
+  req.create_options = params->CreateOptions;
+  req.allocation_size = params->AllocationSize.QuadPart;
+  req.allocation_unit_size = get_allocation_unit_size(dokan_file_info);
+  req.sd_assign_failed =
+      (params->Flags & DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED) != 0;
+  req.sd_assign_status = params->SdAssignStatus;
   req.is_directory_hint = dokan_file_info->IsDirectory != 0;
+  req.is_child_probe =
+      (dokan_file_info->Flags & DOKAN_FILE_INFO_FLAG_CHILD_PROBE) != 0;
   req.request_case_sensitive = dokan_file_info->CaseSensitive != 0;
 
-  bool is_directory = false;
+  create_outcome outcome;
   std::unique_ptr<open_handle> handle;
   const NTSTATUS status =
-      fs->open_or_create(req, std::move(opener_token), &is_directory, &handle);
+      fs->open_or_create(req, std::move(opener_token), &outcome, &handle);
 
   if (handle != nullptr) {
-    dokan_file_info->IsDirectory = static_cast<UCHAR>(is_directory);
+    result->Information = outcome.information;
+    result->Flags |= DOKAN_CREATE_RESULT_HAS_INFORMATION;
+    if ((params->DesiredAccess & MAXIMUM_ALLOWED) != 0) {
+      result->GrantedAccess = handle->granted_access;
+      result->Flags |= DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS;
+    }
+    if (!outcome.is_directory && outcome.end_of_file >= 0 &&
+        outcome.allocation_size >= 0) {
+      result->EndOfFile.QuadPart = outcome.end_of_file;
+      result->AllocationSize.QuadPart = outcome.allocation_size;
+      result->Flags |= DOKAN_CREATE_RESULT_HAS_SIZES;
+    }
+    dokan_file_info->IsDirectory = static_cast<UCHAR>(outcome.is_directory);
     dokan_file_info->Context =
         static_cast<ULONG64>(reinterpret_cast<uintptr_t>(handle.release()));
   } else {
     dokan_file_info->Context = 0;
-    const bool collision_means_success =
-        disposition_uses_collision_for_existing_open(create_disposition);
-    if (status >= 0 ||
-        (status == STATUS_OBJECT_NAME_COLLISION && collision_means_success)) {
+    if (status >= 0) {
       spdlog::error(L"CreateFile invariant violated for {}: status={:#x}",
                     file_name, static_cast<ULONG>(status));
       return STATUS_INTERNAL_ERROR;
@@ -142,7 +158,7 @@ memfs_createfile(LPCWSTR file_name, PDOKAN_IO_SECURITY_CONTEXT security_context,
   }
 
   spdlog::info(L"CreateFile: {} disposition={} status={:#x}", file_name,
-               create_disposition, static_cast<ULONG>(status));
+               params->CreateDisposition, static_cast<ULONG>(status));
   return status;
 }
 
@@ -159,10 +175,11 @@ static bool is_unpromoted_open_cancelled(
 }
 
 // IRP_MJ_CLEANUP contract: runs when the last user handle closes. Immediately
-// releases share reservations and unlinks delete-pending objects when the last
-// handle closes (delegating unlink timestamps and tunneling to fs_filenodes),
-// while keeping dokan_file_info->Context alive for concurrent and post-cleanup
-// PagingIo until CloseFile.
+// releases share reservations, trims excess preallocation on a data stream's
+// final handle, and unlinks delete-pending objects when the last handle closes
+// (delegating unlink timestamps and tunneling to fs_filenodes), while keeping
+// dokan_file_info->Context alive for concurrent and post-cleanup PagingIo until
+// CloseFile.
 static void DOKAN_CALLBACK
 memfs_cleanup(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info) {
   fs_filenodes* fs = get_fs(dokan_file_info);
@@ -174,7 +191,8 @@ memfs_cleanup(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info) {
   open_handle* handle = get_open_handle(dokan_file_info);
   if (handle != nullptr) {
     fs->cleanup_handle(handle, dokan_file_info->DeletePending != 0,
-                       is_unpromoted_open_cancelled(dokan_file_info));
+                       is_unpromoted_open_cancelled(dokan_file_info),
+                       get_allocation_unit_size(dokan_file_info));
   }
 }
 
@@ -196,7 +214,8 @@ memfs_closefile(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info) {
     // DeletePending cleared; OPEN_CANCELLED is preserved on orphaned or
     // locally rejected create retirement.
     fs->cleanup_handle(handle.get(), /*kernel_delete_pending=*/false,
-                       is_unpromoted_open_cancelled(dokan_file_info));
+                       is_unpromoted_open_cancelled(dokan_file_info),
+                       get_allocation_unit_size(dokan_file_info));
   }
 }
 
@@ -565,10 +584,10 @@ memfs_unmounted(const DOKAN_FILE_INFO * /*dokan_file_info*/) {
 // descriptor via GetPrivateObjectSecurity, returning STATUS_BUFFER_OVERFLOW
 // with *length_needed set when the caller buffer is too small.
 static NTSTATUS DOKAN_CALLBACK memfs_getfilesecurity(
-    LPCWSTR file_name, PSECURITY_INFORMATION security_information,
+    LPCWSTR file_name, SECURITY_INFORMATION security_information,
     PSECURITY_DESCRIPTOR security_descriptor, ULONG buffer_length,
     PULONG length_needed, const DOKAN_FILE_INFO *dokan_file_info) {
-  if (security_information == nullptr || length_needed == nullptr) {
+  if (length_needed == nullptr) {
     return STATUS_INVALID_PARAMETER;
   }
   spdlog::info(L"GetFileSecurity: {}", file_name);
@@ -577,7 +596,7 @@ static NTSTATUS DOKAN_CALLBACK memfs_getfilesecurity(
     return STATUS_INVALID_HANDLE;
   }
   return handle->node->query_security(
-      *security_information, handle->granted_access, security_descriptor,
+      security_information, handle->granted_access, security_descriptor,
       buffer_length, length_needed);
 }
 
@@ -587,10 +606,10 @@ static NTSTATUS DOKAN_CALLBACK memfs_getfilesecurity(
 // persistent descriptor via SetPrivateObjectSecurityEx, and advances unfrozen
 // ChangeTime without modifying LastWriteTime on success.
 static NTSTATUS DOKAN_CALLBACK memfs_setfilesecurity(
-    LPCWSTR file_name, PSECURITY_INFORMATION security_information,
-    PSECURITY_DESCRIPTOR security_descriptor, ULONG /*buffer_length*/,
+    LPCWSTR file_name, SECURITY_INFORMATION security_information,
+    const VOID *security_descriptor, ULONG /*buffer_length*/,
     const DOKAN_FILE_INFO *dokan_file_info) {
-  if (security_information == nullptr || security_descriptor == nullptr) {
+  if (security_descriptor == nullptr) {
     return STATUS_INVALID_PARAMETER;
   }
   spdlog::info(L"SetFileSecurity: {}", file_name);
@@ -599,7 +618,7 @@ static NTSTATUS DOKAN_CALLBACK memfs_setfilesecurity(
     return STATUS_INVALID_HANDLE;
   }
   return handle->node->set_security(
-      *security_information, security_descriptor, handle->granted_access,
+      security_information, security_descriptor, handle->granted_access,
       handle->opener_token.get(), handle->frozen_times_mask);
 }
 

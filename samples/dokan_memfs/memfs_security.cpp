@@ -169,6 +169,13 @@ NTSTATUS validate_mandatory_label_ace(HANDLE imp_token, ACE_HEADER *header) {
   return STATUS_SUCCESS;
 }
 
+// Win32 security-descriptor APIs declare read-only inputs as non-const
+// PSECURITY_DESCRIPTOR (PVOID); confine the cast here and pass the result only
+// to APIs that do not mutate the descriptor.
+PSECURITY_DESCRIPTOR as_win32_readonly_sd(const VOID *sd) {
+  return const_cast<PSECURITY_DESCRIPTOR>(sd);
+}
+
 // Enforces caller privileges for explicit SACL ACEs because
 // CreatePrivateObjectSecurityEx / SetPrivateObjectSecurityEx run with
 // SEF_AVOID_PRIVILEGE_CHECK so parent SACL inheritance and non-audit labels
@@ -468,15 +475,25 @@ ACCESS_MASK map_generic_file_access(ACCESS_MASK desired_access) {
   return desired_access;
 }
 
-ACCESS_MASK resolve_create_granted_access(ACCESS_MASK desired_access) {
+NTSTATUS resolve_create_granted_access(ACCESS_MASK desired_access,
+                                       ACCESS_MASK *granted_access_out) {
+  if (granted_access_out == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  *granted_access_out = 0;
   const ACCESS_MASK sacl_bit = desired_access & ACCESS_SYSTEM_SECURITY;
   ACCESS_MASK mapped = map_generic_file_access(
       desired_access & ~static_cast<ACCESS_MASK>(ACCESS_SYSTEM_SECURITY));
   if ((mapped & MAXIMUM_ALLOWED) != 0) {
-    mapped =
-        (mapped & ~static_cast<ACCESS_MASK>(MAXIMUM_ALLOWED)) | FILE_ALL_ACCESS;
+    const ACCESS_MASK extra_explicit =
+        mapped & ~static_cast<ACCESS_MASK>(MAXIMUM_ALLOWED);
+    if ((extra_explicit & ~static_cast<ACCESS_MASK>(FILE_ALL_ACCESS)) != 0) {
+      return STATUS_ACCESS_DENIED;
+    }
+    mapped = FILE_ALL_ACCESS;
   }
-  return mapped | sacl_bit;
+  *granted_access_out = mapped | sacl_bit;
+  return STATUS_SUCCESS;
 }
 
 ACCESS_MASK required_access_for_query_security(
@@ -521,14 +538,14 @@ ACCESS_MASK required_access_for_set_security(
   return required;
 }
 
-NTSTATUS validate_owner_assignable(HANDLE imp_token,
-                                   PSECURITY_DESCRIPTOR modification) {
-  if (modification == nullptr || !IsValidSecurityDescriptor(modification)) {
+NTSTATUS validate_owner_assignable(HANDLE imp_token, const VOID *modification) {
+  PSECURITY_DESCRIPTOR mod_sd = as_win32_readonly_sd(modification);
+  if (mod_sd == nullptr || !IsValidSecurityDescriptor(mod_sd)) {
     return STATUS_INVALID_SECURITY_DESCR;
   }
   PSID owner_sid = nullptr;
   BOOL owner_defaulted = FALSE;
-  if (!GetSecurityDescriptorOwner(modification, &owner_sid, &owner_defaulted) ||
+  if (!GetSecurityDescriptorOwner(mod_sd, &owner_sid, &owner_defaulted) ||
       owner_sid == nullptr || !IsValidSid(owner_sid)) {
     return STATUS_INVALID_SECURITY_DESCR;
   }
@@ -563,12 +580,12 @@ NTSTATUS validate_owner_assignable(HANDLE imp_token,
   return STATUS_INVALID_OWNER;
 }
 
-NTSTATUS validate_label_assignable(HANDLE imp_token,
-                                   PSECURITY_DESCRIPTOR modification) {
-  if (modification == nullptr || !IsValidSecurityDescriptor(modification)) {
+NTSTATUS validate_label_assignable(HANDLE imp_token, const VOID *modification) {
+  PSECURITY_DESCRIPTOR mod_sd = as_win32_readonly_sd(modification);
+  if (mod_sd == nullptr || !IsValidSecurityDescriptor(mod_sd)) {
     return STATUS_INVALID_SECURITY_DESCR;
   }
-  return validate_sacl_privileges(imp_token, modification,
+  return validate_sacl_privileges(imp_token, mod_sd,
                                   /*check_audit_aces=*/false);
 }
 
@@ -582,15 +599,16 @@ void security_descriptor::reset() noexcept {
 }
 
 NTSTATUS security_descriptor::init_for_child(PSECURITY_DESCRIPTOR parent_sd,
-                                             PSECURITY_DESCRIPTOR creator_sd,
+                                             const VOID *creator_sd,
                                              bool is_directory,
                                              HANDLE imp_token) {
   if (imp_token == nullptr || imp_token == INVALID_HANDLE_VALUE) {
     return STATUS_ACCESS_DENIED;
   }
-  if (creator_sd != nullptr) {
+  PSECURITY_DESCRIPTOR creator_win32 = as_win32_readonly_sd(creator_sd);
+  if (creator_win32 != nullptr) {
     const NTSTATUS sacl_status = validate_sacl_privileges(
-        imp_token, creator_sd, /*check_audit_aces=*/true);
+        imp_token, creator_win32, /*check_audit_aces=*/true);
     if (sacl_status != STATUS_SUCCESS) {
       return sacl_status;
     }
@@ -603,13 +621,13 @@ NTSTATUS security_descriptor::init_for_child(PSECURITY_DESCRIPTOR parent_sd,
   // SEF_DEFAULT_GROUP_FROM_PARENT so children default owner and primary group
   // from imp_token for CREATOR OWNER / CREATOR GROUP ACE expansion.
   const ULONG auto_inherit_flags =
-      compute_create_auto_inherit_flags(creator_sd);
-  if (!CreatePrivateObjectSecurityEx(parent_sd, creator_sd, &new_sd, nullptr,
+      compute_create_auto_inherit_flags(creator_win32);
+  if (!CreatePrivateObjectSecurityEx(parent_sd, creator_win32, &new_sd, nullptr,
                                      static_cast<BOOL>(is_directory),
                                      auto_inherit_flags, imp_token, &mapping)) {
     return win32_error_to_failure_status(GetLastError());
   }
-  if (creator_sd != nullptr) {
+  if (creator_win32 != nullptr) {
     SECURITY_INFORMATION sync_info = 0;
     if ((auto_inherit_flags & SEF_DACL_AUTO_INHERIT) == 0) {
       sync_info |= DACL_SECURITY_INFORMATION;
@@ -618,7 +636,8 @@ NTSTATUS security_descriptor::init_for_child(PSECURITY_DESCRIPTOR parent_sd,
       sync_info |= SACL_SECURITY_INFORMATION;
     }
     if (sync_info != 0) {
-      sync_acl_control_bits(new_sd, creator_sd, sync_info, auto_inherit_flags);
+      sync_acl_control_bits(new_sd, creator_win32, sync_info,
+                            auto_inherit_flags);
     }
   }
   reset();
@@ -656,7 +675,7 @@ NTSTATUS security_descriptor::query(SECURITY_INFORMATION security_information,
 }
 
 NTSTATUS security_descriptor::update(SECURITY_INFORMATION security_information,
-                                     PSECURITY_DESCRIPTOR modification,
+                                     const VOID *modification,
                                      HANDLE imp_token) {
   if (modification == nullptr) {
     return STATUS_INVALID_PARAMETER;
@@ -668,19 +687,18 @@ NTSTATUS security_descriptor::update(SECURITY_INFORMATION security_information,
     return STATUS_ACCESS_DENIED;
   }
 
+  PSECURITY_DESCRIPTOR mod_sd = as_win32_readonly_sd(modification);
   GENERIC_MAPPING mapping = kFileGenericMapping;
   // Handle access masks (WRITE_DAC / WRITE_OWNER / ACCESS_SYSTEM_SECURITY) and
   // OWNER_SECURITY_INFORMATION assignability (including SeRestorePrivilege) are
   // enforced before calling SetPrivateObjectSecurityEx.
   const ULONG set_flags =
-      compute_set_auto_inherit_flags(security_information, modification);
-  if (!SetPrivateObjectSecurityEx(security_information, modification,
-                                  &descriptor_, set_flags, &mapping,
-                                  imp_token)) {
+      compute_set_auto_inherit_flags(security_information, mod_sd);
+  if (!SetPrivateObjectSecurityEx(security_information, mod_sd, &descriptor_,
+                                  set_flags, &mapping, imp_token)) {
     return win32_error_to_failure_status(GetLastError());
   }
-  sync_acl_control_bits(descriptor_, modification, security_information,
-                        set_flags);
+  sync_acl_control_bits(descriptor_, mod_sd, security_information, set_flags);
   return STATUS_SUCCESS;
 }
 
@@ -734,7 +752,8 @@ NTSTATUS security_descriptor::check_open_access(
 
   if ((mapped_desired & MAXIMUM_ALLOWED) != 0) {
     ACCESS_MASK max_granted =
-        compute_effective_access(imp_token) | bypass_granted;
+        (compute_effective_access(imp_token) | bypass_granted) &
+        FILE_ALL_ACCESS;
     const ACCESS_MASK extra_explicit =
         (mapped_desired & ~static_cast<ACCESS_MASK>(MAXIMUM_ALLOWED)) |
         mapped_synth;

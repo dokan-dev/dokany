@@ -84,31 +84,36 @@ TEST(ControllableFsSuite,
     ULONG disposition;
     ULONG create_options;
     NTSTATUS expected_status;
+    ULONG expected_info;
     bool expect_post_create;
   };
   const CreateCase cases[] = {
       {"open_if_existing", L"\\existing.txt", L"\\EXISTING.TXT", FILE_OPEN_IF,
-       0u, STATUS_OBJECT_NAME_COLLISION, true},
+       0u, STATUS_SUCCESS, FILE_OPENED, true},
+      {"overwrite_existing", L"\\existing.txt", L"\\EXISTING.TXT",
+       FILE_OVERWRITE, 0u, STATUS_SUCCESS, FILE_OVERWRITTEN, true},
       {"overwrite_if_existing", L"\\existing.txt", L"\\EXISTING.TXT",
-       FILE_OVERWRITE_IF, 0u, STATUS_OBJECT_NAME_COLLISION, true},
+       FILE_OVERWRITE_IF, 0u, STATUS_SUCCESS, FILE_OVERWRITTEN, true},
       {"supersede_existing", L"\\existing.txt", L"\\EXISTING.TXT",
-       FILE_SUPERSEDE, 0u, STATUS_OBJECT_NAME_COLLISION, true},
+       FILE_SUPERSEDE, 0u, STATUS_SUCCESS, FILE_SUPERSEDED, true},
       {"open_existing", L"\\existing.txt", L"\\EXISTING.TXT", FILE_OPEN, 0u,
-       STATUS_SUCCESS, true},
+       STATUS_SUCCESS, FILE_OPENED, true},
       {"create_new", L"\\created.txt", L"\\CREATED.TXT", FILE_CREATE, 0u,
-       STATUS_SUCCESS, true},
+       STATUS_SUCCESS, FILE_CREATED, true},
+      {"open_if_new", L"\\open_if_new.txt", L"\\OPEN_IF_NEW.TXT", FILE_OPEN_IF,
+       0u, STATUS_SUCCESS, FILE_CREATED, true},
       {"create_existing_collision", L"\\existing.txt", L"\\EXISTING.TXT",
-       FILE_CREATE, 0u, STATUS_OBJECT_NAME_COLLISION, false},
+       FILE_CREATE, 0u, STATUS_OBJECT_NAME_COLLISION, 0u, false},
       {"open_missing", L"\\missing.txt", L"\\MISSING.TXT", FILE_OPEN, 0u,
-       STATUS_OBJECT_NAME_NOT_FOUND, false},
+       STATUS_OBJECT_NAME_NOT_FOUND, 0u, false},
       {"open_if_existing_want_dir", L"\\existing.txt", L"\\EXISTING.TXT",
-       FILE_OPEN_IF, FILE_DIRECTORY_FILE, STATUS_NOT_A_DIRECTORY, false},
+       FILE_OPEN_IF, FILE_DIRECTORY_FILE, STATUS_NOT_A_DIRECTORY, 0u, false},
       {"open_if_missing_parent", L"\\no_parent\\child.txt",
        L"\\NO_PARENT\\CHILD.TXT", FILE_OPEN_IF, 0u,
-       STATUS_OBJECT_PATH_NOT_FOUND, false},
+       STATUS_OBJECT_PATH_NOT_FOUND, 0u, false},
       {"open_missing_parent", L"\\no_parent\\child.txt",
        L"\\NO_PARENT\\CHILD.TXT", FILE_OPEN, 0u, STATUS_OBJECT_PATH_NOT_FOUND,
-       false},
+       0u, false},
   };
 
   for (const CreateCase &tc : cases) {
@@ -118,14 +123,20 @@ TEST(ControllableFsSuite,
     seen_context = 0;
     seen_path.clear();
 
+    DOKAN_CREATE_PARAMS params{};
+    params.StructSize = sizeof(params);
+    params.DesiredAccess = GENERIC_READ | GENERIC_WRITE;
+    params.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    params.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    params.CreateDisposition = tc.disposition;
+    params.CreateOptions = tc.create_options;
+    params.SdAssignStatus = STATUS_SUCCESS;
+    DOKAN_CREATE_RESULT result{};
+    result.StructSize = sizeof(result);
     DOKAN_FILE_INFO info{};
     info.StructSize = sizeof(info);
     info.DokanOptions = &opts;
-    const NTSTATUS status =
-        ops.ZwCreateFile(tc.path, /*SecurityContext=*/nullptr,
-                         GENERIC_READ | GENERIC_WRITE, FILE_ATTRIBUTE_NORMAL,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                         tc.disposition, tc.create_options, &info);
+    const NTSTATUS status = ops.ZwCreateFile(tc.path, &params, &result, &info);
     const uint64_t created_context = info.Context;
     if (created_context != 0) {
       ops.Cleanup(tc.path, &info);
@@ -135,12 +146,17 @@ TEST(ControllableFsSuite,
     EXPECT_EQ(status, tc.expected_status);
     if (tc.expect_post_create) {
       EXPECT_NE(created_context, 0u);
+      EXPECT_NE(result.Flags & DOKAN_CREATE_RESULT_HAS_INFORMATION, 0u);
+      EXPECT_EQ(result.Information, tc.expected_info);
+      EXPECT_EQ(result.Flags & DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS, 0u);
+      EXPECT_EQ(result.GrantedAccess, 0u);
       EXPECT_EQ(post_calls, 1);
       EXPECT_EQ(seen_status, tc.expected_status);
       EXPECT_EQ(seen_context, created_context);
       EXPECT_EQ(seen_path, tc.expected_normalized_path);
     } else {
       EXPECT_EQ(created_context, 0u);
+      EXPECT_EQ(result.Flags, 0u);
       EXPECT_EQ(post_calls, 0);
     }
   }
@@ -275,24 +291,37 @@ void RecordAuditCreate(FileInfoAuditState *st, const std::wstring &key,
   }
 }
 
+bool IsZeroCreateResultBody(const DOKAN_CREATE_RESULT *result) noexcept {
+  return result != nullptr &&
+         result->StructSize == sizeof(DOKAN_CREATE_RESULT) &&
+         result->Flags == 0u && result->Information == 0u &&
+         result->GrantedAccess == 0u && result->EndOfFile.QuadPart == 0 &&
+         result->AllocationSize.QuadPart == 0;
+}
+
 NTSTATUS DOKAN_CALLBACK AuditCreate(LPCWSTR path,
-                                    PDOKAN_IO_SECURITY_CONTEXT sec,
-                                    ACCESS_MASK access, ULONG attrs,
-                                    ULONG share, ULONG disp, ULONG opts,
-                                    PDOKAN_FILE_INFO info) {
+                                    const DOKAN_CREATE_PARAMS *params,
+                                    DOKAN_CREATE_RESULT *result,
+                                    DOKAN_FILE_INFO *info) {
   auto st = AuditFromInfo(info);
   st->CheckCommon("ZwCreateFile", kCbCreate, info);
+  if (params == nullptr || params->StructSize != sizeof(DOKAN_CREATE_PARAMS) ||
+      params->ReservedPtr != nullptr || params->SecurityContext == nullptr) {
+    st->errors.Add("ZwCreateFile: bad DOKAN_CREATE_PARAMS header/reserved");
+  }
+  if (!IsZeroCreateResultBody(result)) {
+    st->errors.Add("ZwCreateFile: DOKAN_CREATE_RESULT not zero-initialized");
+  }
   const std::wstring key = ControllableFs::NormalizeKey(path);
   if (info->ProcessId != st->self_pid &&
       (key == L"\\DOC.BIN" || key == L"\\CLOSE_CHECK.BIN" ||
        key == L"\\SUBDIR")) {
     return STATUS_SHARING_VIOLATION;
   }
-  const NTSTATUS rc =
-      st->orig.ZwCreateFile(path, sec, access, attrs, share, disp, opts, info);
+  const NTSTATUS rc = st->orig.ZwCreateFile(path, params, result, info);
   if (rc == STATUS_SUCCESS && info->ProcessId == st->self_pid &&
       (info->Flags & DOKAN_FILE_INFO_FLAG_CHILD_PROBE) == 0u) {
-    RecordAuditCreate(st.get(), key, access, info);
+    RecordAuditCreate(st.get(), key, params->DesiredAccess, info);
   }
   return rc;
 }
@@ -870,6 +899,10 @@ struct ChildProbeRecord {
   bool token_ok = false;
   DWORD token_err = ERROR_SUCCESS;
   DOKAN_FILE_INFO create_info{};
+  DOKAN_CREATE_PARAMS probe_params{};
+  bool probe_has_sec = false;
+  DOKAN_IO_SECURITY_CONTEXT probe_sec{};
+  bool probe_result_zero = false;
   int cleanup_count = 0;
   bool cleanup_token_rejected = false;
   bool cleanup_reset_rejected = false;
@@ -880,6 +913,8 @@ struct ChildProbeRecord {
   DOKAN_FILE_INFO close_info{};
   bool parent_seen = false;
   DOKAN_FILE_INFO parent_info{};
+  DOKAN_CREATE_PARAMS parent_params{};
+  bool parent_result_zero = false;
 };
 
 struct ChildProbeAuditState {
@@ -929,10 +964,9 @@ void PoisonScratchProbeInfo(PDOKAN_FILE_INFO info) {
 }
 
 NTSTATUS DOKAN_CALLBACK ProbeAuditCreate(LPCWSTR path,
-                                         PDOKAN_IO_SECURITY_CONTEXT sec,
-                                         ACCESS_MASK access, ULONG attrs,
-                                         ULONG share, ULONG disp, ULONG opts,
-                                         PDOKAN_FILE_INFO info) {
+                                         const DOKAN_CREATE_PARAMS *params,
+                                         DOKAN_CREATE_RESULT *result,
+                                         DOKAN_FILE_INFO *info) {
   auto st = ProbeAuditFromInfo(info);
   const std::wstring key = ControllableFs::NormalizeKey(path);
   if ((info->Flags & DOKAN_FILE_INFO_FLAG_CHILD_PROBE) != 0u &&
@@ -940,6 +974,12 @@ NTSTATUS DOKAN_CALLBACK ProbeAuditCreate(LPCWSTR path,
     ChildProbeRecord rec;
     rec.key = key;
     rec.create_info = *info;
+    rec.probe_params = *params;
+    if (params->SecurityContext != nullptr) {
+      rec.probe_has_sec = true;
+      rec.probe_sec = *params->SecurityContext;
+    }
+    rec.probe_result_zero = IsZeroCreateResultBody(result);
     ::SetLastError(ERROR_SUCCESS);
     HANDLE tok = GetDokanApi().OpenRequestorToken(info);
     rec.token_err = ::GetLastError();
@@ -947,15 +987,21 @@ NTSTATUS DOKAN_CALLBACK ProbeAuditCreate(LPCWSTR path,
     if (rec.token_ok) {
       ::CloseHandle(tok);
     }
-    const NTSTATUS rc = st->orig.ZwCreateFile(path, sec, access, attrs, share,
-                                              disp, opts, info);
+    const NTSTATUS rc = st->orig.ZwCreateFile(path, params, result, info);
     rec.create_status = rc;
     rec.sentinel_ctx =
         st->next_sentinel.fetch_add(1u, std::memory_order_relaxed);
     if (rc == STATUS_SUCCESS) {
       rec.real_ctx = info->Context;
+      // Populate valid scratch sizes to verify they never leak into the parent
+      // directory's DOKAN_CREATE_RESULT.
+      result->Flags |= DOKAN_CREATE_RESULT_HAS_SIZES;
+      result->EndOfFile.QuadPart = 777;
+      result->AllocationSize.QuadPart = 4096;
     } else {
       info->IsDirectory = FALSE;
+      result->Flags = 0xFFu;
+      result->Information = 0x99u;
     }
     info->Context = rec.sentinel_ctx;
     const ULONG64 dokan_ctx = rec.create_info.DokanContext;
@@ -977,13 +1023,15 @@ NTSTATUS DOKAN_CALLBACK ProbeAuditCreate(LPCWSTR path,
       ChildProbeRecord &rec = st->records[it->second];
       rec.parent_seen = true;
       rec.parent_info = *info;
+      rec.parent_params = *params;
+      rec.parent_result_zero = IsZeroCreateResultBody(result);
       st->pending_parent_by_dokan_ctx.erase(it);
     }
   }
-  const NTSTATUS rc =
-      st->orig.ZwCreateFile(path, sec, access, attrs, share, disp, opts, info);
+  const NTSTATUS rc = st->orig.ZwCreateFile(path, params, result, info);
   if (rc == STATUS_SUCCESS && key == L"\\PARENT" &&
-      info->ProcessId == st->self_pid && (access & FILE_LIST_DIRECTORY) != 0u) {
+      info->ProcessId == st->self_pid &&
+      (params->DesiredAccess & FILE_LIST_DIRECTORY) != 0u) {
     st->parent_fcb_id.store(info->FcbId, std::memory_order_release);
   }
   return rc;
@@ -1094,6 +1142,24 @@ void ExpectChildProbeRecord(const std::vector<ChildProbeRecord> &records,
   EXPECT_EQ(found->create_info.Reserved0, 0u);
   EXPECT_EQ(found->create_info.ReservedPtr, nullptr);
   EXPECT_NE(found->create_info.DokanOptions, nullptr);
+  EXPECT_EQ(found->probe_params.StructSize, sizeof(DOKAN_CREATE_PARAMS));
+  EXPECT_EQ(found->probe_params.Flags, 0u);
+  EXPECT_EQ(found->probe_params.SdAssignStatus, STATUS_SUCCESS);
+  EXPECT_EQ(found->probe_params.DesiredAccess,
+            static_cast<ACCESS_MASK>(FILE_READ_ATTRIBUTES));
+  EXPECT_EQ(found->probe_params.CreateDisposition,
+            static_cast<ULONG>(FILE_OPEN));
+  EXPECT_EQ(found->probe_params.FileAttributes, 0u);
+  EXPECT_EQ(found->probe_params.AllocationSize.QuadPart, 0);
+  EXPECT_EQ(found->probe_params.ReservedPtr, nullptr);
+  ASSERT_TRUE(found->probe_has_sec);
+  EXPECT_EQ(found->probe_sec.DesiredAccess,
+            static_cast<ACCESS_MASK>(FILE_READ_ATTRIBUTES));
+  EXPECT_EQ(found->probe_sec.AccessState.RemainingDesiredAccess,
+            static_cast<ACCESS_MASK>(FILE_READ_ATTRIBUTES));
+  EXPECT_EQ(found->probe_sec.AccessState.PreviouslyGrantedAccess, 0u);
+  EXPECT_EQ(found->probe_sec.AccessState.SecurityDescriptor, nullptr);
+  EXPECT_TRUE(found->probe_result_zero);
   EXPECT_TRUE(found->token_ok) << FormatWin32Error(found->token_err);
 
   if (expect_exists) {
@@ -1129,6 +1195,14 @@ void ExpectChildProbeRecord(const std::vector<ChildProbeRecord> &records,
   EXPECT_EQ(found->parent_info.Reserved0, 0u);
   EXPECT_EQ(found->parent_info.ReservedPtr, nullptr);
   EXPECT_EQ(found->parent_info.DokanOptions, found->create_info.DokanOptions);
+  EXPECT_EQ(found->parent_params.StructSize, sizeof(DOKAN_CREATE_PARAMS));
+  EXPECT_EQ(found->parent_params.Flags, 0u);
+  EXPECT_EQ(found->parent_params.SdAssignStatus, STATUS_SUCCESS);
+  EXPECT_EQ(found->parent_params.CreateDisposition,
+            static_cast<ULONG>(FILE_OPEN));
+  EXPECT_EQ(found->parent_params.FileAttributes, 0u);
+  EXPECT_EQ(found->parent_params.AllocationSize.QuadPart, 0);
+  EXPECT_TRUE(found->parent_result_zero);
 }
 
 TEST(ControllableFsSuite, OpenTargetDirectoryChildProbeIsIsolated) {
@@ -1202,6 +1276,568 @@ TEST(ControllableFsSuite, OpenTargetDirectoryChildProbeIsIsolated) {
                            /*expect_exists=*/false, /*expected_is_dir=*/0u,
                            parent_fcb_id, st->self_pid);
   }
+}
+
+struct InjectCreateRule {
+  bool armed = false;
+  bool delegate_to_orig = false;
+  bool use_sentinel_ctx = true;
+  std::wstring target_key;
+  ULONG match_disposition = 0u;
+  ACCESS_MASK match_access = 0u;
+  NTSTATUS return_status = STATUS_SUCCESS;
+  ULONG result_flags = 0u;
+  ULONG result_info = 0u;
+  ACCESS_MASK result_granted = 0u;
+  LONGLONG result_eof = 0;
+  LONGLONG result_alloc = 0;
+};
+
+struct InjectAttempt {
+  ULONG64 sentinel = 0u;
+  ULONG64 fcb_id = 0u;
+  int cleanups = 0;
+  int closes = 0;
+  bool cleanup_before_close = false;
+  DOKAN_FILE_INFO cleanup_info{};
+  DOKAN_FILE_INFO close_info{};
+};
+
+struct InjectCreateState {
+  DOKAN_OPERATIONS orig{};
+  DWORD self_pid = ::GetCurrentProcessId();
+  std::mutex mu;
+  InjectCreateRule rule;
+  ULONG64 next_sentinel = 0xE700000000000001ULL;
+  std::vector<InjectAttempt> attempts;
+  std::unordered_map<ULONG64, size_t> by_sentinel;
+  int zero_ctx_cleanups = 0;
+  int zero_ctx_closes = 0;
+  size_t delegated_injections = 0u;
+  DOKAN_FILE_INFO zero_ctx_cleanup_info{};
+  DOKAN_FILE_INFO zero_ctx_close_info{};
+};
+
+std::shared_ptr<InjectCreateState> InjectFromInfo(const DOKAN_FILE_INFO *info) {
+  return std::static_pointer_cast<InjectCreateState>(
+      ControllableFs::UserDataFromInfo(info));
+}
+
+bool TryMatchInjectRule(InjectCreateState *st, const std::wstring &key,
+                        const DOKAN_CREATE_PARAMS *params,
+                        const DOKAN_FILE_INFO *info, InjectCreateRule *rule_out,
+                        ULONG64 *sentinel_out) {
+  if (info->ProcessId != st->self_pid ||
+      (info->Flags & DOKAN_FILE_INFO_FLAG_CHILD_PROBE) != 0u) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(st->mu);
+  if (!st->rule.armed || key != st->rule.target_key ||
+      params->CreateDisposition != st->rule.match_disposition ||
+      params->DesiredAccess != st->rule.match_access) {
+    return false;
+  }
+  *rule_out = st->rule;
+  if (rule_out->delegate_to_orig) {
+    return true;
+  }
+  InjectAttempt att;
+  att.fcb_id = info->FcbId;
+  if (rule_out->use_sentinel_ctx) {
+    *sentinel_out = st->next_sentinel++;
+    att.sentinel = *sentinel_out;
+  }
+  const size_t idx = st->attempts.size();
+  st->attempts.push_back(att);
+  if (*sentinel_out != 0u) {
+    st->by_sentinel[*sentinel_out] = idx;
+  }
+  return true;
+}
+
+NTSTATUS DOKAN_CALLBACK InjectCreate(LPCWSTR path,
+                                     const DOKAN_CREATE_PARAMS *params,
+                                     DOKAN_CREATE_RESULT *result,
+                                     DOKAN_FILE_INFO *info) {
+  auto st = InjectFromInfo(info);
+  const std::wstring key = ControllableFs::NormalizeKey(path);
+  InjectCreateRule rule;
+  ULONG64 sentinel = 0u;
+  if (!TryMatchInjectRule(st.get(), key, params, info, &rule, &sentinel)) {
+    return st->orig.ZwCreateFile(path, params, result, info);
+  }
+  if (rule.delegate_to_orig) {
+    const NTSTATUS rc = st->orig.ZwCreateFile(path, params, result, info);
+    if (rc != STATUS_SUCCESS) {
+      return rc;
+    }
+    std::lock_guard<std::mutex> lock(st->mu);
+    ++st->delegated_injections;
+  } else {
+    info->Context = sentinel;
+  }
+  result->Flags = rule.result_flags;
+  result->Information = rule.result_info;
+  result->GrantedAccess = rule.result_granted;
+  result->EndOfFile.QuadPart = rule.result_eof;
+  result->AllocationSize.QuadPart = rule.result_alloc;
+  return rule.return_status;
+}
+
+bool RecordInjectTeardown(InjectCreateState *st, LPCWSTR path,
+                          const DOKAN_FILE_INFO *info, bool is_cleanup) {
+  std::lock_guard<std::mutex> lock(st->mu);
+  if (info->Context != 0u) {
+    auto it = st->by_sentinel.find(info->Context);
+    if (it == st->by_sentinel.end()) {
+      return false;
+    }
+    InjectAttempt &att = st->attempts[it->second];
+    if (is_cleanup) {
+      ++att.cleanups;
+      att.cleanup_info = *info;
+    } else {
+      ++att.closes;
+      att.cleanup_before_close = (att.cleanups == 1);
+      att.close_info = *info;
+    }
+    return true;
+  }
+  if (st->rule.armed && !st->rule.delegate_to_orig &&
+      !st->rule.use_sentinel_ctx && info->ProcessId == st->self_pid &&
+      ControllableFs::NormalizeKey(path) == st->rule.target_key) {
+    if (is_cleanup) {
+      ++st->zero_ctx_cleanups;
+      st->zero_ctx_cleanup_info = *info;
+    } else {
+      ++st->zero_ctx_closes;
+      st->zero_ctx_close_info = *info;
+    }
+    return true;
+  }
+  return false;
+}
+
+void DOKAN_CALLBACK InjectCleanup(LPCWSTR path, const DOKAN_FILE_INFO *info) {
+  auto st = InjectFromInfo(info);
+  if (!RecordInjectTeardown(st.get(), path, info, /*is_cleanup=*/true)) {
+    st->orig.Cleanup(path, info);
+  }
+}
+
+void DOKAN_CALLBACK InjectClose(LPCWSTR path, const DOKAN_FILE_INFO *info) {
+  auto st = InjectFromInfo(info);
+  if (!RecordInjectTeardown(st.get(), path, info, /*is_cleanup=*/false)) {
+    st->orig.CloseFile(path, info);
+  }
+}
+
+void ExpectRetiredDescriptor(const DOKAN_FILE_INFO &info, ULONG64 expected_ctx,
+                             ULONG64 expected_fcb_id, DWORD self_pid) {
+  EXPECT_EQ(info.StructSize, sizeof(DOKAN_FILE_INFO));
+  EXPECT_EQ(info.Flags, DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+  EXPECT_EQ(info.Context, expected_ctx);
+  EXPECT_EQ(info.DokanContext, 0u);
+  EXPECT_EQ(info.FcbId, expected_fcb_id);
+  EXPECT_EQ(info.ProcessId, self_pid);
+  EXPECT_EQ(info.DeletePending, FALSE);
+  EXPECT_EQ(info.CaseSensitive, FALSE);
+  EXPECT_EQ(info.LockKey, 0u);
+  EXPECT_EQ(info.Reserved0, 0u);
+  EXPECT_EQ(info.ReservedPtr, nullptr);
+}
+
+TEST(ControllableFsSuite, CreateResultValidationAndLocalRetirement) {
+  namespace nt = fstest::nt;
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"CreateResultVal");
+  fs->SeedFile(L"\\ok_open.bin", {'a'});
+  fs->SeedFile(L"\\ok_overwrite.bin", {'b'});
+  fs->SeedFile(L"\\ok_open_if.bin", {'c'});
+  fs->SeedFile(L"\\ok_overwrite_if.bin", {'d'});
+  fs->SeedFile(L"\\ok_supersede.bin", {'e'});
+  fs->SeedFile(L"\\ok_sizes.bin", std::vector<uint8_t>(16u, 's'));
+
+  auto st = std::make_shared<InjectCreateState>();
+  fs->SetUserData(st);
+  MountConfig cfg;
+  cfg.customize_ops = [st](DOKAN_OPERATIONS *ops) {
+    st->orig = *ops;
+    ops->ZwCreateFile = InjectCreate;
+    ops->Cleanup = InjectCleanup;
+    ops->CloseFile = InjectClose;
+  };
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, mount.mount_point()[0]) + L":";
+  constexpr ULONG kHasInfo = DOKAN_CREATE_RESULT_HAS_INFORMATION;
+  constexpr ULONG kHasGranted = DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS;
+  constexpr ULONG kHasSizes = DOKAN_CREATE_RESULT_HAS_SIZES;
+  constexpr ACCESS_MASK kRwd = FILE_READ_DATA | FILE_WRITE_DATA | DELETE;
+
+  struct RejectCase {
+    const char *label;
+    const wchar_t *suffix;
+    ULONG disp;
+    ACCESS_MASK access;
+    NTSTATUS cb_status;
+    bool use_sentinel;
+    ULONG flags;
+    ULONG info;
+    ACCESS_MASK granted;
+    LONGLONG eof;
+    LONGLONG alloc;
+    NTSTATUS expected_status;
+    bool expect_retire;
+  };
+  const RejectCase kRejectCases[] = {
+      {"open_if_no_info", L"\\r_oif_none.bin", FILE_OPEN_IF, kRwd,
+       STATUS_SUCCESS, true, 0u, 0u, 0u, 0, 0, STATUS_INVALID_PARAMETER, true},
+      {"overwrite_if_no_info", L"\\r_owif_none.bin", FILE_OVERWRITE_IF, kRwd,
+       STATUS_SUCCESS, true, 0u, 0u, 0u, 0, 0, STATUS_INVALID_PARAMETER, true},
+      {"supersede_no_info", L"\\r_sup_none.bin", FILE_SUPERSEDE, kRwd,
+       STATUS_SUCCESS, true, 0u, 0u, 0u, 0, 0, STATUS_INVALID_PARAMETER, true},
+      {"open_if_no_info_zero_ctx", L"\\r_oif_zctx.bin", FILE_OPEN_IF, kRwd,
+       STATUS_SUCCESS, false, 0u, 0u, 0u, 0, 0, STATUS_INVALID_PARAMETER, true},
+      {"open_if_bad_info", L"\\r_oif_bad.bin", FILE_OPEN_IF, kRwd,
+       STATUS_SUCCESS, true, kHasInfo, FILE_OVERWRITTEN, 0u, 0, 0,
+       STATUS_INVALID_PARAMETER, true},
+      {"overwrite_if_bad_info", L"\\r_owif_bad.bin", FILE_OVERWRITE_IF, kRwd,
+       STATUS_SUCCESS, true, kHasInfo, FILE_OPENED, 0u, 0, 0,
+       STATUS_INVALID_PARAMETER, true},
+      {"supersede_bad_info", L"\\r_sup_bad.bin", FILE_SUPERSEDE, kRwd,
+       STATUS_SUCCESS, true, kHasInfo, FILE_OPENED, 0u, 0, 0,
+       STATUS_INVALID_PARAMETER, true},
+      {"open_bad_info", L"\\r_open_bad.bin", FILE_OPEN, FILE_READ_DATA,
+       STATUS_SUCCESS, true, kHasInfo, FILE_CREATED, 0u, 0, 0,
+       STATUS_INVALID_PARAMETER, true},
+      {"open_unflagged_info", L"\\r_open_unflag.bin", FILE_OPEN, FILE_READ_DATA,
+       STATUS_SUCCESS, true, 0u, FILE_OPENED, 0u, 0, 0,
+       STATUS_INVALID_PARAMETER, true},
+      {"unknown_flag", L"\\r_unk_flag.bin", FILE_OPEN, FILE_READ_DATA,
+       STATUS_SUCCESS, true, 1u << 3, 0u, 0u, 0, 0, STATUS_INVALID_PARAMETER,
+       true},
+      {"neg_eof", L"\\r_neg_eof.bin", FILE_OPEN, FILE_READ_DATA, STATUS_SUCCESS,
+       true, kHasSizes, 0u, 0u, -1, 0, STATUS_INVALID_PARAMETER, true},
+      {"alloc_zero_sentinel", L"\\r_neg_alloc.bin", FILE_OPEN, FILE_READ_DATA,
+       STATUS_SUCCESS, true, kHasSizes, 0u, 0u, 0, DOKAN_ALLOCATION_SIZE_ZERO,
+       STATUS_INVALID_PARAMETER, true},
+      {"unflagged_eof", L"\\r_unflag_eof.bin", FILE_OPEN, FILE_READ_DATA,
+       STATUS_SUCCESS, true, 0u, 0u, 0u, 1, 0, STATUS_INVALID_PARAMETER, true},
+      {"unflagged_alloc", L"\\r_unflag_alloc.bin", FILE_OPEN, FILE_READ_DATA,
+       STATUS_SUCCESS, true, 0u, 0u, 0u, 0, 4096, STATUS_INVALID_PARAMETER,
+       true},
+      {"open_if_collision_fails", L"\\r_oif_col.bin", FILE_OPEN_IF, kRwd,
+       STATUS_OBJECT_NAME_COLLISION, true, 0u, 0u, 0u, 0, 0,
+       STATUS_OBJECT_NAME_COLLISION, false},
+      {"overwrite_if_collision_fails", L"\\r_owif_col.bin", FILE_OVERWRITE_IF,
+       kRwd, STATUS_OBJECT_NAME_COLLISION, true, 0u, 0u, 0u, 0, 0,
+       STATUS_OBJECT_NAME_COLLISION, false},
+      {"supersede_collision_fails", L"\\r_sup_col.bin", FILE_SUPERSEDE, kRwd,
+       STATUS_OBJECT_NAME_COLLISION, true, 0u, 0u, 0u, 0, 0,
+       STATUS_OBJECT_NAME_COLLISION, false},
+      {"pending_zero_ctx", L"\\r_pend_z.bin", FILE_OPEN, FILE_READ_DATA,
+       STATUS_PENDING, false, 0u, 0u, 0u, 0, 0, STATUS_INVALID_PARAMETER,
+       false},
+      {"pending_with_ctx", L"\\r_pend_c.bin", FILE_OPEN, FILE_READ_DATA,
+       STATUS_PENDING, true, 0u, 0u, 0u, 0, 0, STATUS_INVALID_PARAMETER, true},
+      {"max_missing_granted", L"\\r_max_none.bin", FILE_OPEN, MAXIMUM_ALLOWED,
+       STATUS_SUCCESS, true, 0u, 0u, 0u, 0, 0, STATUS_INVALID_PARAMETER, true},
+      {"max_echo_max", L"\\r_max_echo.bin", FILE_OPEN, MAXIMUM_ALLOWED,
+       STATUS_SUCCESS, true, kHasGranted, 0u, MAXIMUM_ALLOWED, 0, 0,
+       STATUS_INVALID_PARAMETER, true},
+      {"max_generic", L"\\r_max_gen.bin", FILE_OPEN, MAXIMUM_ALLOWED,
+       STATUS_SUCCESS, true, kHasGranted, 0u, GENERIC_READ, 0, 0,
+       STATUS_INVALID_PARAMETER, true},
+      {"max_out_of_mask", L"\\r_max_oom.bin", FILE_OPEN, MAXIMUM_ALLOWED,
+       STATUS_SUCCESS, true, kHasGranted, 0u, FILE_READ_DATA | 0x0200u, 0, 0,
+       STATUS_INVALID_PARAMETER, true},
+      {"max_zero_granted", L"\\r_max_zero.bin", FILE_OPEN, MAXIMUM_ALLOWED,
+       STATUS_SUCCESS, true, kHasGranted, 0u, 0u, 0, 0, STATUS_ACCESS_DENIED,
+       true},
+      {"explicit_with_granted", L"\\r_exp_ga.bin", FILE_OPEN, FILE_READ_DATA,
+       STATUS_SUCCESS, true, kHasGranted, 0u, FILE_ALL_ACCESS, 0, 0,
+       STATUS_INVALID_PARAMETER, true},
+      {"explicit_unflagged_granted", L"\\r_exp_unflag.bin", FILE_OPEN,
+       FILE_READ_DATA, STATUS_SUCCESS, true, 0u, 0u, FILE_READ_DATA, 0, 0,
+       STATUS_INVALID_PARAMETER, true},
+      {"mixed_max_missing_write", L"\\r_max_mix.bin", FILE_OPEN,
+       MAXIMUM_ALLOWED | FILE_WRITE_DATA, STATUS_SUCCESS, true, kHasGranted, 0u,
+       FILE_GENERIC_READ, 0, 0, STATUS_ACCESS_DENIED, true},
+  };
+
+  for (const RejectCase &tc : kRejectCases) {
+    SCOPED_TRACE(tc.label);
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->attempts.clear();
+      st->by_sentinel.clear();
+      st->zero_ctx_cleanups = 0;
+      st->zero_ctx_closes = 0;
+      st->rule = InjectCreateRule{
+          /*armed=*/true,
+          /*delegate_to_orig=*/false,
+          tc.use_sentinel,
+          ControllableFs::NormalizeKey(tc.suffix),
+          tc.disp,
+          tc.access,
+          tc.cb_status,
+          tc.flags,
+          tc.info,
+          tc.granted,
+          tc.eof,
+          tc.alloc,
+      };
+    }
+    auto res = fstest::core::NtCreateFilePath(
+        prefix + tc.suffix, tc.access, FILE_ATTRIBUTE_NORMAL, kShareAll,
+        tc.disp, nt::kFileNonDirectoryFile);
+    EXPECT_EQ(res.status, tc.expected_status)
+        << fstest::core::FormatNtStatus(res.status);
+    EXPECT_FALSE(res.ok());
+
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->rule.armed = false;
+    ASSERT_GE(st->attempts.size(), 1u);
+    if (!tc.use_sentinel) {
+      const int want =
+          tc.expect_retire ? static_cast<int>(st->attempts.size()) : 0;
+      EXPECT_EQ(st->zero_ctx_cleanups, want);
+      EXPECT_EQ(st->zero_ctx_closes, want);
+      if (tc.expect_retire && want > 0) {
+        EXPECT_EQ(st->zero_ctx_cleanup_info.Flags,
+                  DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+        EXPECT_EQ(st->zero_ctx_close_info.Flags,
+                  DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+        EXPECT_EQ(st->zero_ctx_cleanup_info.DeletePending, FALSE);
+        EXPECT_EQ(st->zero_ctx_close_info.DokanContext, 0u);
+      }
+      continue;
+    }
+    const int want = tc.expect_retire ? 1 : 0;
+    for (const InjectAttempt &att : st->attempts) {
+      EXPECT_EQ(att.cleanups, want);
+      EXPECT_EQ(att.closes, want);
+      if (tc.expect_retire && att.cleanups == 1 && att.closes == 1) {
+        EXPECT_TRUE(att.cleanup_before_close);
+        ExpectRetiredDescriptor(att.cleanup_info, att.sentinel, att.fcb_id,
+                                st->self_pid);
+        ExpectRetiredDescriptor(att.close_info, att.sentinel, att.fcb_id,
+                                st->self_pid);
+      }
+    }
+  }
+
+  // Omitted HAS_INFORMATION defaults on FILE_OPEN/FILE_CREATE/FILE_OVERWRITE,
+  // explicit HAS_INFORMATION works on conditional dispositions, and valid
+  // HAS_SIZES (including literal 0/0) succeeds.
+  struct AcceptCase {
+    const char *label;
+    const wchar_t *suffix;
+    ULONG disp;
+    ULONG flags;
+    ULONG info;
+    LONGLONG eof;
+    LONGLONG alloc;
+    ULONG_PTR expected_info;
+  };
+  const AcceptCase kAcceptCases[] = {
+      {"open_default_info", L"\\ok_open.bin", FILE_OPEN, 0u, 0u, 0, 0,
+       FILE_OPENED},
+      {"create_default_info_zero_sizes", L"\\ok_create.bin", FILE_CREATE,
+       kHasSizes, 0u, 0, 0, FILE_CREATED},
+      {"overwrite_default_info", L"\\ok_overwrite.bin", FILE_OVERWRITE, 0u, 0u,
+       0, 0, FILE_OVERWRITTEN},
+      {"open_if_opened", L"\\ok_open_if.bin", FILE_OPEN_IF, kHasInfo,
+       FILE_OPENED, 0, 0, FILE_OPENED},
+      {"open_if_created", L"\\ok_open_if_new.bin", FILE_OPEN_IF, kHasInfo,
+       FILE_CREATED, 0, 0, FILE_CREATED},
+      {"overwrite_if_overwritten", L"\\ok_overwrite_if.bin", FILE_OVERWRITE_IF,
+       kHasInfo, FILE_OVERWRITTEN, 0, 0, FILE_OVERWRITTEN},
+      {"supersede_superseded", L"\\ok_supersede.bin", FILE_SUPERSEDE, kHasInfo,
+       FILE_SUPERSEDED, 0, 0, FILE_SUPERSEDED},
+      {"open_valid_sizes", L"\\ok_sizes.bin", FILE_OPEN, kHasInfo | kHasSizes,
+       FILE_OPENED, 16, 4096, FILE_OPENED},
+  };
+  for (const AcceptCase &tc : kAcceptCases) {
+    SCOPED_TRACE(tc.label);
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->delegated_injections = 0u;
+      st->rule = InjectCreateRule{
+          /*armed=*/true,
+          /*delegate_to_orig=*/true,
+          /*use_sentinel_ctx=*/false,
+          ControllableFs::NormalizeKey(tc.suffix),
+          tc.disp,
+          kRwd,
+          STATUS_SUCCESS,
+          tc.flags,
+          tc.info,
+          0u,
+          tc.eof,
+          tc.alloc,
+      };
+    }
+    auto res = fstest::core::NtCreateFilePath(
+        prefix + tc.suffix, kRwd, FILE_ATTRIBUTE_NORMAL, kShareAll, tc.disp,
+        nt::kFileNonDirectoryFile);
+    size_t injected = 0u;
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->rule.armed = false;
+      injected = st->delegated_injections;
+    }
+    EXPECT_GE(injected, 1u);
+    EXPECT_EQ(res.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(res.status);
+    EXPECT_EQ(res.information, tc.expected_info);
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+TEST(ControllableFsSuite,
+     CreateForwardsAllocationSizeAndNarrowsReadOnlyMaxAllowed) {
+  namespace nt = fstest::nt;
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"AllocAndMaxVol");
+  fs->SeedFile(L"\\ro.bin", std::vector<uint8_t>(4096u, 'R'));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  // Install after WaitForDispatchReady, which temporarily overwrites and clears
+  // the single FsOp::kCreate hook slot.
+  auto seen_alloc = std::make_shared<std::atomic<LONGLONG>>(-99);
+  const DWORD self_pid = ::GetCurrentProcessId();
+  fs->SetHook(FsOp::kCreate, [seen_alloc, self_pid](const OpContext &ctx,
+                                                    NTSTATUS *) {
+    if (ctx.file_info != nullptr && ctx.file_info->ProcessId == self_pid &&
+        ctx.create_params != nullptr && ctx.normalized_path == L"\\ALLOC.BIN" &&
+        ctx.create_disposition != FILE_OPEN) {
+      seen_alloc->store(ctx.create_params->AllocationSize.QuadPart,
+                        std::memory_order_release);
+    }
+    return false;
+  });
+  ScopedClearHooks clear_hooks(fs);
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, mount.mount_point()[0]) + L":";
+  constexpr ULONG kSyncFile =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+
+  // AllocationSize forwarding across FILE_CREATE, FILE_OVERWRITE_IF, and
+  // FILE_SUPERSEDE.
+  const struct {
+    ULONG disp;
+    LONGLONG alloc;
+  } kAllocCases[] = {
+      {FILE_CREATE, 65536},
+      {FILE_OVERWRITE_IF, 131072},
+      {FILE_SUPERSEDE, 32768},
+  };
+  for (const auto &tc : kAllocCases) {
+    seen_alloc->store(-99, std::memory_order_release);
+    LARGE_INTEGER alloc{};
+    alloc.QuadPart = tc.alloc;
+    auto h = fstest::core::NtCreateFilePath(
+        prefix + L"\\alloc.bin",
+        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | DELETE |
+            SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, kShareAll, tc.disp, kSyncFile, nullptr, nullptr,
+        0u, &alloc);
+    ASSERT_EQ(h.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(h.status);
+    EXPECT_EQ(seen_alloc->load(std::memory_order_acquire), tc.alloc);
+    auto std_info = fstest::core::QueryStandardInfo(h.value->get());
+    ASSERT_EQ(std_info.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(std_info.status);
+    EXPECT_EQ(std_info.value->allocation_size.QuadPart, tc.alloc);
+    EXPECT_EQ(std_info.value->end_of_file.QuadPart, 0);
+  }
+  {
+    LARGE_INTEGER neg{};
+    neg.QuadPart = -1;
+    auto bad = fstest::core::NtCreateFilePath(
+        prefix + L"\\alloc_neg.bin",
+        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, FILE_ATTRIBUTE_NORMAL,
+        kShareAll, FILE_CREATE, kSyncFile, nullptr, nullptr, 0u, &neg);
+    EXPECT_EQ(bad.status, STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(bad.status);
+  }
+
+  // MAXIMUM_ALLOWED on a FILE_ATTRIBUTE_READONLY file narrows granted access,
+  // blocks writable NtCreateSection, allows read-only NtCreateSection, and
+  // allows a peer reader without FILE_SHARE_WRITE.
+  ASSERT_NE(::SetFileAttributesW(mount.Path(L"ro.bin").c_str(),
+                                 FILE_ATTRIBUTE_READONLY),
+            FALSE)
+      << FormatWin32Error(::GetLastError());
+  {
+    auto ro = fstest::core::NtCreateFilePath(
+        prefix + L"\\ro.bin", MAXIMUM_ALLOWED | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, kShareAll, FILE_OPEN, kSyncFile);
+    ASSERT_EQ(ro.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(ro.status);
+
+    const auto &ntdll = fstest::core::Ntdll();
+    ASSERT_NE(ntdll.NtQueryInformationFile, nullptr);
+    ASSERT_NE(ntdll.NtCreateSection, nullptr);
+    nt::IoStatusBlock iosb{};
+    nt::FileAccessInfo acc{};
+    ASSERT_EQ(ntdll.NtQueryInformationFile(
+                  ro.value->get(), &iosb, &acc, static_cast<ULONG>(sizeof(acc)),
+                  nt::FileInfoClass::FileAccessInformation),
+              STATUS_SUCCESS);
+    constexpr ACCESS_MASK kExpectedRo =
+        FILE_ALL_ACCESS &
+        ~static_cast<ACCESS_MASK>(FILE_WRITE_DATA | FILE_APPEND_DATA |
+                                  FILE_DELETE_CHILD);
+    EXPECT_EQ(acc.access_flags, kExpectedRo);
+
+    HANDLE raw_rw = nullptr;
+    const NTSTATUS rw_st =
+        ntdll.NtCreateSection(&raw_rw, SECTION_MAP_WRITE, nullptr, nullptr,
+                              PAGE_READWRITE, SEC_COMMIT, ro.value->get());
+    if (raw_rw != nullptr) {
+      ::CloseHandle(raw_rw);
+    }
+    EXPECT_EQ(rw_st, STATUS_ACCESS_DENIED)
+        << fstest::core::FormatNtStatus(rw_st);
+
+    HANDLE raw_ro = nullptr;
+    const NTSTATUS ro_st =
+        ntdll.NtCreateSection(&raw_ro, SECTION_MAP_READ, nullptr, nullptr,
+                              PAGE_READONLY, SEC_COMMIT, ro.value->get());
+    if (raw_ro != nullptr) {
+      ::CloseHandle(raw_ro);
+    }
+    EXPECT_EQ(ro_st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(ro_st);
+
+    auto peer = fstest::core::NtCreateFilePath(
+        prefix + L"\\ro.bin", FILE_READ_DATA | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_OPEN,
+        kSyncFile);
+    EXPECT_EQ(peer.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(peer.status);
+  }
+  {
+    auto mixed = fstest::core::NtCreateFilePath(
+        prefix + L"\\ro.bin", MAXIMUM_ALLOWED | FILE_WRITE_DATA | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, kShareAll, FILE_OPEN, kSyncFile);
+    EXPECT_EQ(mixed.status, STATUS_ACCESS_DENIED)
+        << fstest::core::FormatNtStatus(mixed.status);
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 }  // namespace

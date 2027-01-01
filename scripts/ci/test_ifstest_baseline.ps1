@@ -913,7 +913,7 @@ if (`$n -eq 1) {
     $memfsAuto = Resolve-IfsTestBaselineTarget -Path 'tests/ifstest/baselines/dokan_memfs.json' -Target '' -OsBuild 20348 -Arch 'x64'
     if ($memfsAuto.Target -ne 'memfs_drive' -or
         @($memfsAuto.ExpectedGroups).Count -ne 14 -or
-        @($memfsAuto.ActiveEntries.Keys).Count -ne 28 -or
+        @($memfsAuto.ActiveEntries.Keys).Count -ne 24 -or
         -not $memfsAuto.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
         -not $memfsAuto.ActiveEntries.Contains('FileInformation.EndOfFileInformationTest') -or
         -not $memfsAuto.ActiveEntries.Contains('CloseCleanupDelete.UpdateOnCloseTest') -or
@@ -927,15 +927,15 @@ if (`$n -eq 1) {
     if ($memfs2016.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
         $memfs2025.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
         $memfs26300.ActiveEntries.Contains('FileInformation.StatInformationTest') -or
-        @($memfs2016.ActiveEntries.Keys).Count -ne 27 -or
-        @($memfs2025.ActiveEntries.Keys).Count -ne 27) {
+        @($memfs2016.ActiveEntries.Keys).Count -ne 23 -or
+        @($memfs2025.ActiveEntries.Keys).Count -ne 23) {
         throw 'StatInformationTest os_min_build/os_max_build predicate failed'
     }
     if ($memfs2025.ActiveEntries.Contains('ChangeNotification.NotificationCleanupAttribTest') -or
         $memfs2025.ActiveEntries.Contains('CloseCleanupDelete.UpdateOnCloseDirTest') -or
         -not $memfs26300.ActiveEntries.Contains('ChangeNotification.NotificationCleanupAttribTest') -or
         -not $memfs26300.ActiveEntries.Contains('CloseCleanupDelete.UpdateOnCloseDirTest') -or
-        @($memfs26300.ActiveEntries.Keys).Count -ne 29) {
+        @($memfs26300.ActiveEntries.Keys).Count -ne 25) {
         throw "memfs_drive 26300 os_min_build=26300 predicate failed (count=$(@($memfs26300.ActiveEntries.Keys).Count))"
     }
     $memfsNotif = $memfs26300.ActiveEntries['ChangeNotification.NotificationCleanupAttribTest']

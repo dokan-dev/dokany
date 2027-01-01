@@ -86,25 +86,41 @@ static void MirrorLogCreateFlags(_In_ ULONG ShareAccess,
       FileAttributes, CreateDisposition, CreateOptions);
 }
 
+// NT/Win32 APIs declare read-only security-descriptor inputs as non-const
+// PSECURITY_DESCRIPTOR (PVOID); confine the cast to this helper and pass the
+// result only to APIs that do not mutate the descriptor.
+static PSECURITY_DESCRIPTOR MirrorAsReadOnlySd(_In_opt_ const VOID *Sd) {
+  return (PSECURITY_DESCRIPTOR)(ULONG_PTR)Sd;
+}
+
+typedef struct _MIRROR_BACKING_CREATE_ARGS {
+  POBJECT_ATTRIBUTES ObjectAttributes;
+  ACCESS_MASK Access;
+  PLARGE_INTEGER AllocationSize;
+  ULONG FileAttributes;
+  ULONG ShareAccess;
+  ULONG Disposition;
+  ULONG Options;
+  HANDLE OpenerToken;
+} MIRROR_BACKING_CREATE_ARGS;
+
 static NTSTATUS MirrorCreateBackingHandle(
-    _In_ POBJECT_ATTRIBUTES ObjectAttributes, _In_ ACCESS_MASK BackingAccess,
-    _In_ ULONG FileAttributes, _In_ ULONG ShareAccess,
-    _In_ ULONG BackingDisposition, _In_ ULONG BackingOptions,
-    _In_opt_ HANDLE OpenerToken, _Out_ PHANDLE OutHandle,
+    _In_ const MIRROR_BACKING_CREATE_ARGS *Args, _Out_ PHANDLE OutHandle,
     _Out_ PIO_STATUS_BLOCK OutIosb) {
   *OutHandle = INVALID_HANDLE_VALUE;
   ZeroMemory(OutIosb, sizeof(*OutIosb));
 
   MIRROR_IMPERSONATION imp;
-  NTSTATUS status = MirrorBeginImpersonation(OpenerToken, &imp);
+  NTSTATUS status = MirrorBeginImpersonation(Args->OpenerToken, &imp);
   if (!NT_SUCCESS(status)) {
     return status;
   }
 
   HANDLE handle = INVALID_HANDLE_VALUE;
-  status = NtCreateFile(&handle, BackingAccess, ObjectAttributes, OutIosb, NULL,
-                        FileAttributes, ShareAccess, BackingDisposition,
-                        BackingOptions, NULL, 0);
+  status = NtCreateFile(&handle, Args->Access, Args->ObjectAttributes, OutIosb,
+                        Args->AllocationSize, Args->FileAttributes,
+                        Args->ShareAccess, Args->Disposition, Args->Options,
+                        NULL, 0);
   MirrorEndImpersonation(&imp);
 
   if (NT_SUCCESS(status) && MirrorIsValidHandle(handle)) {
@@ -115,23 +131,111 @@ static NTSTATUS MirrorCreateBackingHandle(
   return status;
 }
 
-static BOOL MirrorDetermineIsDirectory(
+// Opens the backing NTFS handle while honoring
+// DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED: existing targets (including
+// FILE_SUPERSEDE, matching live NTFS on Windows 11 build 26300) proceed and
+// preserve their existing security descriptor, while requests that would create
+// a new object (or new alternate stream, rejected as FILE_CREATED in Dokan
+// 3.0.0) fail with Params->SdAssignStatus without creating an orphan (on a
+// concurrent FILE_SUPERSEDE unlink race, rollback of FILE_CREATED is
+// best-effort; see below).
+static NTSTATUS MirrorOpenBackingForCreate(
+    _In_ const DOKAN_CREATE_PARAMS *Params,
+    _In_ const MIRROR_BACKING_CREATE_ARGS *BaseArgs, _Out_ PHANDLE OutHandle,
+    _Out_ PIO_STATUS_BLOCK OutIosb) {
+  *OutHandle = INVALID_HANDLE_VALUE;
+  ZeroMemory(OutIosb, sizeof(*OutIosb));
+
+  if ((Params->Flags & DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED) == 0u) {
+    return MirrorCreateBackingHandle(BaseArgs, OutHandle, OutIosb);
+  }
+
+  const ULONG disp = Params->CreateDisposition;
+  const NTSTATUS sdStatus = Params->SdAssignStatus;
+  if (NT_SUCCESS(sdStatus)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (disp == FILE_CREATE) {
+    return sdStatus;
+  }
+  if (disp == FILE_OPEN_IF || disp == FILE_OVERWRITE_IF) {
+    MIRROR_BACKING_CREATE_ARGS args = *BaseArgs;
+    args.Disposition = (disp == FILE_OPEN_IF) ? FILE_OPEN : FILE_OVERWRITE;
+    const NTSTATUS status =
+        MirrorCreateBackingHandle(&args, OutHandle, OutIosb);
+    return (status == STATUS_OBJECT_NAME_NOT_FOUND) ? sdStatus : status;
+  }
+  if (disp != FILE_SUPERSEDE) {
+    return MirrorCreateBackingHandle(BaseArgs, OutHandle, OutIosb);
+  }
+  if ((Params->CreateOptions & FILE_DIRECTORY_FILE) != 0u) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  // FILE_SUPERSEDE has no non-creating disposition, so probe existence first
+  // under the opener's token before invoking FILE_SUPERSEDE.
+  OBJECT_ATTRIBUTES probeOa = *BaseArgs->ObjectAttributes;
+  probeOa.SecurityDescriptor = NULL;
+  MIRROR_BACKING_CREATE_ARGS probeArgs;
+  ZeroMemory(&probeArgs, sizeof(probeArgs));
+  probeArgs.ObjectAttributes = &probeOa;
+  probeArgs.Access = FILE_READ_ATTRIBUTES;
+  probeArgs.ShareAccess =
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  probeArgs.Disposition = FILE_OPEN;
+  probeArgs.Options = Params->CreateOptions &
+                      (FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT);
+  probeArgs.OpenerToken = BaseArgs->OpenerToken;
+
+  HANDLE probeHandle = INVALID_HANDLE_VALUE;
+  IO_STATUS_BLOCK probeIosb;
+  const NTSTATUS probeStatus =
+      MirrorCreateBackingHandle(&probeArgs, &probeHandle, &probeIosb);
+  if (NT_SUCCESS(probeStatus)) {
+    NtClose(probeHandle);
+  } else if (probeStatus == STATUS_OBJECT_NAME_NOT_FOUND) {
+    return sdStatus;
+  } else if (probeStatus != STATUS_ACCESS_DENIED &&
+             probeStatus != STATUS_SHARING_VIOLATION) {
+    return probeStatus;
+  }
+
+  const NTSTATUS status =
+      MirrorCreateBackingHandle(BaseArgs, OutHandle, OutIosb);
+  if (NT_SUCCESS(status) && OutIosb->Information == FILE_CREATED) {
+    // Concurrent unlink race (or probe denied on an absent target): best-effort
+    // delete the just-created file before closing. Note that
+    // FileDispositionInformation[Ex] requires DELETE on *OutHandle (not
+    // required by FILE_SUPERSEDE) and cannot remove FILE_ATTRIBUTE_READONLY
+    // files, so an orphan can remain in those cases.
+    (void)MirrorSetDispositionOnHandle(*OutHandle, FILE_DISPOSITION_DELETE);
+    NtClose(*OutHandle);
+    *OutHandle = INVALID_HANDLE_VALUE;
+    return sdStatus;
+  }
+  return status;
+}
+
+static BOOL MirrorQueryCreateStandardInfo(
     _In_ HANDLE Handle, _In_ LPCWSTR FileName, _In_opt_ HANDLE OpenerToken,
-    _In_ ULONG CreateOptions, _In_ const DOKAN_FILE_INFO *DokanFileInfo) {
+    _In_ ULONG CreateOptions, _In_ const DOKAN_FILE_INFO *DokanFileInfo,
+    _Inout_ DOKAN_CREATE_RESULT *Result) {
   if ((CreateOptions & FILE_DIRECTORY_FILE) != 0) {
     return TRUE;
   }
-  if ((CreateOptions & FILE_NON_DIRECTORY_FILE) != 0) {
-    return FALSE;
-  }
 
+  const BOOL forceFile = (CreateOptions & FILE_NON_DIRECTORY_FILE) != 0;
   IO_STATUS_BLOCK iosb;
   MIRROR_NT_FILE_STANDARD_INFORMATION stdInfo;
   ZeroMemory(&stdInfo, sizeof(stdInfo));
   NTSTATUS status =
       MirrorNtQueryInformationFile(Handle, &iosb, &stdInfo, sizeof(stdInfo),
                                    MIRROR_FILE_STANDARD_INFORMATION);
-  if (status == STATUS_ACCESS_DENIED) {
+  const BOOL queriedDirect = NT_SUCCESS(status);
+  // Fall back to a path-based reopen only when IsDirectory is still unknown;
+  // never publish optional HAS_SIZES from an unverified path-based reopen
+  // (which forces FILE_OPEN_REPARSE_POINT and could observe a replaced file).
+  if (status == STATUS_ACCESS_DENIED && !forceFile) {
     HANDLE transient = INVALID_HANDLE_VALUE;
     status = MirrorOpenTransientAttrHandle(FileName, OpenerToken, &transient);
     if (NT_SUCCESS(status)) {
@@ -141,10 +245,41 @@ static BOOL MirrorDetermineIsDirectory(
       NtClose(transient);
     }
   }
-  if (NT_SUCCESS(status)) {
-    return stdInfo.Directory != 0;
+  if (!NT_SUCCESS(status)) {
+    return forceFile ? FALSE : (DokanFileInfo->IsDirectory != 0);
   }
-  return DokanFileInfo->IsDirectory != 0;
+  const BOOL isDirectory = forceFile ? FALSE : (stdInfo.Directory != 0);
+  // Report raw non-negative AllocationSize (never DOKAN_ALLOCATION_SIZE_ZERO).
+  if (queriedDirect && !isDirectory && stdInfo.Directory == 0 &&
+      stdInfo.EndOfFile.QuadPart >= 0 && stdInfo.AllocationSize.QuadPart >= 0) {
+    Result->EndOfFile = stdInfo.EndOfFile;
+    Result->AllocationSize = stdInfo.AllocationSize;
+    Result->Flags |= DOKAN_CREATE_RESULT_HAS_SIZES;
+  }
+  return isDirectory;
+}
+
+static BOOL MirrorIsExecuteOnly(_In_ BOOL HasGrantedAccess,
+                                _In_ ACCESS_MASK GrantedAccess,
+                                _In_ ACCESS_MASK DesiredAccess) {
+  if (HasGrantedAccess) {
+    return (GrantedAccess & FILE_EXECUTE) != 0 &&
+           (GrantedAccess & FILE_READ_DATA) == 0;
+  }
+  return (DesiredAccess & FILE_EXECUTE) != 0 &&
+         (DesiredAccess &
+          (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL | MAXIMUM_ALLOWED)) == 0;
+}
+
+static void MirrorCloseAbortedCreateHandle(_In_ HANDLE Handle,
+                                           _In_ ULONG BackingOptions,
+                                           _In_ ULONG_PTR CreateInfo) {
+  if (CreateInfo == FILE_CREATED) {
+    (void)MirrorSetDispositionOnHandle(Handle, FILE_DISPOSITION_DELETE);
+  } else if ((BackingOptions & FILE_DELETE_ON_CLOSE) != 0) {
+    (void)MirrorSetDispositionOnHandle(Handle, FILE_DISPOSITION_ON_CLOSE);
+  }
+  NtClose(Handle);
 }
 
 // Matches the mount root L"\\" and its default directory index aliases
@@ -164,25 +299,33 @@ static BOOL MirrorIsMountRootPath(_In_ LPCWSTR FileName) {
 }
 
 // Dokan contract (ZwCreateFile):
-// - Populate DokanFileInfo->IsDirectory and DokanFileInfo->Context on success.
-// - For FILE_OPEN_IF, FILE_OVERWRITE_IF, and FILE_SUPERSEDE, return
-//   STATUS_OBJECT_NAME_COLLISION (NOT STATUS_SUCCESS) when an existing object
-//   was opened/overwritten so Dokan reports FILE_OPENED / FILE_OVERWRITTEN /
-//   FILE_SUPERSEDED (and Win32 GetLastError() == ERROR_ALREADY_EXISTS).
+// - Return STATUS_SUCCESS on every successful open or create and populate
+//   Result->Information (with DOKAN_CREATE_RESULT_HAS_INFORMATION),
+//   Result->GrantedAccess (with DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS, only on
+//   MAXIMUM_ALLOWED opens), and raw non-negative Result->{EndOfFile,
+//   AllocationSize} (with DOKAN_CREATE_RESULT_HAS_SIZES) for non-directory
+//   opens, alongside DokanFileInfo->IsDirectory and DokanFileInfo->Context.
+// - Forward Params->AllocationSize to backing NtCreateFile and honor
+//   DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED (allowing existing-object opens,
+//   including FILE_SUPERSEDE, while returning Params->SdAssignStatus instead of
+//   creating a new object).
 // - Guard the mount root L"\\" (and its $INDEX_ALLOCATION aliases) against
 //   FILE_DELETE_ON_CLOSE upfront and forward FILE_DELETE_ON_CLOSE directly to
 //   backing NTFS so NTFS enforces read-only, overwrite, supersede, and
 //   zero-orphan creation rules atomically and deletes when MirrorCleanup closes
 //   ctx->Handle.
 static NTSTATUS DOKAN_CALLBACK
-MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
-                 ACCESS_MASK DesiredAccess, ULONG FileAttributes,
-                 ULONG ShareAccess, ULONG CreateDisposition,
-                 ULONG CreateOptions, PDOKAN_FILE_INFO DokanFileInfo) {
+MirrorCreateFile(LPCWSTR FileName, const DOKAN_CREATE_PARAMS *Params,
+                 DOKAN_CREATE_RESULT *Result, DOKAN_FILE_INFO *DokanFileInfo) {
+  const ACCESS_MASK desiredAccess = Params->DesiredAccess;
+  const ULONG createOptions = Params->CreateOptions;
   // Defensive-only: dokan3.sys rejects FILE_OPEN_BY_FILE_ID with
   // STATUS_NOT_IMPLEMENTED before dispatching IRP_MJ_CREATE to user mode.
-  if ((CreateOptions & FILE_OPEN_BY_FILE_ID) != 0) {
+  if ((createOptions & FILE_OPEN_BY_FILE_ID) != 0) {
     return STATUS_NOT_IMPLEMENTED;
+  }
+  if (Params->AllocationSize.QuadPart < 0) {
+    return STATUS_INVALID_PARAMETER;
   }
 
   MIRROR_NT_PATH ntPath;
@@ -195,22 +338,22 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
 
   MirrorDbgPrint(L"CreateFile : %ls\n", ntPath.Buffer);
   MirrorPrintUserName(DokanFileInfo);
-  MirrorLogCreateFlags(ShareAccess, DesiredAccess, FileAttributes,
-                       CreateDisposition, CreateOptions);
+  MirrorLogCreateFlags(Params->ShareAccess, desiredAccess,
+                       Params->FileAttributes, Params->CreateDisposition,
+                       createOptions);
 
-  if ((CreateOptions & FILE_DELETE_ON_CLOSE) != 0 &&
+  if ((createOptions & FILE_DELETE_ON_CLOSE) != 0 &&
       MirrorIsMountRootPath(FileName)) {
     MirrorFreeNtPath(&ntPath);
     return STATUS_CANNOT_DELETE;
   }
 
-  PSECURITY_DESCRIPTOR sd = NULL;
-  if (SecurityContext != NULL) {
-    sd = SecurityContext->AccessState.SecurityDescriptor;
-  }
+  const VOID *sd = (Params->SecurityContext != NULL)
+                       ? Params->SecurityContext->AccessState.SecurityDescriptor
+                       : NULL;
   OBJECT_ATTRIBUTES oa;
   InitializeObjectAttributes(&oa, &ntPath.Us, MirrorGetObjectAttributesFlags(),
-                             NULL, sd);
+                             NULL, MirrorAsReadOnlySd(sd));
 
   // Strip kernel-only oplock flags (dokan3.sys owns oplocks on the virtual
   // FCB), but forward FILE_DELETE_ON_CLOSE directly to backing NTFS so
@@ -218,12 +361,12 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
   // absent-create checks run atomically under NTFS's lock without TOCTOU,
   // orphan files, or premature truncation, and deletion triggers on NtClose in
   // MirrorCleanup.
-  ULONG backingOptions = CreateOptions & FILE_VALID_OPTION_FLAGS;
+  ULONG backingOptions = createOptions & FILE_VALID_OPTION_FLAGS;
   backingOptions &=
       ~(ULONG)(FILE_COMPLETE_IF_OPLOCKED | FILE_OPEN_REQUIRING_OPLOCK |
                FILE_RESERVE_OPFILTER);
 
-  if ((DesiredAccess & SYNCHRONIZE) != 0 &&
+  if ((desiredAccess & SYNCHRONIZE) != 0 &&
       (backingOptions & FILE_SYNCHRONOUS_IO_ALERT) == 0) {
     backingOptions |= FILE_SYNCHRONOUS_IO_NONALERT;
   }
@@ -236,7 +379,9 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
   // forwards post-mapping DesiredAccess, strip FILE_APPEND_DATA on backing
   // FILE_NO_INTERMEDIATE_BUFFERING opens (explicit caller FILE_APPEND_DATA
   // with FILE_NO_INTERMEDIATE_BUFFERING is already rejected before dokan3.sys).
-  ACCESS_MASK backingAccess = DesiredAccess;
+  // On MAXIMUM_ALLOWED opens, NTFS still grants FILE_APPEND_DATA when the DACL
+  // permits it.
+  ACCESS_MASK backingAccess = desiredAccess;
   if ((backingOptions & FILE_NO_INTERMEDIATE_BUFFERING) != 0) {
     backingAccess &= ~(ACCESS_MASK)FILE_APPEND_DATA;
   }
@@ -253,20 +398,28 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
     }
   }
 
-  // Allocate MIRROR_HANDLE_CONTEXT before opening the backing handle so no
-  // post-open failure path can close an opened FILE_DELETE_ON_CLOSE handle
-  // (which would delete an existing backing file on OOM) or orphan a new file.
+  // Allocate MIRROR_HANDLE_CONTEXT before opening the backing handle so OOM
+  // never closes an opened FILE_DELETE_ON_CLOSE handle or orphans a new file.
   ctx = (PMIRROR_HANDLE_CONTEXT)malloc(sizeof(MIRROR_HANDLE_CONTEXT));
   if (ctx == NULL) {
     status = STATUS_INSUFFICIENT_RESOURCES;
     goto fail;
   }
 
+  LARGE_INTEGER allocSize = Params->AllocationSize;
+  MIRROR_BACKING_CREATE_ARGS createArgs;
+  createArgs.ObjectAttributes = &oa;
+  createArgs.Access = backingAccess;
+  createArgs.AllocationSize = (allocSize.QuadPart > 0) ? &allocSize : NULL;
+  createArgs.FileAttributes = Params->FileAttributes;
+  createArgs.ShareAccess = Params->ShareAccess;
+  createArgs.Disposition = Params->CreateDisposition;
+  createArgs.Options = backingOptions;
+  createArgs.OpenerToken = openerToken;
+
   HANDLE handle = INVALID_HANDLE_VALUE;
   IO_STATUS_BLOCK iosb;
-  status = MirrorCreateBackingHandle(
-      &oa, backingAccess, FileAttributes, ShareAccess, CreateDisposition,
-      backingOptions, openerToken, &handle, &iosb);
+  status = MirrorOpenBackingForCreate(Params, &createArgs, &handle, &iosb);
   if (!NT_SUCCESS(status)) {
     MirrorDbgPrint(L"\tNtCreateFile error = 0x%08lx\n\n",
                    (unsigned long)status);
@@ -275,17 +428,23 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
 
   // Capture backing volume serial + 128-bit file ID and actual NTFS-granted
   // rights immediately on the opened handle so PagingIo write/EOF-clamp
-  // verification and execute-only SEC_IMAGE backup reads use real NTFS
-  // identity and grants.
+  // verification, execute-only SEC_IMAGE backup reads, and mandatory
+  // MAXIMUM_ALLOWED GrantedAccess reporting use real NTFS identity and grants.
+  ACCESS_MASK grantedAccess = 0;
+  const NTSTATUS grantStatus = MirrorQueryGrantedAccess(handle, &grantedAccess);
+  const BOOL hasGrantedAccess = NT_SUCCESS(grantStatus);
+  const BOOL wantsMaxAllowed = (desiredAccess & MAXIMUM_ALLOWED) != 0;
+  if (wantsMaxAllowed && !hasGrantedAccess) {
+    MirrorCloseAbortedCreateHandle(handle, backingOptions, iosb.Information);
+    status = grantStatus;
+    goto fail;
+  }
+
   MIRROR_NT_FILE_ID_INFORMATION fileIdentity;
   BOOL hasFileIdentity =
       NT_SUCCESS(MirrorQueryFileIdentity(handle, &fileIdentity));
-  ACCESS_MASK grantedAccess = 0;
-  BOOL hasGrantedAccess =
-      NT_SUCCESS(MirrorQueryGrantedAccess(handle, &grantedAccess));
-
-  BOOL isDirectory = MirrorDetermineIsDirectory(handle, FileName, openerToken,
-                                                CreateOptions, DokanFileInfo);
+  BOOL isDirectory = MirrorQueryCreateStandardInfo(
+      handle, FileName, openerToken, createOptions, DokanFileInfo, Result);
 
   ZeroMemory(ctx, sizeof(*ctx));
   InitializeSRWLock(&ctx->HandleLock);
@@ -295,34 +454,24 @@ MirrorCreateFile(LPCWSTR FileName, PDOKAN_IO_SECURITY_CONTEXT SecurityContext,
   ctx->FileIdentity = fileIdentity;
   ctx->IsDirectory = isDirectory;
   ctx->Synchronous = synchronous;
-  ctx->NoBuffering = (CreateOptions & FILE_NO_INTERMEDIATE_BUFFERING) != 0;
+  ctx->NoBuffering = (createOptions & FILE_NO_INTERMEDIATE_BUFFERING) != 0;
   ctx->OpenedDeleteOnClose = (backingOptions & FILE_DELETE_ON_CLOSE) != 0;
-  if (hasGrantedAccess) {
-    ctx->ExecuteOnly = (grantedAccess & FILE_EXECUTE) != 0 &&
-                       (grantedAccess & FILE_READ_DATA) == 0;
-  } else {
-    ctx->ExecuteOnly = (DesiredAccess & FILE_EXECUTE) != 0 &&
-                       (DesiredAccess & (FILE_READ_DATA | GENERIC_READ |
-                                         GENERIC_ALL | MAXIMUM_ALLOWED)) == 0;
+  ctx->ExecuteOnly =
+      MirrorIsExecuteOnly(hasGrantedAccess, grantedAccess, desiredAccess);
+
+  Result->Information = (ULONG)iosb.Information;
+  Result->Flags |= DOKAN_CREATE_RESULT_HAS_INFORMATION;
+  if (wantsMaxAllowed) {
+    Result->GrantedAccess = grantedAccess;
+    Result->Flags |= DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS;
   }
 
   DokanFileInfo->IsDirectory = (UCHAR)(isDirectory != FALSE);
   DokanFileInfo->Context = (ULONG64)(ULONG_PTR)ctx;
 
-  if ((CreateDisposition == FILE_OPEN_IF ||
-       CreateDisposition == FILE_OVERWRITE_IF ||
-       CreateDisposition == FILE_SUPERSEDE) &&
-      iosb.Information != FILE_CREATED) {
-    MirrorDbgPrint(L"\tOpened existing object (info=%llu)\n\n",
-                   (unsigned long long)iosb.Information);
-    status = STATUS_OBJECT_NAME_COLLISION;
-  } else {
-    MirrorDbgPrint(L"\n");
-    status = STATUS_SUCCESS;
-  }
-
+  MirrorDbgPrint(L"\tCreate succeeded (info=%lu)\n\n", Result->Information);
   MirrorFreeNtPath(&ntPath);
-  return status;
+  return STATUS_SUCCESS;
 
 fail:
   if (ctx != NULL) {
@@ -1620,12 +1769,12 @@ static void MirrorLogSecurityFlags(_In_ SECURITY_INFORMATION SecInfo) {
 //   queries (such as DuplicateHandle / ObGetObjectSecurity) on handles opened
 //   without READ_CONTROL.
 static NTSTATUS DOKAN_CALLBACK MirrorGetFileSecurity(
-    LPCWSTR FileName, PSECURITY_INFORMATION SecurityInformation,
+    LPCWSTR FileName, SECURITY_INFORMATION SecurityInformation,
     PSECURITY_DESCRIPTOR SecurityDescriptor, ULONG BufferLength,
     PULONG LengthNeeded, const DOKAN_FILE_INFO *DokanFileInfo) {
   *LengthNeeded = 0;
   PMIRROR_HANDLE_CONTEXT ctx = MirrorGetContext(DokanFileInfo);
-  SECURITY_INFORMATION secInfo = *SecurityInformation;
+  SECURITY_INFORMATION secInfo = SecurityInformation;
 
   MirrorDbgPrint(L"GetFileSecurity %ls\n", FileName);
   MirrorLogSecurityFlags(secInfo);
@@ -1698,8 +1847,8 @@ static NTSTATUS DOKAN_CALLBACK MirrorGetFileSecurity(
 // transient fallback so handle WRITE_DAC / WRITE_OWNER / ACCESS_SYSTEM_SECURITY
 // access rights are strictly enforced.
 static NTSTATUS DOKAN_CALLBACK MirrorSetFileSecurity(
-    LPCWSTR FileName, PSECURITY_INFORMATION SecurityInformation,
-    PSECURITY_DESCRIPTOR SecurityDescriptor, ULONG SecurityDescriptorLength,
+    LPCWSTR FileName, SECURITY_INFORMATION SecurityInformation,
+    const VOID *SecurityDescriptor, ULONG SecurityDescriptorLength,
     const DOKAN_FILE_INFO *DokanFileInfo) {
   UNREFERENCED_PARAMETER(SecurityDescriptorLength);
 
@@ -1725,8 +1874,8 @@ static NTSTATUS DOKAN_CALLBACK MirrorSetFileSecurity(
   status = STATUS_INVALID_HANDLE;
   AcquireSRWLockShared(&ctx->HandleLock);
   if (MirrorIsValidHandle(ctx->Handle)) {
-    status = NtSetSecurityObject(ctx->Handle, *SecurityInformation,
-                                 SecurityDescriptor);
+    status = NtSetSecurityObject(ctx->Handle, SecurityInformation,
+                                 MirrorAsReadOnlySd(SecurityDescriptor));
   }
   ReleaseSRWLockShared(&ctx->HandleLock);
   MirrorEndImpersonation(&imp);

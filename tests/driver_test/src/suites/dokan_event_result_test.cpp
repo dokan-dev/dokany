@@ -95,10 +95,12 @@ struct DispatchStubState {
   int event_completion_calls = 0;
   int release_open_info_calls = 0;
   int spy_get_security_calls = 0;
+  SECURITY_INFORMATION last_get_security_info = 0u;
   NTSTATUS spy_get_security_status = STATUS_SUCCESS;
   ULONG spy_get_security_needed = 0u;
   bool spy_get_security_write_needed = false;
   int spy_set_security_calls = 0;
+  SECURITY_INFORMATION last_set_security_info = 0u;
   const void *last_set_security_sd = nullptr;
   ULONG last_set_security_len = 0;
   int spy_move_file_calls = 0;
@@ -127,6 +129,8 @@ struct DispatchStubState {
   int batch_use_after_recycle = 0;
   std::vector<PDOKAN_IO_EVENT> pushed_events;
   std::vector<PDOKAN_OPEN_INFO> pushed_open_infos;
+  std::vector<std::unique_ptr<DOKAN_OPEN_INFO>> owned_open_infos;
+  int open_requestor_token_calls = 0;
   PDOKAN_OPEN_INFO last_released_open_info = nullptr;
   std::vector<std::wstring> released_devices;
   std::vector<std::pair<PDOKAN_INSTANCE, DWORD>> failed_instances;
@@ -222,22 +226,25 @@ class ScopedSecurityHarness {
   DOKAN_IO_EVENT io_event_{};
 };
 
-NTSTATUS DOKAN_CALLBACK SpyGetFileSecurity(LPCWSTR, PSECURITY_INFORMATION,
+NTSTATUS DOKAN_CALLBACK SpyGetFileSecurity(LPCWSTR,
+                                           SECURITY_INFORMATION sec_info,
                                            PSECURITY_DESCRIPTOR, ULONG,
                                            PULONG length_needed,
                                            const DOKAN_FILE_INFO *) {
   ++g_stub.spy_get_security_calls;
+  g_stub.last_get_security_info = sec_info;
   if (g_stub.spy_get_security_write_needed && length_needed != nullptr) {
     *length_needed = g_stub.spy_get_security_needed;
   }
   return g_stub.spy_get_security_status;
 }
 
-NTSTATUS DOKAN_CALLBACK SpySetFileSecurity(LPCWSTR, PSECURITY_INFORMATION,
-                                           PSECURITY_DESCRIPTOR sd,
-                                           ULONG buffer_length,
+NTSTATUS DOKAN_CALLBACK SpySetFileSecurity(LPCWSTR,
+                                           SECURITY_INFORMATION sec_info,
+                                           const VOID *sd, ULONG buffer_length,
                                            const DOKAN_FILE_INFO *) {
   ++g_stub.spy_set_security_calls;
+  g_stub.last_set_security_info = sec_info;
   g_stub.last_set_security_sd = sd;
   g_stub.last_set_security_len = buffer_length;
   return STATUS_SUCCESS;
@@ -380,6 +387,33 @@ VOID ReleaseDokanOpenInfo(PDOKAN_IO_EVENT IoEvent) {
   if (g_stub.release_open_info_clears_ptr && IoEvent != nullptr) {
     IoEvent->DokanOpenInfo = nullptr;
   }
+}
+
+VOID CheckFileName(LPWSTR FileName) {
+  if (FileName == nullptr) {
+    return;
+  }
+  size_t len = wcslen(FileName);
+  if (len >= 2 && FileName[0] == L'\\' && FileName[1] == L'\\') {
+    std::memmove(FileName, FileName + 1, len * sizeof(WCHAR));
+    --len;
+  }
+  if (len > 2 && FileName[len - 1] == L'\\') {
+    FileName[len - 1] = L'\0';
+  }
+}
+
+HANDLE DokanOpenRequestorTokenForEvent(_In_ PDOKAN_IO_EVENT) {
+  ++g_stub.open_requestor_token_calls;
+  return INVALID_HANDLE_VALUE;
+}
+
+PDOKAN_OPEN_INFO PopFileOpenInfo() {
+  auto info = std::make_unique<DOKAN_OPEN_INFO>();
+  std::memset(info.get(), 0, sizeof(*info));
+  PDOKAN_OPEN_INFO raw = info.get();
+  g_stub.owned_open_infos.push_back(std::move(info));
+  return raw;
 }
 
 VOID PushFileOpenInfo(PDOKAN_OPEN_INFO OpenInfo) {
@@ -803,6 +837,10 @@ TEST(DokanEventResultSuite, DispatchQuerySecurityOverflowUsesLengthNeededArm) {
 
     DispatchQuerySecurity(&harness.io_event());
     EXPECT_EQ(g_stub.spy_get_security_calls, 1);
+    EXPECT_EQ(g_stub.last_get_security_info,
+              static_cast<SECURITY_INFORMATION>(OWNER_SECURITY_INFORMATION |
+                                                GROUP_SECURITY_INFORMATION |
+                                                DACL_SECURITY_INFORMATION));
     EXPECT_EQ(g_stub.event_completion_calls, 1);
     ASSERT_NE(harness.io_event().EventResult, nullptr);
     const EVENT_INFORMATION *res = harness.io_event().EventResult;
@@ -1711,12 +1749,14 @@ TEST(DokanEventResultSuite, DecodeEventContextPayloadsWithExtendedHeaderSize) {
     EXPECT_EQ(sec.AccessState.SecurityDescriptor, craw + 136u);
     EXPECT_EQ(sec.AccessState.ObjectName.Length, 4u);
     EXPECT_EQ(sec.AccessState.ObjectName.MaximumLength, 12u);
-    EXPECT_EQ(reinterpret_cast<uint8_t *>(sec.AccessState.ObjectName.Buffer),
-              craw + 164u);
+    EXPECT_EQ(
+        reinterpret_cast<const uint8_t *>(sec.AccessState.ObjectName.Buffer),
+        craw + 164u);
     EXPECT_EQ(sec.AccessState.ObjectType.Length, 8u);
     EXPECT_EQ(sec.AccessState.ObjectType.MaximumLength, 12u);
-    EXPECT_EQ(reinterpret_cast<uint8_t *>(sec.AccessState.ObjectType.Buffer),
-              craw + 180u);
+    EXPECT_EQ(
+        reinterpret_cast<const uint8_t *>(sec.AccessState.ObjectType.Buffer),
+        craw + 180u);
     ASSERT_EQ(reinterpret_cast<uint8_t *>(file_name), craw + 192u);
     EXPECT_STREQ(file_name, L"\\a.txt");
 
@@ -2019,6 +2059,8 @@ TEST(DokanEventResultSuite, DecodeEventContextPayloadsWithExtendedHeaderSize) {
       EXPECT_EQ(g_stub.completed_status, expected_status);
       EXPECT_EQ(g_stub.spy_set_security_calls, expected_calls);
       if (expected_calls == 1) {
+        EXPECT_EQ(g_stub.last_set_security_info,
+                  static_cast<SECURITY_INFORMATION>(DACL_SECURITY_INFORMATION));
         EXPECT_EQ(g_stub.last_set_security_sd, sraw + off);
         EXPECT_EQ(g_stub.last_set_security_len, len);
       }
@@ -9049,6 +9091,645 @@ TEST(DokanEventResultSuite, DecodeMountPointListRejectsMalformedWireBuffers) {
     nul_unc.unc_name = std::wstring(L"\\s\0h", 4u);
     expect_invalid("embedded_nul_unc_name",
                    PackSyntheticMountPointList({nul_unc}), TRUE);
+  }
+}
+
+struct CreateSpyCall {
+  std::wstring path;
+  DOKAN_CREATE_PARAMS params{};
+  bool has_sec = false;
+  DOKAN_IO_SECURITY_CONTEXT sec{};
+  DOKAN_CREATE_RESULT initial_result{};
+  DOKAN_FILE_INFO initial_info{};
+};
+
+struct CreateSpyTeardown {
+  bool is_cleanup = false;
+  std::wstring path;
+  DOKAN_FILE_INFO info{};
+};
+
+struct CreateSpyPlan {
+  NTSTATUS probe_status = STATUS_SUCCESS;
+  ULONG64 probe_ctx = 0xC001ULL;
+  ULONG probe_flags =
+      DOKAN_CREATE_RESULT_HAS_INFORMATION | DOKAN_CREATE_RESULT_HAS_SIZES;
+  ULONG probe_info = FILE_OPENED;
+  ACCESS_MASK probe_granted = 0u;
+  LONGLONG probe_eof = 123;
+  LONGLONG probe_alloc = 4096;
+
+  NTSTATUS main_status = STATUS_SUCCESS;
+  ULONG64 main_ctx = 0xA001ULL;
+  UCHAR main_is_dir = FALSE;
+  ULONG main_flags = 0u;
+  ULONG main_info = 0u;
+  ACCESS_MASK main_granted = 0u;
+  LONGLONG main_eof = 0;
+  LONGLONG main_alloc = 0;
+  bool override_main_struct_size = false;
+  ULONG main_struct_size = 0u;
+
+  std::vector<CreateSpyCall> calls;
+  std::vector<CreateSpyTeardown> teardowns;
+};
+
+CreateSpyPlan *SpyPlanFromInfo(const DOKAN_FILE_INFO *info) {
+  return reinterpret_cast<CreateSpyPlan *>(
+      static_cast<uintptr_t>(info->DokanOptions->GlobalContext));
+}
+
+NTSTATUS DOKAN_CALLBACK SpyCreate(LPCWSTR path,
+                                  const DOKAN_CREATE_PARAMS *params,
+                                  DOKAN_CREATE_RESULT *result,
+                                  DOKAN_FILE_INFO *info) {
+  CreateSpyPlan *plan = SpyPlanFromInfo(info);
+  CreateSpyCall rec;
+  rec.path = path != nullptr ? path : L"";
+  rec.params = *params;
+  if (params->SecurityContext != nullptr) {
+    rec.has_sec = true;
+    rec.sec = *params->SecurityContext;
+  }
+  rec.initial_result = *result;
+  rec.initial_info = *info;
+  plan->calls.push_back(std::move(rec));
+
+  if ((info->Flags & DOKAN_FILE_INFO_FLAG_CHILD_PROBE) != 0u) {
+    info->Context = plan->probe_ctx;
+    result->Flags = plan->probe_flags;
+    result->Information = plan->probe_info;
+    result->GrantedAccess = plan->probe_granted;
+    result->EndOfFile.QuadPart = plan->probe_eof;
+    result->AllocationSize.QuadPart = plan->probe_alloc;
+    return plan->probe_status;
+  }
+  info->Context = plan->main_ctx;
+  info->IsDirectory = plan->main_is_dir;
+  if (plan->override_main_struct_size) {
+    result->StructSize = plan->main_struct_size;
+  }
+  result->Flags = plan->main_flags;
+  result->Information = plan->main_info;
+  result->GrantedAccess = plan->main_granted;
+  result->EndOfFile.QuadPart = plan->main_eof;
+  result->AllocationSize.QuadPart = plan->main_alloc;
+  return plan->main_status;
+}
+
+void DOKAN_CALLBACK SpyCreateCleanup(LPCWSTR path,
+                                     const DOKAN_FILE_INFO *info) {
+  SpyPlanFromInfo(info)->teardowns.push_back(
+      CreateSpyTeardown{true, path != nullptr ? path : L"", *info});
+}
+
+void DOKAN_CALLBACK SpyCreateClose(LPCWSTR path, const DOKAN_FILE_INFO *info) {
+  SpyPlanFromInfo(info)->teardowns.push_back(
+      CreateSpyTeardown{false, path != nullptr ? path : L"", *info});
+}
+
+NTSTATUS DOKAN_CALLBACK SpySetValidDataLength(LPCWSTR, LONGLONG,
+                                              const DOKAN_FILE_INFO *) {
+  return STATUS_SUCCESS;
+}
+
+class ScopedDispatchCreateHarness {
+ public:
+  ScopedDispatchCreateHarness(std::wstring_view path, CreateSpyPlan *plan,
+                              bool include_sd = false) {
+    DokanFilenameTableInit(&instance_.FileNameTable, /*CaseSensitive=*/FALSE,
+                           /*UseAltStream=*/FALSE, nullptr);
+    table_ok_ = DokanOpenTableInit(&instance_.OpenTable) != FALSE;
+
+    options_.StructSize = sizeof(options_);
+    options_.GlobalContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(plan));
+    ops_.StructSize = sizeof(ops_);
+    ops_.ZwCreateFile = SpyCreate;
+    ops_.Cleanup = SpyCreateCleanup;
+    ops_.CloseFile = SpyCreateClose;
+
+    instance_.DokanOptions = &options_;
+    instance_.DokanOperations = &ops_;
+
+    constexpr ULONG kHdr = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+    constexpr ULONG kSdLen =
+        static_cast<ULONG>(sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+    const ULONG sd_off = include_sd ? kHdr : 0u;
+    const ULONG name_off = include_sd ? ((kHdr + kSdLen + 7u) & ~7u) : kHdr;
+    const ULONG name_bytes = static_cast<ULONG>(path.size() * sizeof(WCHAR));
+    const ULONG total =
+        (name_off + name_bytes + static_cast<ULONG>(sizeof(WCHAR)) + 7u) & ~7u;
+    frame_words_.assign(total / sizeof(uint64_t), 0u);
+    auto *raw = reinterpret_cast<uint8_t *>(frame_words_.data());
+    auto *ctx = reinterpret_cast<EVENT_CONTEXT *>(raw);
+    ctx->HeaderSize = static_cast<USHORT>(kHdr);
+    ctx->Length = total;
+    ctx->MajorFunction = IRP_MJ_CREATE;
+    ctx->SerialNumber = 501u;
+    ctx->ProcessId = 4242u;
+    if (include_sd) {
+      SECURITY_DESCRIPTOR_RELATIVE sd{};
+      sd.Revision = SECURITY_DESCRIPTOR_REVISION;
+      sd.Control = SE_SELF_RELATIVE;
+      std::memcpy(raw + sd_off, &sd, sizeof(sd));
+      ctx->Operation.Create.SecurityContext.AccessState
+          .SecurityDescriptorOffset = sd_off;
+      ctx->Operation.Create.SecurityDescriptorLength = kSdLen;
+    }
+    std::memcpy(raw + name_off, path.data(), name_bytes);
+    ctx->Operation.Create.FileNameOffset = name_off;
+    ctx->Operation.Create.FileNameLength = name_bytes;
+    ctx->Operation.Create.FcbId = 99u;
+    ctx->Operation.Create.ShareAccess =
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+    io_event_.DokanInstance = &instance_;
+    io_event_.EventContext = ctx;
+    io_event_.DokanFileInfo.StructSize = sizeof(DOKAN_FILE_INFO);
+    io_event_.DokanFileInfo.DokanContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&io_event_));
+    io_event_.DokanFileInfo.ProcessId = ctx->ProcessId;
+    io_event_.DokanFileInfo.DokanOptions = &options_;
+  }
+
+  ~ScopedDispatchCreateHarness() {
+    if (io_event_.EventResult != nullptr &&
+        io_event_.EventResult->Context != 0u && table_ok_) {
+      static_cast<void>(DokanOpenTableTakeForClose(
+          &instance_.OpenTable, io_event_.EventResult->Context, 4242u));
+    }
+    if (io_event_.DokanOpenInfo != nullptr) {
+      DokanFilenameTableDetach(&instance_.FileNameTable,
+                               &io_event_.DokanOpenInfo->NameSlot);
+      io_event_.DokanOpenInfo = nullptr;
+    }
+    FreeResult(&io_event_);
+    if (table_ok_) {
+      DokanOpenTableDestroy(&instance_.OpenTable, nullptr);
+    }
+    DokanFilenameTableDestroy(&instance_.FileNameTable);
+  }
+
+  ScopedDispatchCreateHarness(const ScopedDispatchCreateHarness &) = delete;
+  ScopedDispatchCreateHarness &operator=(const ScopedDispatchCreateHarness &) =
+      delete;
+
+  bool ok() const noexcept { return table_ok_; }
+  EVENT_CONTEXT &ctx() noexcept {
+    return *reinterpret_cast<EVENT_CONTEXT *>(frame_words_.data());
+  }
+  DOKAN_OPERATIONS &ops() noexcept { return ops_; }
+  DOKAN_IO_EVENT &io_event() noexcept { return io_event_; }
+
+ private:
+  bool table_ok_ = false;
+  DOKAN_OPTIONS options_{};
+  DOKAN_OPERATIONS ops_{};
+  DOKAN_INSTANCE instance_{};
+  std::vector<uint64_t> frame_words_;
+  DOKAN_IO_EVENT io_event_{};
+};
+
+void ExpectZeroCreateResultBody(const DOKAN_CREATE_RESULT &res) {
+  EXPECT_EQ(res.StructSize, sizeof(DOKAN_CREATE_RESULT));
+  EXPECT_EQ(res.Flags, 0u);
+  EXPECT_EQ(res.Information, 0u);
+  EXPECT_EQ(res.GrantedAccess, 0u);
+  EXPECT_EQ(res.EndOfFile.QuadPart, 0);
+  EXPECT_EQ(res.AllocationSize.QuadPart, 0);
+}
+
+void ExpectSpyTeardownPair(const std::vector<CreateSpyTeardown> &teardowns,
+                           std::wstring_view expected_path,
+                           ULONG64 expected_ctx, ULONG64 expected_fcb_id,
+                           ULONG expected_flags) {
+  ASSERT_EQ(teardowns.size(), 2u);
+  EXPECT_TRUE(teardowns[0].is_cleanup);
+  EXPECT_FALSE(teardowns[1].is_cleanup);
+  for (const CreateSpyTeardown &td : teardowns) {
+    EXPECT_EQ(td.path, expected_path);
+    EXPECT_EQ(td.info.StructSize, sizeof(DOKAN_FILE_INFO));
+    EXPECT_EQ(td.info.Context, expected_ctx);
+    EXPECT_EQ(td.info.FcbId, expected_fcb_id);
+    EXPECT_EQ(td.info.Flags, expected_flags);
+    EXPECT_EQ(td.info.DokanContext, 0u);
+    EXPECT_EQ(td.info.DeletePending, FALSE);
+    EXPECT_EQ(td.info.CaseSensitive, FALSE);
+    EXPECT_EQ(td.info.ProcessId, 4242u);
+  }
+}
+
+void ConfigureTargetDirMaxAllowed(EVENT_CONTEXT *ctx) {
+  ctx->Flags = SL_OPEN_TARGET_DIRECTORY;
+  auto &cr = ctx->Operation.Create;
+  cr.CreateOptions = (static_cast<ULONG>(FILE_OPEN_IF) << 24u) |
+                     FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE |
+                     FILE_OPEN_REPARSE_POINT;
+  cr.FileAttributes = FILE_ATTRIBUTE_HIDDEN;
+  cr.AllocationSize.QuadPart = 8192;
+  cr.SecurityContext.DesiredAccess = MAXIMUM_ALLOWED | FILE_READ_DATA;
+  cr.SecurityContext.AccessState.RemainingDesiredAccess =
+      MAXIMUM_ALLOWED | FILE_READ_DATA;
+  cr.SecurityContext.AccessState.PreviouslyGrantedAccess = SYNCHRONIZE;
+  cr.SecurityContext.AccessState.OriginalDesiredAccess =
+      MAXIMUM_ALLOWED | GENERIC_READ;
+}
+
+TEST(DokanEventResultSuite,
+     DispatchCreateOpenTargetDirectoryWithMaximumAllowed) {
+  // (1) Parent MAXIMUM_ALLOWED does not leak into the FILE_READ_ATTRIBUTES
+  // child probe; probe succeeds without HAS_GRANTED_ACCESS and its HAS_SIZES
+  // scratch result does not leak into the parent open or EVENT_INFORMATION.
+  {
+    ScopedStubState stub_guard;
+    CreateSpyPlan plan;
+    plan.main_is_dir = TRUE;
+    plan.main_flags = DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS;
+    plan.main_granted = FILE_GENERIC_READ | FILE_ADD_FILE;
+    ScopedDispatchCreateHarness h(L"\\parent\\child.bin", &plan);
+    ASSERT_TRUE(h.ok());
+    ConfigureTargetDirMaxAllowed(&h.ctx());
+    h.ctx().Operation.Create.CreateFlags = DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED;
+    h.ctx().Operation.Create.SdAssignStatus = STATUS_INVALID_OWNER;
+
+    DispatchCreate(&h.io_event());
+
+    ASSERT_EQ(plan.calls.size(), 2u);
+    const CreateSpyCall &probe = plan.calls[0];
+    EXPECT_EQ(probe.path, L"\\parent\\child.bin");
+    EXPECT_EQ(probe.params.StructSize, sizeof(DOKAN_CREATE_PARAMS));
+    EXPECT_EQ(probe.params.Flags, 0u);
+    EXPECT_EQ(probe.params.SdAssignStatus, STATUS_SUCCESS);
+    EXPECT_EQ(probe.params.DesiredAccess,
+              static_cast<ACCESS_MASK>(FILE_READ_ATTRIBUTES));
+    EXPECT_EQ(probe.params.FileAttributes, 0u);
+    EXPECT_EQ(probe.params.CreateDisposition, static_cast<ULONG>(FILE_OPEN));
+    EXPECT_EQ(probe.params.CreateOptions,
+              static_cast<ULONG>(FILE_OPEN_REPARSE_POINT));
+    EXPECT_EQ(probe.params.AllocationSize.QuadPart, 0);
+    EXPECT_EQ(probe.params.ReservedPtr, nullptr);
+    ASSERT_TRUE(probe.has_sec);
+    EXPECT_EQ(probe.sec.DesiredAccess,
+              static_cast<ACCESS_MASK>(FILE_READ_ATTRIBUTES));
+    EXPECT_EQ(probe.sec.AccessState.RemainingDesiredAccess,
+              static_cast<ACCESS_MASK>(FILE_READ_ATTRIBUTES));
+    EXPECT_EQ(probe.sec.AccessState.PreviouslyGrantedAccess, 0u);
+    EXPECT_EQ(probe.sec.AccessState.OriginalDesiredAccess,
+              static_cast<ACCESS_MASK>(MAXIMUM_ALLOWED | GENERIC_READ));
+    EXPECT_EQ(probe.sec.AccessState.SecurityDescriptor, nullptr);
+    EXPECT_EQ(probe.initial_info.Flags, DOKAN_FILE_INFO_FLAG_CHILD_PROBE);
+    EXPECT_EQ(probe.initial_info.FcbId, 0u);
+    ExpectZeroCreateResultBody(probe.initial_result);
+
+    const CreateSpyCall &parent = plan.calls[1];
+    EXPECT_EQ(parent.path, L"\\parent");
+    EXPECT_EQ(parent.params.Flags, 0u);
+    EXPECT_EQ(parent.params.SdAssignStatus, STATUS_SUCCESS);
+    EXPECT_EQ(parent.params.FileAttributes, 0u);
+    EXPECT_EQ(parent.params.AllocationSize.QuadPart, 0);
+    EXPECT_EQ(parent.params.CreateDisposition, static_cast<ULONG>(FILE_OPEN));
+    EXPECT_EQ(
+        parent.params.CreateOptions,
+        static_cast<ULONG>(FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT));
+    EXPECT_EQ(parent.params.DesiredAccess,
+              static_cast<ACCESS_MASK>(MAXIMUM_ALLOWED | FILE_READ_DATA));
+    ASSERT_TRUE(parent.has_sec);
+    EXPECT_EQ(parent.sec.AccessState.RemainingDesiredAccess,
+              static_cast<ACCESS_MASK>(MAXIMUM_ALLOWED | FILE_READ_DATA));
+    EXPECT_EQ(parent.sec.AccessState.PreviouslyGrantedAccess,
+              static_cast<ACCESS_MASK>(SYNCHRONIZE));
+    EXPECT_EQ(parent.initial_info.Flags, 0u);
+    EXPECT_EQ(parent.initial_info.FcbId, 99u);
+    EXPECT_EQ(parent.initial_info.IsDirectory, TRUE);
+    ExpectZeroCreateResultBody(parent.initial_result);
+
+    ExpectSpyTeardownPair(plan.teardowns, L"\\parent\\child.bin", 0xC001ULL,
+                          /*expected_fcb_id=*/0u,
+                          DOKAN_FILE_INFO_FLAG_CHILD_PROBE);
+
+    ASSERT_NE(h.io_event().EventResult, nullptr);
+    const EVENT_INFORMATION &res = *h.io_event().EventResult;
+    EXPECT_EQ(res.Status, STATUS_SUCCESS);
+    EXPECT_NE(res.Context, 0u);
+    EXPECT_EQ(res.Operation.Create.Information,
+              static_cast<ULONG>(FILE_EXISTS));
+    EXPECT_EQ(res.Operation.Create.Flags,
+              static_cast<ULONG>(DOKAN_CREATE_REPLY_DIRECTORY |
+                                 DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS));
+    EXPECT_EQ(res.Operation.Create.GrantedAccess,
+              static_cast<ACCESS_MASK>(FILE_GENERIC_READ | FILE_ADD_FILE));
+    EXPECT_EQ(res.Operation.Create.EndOfFile.QuadPart, 0);
+    EXPECT_EQ(res.Operation.Create.AllocationSize.QuadPart, 0);
+    EXPECT_TRUE(g_stub.pushed_open_infos.empty());
+  }
+
+  // (2) Creator SD on the wire frame is stripped from the child probe.
+  {
+    ScopedStubState stub_guard;
+    CreateSpyPlan plan;
+    plan.probe_status = STATUS_OBJECT_NAME_NOT_FOUND;
+    plan.main_is_dir = TRUE;
+    plan.main_flags = DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS;
+    plan.main_granted = FILE_GENERIC_READ;
+    ScopedDispatchCreateHarness h(L"\\parent\\new.bin", &plan,
+                                  /*include_sd=*/true);
+    ASSERT_TRUE(h.ok());
+    ConfigureTargetDirMaxAllowed(&h.ctx());
+
+    DispatchCreate(&h.io_event());
+
+    ASSERT_EQ(plan.calls.size(), 2u);
+    EXPECT_EQ(plan.calls[0].sec.AccessState.SecurityDescriptor, nullptr);
+    EXPECT_NE(plan.calls[1].sec.AccessState.SecurityDescriptor, nullptr);
+    EXPECT_TRUE(plan.teardowns.empty());
+    ASSERT_NE(h.io_event().EventResult, nullptr);
+    EXPECT_EQ(h.io_event().EventResult->Status, STATUS_SUCCESS);
+    EXPECT_EQ(h.io_event().EventResult->Operation.Create.Information,
+              static_cast<ULONG>(FILE_DOES_NOT_EXIST));
+  }
+
+  // (3) Parent omitting HAS_GRANTED_ACCESS on MAXIMUM_ALLOWED is rejected and
+  // retired locally without entering OpenTable.
+  {
+    ScopedStubState stub_guard;
+    CreateSpyPlan plan;
+    plan.probe_status = STATUS_OBJECT_NAME_NOT_FOUND;
+    plan.main_is_dir = TRUE;
+    ScopedDispatchCreateHarness h(L"\\parent\\new.bin", &plan);
+    ASSERT_TRUE(h.ok());
+    ConfigureTargetDirMaxAllowed(&h.ctx());
+
+    DispatchCreate(&h.io_event());
+
+    ASSERT_EQ(plan.calls.size(), 2u);
+    ExpectSpyTeardownPair(plan.teardowns, L"\\parent", 0xA001ULL, 99u,
+                          DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+    ASSERT_NE(h.io_event().EventResult, nullptr);
+    EXPECT_EQ(h.io_event().EventResult->Status, STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(h.io_event().EventResult->Context, 0u);
+    EXPECT_EQ(h.io_event().EventResult->Operation.Create.Flags, 0u);
+    EXPECT_EQ(g_stub.pushed_open_infos.size(), 1u);
+  }
+
+  // (4) Child probe setting HAS_GRANTED_ACCESS or returning STATUS_PENDING is
+  // rejected before opening the parent.
+  struct BadProbeCase {
+    const char *label;
+    NTSTATUS status;
+    ULONG64 ctx;
+    ULONG flags;
+    ACCESS_MASK granted;
+    bool expect_teardown;
+  };
+  const BadProbeCase kBadProbes[] = {
+      {"probe_has_granted", STATUS_SUCCESS, 0xC002ULL,
+       DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS, FILE_READ_ATTRIBUTES, true},
+      {"probe_pending_ctx", STATUS_PENDING, 0xC003ULL, 0u, 0u, true},
+      {"probe_pending_zero_ctx", STATUS_PENDING, 0u, 0u, 0u, false},
+  };
+  for (const BadProbeCase &tc : kBadProbes) {
+    SCOPED_TRACE(tc.label);
+    ScopedStubState stub_guard;
+    CreateSpyPlan plan;
+    plan.probe_status = tc.status;
+    plan.probe_ctx = tc.ctx;
+    plan.probe_flags = tc.flags;
+    plan.probe_info = 0u;
+    plan.probe_granted = tc.granted;
+    plan.probe_eof = 0;
+    plan.probe_alloc = 0;
+    ScopedDispatchCreateHarness h(L"\\parent\\child.bin", &plan);
+    ASSERT_TRUE(h.ok());
+    ConfigureTargetDirMaxAllowed(&h.ctx());
+
+    DispatchCreate(&h.io_event());
+
+    EXPECT_EQ(plan.calls.size(), 1u);
+    if (tc.expect_teardown) {
+      ExpectSpyTeardownPair(plan.teardowns, L"\\parent\\child.bin", tc.ctx, 0u,
+                            DOKAN_FILE_INFO_FLAG_CHILD_PROBE |
+                                DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+    } else {
+      EXPECT_TRUE(plan.teardowns.empty());
+    }
+    ASSERT_NE(h.io_event().EventResult, nullptr);
+    EXPECT_EQ(h.io_event().EventResult->Status, STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(h.io_event().EventResult->Context, 0u);
+    EXPECT_EQ(g_stub.pushed_open_infos.size(), 1u);
+  }
+}
+
+TEST(DokanEventResultSuite,
+     DispatchCreateAccessFallbackGenericMappingAndSizes) {
+  // (1) Remaining == 0 && Prev == 0 falls back to DesiredAccess and maps
+  // GENERIC_WRITE; missing FILE_WRITE_DATA fails STATUS_ACCESS_DENIED and
+  // retires even when Context == 0.
+  {
+    ScopedStubState stub_guard;
+    CreateSpyPlan plan;
+    plan.main_ctx = 0u;
+    plan.main_flags = DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS;
+    plan.main_granted = FILE_GENERIC_READ;
+    ScopedDispatchCreateHarness h(L"\\file.bin", &plan);
+    ASSERT_TRUE(h.ok());
+    h.ctx().Operation.Create.CreateOptions = FILE_OPEN << 24u;
+    h.ctx().Operation.Create.SecurityContext.DesiredAccess =
+        MAXIMUM_ALLOWED | GENERIC_WRITE;
+
+    DispatchCreate(&h.io_event());
+
+    ASSERT_NE(h.io_event().EventResult, nullptr);
+    EXPECT_EQ(h.io_event().EventResult->Status, STATUS_ACCESS_DENIED);
+    EXPECT_EQ(h.io_event().EventResult->Context, 0u);
+    ExpectSpyTeardownPair(plan.teardowns, L"\\file.bin", 0u, 99u,
+                          DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+  }
+
+  // (2) Writable MAXIMUM_ALLOWED marshals HAS_SIZES and queries requestor token
+  // for SetValidDataLength; read-only MAXIMUM_ALLOWED skips the token query.
+  for (bool writable : {true, false}) {
+    SCOPED_TRACE(writable ? "writable" : "readonly");
+    ScopedStubState stub_guard;
+    CreateSpyPlan plan;
+    plan.main_flags =
+        DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS | DOKAN_CREATE_RESULT_HAS_SIZES;
+    plan.main_granted = writable ? FILE_GENERIC_WRITE : FILE_GENERIC_READ;
+    plan.main_eof = 500;
+    plan.main_alloc = 4096;
+    ScopedDispatchCreateHarness h(L"\\file.bin", &plan);
+    ASSERT_TRUE(h.ok());
+    h.ops().SetValidDataLength = SpySetValidDataLength;
+    h.ctx().Operation.Create.CreateOptions = FILE_OPEN << 24u;
+    h.ctx().Operation.Create.SecurityContext.DesiredAccess =
+        writable ? (MAXIMUM_ALLOWED | GENERIC_WRITE) : MAXIMUM_ALLOWED;
+
+    DispatchCreate(&h.io_event());
+
+    ASSERT_NE(h.io_event().EventResult, nullptr);
+    const EVENT_INFORMATION &res = *h.io_event().EventResult;
+    EXPECT_EQ(res.Status, STATUS_SUCCESS);
+    EXPECT_NE(res.Context, 0u);
+    EXPECT_EQ(res.Operation.Create.Information,
+              static_cast<ULONG>(FILE_OPENED));
+    EXPECT_EQ(res.Operation.Create.Flags,
+              static_cast<ULONG>(DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS |
+                                 DOKAN_CREATE_REPLY_HAS_SIZES));
+    EXPECT_EQ(res.Operation.Create.GrantedAccess, plan.main_granted);
+    EXPECT_EQ(res.Operation.Create.EndOfFile.QuadPart, 500);
+    EXPECT_EQ(res.Operation.Create.AllocationSize.QuadPart, 4096);
+    EXPECT_EQ(g_stub.open_requestor_token_calls, writable ? 1 : 0);
+  }
+
+  // (3) Remaining == 0 && Prev != 0 does not fall back to DesiredAccess.
+  for (bool set_granted : {false, true}) {
+    SCOPED_TRACE(set_granted ? "set_granted" : "clear_granted");
+    ScopedStubState stub_guard;
+    CreateSpyPlan plan;
+    plan.main_flags = set_granted ? DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS : 0u;
+    plan.main_granted = set_granted ? FILE_READ_DATA : 0u;
+    ScopedDispatchCreateHarness h(L"\\file.bin", &plan);
+    ASSERT_TRUE(h.ok());
+    h.ctx().Operation.Create.CreateOptions = FILE_OPEN << 24u;
+    h.ctx().Operation.Create.SecurityContext.DesiredAccess = MAXIMUM_ALLOWED;
+    h.ctx()
+        .Operation.Create.SecurityContext.AccessState.PreviouslyGrantedAccess =
+        FILE_READ_DATA;
+
+    DispatchCreate(&h.io_event());
+
+    ASSERT_EQ(plan.calls.size(), 1u);
+    EXPECT_EQ(plan.calls[0].params.DesiredAccess & MAXIMUM_ALLOWED, 0u);
+    ASSERT_NE(h.io_event().EventResult, nullptr);
+    EXPECT_EQ(h.io_event().EventResult->Status,
+              set_granted ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS);
+  }
+  {
+    ScopedStubState stub_guard;
+    CreateSpyPlan plan;
+    plan.main_flags = DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS;
+    plan.main_granted = FILE_GENERIC_READ;
+    ScopedDispatchCreateHarness h(L"\\file.bin", &plan);
+    ASSERT_TRUE(h.ok());
+    h.ctx().Operation.Create.CreateOptions = static_cast<ULONG>(FILE_OPEN)
+                                             << 24u;
+    auto &sc = h.ctx().Operation.Create.SecurityContext;
+    sc.DesiredAccess = FILE_READ_DATA;
+    sc.AccessState.RemainingDesiredAccess = MAXIMUM_ALLOWED | FILE_READ_DATA;
+
+    DispatchCreate(&h.io_event());
+
+    ASSERT_EQ(plan.calls.size(), 1u);
+    EXPECT_EQ(plan.calls[0].params.DesiredAccess,
+              static_cast<ACCESS_MASK>(MAXIMUM_ALLOWED | FILE_READ_DATA));
+    ASSERT_NE(h.io_event().EventResult, nullptr);
+    EXPECT_EQ(h.io_event().EventResult->Status, STATUS_SUCCESS);
+  }
+
+  // (4) Explicit bit in RemainingDesiredAccess satisfied by
+  // PreviouslyGrantedAccess succeeds.
+  {
+    ScopedStubState stub_guard;
+    CreateSpyPlan plan;
+    plan.main_flags = DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS;
+    plan.main_granted = FILE_READ_DATA;
+    ScopedDispatchCreateHarness h(L"\\file.bin", &plan);
+    ASSERT_TRUE(h.ok());
+    h.ops().SetValidDataLength = SpySetValidDataLength;
+    h.ctx().Operation.Create.CreateOptions = FILE_OPEN << 24u;
+    auto &sc = h.ctx().Operation.Create.SecurityContext;
+    sc.DesiredAccess = MAXIMUM_ALLOWED | FILE_WRITE_DATA;
+    sc.AccessState.RemainingDesiredAccess = MAXIMUM_ALLOWED | FILE_WRITE_DATA;
+    sc.AccessState.PreviouslyGrantedAccess = FILE_WRITE_DATA;
+
+    DispatchCreate(&h.io_event());
+
+    ASSERT_NE(h.io_event().EventResult, nullptr);
+    EXPECT_EQ(h.io_event().EventResult->Status, STATUS_SUCCESS);
+    EXPECT_EQ(g_stub.open_requestor_token_calls, 1);
+  }
+
+  // (5) Defensive FILE_CREATE + SD_ASSIGN_FAILED and negative AllocationSize
+  // fail before invoking ZwCreateFile.
+  {
+    ScopedStubState stub_guard;
+    CreateSpyPlan plan;
+    ScopedDispatchCreateHarness h(L"\\file.bin", &plan);
+    ASSERT_TRUE(h.ok());
+    h.ctx().Operation.Create.CreateOptions = FILE_CREATE << 24u;
+    h.ctx().Operation.Create.CreateFlags = DOKAN_CREATE_FLAG_SD_ASSIGN_FAILED;
+    h.ctx().Operation.Create.SdAssignStatus = STATUS_INVALID_OWNER;
+
+    DispatchCreate(&h.io_event());
+
+    EXPECT_TRUE(plan.calls.empty());
+    ASSERT_NE(h.io_event().EventResult, nullptr);
+    EXPECT_EQ(h.io_event().EventResult->Status, STATUS_INVALID_OWNER);
+    EXPECT_EQ(h.io_event().EventResult->Context, 0u);
+  }
+  {
+    ScopedStubState stub_guard;
+    CreateSpyPlan plan;
+    ScopedDispatchCreateHarness h(L"\\file.bin", &plan);
+    ASSERT_TRUE(h.ok());
+    h.ctx().Operation.Create.CreateOptions = static_cast<ULONG>(FILE_OPEN)
+                                             << 24u;
+    h.ctx().Operation.Create.SecurityContext.DesiredAccess = FILE_READ_DATA;
+    h.ctx().Operation.Create.AllocationSize.QuadPart = -1;
+
+    DispatchCreate(&h.io_event());
+
+    EXPECT_TRUE(plan.calls.empty());
+    ASSERT_NE(h.io_event().EventResult, nullptr);
+    EXPECT_EQ(h.io_event().EventResult->Status, STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(h.io_event().EventResult->Context, 0u);
+  }
+
+  // (6) Non-zero NT_SUCCESS (STATUS_REPARSE) is rejected and retires non-zero
+  // Context once with OPEN_CANCELLED.
+  {
+    ScopedStubState stub_guard;
+    CreateSpyPlan plan;
+    plan.main_status = STATUS_REPARSE;
+    plan.main_ctx = 0xBEEFULL;
+    ScopedDispatchCreateHarness h(L"\\file.bin", &plan);
+    ASSERT_TRUE(h.ok());
+    h.ctx().Operation.Create.CreateOptions = FILE_OPEN << 24u;
+    h.ctx().Operation.Create.SecurityContext.DesiredAccess = FILE_READ_DATA;
+
+    DispatchCreate(&h.io_event());
+
+    ASSERT_NE(h.io_event().EventResult, nullptr);
+    EXPECT_EQ(h.io_event().EventResult->Status, STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(h.io_event().EventResult->Context, 0u);
+    ExpectSpyTeardownPair(plan.teardowns, L"\\file.bin", 0xBEEFULL, 99u,
+                          DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+  }
+
+  // (7) Overwriting Result->StructSize (for example via ZeroMemory) on
+  // STATUS_SUCCESS is rejected with STATUS_INVALID_PARAMETER and retired once
+  // with OPEN_CANCELLED.
+  for (ULONG bad_size :
+       {ULONG{0u}, static_cast<ULONG>(sizeof(DOKAN_CREATE_RESULT)) + 8u}) {
+    SCOPED_TRACE(bad_size);
+    ScopedStubState stub_guard;
+    CreateSpyPlan plan;
+    plan.main_ctx = 0x515EULL;
+    plan.override_main_struct_size = true;
+    plan.main_struct_size = bad_size;
+    ScopedDispatchCreateHarness h(L"\\file.bin", &plan);
+    ASSERT_TRUE(h.ok());
+    h.ctx().Operation.Create.CreateOptions = static_cast<ULONG>(FILE_OPEN)
+                                             << 24u;
+    h.ctx().Operation.Create.SecurityContext.DesiredAccess = FILE_READ_DATA;
+
+    DispatchCreate(&h.io_event());
+
+    ASSERT_NE(h.io_event().EventResult, nullptr);
+    EXPECT_EQ(h.io_event().EventResult->Status, STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(h.io_event().EventResult->Context, 0u);
+    ExpectSpyTeardownPair(plan.teardowns, L"\\file.bin", 0x515EULL, 99u,
+                          DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
   }
 }
 

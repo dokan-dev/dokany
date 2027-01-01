@@ -59,14 +59,29 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
   still issue `PagingIo` reads/writes after `Cleanup`. All active callbacks
   borrow `ctx->Handle` under a shared `SRWLOCK` and release it before opening
   any transient fallback handle.
-- **Create Dispositions & `FILE_DELETE_ON_CLOSE`:**
-  For `FILE_OPEN_IF`, `FILE_OVERWRITE_IF`, and `FILE_SUPERSEDE`, returning
-  `STATUS_OBJECT_NAME_COLLISION` when an existing object was opened tells Dokan
-  to complete with `FILE_OPENED` / `FILE_OVERWRITTEN` / `FILE_SUPERSEDED`
-  (setting Win32 `ERROR_ALREADY_EXISTS`). `MirrorCreateFile` rejects
+- **Create Dispositions, `DOKAN_CREATE_RESULT`, & `FILE_DELETE_ON_CLOSE`:**
+  `MirrorCreateFile` returns `STATUS_SUCCESS` on every successful open or create
+  and populates `DOKAN_CREATE_RESULT.Information` with
+  `DOKAN_CREATE_RESULT_HAS_INFORMATION` (`FILE_OPENED`, `FILE_CREATED`,
+  `FILE_OVERWRITTEN`, or `FILE_SUPERSEDED`), `GrantedAccess` with
+  `DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS` on `MAXIMUM_ALLOWED` opens (queried
+  via `FileAccessInformation`, failing closed if the query fails), and raw
+  non-negative `EndOfFile` / `AllocationSize` with
+  `DOKAN_CREATE_RESULT_HAS_SIZES` for non-directory opens. Positive
+  `Params->AllocationSize` values are forwarded to `NtCreateFile` (negative
+  values fail `STATUS_INVALID_PARAMETER`). When
+  `DOKAN_CREATE_PARAM_SD_ASSIGN_FAILED` is set, `FILE_OPEN_IF` and
+  `FILE_OVERWRITE_IF` downgrade to `FILE_OPEN` and `FILE_OVERWRITE` (mapping
+  `STATUS_OBJECT_NAME_NOT_FOUND` to `Params->SdAssignStatus`), and
+  `FILE_SUPERSEDE` probes existence first under the opener's token so existing
+  targets still succeed with `FILE_SUPERSEDED` while missing targets fail with
+  `Params->SdAssignStatus` (best-effort deleting a file created across a
+  concurrent unlink race). `MirrorCreateFile` rejects
   `FILE_DELETE_ON_CLOSE` on the mount root (`L"\\"`, including root directory
   `$INDEX_ALLOCATION` aliases) upfront, pre-allocates `MIRROR_HANDLE_CONTEXT`
-  so no post-open failure can close an opened handle, and forwards
+  so OOM cannot close an opened handle (and best-effort clears
+  `FILE_DELETE_ON_CLOSE` or deletes a newly created file if the
+  `MAXIMUM_ALLOWED` `FileAccessInformation` query fails), and forwards
   `FILE_DELETE_ON_CLOSE` directly to backing NTFS `NtCreateFile` so NTFS
   enforces read-only, overwrite, supersede, and zero-orphan creation rules
   atomically and executes delete-on-close when `MirrorCleanup` closes
@@ -194,10 +209,7 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
     Because `PagingIo` under `/p` impersonates the opener of the `FILE_OBJECT`
     owning the section's control area, cross-principal mapped writes where a
     read-only opener created the section first and post-open DACL revocation of
-    the opener's rights will fail to flush after cleanup. In addition, until the
-    kernel narrows `MAXIMUM_ALLOWED` granted access, a read-only
-    `MAXIMUM_ALLOWED` handle can still map writable onto an existing section
-    owned by a writable opener's `FILE_OBJECT`.
+    the opener's rights will fail to flush after cleanup.
   - *Handle-opener identity & `GetFileSecurity`:* `SetFileSecurity`, `MoveFile`,
     and `GetFileInformation` impersonate the handle opener (`ctx->OpenerToken`).
     When `GetFileInformation` runs on a live handle opened without
@@ -214,7 +226,7 @@ mirror_operations.c -> mirror_operations.h, mirror.h, mirror_io.h, mirror_path.h
     succeed without relaxing DACLs on live unreplaced files.
     `GetFileSecurity` fallbacks remain caller-impersonated (requesting only the
     `READ_CONTROL` / `ACCESS_SYSTEM_SECURITY` bits needed by
-    `*SecurityInformation`), preventing unprivileged DACL bypass while trading
+    `SecurityInformation`), preventing unprivileged DACL bypass while trading
     off kernel `ObGetObjectSecurity` SACL reads when the opener lacks
     `SeSecurityPrivilege`.
 - **Verbatim NT Paths (`\??\...` / `\??\UNC\...`):**

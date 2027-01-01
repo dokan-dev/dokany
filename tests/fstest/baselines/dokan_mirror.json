@@ -10,18 +10,6 @@
           "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) short-circuits FILE_CREATE on any FCB with UncleanCount != 0 to STATUS_OBJECT_NAME_COLLISION before checking FILE_NON_DIRECTORY_FILE against directory FCBs, instead of returning STATUS_FILE_IS_A_DIRECTORY",
           "gap": "GAP-38"
         },
-        "CreateOpenTest.MaximumAllowedGrantsEffectiveAccessAndQueriesFileAccessInfo": {
-          "reason": "dokan3.sys DokanCompleteCreate (sys/create.c) consumes DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS and GrantedAccess, but dokan3.dll (dokan/create.c) and DOKAN_OPERATIONS::ZwCreateFile do not yet populate them (and require_on_max_allowed remains false), so MAXIMUM_ALLOWED does not strip FILE_WRITE_DATA/FILE_APPEND_DATA on READONLY files (#1424)",
-          "gap": "GAP-06"
-        },
-        "CreateOpenTest.MaximumAllowedReadOnlyRejectsWritableMappingAndNarrowsShare": {
-          "reason": "dokan3.sys DokanCompleteCreate (sys/create.c) consumes DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS and reconciles Fcb->ShareAccess, but dokan3.dll (dokan/create.c) and DOKAN_OPERATIONS::ZwCreateFile do not yet populate GrantedAccess on READONLY files, so PAGE_READWRITE mapping succeeds and a peer open without FILE_SHARE_WRITE fails with ERROR_SHARING_VIOLATION (#1424)",
-          "gap": "GAP-06"
-        },
-        "CreateOpenTest.NtCreateFileInitialAllocationSize": {
-          "reason": "dokan3.sys forwards Irp->Overlay.AllocationSize in CREATE_CONTEXT.AllocationSize (sys/public.h, sys/create.c), but dokan3.dll DispatchCreate (dokan/create.c) and DOKAN_OPERATIONS::ZwCreateFile do not yet surface it to user-mode filesystems (#898)",
-          "gap": "GAP-09"
-        },
         "CreateOpenTest.TrailingBackslashOnFileFailsNotADirectory": {
           "reason": "dokan3.sys DokanDispatchCreate (sys/create.c) unconditionally strips trailing backslashes before forwarding to userland, allowing regular-file opens/creates with trailing '\\'",
           "gap": "GAP-14"
@@ -373,7 +361,7 @@
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesSizeFilter": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096, and because dokan3.dll (dokan/write.c) does not yet set DOKAN_WRITE_REPLY_GROWTH_KNOWN / DOKAN_WRITE_REPLY_EOF_EXTENDED, DokanApplyWriteEndLocked (sys/write.c) emits FILE_NOTIFY_CHANGE_SIZE only when the write end exceeds cached FileSize, suppressing sub-4 KiB growth notifications unless a host minifilter first updates FileSize via DokanCompleteQueryInformation (sys/fileinfo.c) (#1555)",
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096, and because dokan3.dll (dokan/write.c) does not yet set DOKAN_WRITE_REPLY_GROWTH_KNOWN / DOKAN_WRITE_REPLY_EOF_EXTENDED, DokanApplyWriteEndLocked (sys/write.c) emits FILE_NOTIFY_CHANGE_SIZE only when the write end exceeds cached FileSize, suppressing sub-4 KiB growth notifications unless a create reply publishes FileSize via DOKAN_CREATE_REPLY_HAS_SIZES (sys/create.c, epoch-gated on non-destructive opens) or a host minifilter first updates FileSize via DokanCompleteQueryInformation (sys/fileinfo.c) (#1555)",
           "gap": "GAP-13",
           "allow_xpass": true
         },
@@ -382,7 +370,7 @@
           "gap": "GAP-13"
         },
         "InfoQueriesTest.ReadDirectoryChangesStreamSizeFilterSubCluster": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096, and because dokan3.dll (dokan/write.c) does not yet set DOKAN_WRITE_REPLY_GROWTH_KNOWN / DOKAN_WRITE_REPLY_EOF_EXTENDED, DokanApplyWriteEndLocked (sys/write.c) emits FILE_NOTIFY_CHANGE_SIZE (mapped to FILE_NOTIFY_CHANGE_STREAM_SIZE by DokanNotifyReportChange0 in sys/dokan.c) only when the write end exceeds cached FileSize, suppressing sub-4 KiB stream growth unless a host minifilter refreshes FileSize first (#1555)",
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096, and because dokan3.dll (dokan/write.c) does not yet set DOKAN_WRITE_REPLY_GROWTH_KNOWN / DOKAN_WRITE_REPLY_EOF_EXTENDED, DokanApplyWriteEndLocked (sys/write.c) emits FILE_NOTIFY_CHANGE_SIZE (mapped to FILE_NOTIFY_CHANGE_STREAM_SIZE by DokanNotifyReportChange0 in sys/dokan.c) only when the write end exceeds cached FileSize, suppressing sub-4 KiB stream growth unless a create reply publishes FileSize via DOKAN_CREATE_REPLY_HAS_SIZES (sys/create.c, epoch-gated on non-destructive opens) or a host minifilter refreshes FileSize first (#1555)",
           "gap": "GAP-13",
           "allow_xpass": true
         },
@@ -547,7 +535,7 @@
           "gap": "GAP-22"
         },
         "LocksOplocksTest.ByteRangeLockAbove4KiBBreaksReadOplock": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.AllocationSize to 4096, and write/create/SetEOF completions update AllocationSize only when DOKAN_WRITE_REPLY_HAS_SIZES, DOKAN_CREATE_REPLY_HAS_SIZES, or DOKAN_SETFILE_REPLY_HAS_SIZES is set (none yet sent by dokan3.dll); DokanCommonLockControl (sys/lock.c) invokes DokanCheckOplock only when ByteOffset < AllocationSize, skipping Read oplock breaks on locks at offset >= 4096 even while the FCB stays live unless a host minifilter first refreshes AllocationSize via DokanCompleteQueryInformation (sys/fileinfo.c) (#1390, #1411)",
+          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.AllocationSize to 4096, and write/SetEOF completions update AllocationSize only when DOKAN_WRITE_REPLY_HAS_SIZES or DOKAN_SETFILE_REPLY_HAS_SIZES is set (not yet sent by dokan3.dll; create completions now carry DOKAN_CREATE_REPLY_HAS_SIZES when supplied by the filesystem and not skipped by a concurrent SizeEpoch advance); DokanCommonLockControl (sys/lock.c) invokes DokanCheckOplock only when ByteOffset < AllocationSize (#1390, #1411)",
           "gap": "GAP-11",
           "allow_xpass": true
         },
@@ -564,7 +552,7 @@
           "gap": "GAP-11"
         },
         "LocksOplocksTest.OplockRequestRejectedWhileByteRangeLockAbove4KiBHeld": {
-          "reason": "dokan3.sys DokanInitializeFcb initializes AdvancedFCBHeader.AllocationSize to 4096, and write/create/SetEOF completions update AllocationSize only when DOKAN_WRITE_REPLY_HAS_SIZES, DOKAN_CREATE_REPLY_HAS_SIZES, or DOKAN_SETFILE_REPLY_HAS_SIZES is set (none yet sent by dokan3.dll); DokanOplockRequest passes AllocationSize to FsRtlCheckLockForOplockRequest, so shared oplock requests can be granted despite locks at offset >= 4096 unless a host minifilter first refreshes AllocationSize via FileStandardInformation/FileNetworkOpenInformation/FileAllInformation (#1411)",
+          "reason": "dokan3.sys DokanInitializeFcb initializes AdvancedFCBHeader.AllocationSize to 4096, and write/SetEOF completions update AllocationSize only when DOKAN_WRITE_REPLY_HAS_SIZES or DOKAN_SETFILE_REPLY_HAS_SIZES is set (not yet sent by dokan3.dll; create completions now carry DOKAN_CREATE_REPLY_HAS_SIZES when supplied by the filesystem and not skipped by a concurrent SizeEpoch advance); DokanOplockRequest passes AllocationSize to FsRtlCheckLockForOplockRequest (#1411)",
           "gap": "GAP-11",
           "allow_xpass": true
         },
@@ -595,10 +583,6 @@
         "RenameMoveTest.RenameOverDataMappedTargetPreservesMappedView": {
           "reason": "dokan3.sys indexes FCBs by path name; MoveFileExW(REPLACE_EXISTING) over a data-mapped target faults replacement bytes into the old view when pages are not already resident (#1425)",
           "gap": "GAP-04"
-        },
-        "SecurityAclTest.MaximumAllowedGrantsOnlyDaclPermittedRights": {
-          "reason": "dokan3.sys DokanCompleteCreate (sys/create.c) consumes DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS and GrantedAccess, but dokan3.dll (dokan/create.c) and DOKAN_OPERATIONS::ZwCreateFile do not yet populate them (and require_on_max_allowed remains false), so MAXIMUM_ALLOWED does not return DACL-permitted rights (#1424)",
-          "gap": "GAP-06"
         },
         "SecurityAclTest.SetSecurityOwnerRejectsWhenCallerDropsRestorePrivilege": {
           "reason": "dokan3.sys DokanGetAccessToken (sys/access.c) supports only IRP_MJ_CREATE and DokanDispatchSetSecurity (sys/security.c) carries no per-call caller token, so mirror impersonates the opener token captured at create time instead of the calling thread's current token",

@@ -168,7 +168,7 @@ VOID DispatchQuerySecurity(PDOKAN_IO_EVENT IoEvent) {
   if (IoEvent->DokanInstance->DokanOperations->GetFileSecurity) {
     status = IoEvent->DokanInstance->DokanOperations->GetFileSecurity(
         fileName->Buffer,
-        &IoEvent->EventContext->Operation.Security.SecurityInformation,
+        IoEvent->EventContext->Operation.Security.SecurityInformation,
         &IoEvent->EventResult->Buffer, bufferLength, &lengthNeeded,
         &IoEvent->DokanFileInfo);
   }
@@ -203,7 +203,6 @@ VOID DispatchQuerySecurity(PDOKAN_IO_EVENT IoEvent) {
 
 VOID DispatchSetSecurity(PDOKAN_IO_EVENT IoEvent) {
   NTSTATUS status = STATUS_NOT_IMPLEMENTED;
-  PSECURITY_DESCRIPTOR securityDescriptor;
 
   PDOKAN_SHARED_FILENAME fileName = DokanAcquireEventFileNameOrFail(IoEvent);
   if (fileName == NULL) {
@@ -237,12 +236,10 @@ VOID DispatchSetSecurity(PDOKAN_IO_EVENT IoEvent) {
     if ((sdHeader.Control & SE_SELF_RELATIVE) == 0) {
       status = STATUS_INVALID_PARAMETER;
     } else if (IoEvent->DokanInstance->DokanOperations->SetFileSecurity) {
-      securityDescriptor =
-          (PSECURITY_DESCRIPTOR)((PCHAR)IoEvent->EventContext + sdOffset);
       status = IoEvent->DokanInstance->DokanOperations->SetFileSecurity(
           fileName->Buffer,
-          &IoEvent->EventContext->Operation.SetSecurity.SecurityInformation,
-          securityDescriptor, sdLength, &IoEvent->DokanFileInfo);
+          IoEvent->EventContext->Operation.SetSecurity.SecurityInformation,
+          sdRaw, sdLength, &IoEvent->DokanFileInfo);
     }
   }
 
