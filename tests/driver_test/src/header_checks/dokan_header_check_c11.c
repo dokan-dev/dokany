@@ -754,12 +754,112 @@ _Static_assert(_Generic(((DOKAN_CREATE_RESULT *)0)->GrantedAccess,
                        default: 0) == 1,
                "DOKAN_CREATE_RESULT.GrantedAccess must be ACCESS_MASK");
 
+// DOKAN_WRITE_RESULT layout (40 B on Win32/x64/ARM64, 0 padding).
+_Static_assert(DOKAN_WRITE_RESULT_HAS_END_OFFSET == (1u << 0),
+               "DOKAN_WRITE_RESULT_HAS_END_OFFSET");
+_Static_assert(DOKAN_WRITE_RESULT_HAS_SIZES == (1u << 1),
+               "DOKAN_WRITE_RESULT_HAS_SIZES");
+_Static_assert(DOKAN_WRITE_RESULT_GROWTH_KNOWN == (1u << 2),
+               "DOKAN_WRITE_RESULT_GROWTH_KNOWN");
+_Static_assert(DOKAN_WRITE_RESULT_EOF_EXTENDED == (1u << 3),
+               "DOKAN_WRITE_RESULT_EOF_EXTENDED");
+_Static_assert(sizeof(DOKAN_WRITE_RESULT) == 40u, "DOKAN_WRITE_RESULT size");
+_Static_assert(DOKAN_WRITE_RESULT_V3_0_SIZE == sizeof(DOKAN_WRITE_RESULT),
+               "DOKAN_WRITE_RESULT_V3_0_SIZE");
+_Static_assert(offsetof(DOKAN_WRITE_RESULT, StructSize) == 0u,
+               "DOKAN_WRITE_RESULT.StructSize offset");
+_Static_assert(offsetof(DOKAN_WRITE_RESULT, Flags) == 4u,
+               "DOKAN_WRITE_RESULT.Flags offset");
+_Static_assert(offsetof(DOKAN_WRITE_RESULT, BytesWritten) == 8u,
+               "DOKAN_WRITE_RESULT.BytesWritten offset");
+_Static_assert(offsetof(DOKAN_WRITE_RESULT, Reserved0) == 12u,
+               "DOKAN_WRITE_RESULT.Reserved0 offset");
+_Static_assert(offsetof(DOKAN_WRITE_RESULT, EndOffset) == 16u,
+               "DOKAN_WRITE_RESULT.EndOffset offset");
+_Static_assert(offsetof(DOKAN_WRITE_RESULT, EndOfFile) == 24u,
+               "DOKAN_WRITE_RESULT.EndOfFile offset");
+_Static_assert(offsetof(DOKAN_WRITE_RESULT, AllocationSize) == 32u,
+               "DOKAN_WRITE_RESULT.AllocationSize offset");
+_Static_assert(offsetof(DOKAN_WRITE_RESULT, AllocationSize) +
+                       sizeof(LARGE_INTEGER) ==
+                   sizeof(DOKAN_WRITE_RESULT),
+               "DOKAN_WRITE_RESULT zero tail padding");
+_Static_assert(_Generic(((DOKAN_WRITE_RESULT *)0)->BytesWritten,
+                       ULONG: 1,
+                       default: 0) == 1,
+               "DOKAN_WRITE_RESULT.BytesWritten must be ULONG");
+_Static_assert(_Generic(((DOKAN_WRITE_RESULT *)0)->EndOffset,
+                       LARGE_INTEGER: 1,
+                       default: 0) == 1,
+               "DOKAN_WRITE_RESULT.EndOffset must be LARGE_INTEGER");
+
+// DOKAN_MUTATION_RESULT layout (32 B on Win32/x64/ARM64, 0 padding).
+_Static_assert(DOKAN_MUTATION_RESULT_HAS_SIZES == (1u << 0),
+               "DOKAN_MUTATION_RESULT_HAS_SIZES");
+_Static_assert(DOKAN_CLEANUP_OUTCOME_UNKNOWN == 0u,
+               "DOKAN_CLEANUP_OUTCOME_UNKNOWN");
+_Static_assert(DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING == 1u,
+               "DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING");
+_Static_assert(DOKAN_CLEANUP_OUTCOME_DECLINED == 2u,
+               "DOKAN_CLEANUP_OUTCOME_DECLINED");
+_Static_assert(DOKAN_CLEANUP_OUTCOME_REMOVED == 3u,
+               "DOKAN_CLEANUP_OUTCOME_REMOVED");
+_Static_assert(sizeof(DOKAN_MUTATION_RESULT) == 32u,
+               "DOKAN_MUTATION_RESULT size");
+_Static_assert(DOKAN_MUTATION_RESULT_V3_0_SIZE == sizeof(DOKAN_MUTATION_RESULT),
+               "DOKAN_MUTATION_RESULT_V3_0_SIZE");
+_Static_assert(offsetof(DOKAN_MUTATION_RESULT, StructSize) == 0u,
+               "DOKAN_MUTATION_RESULT.StructSize offset");
+_Static_assert(offsetof(DOKAN_MUTATION_RESULT, Flags) == 4u,
+               "DOKAN_MUTATION_RESULT.Flags offset");
+_Static_assert(offsetof(DOKAN_MUTATION_RESULT, Outcome) == 8u,
+               "DOKAN_MUTATION_RESULT.Outcome offset");
+_Static_assert(offsetof(DOKAN_MUTATION_RESULT, NotifyFilter) == 12u,
+               "DOKAN_MUTATION_RESULT.NotifyFilter offset");
+_Static_assert(offsetof(DOKAN_MUTATION_RESULT, EndOfFile) == 16u,
+               "DOKAN_MUTATION_RESULT.EndOfFile offset");
+_Static_assert(offsetof(DOKAN_MUTATION_RESULT, AllocationSize) == 24u,
+               "DOKAN_MUTATION_RESULT.AllocationSize offset");
+_Static_assert(offsetof(DOKAN_MUTATION_RESULT, AllocationSize) +
+                       sizeof(LARGE_INTEGER) ==
+                   sizeof(DOKAN_MUTATION_RESULT),
+               "DOKAN_MUTATION_RESULT zero tail padding");
+_Static_assert(_Generic(((DOKAN_MUTATION_RESULT *)0)->Outcome,
+                       ULONG: 1,
+                       default: 0) == 1,
+               "DOKAN_MUTATION_RESULT.Outcome must be ULONG");
+_Static_assert(_Generic(((DOKAN_MUTATION_RESULT *)0)->NotifyFilter,
+                       ULONG: 1,
+                       default: 0) == 1,
+               "DOKAN_MUTATION_RESULT.NotifyFilter must be ULONG");
+
 _Static_assert(
     _Generic(((DOKAN_OPERATIONS *)0)->ZwCreateFile,
             NTSTATUS(__stdcall *)(LPCWSTR, const DOKAN_CREATE_PARAMS *,
                                   DOKAN_CREATE_RESULT *, DOKAN_FILE_INFO *): 1,
             default: 0) == 1,
     "DOKAN_OPERATIONS.ZwCreateFile signature");
+_Static_assert(_Generic(((DOKAN_OPERATIONS *)0)->Cleanup,
+                       VOID(__stdcall *)(LPCWSTR, DOKAN_MUTATION_RESULT *,
+                                         const DOKAN_FILE_INFO *): 1,
+                       default: 0) == 1,
+               "DOKAN_OPERATIONS.Cleanup signature");
+_Static_assert(_Generic(((DOKAN_OPERATIONS *)0)->CloseFile,
+                       VOID(__stdcall *)(LPCWSTR, const DOKAN_FILE_INFO *): 1,
+                       default: 0) == 1,
+               "DOKAN_OPERATIONS.CloseFile signature");
+_Static_assert(_Generic(((DOKAN_OPERATIONS *)0)->WriteFile,
+                       NTSTATUS(__stdcall *)(LPCWSTR, LPCVOID, DWORD, LONGLONG,
+                                             DOKAN_WRITE_RESULT *,
+                                             const DOKAN_FILE_INFO *): 1,
+                       default: 0) == 1,
+               "DOKAN_OPERATIONS.WriteFile signature");
+_Static_assert(_Generic(((DOKAN_OPERATIONS *)0)->SetAllocationSize,
+                       NTSTATUS(__stdcall *)(LPCWSTR, LONGLONG,
+                                             DOKAN_MUTATION_RESULT *,
+                                             const DOKAN_FILE_INFO *): 1,
+                       default: 0) == 1,
+               "DOKAN_OPERATIONS.SetAllocationSize signature");
 _Static_assert(_Generic(((DOKAN_OPERATIONS *)0)->GetFileSecurity,
                        NTSTATUS(__stdcall *)(LPCWSTR, SECURITY_INFORMATION,
                                              PSECURITY_DESCRIPTOR, ULONG,
@@ -931,6 +1031,10 @@ _Static_assert(_Alignof(DOKAN_CREATE_PARAMS) == 8,
                "DOKAN_CREATE_PARAMS alignment");
 _Static_assert(_Alignof(DOKAN_CREATE_RESULT) == 8,
                "DOKAN_CREATE_RESULT alignment");
+_Static_assert(_Alignof(DOKAN_WRITE_RESULT) == 8,
+               "DOKAN_WRITE_RESULT alignment");
+_Static_assert(_Alignof(DOKAN_MUTATION_RESULT) == 8,
+               "DOKAN_MUTATION_RESULT alignment");
 _Static_assert(_Alignof(DOKAN_MOUNT_POINT_INFO) == 8,
                "DOKAN_MOUNT_POINT_INFO alignment");
 _Static_assert(_Alignof(DOKAN_BASIC_INFORMATION) == 8,

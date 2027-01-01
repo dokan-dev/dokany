@@ -147,7 +147,11 @@ class impl_fuse_context {
 
   int open_directory(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info);
 
-  int cleanup(LPCWSTR file_name, const DOKAN_FILE_INFO *dokan_file_info);
+  static LONGLONG align_allocation_size(LONGLONG size,
+                                        const DOKAN_FILE_INFO *dokan_file_info);
+
+  int cleanup(LPCWSTR file_name, DOKAN_MUTATION_RESULT *result,
+              const DOKAN_FILE_INFO *dokan_file_info);
 
   int create_directory(LPCWSTR file_name, PDOKAN_FILE_INFO dokan_file_info);
 
@@ -165,7 +169,7 @@ class impl_fuse_context {
                 const DOKAN_FILE_INFO *dokan_file_info);
 
   int write_file(LPCWSTR file_name, LPCVOID buffer, DWORD num_bytes_to_write,
-                 LPDWORD num_bytes_written, LONGLONG offset,
+                 LONGLONG offset, DOKAN_WRITE_RESULT *result,
                  const DOKAN_FILE_INFO *dokan_file_info);
 
   int flush_file_buffers(LPCWSTR file_name,
@@ -223,6 +227,10 @@ class impl_file_lock {
   impl_file_locks *locks;
   impl_file_handle *first;
   mutable CRITICAL_SECTION lock;
+  // Coordinates EOF-resolving appends and truncations (exclusive) against
+  // non-paging positional writes (shared) across open handles of the same file,
+  // independently of the byte-range lock table above.
+  SRWLOCK size_lock;
 
   void add_file_unlocked(impl_file_handle *file);
   int lock_file(impl_file_handle *file, long long start, long long len,
@@ -235,6 +243,7 @@ class impl_file_lock {
         locks(_locks),
         first(nullptr) {
     InitializeCriticalSection(&lock);
+    InitializeSRWLock(&size_lock);
   }
   ~impl_file_lock() { DeleteCriticalSection(&lock); };
   impl_file_lock(impl_file_lock &other) = delete;
@@ -254,7 +263,7 @@ class impl_file_handle {
   impl_file_lock *file_lock;
   DWORD shared_mode_;
   // Guards closed_, fh_ use, and file_lock detachment (lock order:
-  // state_lock_ -> file_lock->lock).
+  // state_lock_ -> file_lock->size_lock -> file_lock->lock).
   SRWLOCK state_lock_;
   typedef std::map<long long, long long> locks_t;
   locks_t locks;
@@ -285,6 +294,7 @@ class impl_file_handle {
   std::shared_ptr<const std::string> get_name() const noexcept {
     return file_lock->get_name();
   }
+  SRWLOCK *size_lock() noexcept { return &file_lock->size_lock; }
   void set_open_flags(int open_flags) { open_flags_ = open_flags; };
   int open_flags() { return open_flags_; };
   void set_finfo(const fuse_file_info &finfo) { fh_ = finfo.fh; };

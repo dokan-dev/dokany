@@ -256,13 +256,23 @@ struct DirectHandle {
   }
 
   void CleanupAndClose(ULONG cleanup_flags, UCHAR delete_pending,
-                       ULONG close_flags) {
+                       ULONG close_flags, ULONG *outcome_out = nullptr) {
     if (!open) {
       return;
     }
     open = false;
     const DOKAN_FILE_INFO c_info = MakeInfo(cleanup_flags, delete_pending);
-    ops->Cleanup(path.c_str(), &c_info);
+    DOKAN_MUTATION_RESULT c_res{};
+    c_res.StructSize = sizeof(c_res);
+    ops->Cleanup(path.c_str(), &c_res, &c_info);
+    EXPECT_EQ(c_res.StructSize, sizeof(c_res));
+    EXPECT_EQ(c_res.Flags, 0u);
+    EXPECT_EQ(c_res.NotifyFilter, 0u);
+    EXPECT_EQ(c_res.EndOfFile.QuadPart, 0);
+    EXPECT_EQ(c_res.AllocationSize.QuadPart, 0);
+    if (outcome_out != nullptr) {
+      *outcome_out = c_res.Outcome;
+    }
     const DOKAN_FILE_INFO x_info = MakeInfo(close_flags, FALSE);
     ops->CloseFile(path.c_str(), &x_info);
   }
@@ -361,6 +371,137 @@ bool IsGoneStatus(NTSTATUS st) noexcept {
   return st == STATUS_OBJECT_NAME_NOT_FOUND || st == STATUS_DELETE_PENDING;
 }
 
+void RunDirectCleanupOutcomeCases(const DOKAN_OPERATIONS &ops,
+                                  const DOKAN_OPTIONS *opts,
+                                  bool expect_cancel_survives,
+                                  bool expect_race_file_promoted) {
+  constexpr ACCESS_MASK kDelAccess =
+      DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  constexpr ACCESS_MASK kBareDelAccess = DELETE | SYNCHRONIZE;
+  constexpr ACCESS_MASK kRoAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  constexpr ULONG kFileDoc = FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE;
+  constexpr ULONG kDirDoc = FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE;
+
+  // (9) Non-empty directory FILE_DELETE_ON_CLOSE reports DECLINED on both
+  // non-final (sibling open) and final (sole handle) cleanups, including on a
+  // bare DELETE | SYNCHRONIZE handle without FILE_READ_ATTRIBUTES.
+  ASSERT_NO_FATAL_FAILURE(DirectSeed(ops, opts, L"\\nonempty_dir", true));
+  ASSERT_NO_FATAL_FAILURE(
+      DirectSeed(ops, opts, L"\\nonempty_dir\\child.bin", false));
+  for (const ACCESS_MASK access : {kDelAccess, kBareDelAccess}) {
+    SCOPED_TRACE(access == kBareDelAccess ? "bare_delete" : "delete_read_attr");
+    DirectHandle h1;
+    DirectHandle h2;
+    ASSERT_EQ(DirectOpen(ops, opts, L"\\nonempty_dir", kRoAccess, FILE_OPEN,
+                         FILE_DIRECTORY_FILE, &h1),
+              STATUS_SUCCESS);
+    ASSERT_EQ(DirectOpen(ops, opts, L"\\nonempty_dir", access, FILE_OPEN,
+                         kDirDoc, &h2),
+              STATUS_SUCCESS);
+    ULONG outcome = DOKAN_CLEANUP_OUTCOME_UNKNOWN;
+    h2.CleanupAndClose(DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE, FALSE, 0u,
+                       &outcome);
+    EXPECT_EQ(outcome, DOKAN_CLEANUP_OUTCOME_DECLINED);
+    EXPECT_EQ(DirectProbeStatus(ops, opts, L"\\nonempty_dir", true),
+              STATUS_SUCCESS);
+    h1.CleanupAndClose(0u, FALSE, 0u);
+
+    DirectHandle h_solo;
+    ASSERT_EQ(DirectOpen(ops, opts, L"\\nonempty_dir", access, FILE_OPEN,
+                         kDirDoc, &h_solo),
+              STATUS_SUCCESS);
+    outcome = DOKAN_CLEANUP_OUTCOME_UNKNOWN;
+    h_solo.CleanupAndClose(DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE, TRUE,
+                           0u, &outcome);
+    EXPECT_EQ(outcome, DOKAN_CLEANUP_OUTCOME_DECLINED);
+    EXPECT_EQ(DirectProbeStatus(ops, opts, L"\\nonempty_dir", true),
+              STATUS_SUCCESS);
+  }
+
+  // (10) Racing FILE_DISPOSITION_ON_CLOSE clear that runs in user mode before
+  // Cleanup(HANDLE_DELETE_ON_CLOSE, FALSE) (later rejected by dokan3.sys with
+  // STATUS_FILE_CLOSED): non-empty directory must still report DECLINED.
+  if (expect_cancel_survives) {
+    DirectHandle h1;
+    DirectHandle h2;
+    ASSERT_EQ(DirectOpen(ops, opts, L"\\nonempty_dir", kRoAccess, FILE_OPEN,
+                         FILE_DIRECTORY_FILE, &h1),
+              STATUS_SUCCESS);
+    ASSERT_EQ(DirectOpen(ops, opts, L"\\nonempty_dir", kDelAccess, FILE_OPEN,
+                         kDirDoc, &h2),
+              STATUS_SUCCESS);
+    const DOKAN_FILE_INFO clear_info = h2.MakeInfo(0u, FALSE);
+    ASSERT_EQ(ops.SetFileDisposition(L"\\nonempty_dir",
+                                     FILE_DISPOSITION_ON_CLOSE, &clear_info),
+              STATUS_SUCCESS);
+    ULONG outcome = DOKAN_CLEANUP_OUTCOME_UNKNOWN;
+    h2.CleanupAndClose(DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE, FALSE, 0u,
+                       &outcome);
+    EXPECT_EQ(outcome, DOKAN_CLEANUP_OUTCOME_DECLINED);
+    EXPECT_EQ(DirectProbeStatus(ops, opts, L"\\nonempty_dir", true),
+              STATUS_SUCCESS);
+    h1.CleanupAndClose(0u, FALSE, 0u);
+  }
+
+  // On memfs, the same losing FILE_DISPOSITION_ON_CLOSE clear on a regular file
+  // still honors authoritative HANDLE_DELETE_ON_CLOSE promotion.
+  if (expect_race_file_promoted) {
+    ASSERT_NO_FATAL_FAILURE(DirectSeed(ops, opts, L"\\race_doc.bin", false));
+    DirectHandle h1;
+    DirectHandle h2;
+    ASSERT_EQ(DirectOpen(ops, opts, L"\\race_doc.bin", kRoAccess, FILE_OPEN,
+                         FILE_NON_DIRECTORY_FILE, &h1),
+              STATUS_SUCCESS);
+    ASSERT_EQ(DirectOpen(ops, opts, L"\\race_doc.bin", kDelAccess, FILE_OPEN,
+                         kFileDoc, &h2),
+              STATUS_SUCCESS);
+    const DOKAN_FILE_INFO clear_info = h2.MakeInfo(0u, FALSE);
+    ASSERT_EQ(ops.SetFileDisposition(L"\\race_doc.bin",
+                                     FILE_DISPOSITION_ON_CLOSE, &clear_info),
+              STATUS_SUCCESS);
+    ULONG outcome = DOKAN_CLEANUP_OUTCOME_UNKNOWN;
+    h2.CleanupAndClose(DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE, FALSE, 0u,
+                       &outcome);
+    EXPECT_EQ(outcome, DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING);
+    EXPECT_EQ(DirectProbeStatus(ops, opts, L"\\race_doc.bin", false),
+              STATUS_DELETE_PENDING);
+    ULONG h1_outcome = DOKAN_CLEANUP_OUTCOME_UNKNOWN;
+    h1.CleanupAndClose(0u, TRUE, 0u, &h1_outcome);
+    EXPECT_EQ(h1_outcome, DOKAN_CLEANUP_OUTCOME_REMOVED);
+  }
+
+  // (11) Bare FILE_APPEND_DATA open (no SYNCHRONIZE, no FILE_READ_ATTRIBUTES)
+  // reports exact resolved append EndOffset and growth flags.
+  ASSERT_NO_FATAL_FAILURE(DirectSeed(ops, opts, L"\\bare_append.bin", false));
+  {
+    DirectHandle h;
+    ASSERT_EQ(DirectOpen(ops, opts, L"\\bare_append.bin", FILE_APPEND_DATA,
+                         FILE_OPEN, FILE_NON_DIRECTORY_FILE, &h),
+              STATUS_SUCCESS);
+    constexpr ULONG kExpectedAppendFlags = DOKAN_WRITE_RESULT_HAS_END_OFFSET |
+                                           DOKAN_WRITE_RESULT_GROWTH_KNOWN |
+                                           DOKAN_WRITE_RESULT_EOF_EXTENDED;
+    DOKAN_FILE_INFO w_info = h.MakeInfo(0u, FALSE);
+    w_info.WriteToEndOfFile = TRUE;
+    DOKAN_WRITE_RESULT wr1{};
+    wr1.StructSize = sizeof(wr1);
+    ASSERT_EQ(ops.WriteFile(L"\\bare_append.bin", "ABC", 3u, -1, &wr1, &w_info),
+              STATUS_SUCCESS);
+    EXPECT_EQ(wr1.BytesWritten, 3u);
+    EXPECT_EQ(wr1.Flags & kExpectedAppendFlags, kExpectedAppendFlags);
+    EXPECT_EQ(wr1.EndOffset.QuadPart, 3);
+
+    DOKAN_WRITE_RESULT wr2{};
+    wr2.StructSize = sizeof(wr2);
+    ASSERT_EQ(ops.WriteFile(L"\\bare_append.bin", "DE", 2u, -1, &wr2, &w_info),
+              STATUS_SUCCESS);
+    EXPECT_EQ(wr2.BytesWritten, 2u);
+    EXPECT_EQ(wr2.Flags & kExpectedAppendFlags, kExpectedAppendFlags);
+    EXPECT_EQ(wr2.EndOffset.QuadPart, 5);
+    h.CleanupAndClose(0u, FALSE, 0u);
+  }
+}
+
 void RunDirectOpenCancelMatrix(const DOKAN_OPERATIONS &ops,
                                const DOKAN_OPTIONS *opts,
                                bool expect_cancel_survives,
@@ -440,9 +581,11 @@ void RunDirectOpenCancelMatrix(const DOKAN_OPERATIONS &ops,
     ASSERT_EQ(DirectOpen(ops, opts, L"\\promoted.bin", kDelAccess, FILE_OPEN,
                          kFileDoc, &h2),
               STATUS_SUCCESS);
+    ULONG outcome = DOKAN_CLEANUP_OUTCOME_UNKNOWN;
     h2.CleanupAndClose(DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED |
                            DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE,
-                       FALSE, 0u);
+                       FALSE, 0u, &outcome);
+    EXPECT_EQ(outcome, DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING);
     EXPECT_EQ(DirectProbeStatus(ops, opts, L"\\promoted.bin", false),
               STATUS_DELETE_PENDING);
     // Pass DeletePending=FALSE on h1 so deletion proves h2 stayed armed.
@@ -458,7 +601,9 @@ void RunDirectOpenCancelMatrix(const DOKAN_OPERATIONS &ops,
     ASSERT_EQ(DirectOpen(ops, opts, L"\\final_del.bin", kDelAccess, FILE_OPEN,
                          kFileDoc, &h),
               STATUS_SUCCESS);
-    h.CleanupAndClose(DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED, TRUE, 0u);
+    ULONG outcome = DOKAN_CLEANUP_OUTCOME_UNKNOWN;
+    h.CleanupAndClose(DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED, TRUE, 0u, &outcome);
+    EXPECT_EQ(outcome, DOKAN_CLEANUP_OUTCOME_REMOVED);
     EXPECT_TRUE(
         IsGoneStatus(DirectProbeStatus(ops, opts, L"\\final_del.bin", false)));
   }
@@ -481,7 +626,11 @@ void RunDirectOpenCancelMatrix(const DOKAN_OPERATIONS &ops,
     ASSERT_EQ(ops.SetFileDisposition(path, FILE_DISPOSITION_DELETE, &disp_info),
               STATUS_SUCCESS);
     if (close_h1_first) {
-      h1.CleanupAndClose(0u, TRUE, 0u);
+      // Sibling h2 is still open: final-delete cleanup must report UNKNOWN (not
+      // ACCEPTED_PENDING) so dokan3.sys still latches FinalDeleteCompleted.
+      ULONG h1_outcome = 0xFFFFFFFFu;
+      h1.CleanupAndClose(0u, TRUE, 0u, &h1_outcome);
+      EXPECT_EQ(h1_outcome, DOKAN_CLEANUP_OUTCOME_UNKNOWN);
       h2.CleanupAndClose(DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED, FALSE,
                          DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
     } else {
@@ -489,7 +638,9 @@ void RunDirectOpenCancelMatrix(const DOKAN_OPERATIONS &ops,
                          DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
       EXPECT_EQ(DirectProbeStatus(ops, opts, path, false),
                 STATUS_DELETE_PENDING);
-      h1.CleanupAndClose(0u, TRUE, 0u);
+      ULONG h1_outcome = DOKAN_CLEANUP_OUTCOME_UNKNOWN;
+      h1.CleanupAndClose(0u, TRUE, 0u, &h1_outcome);
+      EXPECT_EQ(h1_outcome, DOKAN_CLEANUP_OUTCOME_REMOVED);
     }
     EXPECT_TRUE(IsGoneStatus(DirectProbeStatus(ops, opts, path, false)));
   }
@@ -515,6 +666,10 @@ void RunDirectOpenCancelMatrix(const DOKAN_OPERATIONS &ops,
     EXPECT_TRUE(
         IsGoneStatus(DirectProbeStatus(ops, opts, L"\\prior_doc.bin", false)));
   }
+
+  ASSERT_NO_FATAL_FAILURE(RunDirectCleanupOutcomeCases(
+      ops, opts, expect_cancel_survives,
+      /*expect_race_file_promoted=*/include_named_stream));
 }
 
 std::atomic<bool> g_live_hook_abandoned{false};
@@ -652,13 +807,21 @@ TEST_F(SampleOpenCancelSuite,
     EXPECT_EQ(create_res.EndOfFile.QuadPart, 0);
     EXPECT_EQ(create_res.AllocationSize.QuadPart, 65536);
 
-    DWORD written = 0u;
+    DOKAN_WRITE_RESULT w_res{};
+    w_res.StructSize = sizeof(w_res);
     const DOKAN_FILE_INFO w_info = h1.MakeInfo(0u, FALSE);
     ASSERT_EQ(captured_ops.WriteFile(L"\\trim.bin", payload,
-                                     static_cast<DWORD>(sizeof(payload)),
-                                     &written, 0, &w_info),
+                                     static_cast<DWORD>(sizeof(payload)), 0,
+                                     &w_res, &w_info),
               STATUS_SUCCESS);
-    ASSERT_EQ(written, 5120u);
+    ASSERT_EQ(w_res.BytesWritten, 5120u);
+    EXPECT_EQ(w_res.Flags, DOKAN_WRITE_RESULT_HAS_END_OFFSET |
+                               DOKAN_WRITE_RESULT_HAS_SIZES |
+                               DOKAN_WRITE_RESULT_GROWTH_KNOWN |
+                               DOKAN_WRITE_RESULT_EOF_EXTENDED);
+    EXPECT_EQ(w_res.EndOffset.QuadPart, 5120);
+    EXPECT_EQ(w_res.EndOfFile.QuadPart, 5120);
+    EXPECT_EQ(w_res.AllocationSize.QuadPart, 65536);
 
     DirectHandle h2;
     ASSERT_EQ(DirectOpen(captured_ops, &captured_opts, L"\\trim.bin",
@@ -694,8 +857,14 @@ TEST_F(SampleOpenCancelSuite,
     // (2) Named ADS trims independently while the base stream stays open with
     // SetAllocationSize preallocation; closing the base stream then trims it.
     const DOKAN_FILE_INFO s_info = h3.MakeInfo(0u, FALSE);
-    ASSERT_EQ(captured_ops.SetAllocationSize(L"\\trim.bin", 65536, &s_info),
-              STATUS_SUCCESS);
+    DOKAN_MUTATION_RESULT s_res{};
+    s_res.StructSize = sizeof(s_res);
+    ASSERT_EQ(
+        captured_ops.SetAllocationSize(L"\\trim.bin", 65536, &s_res, &s_info),
+        STATUS_SUCCESS);
+    EXPECT_EQ(s_res.Flags, DOKAN_MUTATION_RESULT_HAS_SIZES);
+    EXPECT_EQ(s_res.EndOfFile.QuadPart, 5120);
+    EXPECT_EQ(s_res.AllocationSize.QuadPart, 65536);
     DirectHandle ads;
     DOKAN_CREATE_RESULT ads_create_res{};
     ASSERT_EQ(DirectOpen(captured_ops, &captured_opts, L"\\trim.bin:ads",
@@ -738,12 +907,16 @@ TEST_F(SampleOpenCancelSuite,
         DirectOpen(captured_ops, &captured_opts, L"\\trim_unaligned.bin",
                    kRwAccess, FILE_CREATE, FILE_NON_DIRECTORY_FILE, &h, 65536),
         STATUS_SUCCESS);
-    DWORD written = 0u;
+    DOKAN_WRITE_RESULT w_res{};
+    w_res.StructSize = sizeof(w_res);
     const DOKAN_FILE_INFO w_info = h.MakeInfo(0u, FALSE);
-    ASSERT_EQ(captured_ops.WriteFile(L"\\trim_unaligned.bin", payload, 100u,
-                                     &written, 0, &w_info),
+    ASSERT_EQ(captured_ops.WriteFile(L"\\trim_unaligned.bin", payload, 100u, 0,
+                                     &w_res, &w_info),
               STATUS_SUCCESS);
-    ASSERT_EQ(written, 100u);
+    ASSERT_EQ(w_res.BytesWritten, 100u);
+    EXPECT_EQ(w_res.EndOffset.QuadPart, 100);
+    EXPECT_EQ(w_res.EndOfFile.QuadPart, 100);
+    EXPECT_EQ(w_res.AllocationSize.QuadPart, 65536);
     h.CleanupAndClose(0u, FALSE, 0u);
 
     DOKAN_CREATE_RESULT reopen_res{};
@@ -901,7 +1074,8 @@ NTSTATUS DOKAN_CALLBACK LiveWrapCreate(LPCWSTR path,
   return rc;
 }
 
-void DOKAN_CALLBACK LiveWrapCleanup(LPCWSTR path, const DOKAN_FILE_INFO *info) {
+VOID DOKAN_CALLBACK LiveWrapCleanup(LPCWSTR path, DOKAN_MUTATION_RESULT *result,
+                                    const DOKAN_FILE_INFO *info) {
   LiveCancelHook *hook = g_active_live_hook.load(std::memory_order_acquire);
   const ULONG64 want = hook->tracked_ctx.load(std::memory_order_acquire);
   const bool matched = (want != 0u && info != nullptr && info->Context == want);
@@ -909,7 +1083,7 @@ void DOKAN_CALLBACK LiveWrapCleanup(LPCWSTR path, const DOKAN_FILE_INFO *info) {
   if (matched) {
     snap = *info;
   }
-  hook->orig.Cleanup(path, info);
+  hook->orig.Cleanup(path, result, info);
   if (matched) {
     {
       std::lock_guard<std::mutex> lock(hook->mu);
@@ -920,7 +1094,7 @@ void DOKAN_CALLBACK LiveWrapCleanup(LPCWSTR path, const DOKAN_FILE_INFO *info) {
   }
 }
 
-void DOKAN_CALLBACK LiveWrapClose(LPCWSTR path, const DOKAN_FILE_INFO *info) {
+VOID DOKAN_CALLBACK LiveWrapClose(LPCWSTR path, const DOKAN_FILE_INFO *info) {
   LiveCancelHook *hook = g_active_live_hook.load(std::memory_order_acquire);
   ULONG64 want = hook->tracked_ctx.load(std::memory_order_acquire);
   // Claim and clear tracked_ctx before orig.CloseFile frees the sample's

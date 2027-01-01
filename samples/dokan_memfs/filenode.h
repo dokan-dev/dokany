@@ -116,6 +116,15 @@ struct share_access_table {
   bool allows_delete() const { return shared_delete == open_count; }
 };
 
+// Post-write metadata captured atomically under file_stream::stream_mutex.
+struct write_outcome {
+  DWORD bytes_written = 0;
+  LONGLONG end_offset = 0;
+  LONGLONG end_of_file = 0;
+  LONGLONG allocation_size = 0;
+  bool eof_extended = false;
+};
+
 // A data stream owned by a filenode. Every stream plays exactly one role:
 //   - Default data stream (::$DATA) of a regular file: canonical_name is
 //     empty and the stream is stored at filenode::streams[L""].
@@ -142,11 +151,12 @@ struct file_stream {
                 LPDWORD read_length) const;
   NTSTATUS write(const uint8_t *buffer, DWORD bytes_to_write, LONGLONG offset,
                  bool write_to_eof, bool paging_io, ULONG allocation_unit,
-                 LPDWORD bytes_written);
+                 write_outcome *outcome_out);
   NTSTATUS set_end_of_file(LONGLONG new_eof, ULONG allocation_unit,
                            bool *changed_out);
   NTSTATUS set_allocation_size(LONGLONG new_alloc, ULONG allocation_unit,
-                               bool *changed_out);
+                               bool *changed_out, LONGLONG *eof_out,
+                               LONGLONG *alloc_out);
   NTSTATUS set_valid_data_length(LONGLONG new_vdl);
 
   // Caller must hold stream_mutex.

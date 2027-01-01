@@ -6550,5 +6550,364 @@ TEST(FileInfoSuite, FillFindStreamDataValidationAndOverflowContract) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+struct RecordedCleanupOutcome {
+  std::wstring key;
+  bool delete_pending = false;
+  ULONG flags = 0u;
+  ULONG outcome = DOKAN_CLEANUP_OUTCOME_UNKNOWN;
+};
+
+struct CleanupOutcomeRecorder {
+  DOKAN_OPERATIONS orig{};
+  DWORD self_pid = 0u;
+  std::mutex mu;
+  std::vector<RecordedCleanupOutcome> entries;
+
+  void Clear() {
+    std::lock_guard<std::mutex> lock(mu);
+    entries.clear();
+  }
+
+  bool FindLast(std::wstring_view key, RecordedCleanupOutcome *out) {
+    std::lock_guard<std::mutex> lock(mu);
+    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+      if (it->key == key) {
+        *out = *it;
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
+VOID DOKAN_CALLBACK RecordCleanupOutcome(LPCWSTR path,
+                                         DOKAN_MUTATION_RESULT *result,
+                                         const DOKAN_FILE_INFO *info) {
+  auto rec = std::static_pointer_cast<CleanupOutcomeRecorder>(
+      ControllableFs::UserDataFromInfo(info));
+  if (rec == nullptr) {
+    return;
+  }
+  rec->orig.Cleanup(path, result, info);
+  if (info != nullptr && result != nullptr &&
+      info->ProcessId == rec->self_pid && path != nullptr) {
+    std::lock_guard<std::mutex> lock(rec->mu);
+    rec->entries.push_back(RecordedCleanupOutcome{
+        ControllableFs::NormalizeKey(path), info->DeletePending != FALSE,
+        info->Flags, result->Outcome});
+  }
+}
+
+void FenceDirRemovalNotify(HANDLE watch_dir, AsyncRequestGuard *guard,
+                           const std::wstring &barrier_dos,
+                           std::wstring_view barrier_leaf,
+                           std::wstring_view target_leaf, bool expect_removed,
+                           DWORD timeout_ms) {
+  ASSERT_NE(::CreateDirectoryW(barrier_dos.c_str(), nullptr), FALSE)
+      << FormatWin32Error(::GetLastError());
+
+  bool saw_removed = false;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    DWORD err = ERROR_SUCCESS;
+    DWORD bytes = 0;
+    ASSERT_TRUE(WaitOverlappedError(watch_dir, guard->req.get(), timeout_ms,
+                                    &err, &bytes));
+    ASSERT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS)) << FormatWin32Error(err);
+    std::vector<NotifyRecord> records;
+    std::string parse_err;
+    ASSERT_TRUE(TryParseNotifyRecords(guard->req->bytes(), bytes, &records,
+                                      &parse_err, EmptyNotifyBehavior::kReject))
+        << parse_err;
+    bool saw_barrier = false;
+    for (const NotifyRecord &rec : records) {
+      if (rec.action == FILE_ACTION_REMOVED &&
+          EqualsIgnoreCase(rec.name, target_leaf)) {
+        saw_removed = true;
+      }
+      if (rec.action == FILE_ACTION_ADDED &&
+          EqualsIgnoreCase(rec.name, barrier_leaf)) {
+        saw_barrier = true;
+      }
+    }
+    if (saw_barrier) {
+      EXPECT_EQ(saw_removed, expect_removed)
+          << "Unexpected FILE_ACTION_REMOVED state for "
+          << fstest::core::WideToUtf8(target_leaf);
+      return;
+    }
+    ASSERT_NO_FATAL_FAILURE(ArmNameNotify(watch_dir, guard));
+  }
+  FAIL() << "Did not observe FILE_ACTION_ADDED barrier "
+         << fstest::core::WideToUtf8(barrier_leaf);
+}
+
+// End-to-end dokan3.dll test (#1643): SetAllocationSize(4097) on a backend that
+// rounds up to 8192 and reports DOKAN_MUTATION_RESULT_HAS_SIZES preserves
+// cached FCB FileSize == 8192 and AllocationSize == 8192 without a size query,
+// and invalid DOKAN_MUTATION_RESULT / STATUS_PENDING replies fail with
+// STATUS_INVALID_PARAMETER.
+TEST(FileInfoSuite, SetAllocationSizeRoundedResultPreservesCachedEof) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD self_pid = ::GetCurrentProcessId();
+  auto fs = ControllableFs::Create(L"AllocResultVol");
+  fs->SeedFile(L"\\target.bin", std::vector<uint8_t>(8192u, 0x41u));
+  fs->SeedFile(L"\\sentinel.bin", std::vector<uint8_t>(4096u, 0x53u));
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(MountLocal(&mount, fs, /*extra_options=*/0, timeout_ms, &error))
+      << error;
+
+  auto target =
+      CreateWin32File(mount.Path(L"target.bin"), GENERIC_READ | GENERIC_WRITE,
+                      kShareAll, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(target.ok()) << FormatWin32Error(target.error);
+  auto async_h =
+      CreateWin32File(mount.Path(L"target.bin"), GENERIC_READ, kShareAll,
+                      OPEN_EXISTING, FILE_FLAG_OVERLAPPED);
+  ASSERT_TRUE(async_h.ok()) << FormatWin32Error(async_h.error);
+  auto sentinel =
+      CreateWin32File(mount.Path(L"sentinel.bin"), GENERIC_READ | GENERIC_WRITE,
+                      kShareAll, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_TRUE(sentinel.ok()) << FormatWin32Error(sentinel.error);
+
+  // Suppress background GetFileInformation queries (and unrelated opens) on
+  // \TARGET.BIN across SetAllocationSize and both cached-size probes so a host
+  // minifilter cannot refresh the FCB to 8192 and mask a missing HAS_SIZES.
+  // Also omit GROWTH_KNOWN and HAS_SIZES on probe writes so dokan3.sys decides
+  // FILE_NOTIFY_CHANGE_SIZE strictly from cached AdvancedFCBHeader.FileSize.
+  {
+    ScopedClearHooks clear_hooks(fs);
+    fs->SetHook(FsOp::kCreate, [self_pid](const OpContext &ctx, NTSTATUS *st) {
+      if (ctx.normalized_path == L"\\TARGET.BIN" && ctx.file_info != nullptr &&
+          ctx.file_info->ProcessId != self_pid) {
+        *st = STATUS_ACCESS_DENIED;
+        return true;
+      }
+      return false;
+    });
+    fs->SetHook(FsOp::kGetFileInfo, [](const OpContext &ctx, NTSTATUS *st) {
+      if (ctx.normalized_path == L"\\TARGET.BIN") {
+        *st = STATUS_NOT_IMPLEMENTED;
+        return true;
+      }
+      return false;
+    });
+
+    const auto set_res = SetAllocationSizeNt(target.value->get(), 4097);
+    ASSERT_EQ(set_res.status, STATUS_SUCCESS) << FormatNtStatus(set_res.status);
+
+    ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetAllocSize(
+        target.value->get(), async_h.value->get(), 8192u, timeout_ms));
+
+    fs->SetHook(FsOp::kWrite, [self_pid](const OpContext &ctx, NTSTATUS *st) {
+      if (ctx.normalized_path == L"\\TARGET.BIN" && ctx.file_info != nullptr &&
+          ctx.write_result != nullptr && ctx.file_info->PagingIo == FALSE &&
+          ctx.file_info->ProcessId == self_pid) {
+        ctx.write_result->BytesWritten = ctx.length;
+        *st = STATUS_SUCCESS;
+        return true;
+      }
+      return false;
+    });
+    LONGLONG sentinel_eof = 4096;
+    ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetFileSize(
+        mount.Path(L""), target.value->get(), sentinel.value->get(),
+        &sentinel_eof, /*in_place_offset=*/8192 - 16, /*expected_eof=*/8192,
+        timeout_ms));
+  }
+
+  const auto std_info = QueryStandardInfo(target.value->get());
+  ASSERT_TRUE(std_info.ok()) << FormatNtStatus(std_info.status);
+  EXPECT_EQ(std_info.value->end_of_file.QuadPart, 8192);
+  EXPECT_EQ(std_info.value->allocation_size.QuadPart, 8192);
+
+  // Reject invalid DOKAN_MUTATION_RESULT and naked STATUS_PENDING via DLL.
+  {
+    ScopedClearHooks clear_hooks(fs);
+    auto reject_pending = std::make_shared<std::atomic<bool>>(false);
+    fs->SetHook(FsOp::kSetAllocationSize,
+                [self_pid, reject_pending](const OpContext &ctx, NTSTATUS *st) {
+                  if (ctx.normalized_path != L"\\TARGET.BIN" ||
+                      ctx.file_info == nullptr ||
+                      ctx.mutation_result == nullptr ||
+                      ctx.file_info->ProcessId != self_pid) {
+                    return false;
+                  }
+                  if (reject_pending->load(std::memory_order_acquire)) {
+                    *st = STATUS_PENDING;
+                  } else {
+                    ctx.mutation_result->Outcome = 1u;
+                    *st = STATUS_SUCCESS;
+                  }
+                  return true;
+                });
+    EXPECT_EQ(SetAllocationSizeNt(target.value->get(), 8192).status,
+              STATUS_INVALID_PARAMETER);
+    reject_pending->store(true, std::memory_order_release);
+    EXPECT_EQ(SetAllocationSizeNt(target.value->get(), 8192).status,
+              STATUS_INVALID_PARAMETER);
+  }
+
+  sentinel.value->reset();
+  async_h.value->reset();
+  target.value->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// End-to-end dokan3.dll test (#1642, GAP-42): non-empty directory
+// FILE_DELETE_ON_CLOSE reports DOKAN_CLEANUP_OUTCOME_DECLINED, leaves sibling
+// handles usable and reopenable, and suppresses FILE_ACTION_REMOVED, while an
+// empty directory reports ACCEPTED_PENDING then REMOVED and emits
+// FILE_ACTION_REMOVED.
+TEST(FileInfoSuite,
+     CleanupDeclinedOnNonEmptyDirPreservesSiblingAndSuppressesRemoveNotify) {
+  constexpr ULONG kDirOpts =
+      fstest::nt::kFileDirectoryFile | fstest::nt::kFileSynchronousIoNonalert;
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+
+  auto fs = ControllableFs::Create(L"CleanupOutcomeVol");
+  fs->SeedDirectory(L"\\watch");
+  fs->SeedDirectory(L"\\watch\\dir_sib");
+  fs->SeedFile(L"\\watch\\dir_sib\\child.txt", std::vector<uint8_t>{'x'});
+  fs->SeedDirectory(L"\\watch\\dir_solo");
+  fs->SeedFile(L"\\watch\\dir_solo\\keep.txt", std::vector<uint8_t>{'y'});
+  fs->SeedDirectory(L"\\watch\\dir_empty");
+
+  auto recorder = std::make_shared<CleanupOutcomeRecorder>();
+  recorder->self_pid = ::GetCurrentProcessId();
+  fs->SetUserData(recorder);
+
+  MountConfig cfg;
+  cfg.customize_ops = [recorder](DOKAN_OPERATIONS *ops) {
+    recorder->orig = *ops;
+    ops->Cleanup = RecordCleanupOutcome;
+  };
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  auto watch_dir = CreateWin32File(
+      mount.Path(L"watch"), FILE_LIST_DIRECTORY, kShareAll, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED);
+  ASSERT_TRUE(watch_dir.ok()) << FormatWin32Error(watch_dir.error);
+  AsyncRequestGuard watch_guard;
+  watch_guard.handle = watch_dir.value->get();
+  watch_guard.req = std::make_unique<AsyncRequest>(4096u);
+  ASSERT_TRUE(watch_guard.req->valid());
+
+  const auto open_dir = [](const std::wstring &dos_path, ACCESS_MASK access,
+                           ULONG extra_opts) {
+    return fstest::core::NtCreateFilePath(
+        fstest::core::VerbatimToNtPath(dos_path), access,
+        FILE_ATTRIBUTE_DIRECTORY, kShareAll, fstest::nt::kFileOpen,
+        kDirOpts | extra_opts);
+  };
+
+  // (1) Non-final FILE_DELETE_ON_CLOSE on non-empty directory with sibling.
+  {
+    const std::wstring dir_dos = mount.Path(L"watch\\dir_sib");
+    auto h1 = open_dir(
+        dir_dos, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0u);
+    ASSERT_TRUE(h1.ok()) << FormatNtStatus(h1.status);
+    auto h2 = open_dir(dir_dos, DELETE | SYNCHRONIZE, FILE_DELETE_ON_CLOSE);
+    ASSERT_TRUE(h2.ok()) << FormatNtStatus(h2.status);
+
+    ASSERT_NO_FATAL_FAILURE(
+        ArmNameNotify(watch_dir.value->get(), &watch_guard));
+    recorder->Clear();
+    h2.value.reset();
+
+    RecordedCleanupOutcome obs;
+    ASSERT_TRUE(recorder->FindLast(L"\\WATCH\\DIR_SIB", &obs));
+    EXPECT_FALSE(obs.delete_pending);
+    EXPECT_NE(obs.flags & DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE, 0u);
+    EXPECT_EQ(obs.outcome, DOKAN_CLEANUP_OUTCOME_DECLINED);
+
+    const auto std_info = QueryStandardInfo(h1.value->get());
+    ASSERT_TRUE(std_info.ok()) << FormatNtStatus(std_info.status);
+    EXPECT_EQ(std_info.value->delete_pending, FALSE);
+
+    auto reopen = open_dir(dir_dos, FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0u);
+    ASSERT_TRUE(reopen.ok()) << FormatNtStatus(reopen.status);
+    reopen.value.reset();
+
+    ASSERT_NE(::DeleteFileW(mount.Path(L"watch\\dir_sib\\child.txt").c_str()),
+              FALSE)
+        << FormatWin32Error(::GetLastError());
+    h1.value.reset();
+
+    ASSERT_NO_FATAL_FAILURE(FenceDirRemovalNotify(
+        watch_dir.value->get(), &watch_guard, mount.Path(L"watch\\sentinel_1"),
+        L"sentinel_1", L"dir_sib", /*expect_removed=*/false, timeout_ms));
+    auto still_there =
+        open_dir(dir_dos, FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0u);
+    EXPECT_TRUE(still_there.ok()) << FormatNtStatus(still_there.status);
+  }
+
+  // (2) Final single-handle FILE_DELETE_ON_CLOSE on non-empty directory.
+  {
+    const std::wstring dir_dos = mount.Path(L"watch\\dir_solo");
+    auto h = open_dir(dir_dos, DELETE | SYNCHRONIZE, FILE_DELETE_ON_CLOSE);
+    ASSERT_TRUE(h.ok()) << FormatNtStatus(h.status);
+
+    ASSERT_NO_FATAL_FAILURE(
+        ArmNameNotify(watch_dir.value->get(), &watch_guard));
+    recorder->Clear();
+    h.value.reset();
+
+    RecordedCleanupOutcome obs;
+    ASSERT_TRUE(recorder->FindLast(L"\\WATCH\\DIR_SOLO", &obs));
+    EXPECT_TRUE(obs.delete_pending);
+    EXPECT_EQ(obs.outcome, DOKAN_CLEANUP_OUTCOME_DECLINED);
+
+    ASSERT_NO_FATAL_FAILURE(FenceDirRemovalNotify(
+        watch_dir.value->get(), &watch_guard, mount.Path(L"watch\\sentinel_2"),
+        L"sentinel_2", L"dir_solo", /*expect_removed=*/false, timeout_ms));
+    auto still_there =
+        open_dir(dir_dos, FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0u);
+    EXPECT_TRUE(still_there.ok()) << FormatNtStatus(still_there.status);
+  }
+
+  // (3) Positive control: empty directory promotes ACCEPTED_PENDING then
+  // REMOVED and emits FILE_ACTION_REMOVED.
+  {
+    const std::wstring dir_dos = mount.Path(L"watch\\dir_empty");
+    auto e1 = open_dir(dir_dos, FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0u);
+    ASSERT_TRUE(e1.ok()) << FormatNtStatus(e1.status);
+    auto e2 = open_dir(dir_dos, DELETE | SYNCHRONIZE, FILE_DELETE_ON_CLOSE);
+    ASSERT_TRUE(e2.ok()) << FormatNtStatus(e2.status);
+
+    ASSERT_NO_FATAL_FAILURE(
+        ArmNameNotify(watch_dir.value->get(), &watch_guard));
+    recorder->Clear();
+    e2.value.reset();
+
+    RecordedCleanupOutcome obs;
+    ASSERT_TRUE(recorder->FindLast(L"\\WATCH\\DIR_EMPTY", &obs));
+    EXPECT_FALSE(obs.delete_pending);
+    EXPECT_EQ(obs.outcome, DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING);
+
+    const auto std_info = QueryStandardInfo(e1.value->get());
+    ASSERT_TRUE(std_info.ok()) << FormatNtStatus(std_info.status);
+    EXPECT_NE(std_info.value->delete_pending, FALSE);
+
+    recorder->Clear();
+    e1.value.reset();
+    ASSERT_TRUE(recorder->FindLast(L"\\WATCH\\DIR_EMPTY", &obs));
+    EXPECT_TRUE(obs.delete_pending);
+    EXPECT_EQ(obs.outcome, DOKAN_CLEANUP_OUTCOME_REMOVED);
+
+    ASSERT_NO_FATAL_FAILURE(FenceDirRemovalNotify(
+        watch_dir.value->get(), &watch_guard, mount.Path(L"watch\\sentinel_3"),
+        L"sentinel_3", L"dir_empty", /*expect_removed=*/true, timeout_ms));
+  }
+
+  watch_guard.CancelAndDrain();
+  watch_dir.value->reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 }  // namespace
 }  // namespace dokan_driver_test

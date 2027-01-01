@@ -51,13 +51,6 @@
           "expected_statuses": [
             "C0000014"
           ]
-        },
-        "StreamEnhancements.StreamNotifySizeTest": {
-          "reason": "dokan3.sys's 4 KiB initial FCB FileSize threshold suppresses FILE_NOTIFY_CHANGE_STREAM_SIZE notifications for sub-4 KiB alternate stream writes on memfs unless a create reply publishes FileSize via DOKAN_CREATE_REPLY_HAS_SIZES (sys/create.c, epoch-gated on non-destructive opens) or a host minifilter refreshes FileSize first, pending DOKAN_WRITE_REPLY_GROWTH_KNOWN / DOKAN_WRITE_REPLY_EOF_EXTENDED (#1555)",
-          "expected_statuses": [
-            "C0000046"
-          ],
-          "allow_xpass": true
         }
       }
     }

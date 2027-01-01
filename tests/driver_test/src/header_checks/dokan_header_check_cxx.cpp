@@ -495,10 +495,68 @@ static_assert(offsetof(DOKAN_CREATE_RESULT, AllocationSize) +
 static_assert(
     std::is_same_v<decltype(DOKAN_CREATE_RESULT::GrantedAccess), ACCESS_MASK>);
 
+// DOKAN_WRITE_RESULT layout (40 B on Win32/x64/ARM64, 0 padding).
+static_assert(DOKAN_WRITE_RESULT_HAS_END_OFFSET == (1u << 0));
+static_assert(DOKAN_WRITE_RESULT_HAS_SIZES == (1u << 1));
+static_assert(DOKAN_WRITE_RESULT_GROWTH_KNOWN == (1u << 2));
+static_assert(DOKAN_WRITE_RESULT_EOF_EXTENDED == (1u << 3));
+static_assert(sizeof(DOKAN_WRITE_RESULT) == 40u);
+static_assert(DOKAN_WRITE_RESULT_V3_0_SIZE == sizeof(DOKAN_WRITE_RESULT));
+static_assert(offsetof(DOKAN_WRITE_RESULT, StructSize) == 0u);
+static_assert(offsetof(DOKAN_WRITE_RESULT, Flags) == 4u);
+static_assert(offsetof(DOKAN_WRITE_RESULT, BytesWritten) == 8u);
+static_assert(offsetof(DOKAN_WRITE_RESULT, Reserved0) == 12u);
+static_assert(offsetof(DOKAN_WRITE_RESULT, EndOffset) == 16u);
+static_assert(offsetof(DOKAN_WRITE_RESULT, EndOfFile) == 24u);
+static_assert(offsetof(DOKAN_WRITE_RESULT, AllocationSize) == 32u);
+static_assert(offsetof(DOKAN_WRITE_RESULT, AllocationSize) +
+                  sizeof(LARGE_INTEGER) ==
+              sizeof(DOKAN_WRITE_RESULT));
+static_assert(
+    std::is_same_v<decltype(DOKAN_WRITE_RESULT::BytesWritten), ULONG>);
+static_assert(
+    std::is_same_v<decltype(DOKAN_WRITE_RESULT::EndOffset), LARGE_INTEGER>);
+
+// DOKAN_MUTATION_RESULT layout (32 B on Win32/x64/ARM64, 0 padding).
+static_assert(DOKAN_MUTATION_RESULT_HAS_SIZES == (1u << 0));
+static_assert(DOKAN_CLEANUP_OUTCOME_UNKNOWN == 0u);
+static_assert(DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING == 1u);
+static_assert(DOKAN_CLEANUP_OUTCOME_DECLINED == 2u);
+static_assert(DOKAN_CLEANUP_OUTCOME_REMOVED == 3u);
+static_assert(sizeof(DOKAN_MUTATION_RESULT) == 32u);
+static_assert(DOKAN_MUTATION_RESULT_V3_0_SIZE == sizeof(DOKAN_MUTATION_RESULT));
+static_assert(offsetof(DOKAN_MUTATION_RESULT, StructSize) == 0u);
+static_assert(offsetof(DOKAN_MUTATION_RESULT, Flags) == 4u);
+static_assert(offsetof(DOKAN_MUTATION_RESULT, Outcome) == 8u);
+static_assert(offsetof(DOKAN_MUTATION_RESULT, NotifyFilter) == 12u);
+static_assert(offsetof(DOKAN_MUTATION_RESULT, EndOfFile) == 16u);
+static_assert(offsetof(DOKAN_MUTATION_RESULT, AllocationSize) == 24u);
+static_assert(offsetof(DOKAN_MUTATION_RESULT, AllocationSize) +
+                  sizeof(LARGE_INTEGER) ==
+              sizeof(DOKAN_MUTATION_RESULT));
+static_assert(std::is_same_v<decltype(DOKAN_MUTATION_RESULT::Outcome), ULONG>);
+static_assert(
+    std::is_same_v<decltype(DOKAN_MUTATION_RESULT::NotifyFilter), ULONG>);
+
 static_assert(std::is_same_v<
               decltype(DOKAN_OPERATIONS::ZwCreateFile),
               NTSTATUS(__stdcall *)(LPCWSTR, const DOKAN_CREATE_PARAMS *,
                                     DOKAN_CREATE_RESULT *, DOKAN_FILE_INFO *)>);
+static_assert(std::is_same_v<decltype(DOKAN_OPERATIONS::Cleanup),
+                             VOID(__stdcall *)(LPCWSTR, DOKAN_MUTATION_RESULT *,
+                                               const DOKAN_FILE_INFO *)>);
+static_assert(
+    std::is_same_v<decltype(DOKAN_OPERATIONS::CloseFile),
+                   VOID(__stdcall *)(LPCWSTR, const DOKAN_FILE_INFO *)>);
+static_assert(
+    std::is_same_v<decltype(DOKAN_OPERATIONS::WriteFile),
+                   NTSTATUS(__stdcall *)(LPCWSTR, LPCVOID, DWORD, LONGLONG,
+                                         DOKAN_WRITE_RESULT *,
+                                         const DOKAN_FILE_INFO *)>);
+static_assert(std::is_same_v<decltype(DOKAN_OPERATIONS::SetAllocationSize),
+                             NTSTATUS(__stdcall *)(LPCWSTR, LONGLONG,
+                                                   DOKAN_MUTATION_RESULT *,
+                                                   const DOKAN_FILE_INFO *)>);
 static_assert(
     std::is_same_v<decltype(DOKAN_OPERATIONS::GetFileSecurity),
                    NTSTATUS(__stdcall *)(LPCWSTR, SECURITY_INFORMATION,
@@ -610,6 +668,8 @@ static_assert(alignof(DOKAN_ACCESS_STATE) == sizeof(void *));
 static_assert(alignof(DOKAN_IO_SECURITY_CONTEXT) == sizeof(void *));
 static_assert(alignof(DOKAN_CREATE_PARAMS) == 8);
 static_assert(alignof(DOKAN_CREATE_RESULT) == 8);
+static_assert(alignof(DOKAN_WRITE_RESULT) == 8);
+static_assert(alignof(DOKAN_MUTATION_RESULT) == 8);
 static_assert(alignof(DOKAN_MOUNT_POINT_INFO) == 8);
 static_assert(alignof(DOKAN_BASIC_INFORMATION) == 8);
 static_assert(alignof(DOKAN_OPTIONS) == 8);

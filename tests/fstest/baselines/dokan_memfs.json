@@ -89,10 +89,6 @@
           "reason": "Dokan does not support sparse files (FSCTL_SET_SPARSE returns ERROR_INVALID_FUNCTION)",
           "gap": "GAP-24"
         },
-        "DataIoTest.SyncAppendWriteAdvancesFilePositionToNewEof": {
-          "reason": "dokan3.sys forwards raw FILE_WRITE_TO_END_OF_FILE (-1) to user mode (sys/write.c) and dokan3.dll leaves DOKAN_WRITE_REPLY_HAS_END_OFFSET clear with EndOffset == 0 on append writes because DOKAN_OPERATIONS::WriteFile has no resolved end-offset output (dokan/write.c); DokanTryCompleteWrite skips updating CurrentByteOffset and cached FileSize, leaving the file position unchanged instead of advancing to the new EOF on synchronous append writes (#1555)",
-          "gap": "GAP-45"
-        },
         "DataIoTest.WriteOnDirectoryHandleFailsInvalidFunction": {
           "reason": "dokan3.sys DokanDispatchWrite (sys/write.c) returns STATUS_INVALID_PARAMETER instead of STATUS_INVALID_DEVICE_REQUEST (ERROR_INVALID_FUNCTION) on directory handles",
           "gap": "GAP-09"
@@ -124,10 +120,6 @@
         "DeleteTest.DeleteMappedFileRejectedDispositionAllowsOpenWhileHandleHeld": {
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) rejects deletion via MmFlushImageSection after memfs already set delete_pending, and reconcile_unconfirmed_delete_pending_locked (samples/dokan_memfs/filenodes_create.cpp) skips reset while delete_setter_handles > 0, so opens fail STATUS_DELETE_PENDING while the handle remains open",
           "gap": "GAP-05"
-        },
-        "DeleteTest.DeleteOnCloseNonEmptyDirectoryWithSiblingOpenNotPending": {
-          "reason": "dokan3.sys (sys/cleanup.c) emits DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE and clears DOKAN_FCB_STATE_DELETE_PENDING on DOKAN_CLEANUP_OUTCOME_DECLINED, but dokan3.dll (dokan/cleanup.c) and DOKAN_OPERATIONS::Cleanup do not yet report Outcome (leaving UNKNOWN), so sibling handles stay delete-pending and block new opens (#1642)",
-          "gap": "GAP-42"
         },
         "DeleteTest.DeleteOnCloseOnImageMappedFileFailsCannotDelete": {
           "reason": "dokan3.sys DokanDispatchCreate and DokanCompleteCreate (sys/create.c) accept FILE_DELETE_ON_CLOSE on an active SEC_IMAGE-mapped file without calling MmFlushImageSection(..., MmFlushForDelete), deleting the backing file on close instead of failing STATUS_CANNOT_DELETE (#1338)",
@@ -341,19 +333,9 @@
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) emits FILE_NOTIFY_CHANGE_SIZE on FileValidDataLengthInformation even when EndOfFile is unchanged, whereas NTFS emits no notification",
           "gap": "GAP-13"
         },
-        "InfoQueriesTest.ReadDirectoryChangesSizeFilter": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096, and because dokan3.dll (dokan/write.c) does not yet set DOKAN_WRITE_REPLY_GROWTH_KNOWN / DOKAN_WRITE_REPLY_EOF_EXTENDED, DokanApplyWriteEndLocked (sys/write.c) emits FILE_NOTIFY_CHANGE_SIZE only when the write end exceeds cached FileSize, suppressing sub-4 KiB growth notifications unless a create reply publishes FileSize via DOKAN_CREATE_REPLY_HAS_SIZES (sys/create.c, epoch-gated on non-destructive opens) or a host minifilter first updates FileSize via DokanCompleteQueryInformation (sys/fileinfo.c) (#1555)",
-          "gap": "GAP-13",
-          "allow_xpass": true
-        },
         "InfoQueriesTest.ReadDirectoryChangesStreamRename": {
           "reason": "dokan3.sys DokanCompleteSetInformation (sys/fileinfo.c) and DokanNotifyReportChange0 (sys/dokan.c) map alternate-stream renames to FILE_NOTIFY_CHANGE_STREAM_NAME with unconverted RENAMED_OLD_NAME/NEW_NAME actions instead of NTFS's FILE_ACTION_MODIFIED (LAST_WRITE) on the host file and FILE_ACTION_MODIFIED_STREAM (STREAM_WRITE) on the renamed stream",
           "gap": "GAP-13"
-        },
-        "InfoQueriesTest.ReadDirectoryChangesStreamSizeFilterSubCluster": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.FileSize to 4096, and because dokan3.dll (dokan/write.c) does not yet set DOKAN_WRITE_REPLY_GROWTH_KNOWN / DOKAN_WRITE_REPLY_EOF_EXTENDED, DokanApplyWriteEndLocked (sys/write.c) emits FILE_NOTIFY_CHANGE_SIZE (mapped to FILE_NOTIFY_CHANGE_STREAM_SIZE by DokanNotifyReportChange0 in sys/dokan.c) only when the write end exceeds cached FileSize, suppressing sub-4 KiB stream growth unless a create reply publishes FileSize via DOKAN_CREATE_REPLY_HAS_SIZES (sys/create.c, epoch-gated on non-destructive opens) or a host minifilter refreshes FileSize first (#1555)",
-          "gap": "GAP-13",
-          "allow_xpass": true
         },
         "InfoQueriesTest.ReadDirectoryChangesWatchedDirectoryDeletePendingCompletesWatch": {
           "reason": "dokan3.sys does not complete pending ReadDirectoryChangesW watches when the watched directory becomes delete-pending",
@@ -515,11 +497,6 @@
           "reason": "Dokan does not support symbolic links",
           "gap": "GAP-22"
         },
-        "LocksOplocksTest.ByteRangeLockAbove4KiBBreaksReadOplock": {
-          "reason": "dokan3.sys DokanInitializeFcb (sys/util/fcb.c) initializes AdvancedFCBHeader.AllocationSize to 4096, and write/SetEOF completions update AllocationSize only when DOKAN_WRITE_REPLY_HAS_SIZES or DOKAN_SETFILE_REPLY_HAS_SIZES is set (not yet sent by dokan3.dll; create completions now carry DOKAN_CREATE_REPLY_HAS_SIZES when supplied by the filesystem and not skipped by a concurrent SizeEpoch advance); DokanCommonLockControl (sys/lock.c) invokes DokanCheckOplock only when ByteOffset < AllocationSize (#1390, #1411)",
-          "gap": "GAP-11",
-          "allow_xpass": true
-        },
         "LocksOplocksTest.DirectoryOplockBreaksOnChildCreate": {
           "reason": "dokan3.sys does not break directory RH oplocks on child file creation (#1456)",
           "gap": "GAP-11"
@@ -531,11 +508,6 @@
         "LocksOplocksTest.OplockOpbatchAckClosePendingReleasesOpener": {
           "reason": "dokan3.sys evaluates share access before breaking Batch oplock on conflicting ShareMode=0 open, never signaling oplock break (#1456)",
           "gap": "GAP-11"
-        },
-        "LocksOplocksTest.OplockRequestRejectedWhileByteRangeLockAbove4KiBHeld": {
-          "reason": "dokan3.sys DokanInitializeFcb initializes AdvancedFCBHeader.AllocationSize to 4096, and write/SetEOF completions update AllocationSize only when DOKAN_WRITE_REPLY_HAS_SIZES or DOKAN_SETFILE_REPLY_HAS_SIZES is set (not yet sent by dokan3.dll; create completions now carry DOKAN_CREATE_REPLY_HAS_SIZES when supplied by the filesystem and not skipped by a concurrent SizeEpoch advance); DokanOplockRequest passes AllocationSize to FsRtlCheckLockForOplockRequest (#1411)",
-          "gap": "GAP-11",
-          "allow_xpass": true
         },
         "LocksOplocksTest.ReserveOpfilterRejectedWhenAnotherHandleOpen": {
           "reason": "dokan3.sys DokanDispatchCreate handles only FILE_OPEN_REQUIRING_OPLOCK and ignores FILE_RESERVE_OPFILTER, returning STATUS_SUCCESS instead of STATUS_OPLOCK_NOT_GRANTED when another handle is already open",

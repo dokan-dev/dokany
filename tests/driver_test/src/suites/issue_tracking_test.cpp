@@ -2409,7 +2409,8 @@ NTSTATUS DOKAN_CALLBACK ProbeReadFile(LPCWSTR file_name, LPVOID buffer,
                                   offset, info);
 }
 
-void DOKAN_CALLBACK ProbeCleanup(LPCWSTR file_name,
+VOID DOKAN_CALLBACK ProbeCleanup(LPCWSTR file_name,
+                                 DOKAN_MUTATION_RESULT *result,
                                  const DOKAN_FILE_INFO *info) {
   const std::shared_ptr<ContextProbeState> probe = ProbeFromInfo(info);
   if (probe == nullptr) {
@@ -2423,7 +2424,7 @@ void DOKAN_CALLBACK ProbeCleanup(LPCWSTR file_name,
     probe->cleanup_saw_read_parked.store(probe->read_gate->ActiveCount() == 1,
                                          std::memory_order_release);
   }
-  probe->orig_ops.Cleanup(file_name, info);
+  probe->orig_ops.Cleanup(file_name, result, info);
   if (is_target) {
     SimulateLegacyContextWrite(info, 0);
     probe->cleanup_count.fetch_add(1, std::memory_order_acq_rel);
@@ -2431,7 +2432,7 @@ void DOKAN_CALLBACK ProbeCleanup(LPCWSTR file_name,
   }
 }
 
-void DOKAN_CALLBACK ProbeCloseFile(LPCWSTR file_name,
+VOID DOKAN_CALLBACK ProbeCloseFile(LPCWSTR file_name,
                                    const DOKAN_FILE_INFO *info) {
   const std::shared_ptr<ContextProbeState> probe = ProbeFromInfo(info);
   if (probe == nullptr) {

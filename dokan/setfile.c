@@ -42,10 +42,26 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 C_ASSERT(DOKAN_VALID_FILE_RENAME_EX_FLAGS == 0x000001FFUL);
 
-NTSTATUS
-DokanSetAllocationInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
-                              PDOKAN_FILE_INFO FileInfo,
-                              PDOKAN_OPERATIONS DokanOperations) {
+static BOOL DokanValidateAllocationResult(
+    _In_ const DOKAN_MUTATION_RESULT *Result) {
+  if (Result->StructSize != (ULONG)sizeof(*Result) ||
+      (Result->Flags & ~DOKAN_MUTATION_RESULT_HAS_SIZES) != 0u ||
+      Result->Outcome != 0u || Result->NotifyFilter != 0u) {
+    return FALSE;
+  }
+  if ((Result->Flags & DOKAN_MUTATION_RESULT_HAS_SIZES) != 0u) {
+    return Result->EndOfFile.QuadPart >= 0 &&
+           Result->AllocationSize.QuadPart >= 0;
+  }
+  return Result->EndOfFile.QuadPart == 0 &&
+         Result->AllocationSize.QuadPart == 0;
+}
+
+static NTSTATUS DokanSetAllocationInformation(PEVENT_CONTEXT EventContext,
+                                              LPCWSTR FileName,
+                                              PDOKAN_FILE_INFO FileInfo,
+                                              PDOKAN_OPERATIONS DokanOperations,
+                                              PEVENT_INFORMATION EventResult) {
   PFILE_ALLOCATION_INFORMATION allocInfo = (PFILE_ALLOCATION_INFORMATION)(
       (PCHAR)EventContext + EventContext->Operation.SetFile.BufferOffset);
 
@@ -54,22 +70,36 @@ DokanSetAllocationInformation(PEVENT_CONTEXT EventContext, LPCWSTR FileName,
   }
 
   // A file's allocation size and end-of-file position are independent of each
-  // other,
-  // with the following exception: The end-of-file position must always be less
-  // than
-  // or equal to the allocation size. If the allocation size is set to a value
-  // that
-  // is less than the end-of-file position, the end-of-file position is
-  // automatically
-  // adjusted to match the allocation size.
-  NTSTATUS status = STATUS_NOT_IMPLEMENTED;
-
-  if (DokanOperations->SetAllocationSize) {
-    status = DokanOperations->SetAllocationSize(
-        FileName, allocInfo->AllocationSize.QuadPart, FileInfo);
+  // other, except that end-of-file must remain <= the effective allocation
+  // size; backends may round AllocSize up to their allocation unit and report
+  // the effective pair via DOKAN_MUTATION_RESULT_HAS_SIZES.
+  if (!DokanOperations->SetAllocationSize) {
+    return STATUS_NOT_IMPLEMENTED;
   }
 
-  return status;
+  DOKAN_MUTATION_RESULT result;
+  RtlZeroMemory(&result, sizeof(result));
+  result.StructSize = (ULONG)sizeof(result);
+  NTSTATUS status = DokanOperations->SetAllocationSize(
+      FileName, allocInfo->AllocationSize.QuadPart, &result, FileInfo);
+  // Reject STATUS_PENDING (reserved for future async completion, #1386) and any
+  // other non-zero NT_SUCCESS status so unvalidated replies cannot reach the
+  // kernel's NT_SUCCESS completion path.
+  if (NT_SUCCESS(status) && status != STATUS_SUCCESS) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (status != STATUS_SUCCESS) {
+    return status;
+  }
+  if (!DokanValidateAllocationResult(&result)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if ((result.Flags & DOKAN_MUTATION_RESULT_HAS_SIZES) != 0u) {
+    EventResult->Operation.SetFile.Flags = DOKAN_SETFILE_REPLY_HAS_SIZES;
+    EventResult->Operation.SetFile.EndOfFile = result.EndOfFile;
+    EventResult->Operation.SetFile.AllocationSize = result.AllocationSize;
+  }
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -374,7 +404,7 @@ VOID DispatchSetInformation(PDOKAN_IO_EVENT IoEvent) {
   case FileAllocationInformation:
     status = DokanSetAllocationInformation(
         IoEvent->EventContext, fileName->Buffer, &IoEvent->DokanFileInfo,
-        IoEvent->DokanInstance->DokanOperations);
+        IoEvent->DokanInstance->DokanOperations, IoEvent->EventResult);
     break;
 
   case FileBasicInformation:

@@ -2769,6 +2769,49 @@ TEST_F(LocksOplocksTest, OplockRequestRejectedWhileByteRangeLockAbove4KiBHeld) {
   harness.CloseHandle();
 }
 
+// Spec: [MS-FSA] 2.1.5.8 / 2.1.5.18 / 2.1.4.12 -- growing a newly created empty
+// file via WriteFile to 8 KiB while both handles are already open (without
+// reopening or querying file size) makes byte-range locks in [0, 4096) and
+// [4096, 8192) reject shared oplock requests and break an active Read oplock.
+TEST_F(LocksOplocksTest,
+       ByteRangeLockAfterWriteWithoutReopenConflictsWithReadOplock) {
+  REQUIRE_FS_CAPABILITY(FsCapability::kOplocks);
+
+  const DWORD timeout_ms = Config().timing.async_timeout_ms;
+  const std::wstring path = TestPath(L"oplock_lock_after_write_no_reopen.dat");
+
+  auto h1 =
+      core::CreateWin32File(path, GENERIC_READ | GENERIC_WRITE, core::kShareAll,
+                            CREATE_NEW, FILE_ATTRIBUTE_NORMAL);
+  ASSERT_WIN32_OK(h1);
+
+  OplockHarness harness;
+  ASSERT_TRUE(harness.Init());
+  ASSERT_TRUE(harness.Open(path, GENERIC_READ));
+
+  const std::string payload(8192, 'W');
+  ASSERT_WIN32_OK(
+      core::WriteAllBytes(h1.value->get(), payload.data(), payload.size()));
+
+  for (const uint64_t offset : {uint64_t{0}, uint64_t{4096}}) {
+    SCOPED_TRACE(offset);
+    ASSERT_WIN32_TRUE(
+        LockRange(h1.value->get(), offset, 4096,
+                  LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY));
+    ExpectSharedOplocksRejected(harness);
+    ASSERT_WIN32_TRUE(UnlockRange(h1.value->get(), offset, 4096));
+  }
+
+  ASSERT_TRUE(harness.RequestModern(OPLOCK_LEVEL_CACHE_READ));
+  ASSERT_WIN32_TRUE(
+      LockRange(h1.value->get(), 4096, 4096,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY));
+  ASSERT_TRUE(harness.WaitModernBreak(timeout_ms, OPLOCK_LEVEL_CACHE_READ, 0u,
+                                      /*expect_ack_required=*/false));
+  ASSERT_WIN32_TRUE(UnlockRange(h1.value->get(), 4096, 4096));
+  harness.CloseHandle();
+}
+
 // Spec: [MS-FSA] 2.1.5.8 / 2.1.4.12 -- a byte-range lock taken through another
 // open breaks a shared Read (R) oplock to None.
 TEST_F(LocksOplocksTest, ByteRangeLockBreaksReadOplock) {

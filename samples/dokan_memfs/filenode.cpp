@@ -305,11 +305,11 @@ NTSTATUS file_stream::read(uint8_t *buffer, DWORD buffer_length,
 
 NTSTATUS file_stream::write(const uint8_t *buffer, DWORD bytes_to_write,
                             LONGLONG offset, bool write_to_eof, bool paging_io,
-                            ULONG allocation_unit, LPDWORD bytes_written) {
-  if (bytes_written == nullptr) {
+                            ULONG allocation_unit, write_outcome *outcome_out) {
+  if (outcome_out == nullptr) {
     return STATUS_INVALID_PARAMETER;
   }
-  *bytes_written = 0;
+  *outcome_out = {};
 
   std::lock_guard<std::mutex> lock(stream_mutex);
   if (write_to_eof || offset == -1) {
@@ -342,7 +342,8 @@ NTSTATUS file_stream::write(const uint8_t *buffer, DWORD bytes_to_write,
     return STATUS_INSUFFICIENT_RESOURCES;
   }
   const uint64_t end = uoffset + static_cast<uint64_t>(to_write);
-  if (end > data.size()) {
+  const bool eof_extended = end > data.size();
+  if (eof_extended) {
     const NTSTATUS resize_status = resize_data_locked(end);
     if (resize_status != STATUS_SUCCESS) {
       return resize_status;
@@ -357,7 +358,11 @@ NTSTATUS file_stream::write(const uint8_t *buffer, DWORD bytes_to_write,
   if (end_ll > allocation_size) {
     allocation_size = align_allocation_size(end_ll, allocation_unit);
   }
-  *bytes_written = to_write;
+  outcome_out->bytes_written = to_write;
+  outcome_out->end_offset = end_ll;
+  outcome_out->end_of_file = static_cast<LONGLONG>(data.size());
+  outcome_out->allocation_size = allocation_size;
+  outcome_out->eof_extended = eof_extended;
   return STATUS_SUCCESS;
 }
 
@@ -391,8 +396,15 @@ NTSTATUS file_stream::set_end_of_file(LONGLONG new_eof, ULONG allocation_unit,
 
 NTSTATUS file_stream::set_allocation_size(LONGLONG new_alloc,
                                           ULONG allocation_unit,
-                                          bool *changed_out) {
+                                          bool *changed_out, LONGLONG *eof_out,
+                                          LONGLONG *alloc_out) {
   *changed_out = false;
+  if (eof_out != nullptr) {
+    *eof_out = 0;
+  }
+  if (alloc_out != nullptr) {
+    *alloc_out = 0;
+  }
   if (new_alloc < 0) {
     return STATUS_INVALID_PARAMETER;
   }
@@ -412,6 +424,12 @@ NTSTATUS file_stream::set_allocation_size(LONGLONG new_alloc,
     }
   }
   *changed_out = aligned != old_alloc || eof_truncated;
+  if (eof_out != nullptr) {
+    *eof_out = static_cast<LONGLONG>(data.size());
+  }
+  if (alloc_out != nullptr) {
+    *alloc_out = allocation_size;
+  }
   return STATUS_SUCCESS;
 }
 

@@ -50,6 +50,15 @@ for example \c FILE_OPENED, \c FILE_OVERWRITTEN, or \c FILE_SUPERSEDED when an
 existing object was opened, or \c FILE_CREATED when a new object was created).
 \c STATUS_OBJECT_NAME_COLLISION is always treated as a failure status.
 
+Likewise, \ref DOKAN_OPERATIONS.WriteFile receives a library-initialized
+\ref DOKAN_WRITE_RESULT (requiring \ref DOKAN_WRITE_RESULT_HAS_END_OFFSET on
+non-empty non-paging append writes), and \ref DOKAN_OPERATIONS.Cleanup and
+\ref DOKAN_OPERATIONS.SetAllocationSize receive a library-initialized
+\ref DOKAN_MUTATION_RESULT (reporting \ref DOKAN_CLEANUP_OUTCOME in
+\c Result->Outcome on \c Cleanup while outward \c IRP_MJ_CLEANUP always
+completes with \c STATUS_SUCCESS, and effective post-operation sizes via
+\ref DOKAN_MUTATION_RESULT_HAS_SIZES on \c SetAllocationSize).
+
 Note: when applications make use of memory mapped files, WriteFile or ReadFile
 functions may be invoked concurrently with or after Cleanup in order to complete
 the I/O operations. The file system application should also properly work in

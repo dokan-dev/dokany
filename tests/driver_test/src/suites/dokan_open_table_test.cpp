@@ -826,16 +826,17 @@ NTSTATUS DOKAN_CALLBACK TrackCreate(LPCWSTR file_name,
   return status;
 }
 
-void DOKAN_CALLBACK TrackCleanup(LPCWSTR file_name,
+VOID DOKAN_CALLBACK TrackCleanup(LPCWSTR file_name,
+                                 DOKAN_MUTATION_RESULT *result,
                                  const DOKAN_FILE_INFO *info) {
   auto state = TrackerFromInfo(info);
   ScopedTrackedOp guard(state.get(), info);
   if (!guard.unknown()) {
-    state->orig_ops.Cleanup(file_name, guard.info());
+    state->orig_ops.Cleanup(file_name, result, guard.info());
   }
 }
 
-void DOKAN_CALLBACK TrackClose(LPCWSTR file_name, const DOKAN_FILE_INFO *info) {
+VOID DOKAN_CALLBACK TrackClose(LPCWSTR file_name, const DOKAN_FILE_INFO *info) {
   auto state = TrackerFromInfo(info);
   if (state == nullptr) {
     return;

@@ -20641,8 +20641,8 @@ struct WriteAlignProbe {
 };
 
 NTSTATUS DOKAN_CALLBACK ProbeAlignedWriteFile(
-    LPCWSTR file_name, LPCVOID buffer, DWORD bytes_to_write,
-    LPDWORD bytes_written, LONGLONG offset, const DOKAN_FILE_INFO *file_info) {
+    LPCWSTR file_name, LPCVOID buffer, DWORD bytes_to_write, LONGLONG offset,
+    DOKAN_WRITE_RESULT *result, const DOKAN_FILE_INFO *file_info) {
   auto probe = std::static_pointer_cast<WriteAlignProbe>(
       ControllableFs::UserDataFromInfo(file_info));
   if (probe == nullptr) {
@@ -20654,8 +20654,8 @@ NTSTATUS DOKAN_CALLBACK ProbeAlignedWriteFile(
     probe->samples.emplace_back(bytes_to_write,
                                 reinterpret_cast<uintptr_t>(buffer));
   }
-  return probe->orig_ops.WriteFile(file_name, buffer, bytes_to_write,
-                                   bytes_written, offset, file_info);
+  return probe->orig_ops.WriteFile(file_name, buffer, bytes_to_write, offset,
+                                   result, file_info);
 }
 
 void RunWriteAlignmentCheck(bool single_thread, ULONG64 extra_options,

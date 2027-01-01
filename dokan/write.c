@@ -22,10 +22,42 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "dokani.h"
 #include "dokan_pool.h"
+#include "core/irp_math.h"
 
 #include <assert.h>
 #include <malloc.h>
+#include <stddef.h>
 #include <stdint.h>
+
+C_ASSERT(DOKAN_WRITE_RESULT_HAS_END_OFFSET == (1u << 0));
+C_ASSERT(DOKAN_WRITE_RESULT_HAS_SIZES == (1u << 1));
+C_ASSERT(DOKAN_WRITE_RESULT_GROWTH_KNOWN == (1u << 2));
+C_ASSERT(DOKAN_WRITE_RESULT_EOF_EXTENDED == (1u << 3));
+C_ASSERT(DOKAN_WRITE_RESULT_HAS_END_OFFSET == DOKAN_WRITE_REPLY_HAS_END_OFFSET);
+C_ASSERT(DOKAN_WRITE_RESULT_HAS_SIZES == DOKAN_WRITE_REPLY_HAS_SIZES);
+C_ASSERT(DOKAN_WRITE_RESULT_GROWTH_KNOWN == DOKAN_WRITE_REPLY_GROWTH_KNOWN);
+C_ASSERT(DOKAN_WRITE_RESULT_EOF_EXTENDED == DOKAN_WRITE_REPLY_EOF_EXTENDED);
+C_ASSERT(DOKAN_WRITE_RESULT_HAS_END_OFFSET ==
+         DOKAN_CORE_WRITE_REPLY_HAS_END_OFFSET);
+C_ASSERT(DOKAN_WRITE_RESULT_HAS_SIZES == DOKAN_CORE_WRITE_REPLY_HAS_SIZES);
+C_ASSERT(DOKAN_WRITE_RESULT_GROWTH_KNOWN ==
+         DOKAN_CORE_WRITE_REPLY_GROWTH_KNOWN);
+C_ASSERT(DOKAN_WRITE_RESULT_EOF_EXTENDED ==
+         DOKAN_CORE_WRITE_REPLY_EOF_EXTENDED);
+C_ASSERT(sizeof(DOKAN_WRITE_RESULT) == DOKAN_WRITE_RESULT_V3_0_SIZE);
+C_ASSERT(sizeof(DOKAN_WRITE_RESULT) == 40u);
+C_ASSERT((sizeof(DOKAN_WRITE_RESULT) & 7u) == 0u);
+_Static_assert(_Alignof(DOKAN_WRITE_RESULT) == 8u,
+               "DOKAN_WRITE_RESULT must be 8-byte aligned");
+C_ASSERT(offsetof(DOKAN_WRITE_RESULT, StructSize) == 0u);
+C_ASSERT(offsetof(DOKAN_WRITE_RESULT, Flags) == 4u);
+C_ASSERT(offsetof(DOKAN_WRITE_RESULT, BytesWritten) == 8u);
+C_ASSERT(offsetof(DOKAN_WRITE_RESULT, Reserved0) == 12u);
+C_ASSERT(offsetof(DOKAN_WRITE_RESULT, EndOffset) == 16u);
+C_ASSERT(offsetof(DOKAN_WRITE_RESULT, EndOfFile) == 24u);
+C_ASSERT(offsetof(DOKAN_WRITE_RESULT, AllocationSize) == 32u);
+C_ASSERT(offsetof(DOKAN_WRITE_RESULT, AllocationSize) + sizeof(LARGE_INTEGER) ==
+         sizeof(DOKAN_WRITE_RESULT));
 
 DWORD SendWriteRequest(PDOKAN_IO_EVENT IoEvent, ULONG WriteEventContextLength,
                        PDOKAN_IO_BATCH *WriteIoBatch) {
@@ -103,39 +135,70 @@ static VOID ReleaseExtraWriteIoBatch(PDOKAN_IO_BATCH WriteIoBatch,
 
 static VOID PopulateWriteSuccessReply(
     _Inout_ PEVENT_INFORMATION EventResult,
-    _In_ const EVENT_CONTEXT *WriteEventContext, _In_ ULONG WrittenLength) {
-  if (WrittenLength > WriteEventContext->Operation.Write.BufferLength) {
+    _In_ const EVENT_CONTEXT *WriteEventContext,
+    _In_ const DOKAN_WRITE_RESULT *Result) {
+  RtlZeroMemory(&EventResult->Operation.Write,
+                sizeof(EventResult->Operation.Write));
+  if (Result->StructSize != (ULONG)sizeof(*Result) || Result->Reserved0 != 0u ||
+      !DokanCoreValidateWriteReplyFlags(Result->Flags, /*is_success=*/true,
+                                        Result->EndOfFile.QuadPart,
+                                        Result->AllocationSize.QuadPart)) {
     EventResult->Status = STATUS_INVALID_PARAMETER;
     return;
   }
+
   const LONGLONG byteOffset =
       WriteEventContext->Operation.Write.ByteOffset.QuadPart;
+  const BOOL isPaging = (WriteEventContext->FileFlags & DOKAN_PAGING_IO) != 0u;
   const BOOL isAppend =
       (WriteEventContext->FileFlags & DOKAN_WRITE_TO_END_OF_FILE) != 0u ||
       byteOffset == -1;
-  if (isAppend) {
-    // DOKAN_OPERATIONS::WriteFile has no out-parameter for the resolved append
-    // end offset yet (#1555); leave HAS_END_OFFSET clear and EndOffset zero.
-    EventResult->Operation.Write.BytesWritten = WrittenLength;
-    EventResult->Operation.Write.Flags = 0u;
-    EventResult->Operation.Write.EndOffset.QuadPart = 0;
-    return;
-  }
-  if (byteOffset < 0 ||
-      (ULONGLONG)WrittenLength > (ULONGLONG)(MAXLONGLONG - byteOffset)) {
+  if (!isAppend && byteOffset < 0) {
     EventResult->Status = STATUS_INVALID_PARAMETER;
     return;
   }
-  EventResult->Operation.Write.BytesWritten = WrittenLength;
-  EventResult->Operation.Write.Flags = DOKAN_WRITE_REPLY_HAS_END_OFFSET;
-  EventResult->Operation.Write.EndOffset.QuadPart =
-      byteOffset + (LONGLONG)WrittenLength;
+
+  DOKAN_CORE_IO_REPLY_INPUT input = {0};
+  input.resolved_start_offset = byteOffset;
+  input.reported_end_offset = Result->EndOffset.QuadPart;
+  input.requested_length = WriteEventContext->Operation.Write.BufferLength;
+  input.reply_length = Result->BytesWritten;
+  input.is_success = true;
+  input.is_write = true;
+  // Match DokanValidateIrpIoReply: zero-byte writes suppress append semantics,
+  // while non-empty appends require HAS_END_OFFSET and reject paging writes.
+  input.is_append = (isAppend != FALSE) && Result->BytesWritten > 0u;
+  input.has_end_offset =
+      (Result->Flags & DOKAN_WRITE_RESULT_HAS_END_OFFSET) != 0u;
+  input.is_paging_io = (isPaging != FALSE);
+
+  DOKAN_CORE_IO_REPLY_PLAN plan = {0};
+  if (DokanCoreValidateIoReply(&input, &plan) != DokanCoreIoReplyOk) {
+    EventResult->Status = STATUS_INVALID_PARAMETER;
+    return;
+  }
+
+  ULONG wireFlags = Result->Flags;
+  if (plan.has_valid_end_offset) {
+    wireFlags |= DOKAN_WRITE_REPLY_HAS_END_OFFSET;
+    EventResult->Operation.Write.EndOffset.QuadPart = plan.end_offset;
+  } else if ((Result->Flags & DOKAN_WRITE_RESULT_HAS_END_OFFSET) != 0u) {
+    EventResult->Operation.Write.EndOffset = Result->EndOffset;
+  }
+  EventResult->Operation.Write.BytesWritten = Result->BytesWritten;
+  EventResult->Operation.Write.Flags = wireFlags;
+  if ((Result->Flags & DOKAN_WRITE_RESULT_HAS_SIZES) != 0u) {
+    EventResult->Operation.Write.EndOfFile = Result->EndOfFile;
+    EventResult->Operation.Write.AllocationSize = Result->AllocationSize;
+  }
 }
 
 VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
   PDOKAN_IO_BATCH writeIoBatch = IoEvent->IoBatch;
   PEVENT_CONTEXT writeEventContext = IoEvent->EventContext;
-  ULONG writtenLength = 0;
+  DOKAN_WRITE_RESULT writeResult;
+  RtlZeroMemory(&writeResult, sizeof(writeResult));
+  writeResult.StructSize = (ULONG)sizeof(writeResult);
   NTSTATUS status;
 
   PDOKAN_SHARED_FILENAME fileName = DokanAcquireEventFileNameOrFail(IoEvent);
@@ -213,19 +276,28 @@ VOID DispatchWrite(PDOKAN_IO_EVENT IoEvent) {
         (writeBuffer != NULL) ? writeBuffer : &kEmptyWriteByte;
     status = IoEvent->DokanInstance->DokanOperations->WriteFile(
         fileName->Buffer, callbackBuffer,
-        writeEventContext->Operation.Write.BufferLength, &writtenLength,
-        writeEventContext->Operation.Write.ByteOffset.QuadPart,
+        writeEventContext->Operation.Write.BufferLength,
+        writeEventContext->Operation.Write.ByteOffset.QuadPart, &writeResult,
         &IoEvent->DokanFileInfo);
   } else {
     status = STATUS_NOT_IMPLEMENTED;
   }
 
+  // Reject STATUS_PENDING (reserved for future async completion, #1386) and any
+  // other non-zero NT_SUCCESS status so unvalidated replies cannot reach the
+  // kernel's NT_SUCCESS completion path.
+  if (NT_SUCCESS(status) && status != STATUS_SUCCESS) {
+    status = STATUS_INVALID_PARAMETER;
+  }
+
   IoEvent->EventResult->Status = status;
   IoEvent->EventResult->BufferLength = 0;
+  RtlZeroMemory(&IoEvent->EventResult->Operation.Write,
+                sizeof(IoEvent->EventResult->Operation.Write));
 
   if (status == STATUS_SUCCESS) {
     PopulateWriteSuccessReply(IoEvent->EventResult, writeEventContext,
-                              writtenLength);
+                              &writeResult);
   }
 
   ReleaseExtraWriteIoBatch(writeIoBatch, IoEvent->IoBatch);

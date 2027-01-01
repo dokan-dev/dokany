@@ -304,7 +304,7 @@ static NTSTATUS MirrorOpenVerifiedCallerHandle(
   if (Ctx != NULL && Ctx->HasFileIdentity &&
       !MirrorVerifyFileIdentity(handle, &Ctx->FileIdentity)) {
     MirrorDbgPrint(
-        L"\tPagingIo handle identity mismatch; rejecting write/query\n");
+        L"\tTransient handle identity mismatch; rejecting write/query\n");
     NtClose(handle);
     return STATUS_FILE_DELETED;
   }
@@ -347,6 +347,28 @@ NTSTATUS MirrorQueryStandardInfoForContext(
     return status;
   }
 
+  status = MirrorNtQueryInformationFile(transient, &iosb, OutStdInfo,
+                                        sizeof(*OutStdInfo),
+                                        MIRROR_FILE_STANDARD_INFORMATION);
+  NtClose(transient);
+  return status;
+}
+
+NTSTATUS MirrorQueryVerifiedTransientStandardInfo(
+    _In_ LPCWSTR FileName, _In_ const MIRROR_HANDLE_CONTEXT *Ctx,
+    _Out_ PMIRROR_NT_FILE_STANDARD_INFORMATION OutStdInfo) {
+  ZeroMemory(OutStdInfo, sizeof(*OutStdInfo));
+  if (!Ctx->HasFileIdentity) {
+    return STATUS_INVALID_HANDLE;
+  }
+  HANDLE transient = INVALID_HANDLE_VALUE;
+  NTSTATUS status = MirrorOpenVerifiedCallerHandle(
+      FileName, Ctx, MIRROR_ATTR_OPEN_ACCESS, MIRROR_SHARE_ALL,
+      FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT, &transient);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  IO_STATUS_BLOCK iosb;
   status = MirrorNtQueryInformationFile(transient, &iosb, OutStdInfo,
                                         sizeof(*OutStdInfo),
                                         MIRROR_FILE_STANDARD_INFORMATION);
@@ -478,12 +500,93 @@ NTSTATUS MirrorWriteHandle(_In_ HANDLE Handle, _In_ BOOL Synchronous,
                                   BytesWritten);
 }
 
+VOID MirrorRecordPostWriteStandardInfo(
+    _In_ const MIRROR_NT_FILE_STANDARD_INFORMATION *StdInfo,
+    _In_ BOOL WriteToEndOfFile, _Inout_ PMIRROR_WRITE_OUTCOME Outcome) {
+  if (StdInfo->EndOfFile.QuadPart < 0 || StdInfo->AllocationSize.QuadPart < 0) {
+    return;
+  }
+  Outcome->HasPostSizes = TRUE;
+  Outcome->PostEndOfFile = StdInfo->EndOfFile;
+  Outcome->PostAllocationSize = StdInfo->AllocationSize;
+  if (!WriteToEndOfFile || Outcome->HasEndOffset) {
+    return;
+  }
+  const LONGLONG minEndOffset = (LONGLONG)Outcome->BytesWritten;
+  if (StdInfo->EndOfFile.QuadPart >= minEndOffset) {
+    Outcome->HasEndOffset = TRUE;
+    Outcome->EndOffset = StdInfo->EndOfFile.QuadPart;
+  } else if (!Outcome->WasSynchronous) {
+    // A concurrent truncation shrank EOF below the already-committed async
+    // append. Its true end offset was at least BytesWritten, and async handles
+    // do not advance CurrentByteOffset, so clamp instead of reporting failure
+    // after committing bytes to backing NTFS.
+    Outcome->HasEndOffset = TRUE;
+    Outcome->EndOffset = minEndOffset;
+  }
+}
+
+NTSTATUS MirrorWriteAndQueryHandle(_In_ HANDLE Handle, _In_ BOOL Synchronous,
+                                   _In_ BOOL IsPaging,
+                                   _In_reads_bytes_(Length) LPCVOID Buffer,
+                                   _In_ DWORD Length, _In_ LONGLONG Offset,
+                                   _In_ BOOL WriteToEndOfFile,
+                                   _Out_ PMIRROR_WRITE_OUTCOME OutOutcome) {
+  ZeroMemory(OutOutcome, sizeof(*OutOutcome));
+  OutOutcome->WasSynchronous = Synchronous;
+  IO_STATUS_BLOCK iosb;
+  if (!IsPaging && !WriteToEndOfFile && Length > 0) {
+    MIRROR_NT_FILE_STANDARD_INFORMATION preStd;
+    ZeroMemory(&preStd, sizeof(preStd));
+    if (NT_SUCCESS(
+            MirrorNtQueryInformationFile(Handle, &iosb, &preStd, sizeof(preStd),
+                                         MIRROR_FILE_STANDARD_INFORMATION)) &&
+        preStd.EndOfFile.QuadPart >= 0) {
+      OutOutcome->HasPreEof = TRUE;
+      OutOutcome->PreEof = preStd.EndOfFile.QuadPart;
+    }
+  }
+
+  NTSTATUS status =
+      MirrorWriteHandle(Handle, Synchronous, Buffer, Length,
+                        &OutOutcome->BytesWritten, Offset, WriteToEndOfFile);
+  if (!NT_SUCCESS(status) || IsPaging || OutOutcome->BytesWritten == 0) {
+    return status;
+  }
+
+  // On a synchronous backing handle, NTFS updates CurrentByteOffset to the
+  // exact resolved append end offset, and FilePositionInformation requires no
+  // FILE_READ_ATTRIBUTES right (supporting FILE_APPEND_DATA-only handles).
+  if (WriteToEndOfFile && Synchronous) {
+    MIRROR_NT_FILE_POSITION_INFORMATION posInfo;
+    ZeroMemory(&posInfo, sizeof(posInfo));
+    if (NT_SUCCESS(MirrorNtQueryInformationFile(
+            Handle, &iosb, &posInfo, sizeof(posInfo),
+            MIRROR_FILE_POSITION_INFORMATION)) &&
+        posInfo.CurrentByteOffset.QuadPart >=
+            (LONGLONG)OutOutcome->BytesWritten) {
+      OutOutcome->HasEndOffset = TRUE;
+      OutOutcome->EndOffset = posInfo.CurrentByteOffset.QuadPart;
+    }
+  }
+
+  MIRROR_NT_FILE_STANDARD_INFORMATION postStd;
+  ZeroMemory(&postStd, sizeof(postStd));
+  OutOutcome->PostQueryStatus =
+      MirrorNtQueryInformationFile(Handle, &iosb, &postStd, sizeof(postStd),
+                                   MIRROR_FILE_STANDARD_INFORMATION);
+  if (NT_SUCCESS(OutOutcome->PostQueryStatus)) {
+    MirrorRecordPostWriteStandardInfo(&postStd, WriteToEndOfFile, OutOutcome);
+  }
+  return status;
+}
+
 NTSTATUS MirrorRunTransientWrite(
     _In_ LPCWSTR FileName, _In_opt_ const MIRROR_HANDLE_CONTEXT *Ctx,
     _In_ BOOL IsPaging, _In_reads_bytes_(Length) LPCVOID Buffer,
-    _In_ DWORD Length, _Out_ LPDWORD BytesWritten, _In_ LONGLONG Offset,
-    _In_ BOOL WriteToEndOfFile, _Out_ PBOOL OpenedHandle) {
-  *BytesWritten = 0;
+    _In_ DWORD Length, _In_ LONGLONG Offset, _In_ BOOL WriteToEndOfFile,
+    _Out_ PMIRROR_WRITE_OUTCOME OutOutcome, _Out_ PBOOL OpenedHandle) {
+  ZeroMemory(OutOutcome, sizeof(*OutOutcome));
   *OpenedHandle = FALSE;
 
   HANDLE transientHandle = INVALID_HANDLE_VALUE;
@@ -493,18 +596,25 @@ NTSTATUS MirrorRunTransientWrite(
         FileName, Ctx, FILE_WRITE_DATA | SYNCHRONIZE, MIRROR_SHARE_ALL,
         FILE_SYNCHRONOUS_IO_NONALERT, &transientHandle);
   } else {
+    const ACCESS_MASK access =
+        (WriteToEndOfFile ? FILE_APPEND_DATA : FILE_WRITE_DATA) | SYNCHRONIZE;
     openStatus = MirrorOpenTransientNtHandle(
-        FileName, MirrorGetOpenerToken(Ctx), FILE_WRITE_DATA | SYNCHRONIZE,
-        MIRROR_SHARE_ALL, FILE_SYNCHRONOUS_IO_NONALERT, &transientHandle);
+        FileName, MirrorGetOpenerToken(Ctx), access, MIRROR_SHARE_ALL,
+        FILE_SYNCHRONOUS_IO_NONALERT, &transientHandle);
+    if (WriteToEndOfFile && openStatus == STATUS_ACCESS_DENIED) {
+      openStatus = MirrorOpenTransientNtHandle(
+          FileName, MirrorGetOpenerToken(Ctx), FILE_WRITE_DATA | SYNCHRONIZE,
+          MIRROR_SHARE_ALL, FILE_SYNCHRONOUS_IO_NONALERT, &transientHandle);
+    }
   }
   if (!NT_SUCCESS(openStatus)) {
     return openStatus;
   }
 
   *OpenedHandle = TRUE;
-  NTSTATUS writeStatus =
-      MirrorWriteHandle(transientHandle, /*Synchronous=*/TRUE, Buffer, Length,
-                        BytesWritten, Offset, WriteToEndOfFile);
+  NTSTATUS writeStatus = MirrorWriteAndQueryHandle(
+      transientHandle, /*Synchronous=*/TRUE, IsPaging, Buffer, Length, Offset,
+      WriteToEndOfFile, OutOutcome);
   NtClose(transientHandle);
   return writeStatus;
 }

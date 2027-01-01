@@ -873,11 +873,18 @@ NTSTATUS ControllableFs::HandleCreate(LPCWSTR file_name,
 }
 
 void ControllableFs::HandleCleanup(LPCWSTR file_name,
+                                   DOKAN_MUTATION_RESULT *result,
                                    const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kCleanup)]);
 
-  NTSTATUS ignored = STATUS_SUCCESS;
-  RunHook(FsOp::kCleanup, file_name, info, &ignored);
+  if (OpHook hook = LookupHook(FsOp::kCleanup)) {
+    OpContext ctx = MakeOpContext(FsOp::kCleanup, file_name, info);
+    ctx.mutation_result = result;
+    NTSTATUS ignored = STATUS_SUCCESS;
+    static_cast<void>(hook(ctx, &ignored));
+  }
+  const bool hook_set_outcome =
+      result != nullptr && result->Outcome != DOKAN_CLEANUP_OUTCOME_UNKNOWN;
 
   ScopedSrwExclusive guard(&data_lock_);
   Node *node = ResolveNodeLocked(file_name, info);
@@ -888,6 +895,8 @@ void ControllableFs::HandleCleanup(LPCWSTR file_name,
     --node->open_handles;
   }
   const bool delete_pending = info->DeletePending != FALSE;
+  const bool handle_doc =
+      (info->Flags & DOKAN_FILE_INFO_FLAG_HANDLE_DELETE_ON_CLOSE) != 0u;
   CleanupRecord record;
   record.node_id = node->id;
   record.path = (file_name != nullptr) ? file_name : node->display_path;
@@ -895,15 +904,28 @@ void ControllableFs::HandleCleanup(LPCWSTR file_name,
   record.remaining_open_handles = node->open_handles;
   cleanup_records_.push_back(std::move(record));
 
-  if (delete_pending && node->id != kRootNodeId) {
+  const std::wstring key = NormalizeKey(node->display_path);
+  const bool cannot_delete =
+      node->id == kRootNodeId || (node->is_directory && !node->unlinked &&
+                                  DirectoryHasChildrenLocked(key));
+  ULONG outcome = DOKAN_CLEANUP_OUTCOME_UNKNOWN;
+  if (delete_pending && cannot_delete) {
+    outcome = DOKAN_CLEANUP_OUTCOME_DECLINED;
+  } else if (delete_pending) {
     if (!node->unlinked) {
-      const std::wstring key = NormalizeKey(node->display_path);
       const auto it = path_index_.find(key);
       if (it != path_index_.end() && it->second == node->id) {
         path_index_.erase(it);
       }
       node->unlinked = true;
     }
+    outcome = DOKAN_CLEANUP_OUTCOME_REMOVED;
+  } else if (handle_doc && !node->unlinked) {
+    outcome = cannot_delete ? DOKAN_CLEANUP_OUTCOME_DECLINED
+                            : DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING;
+  }
+  if (result != nullptr && !hook_set_outcome) {
+    result->Outcome = outcome;
   }
 }
 
@@ -964,16 +986,24 @@ NTSTATUS ControllableFs::HandleRead(LPCWSTR file_name, LPVOID buffer,
 }
 
 NTSTATUS ControllableFs::HandleWrite(LPCWSTR file_name, LPCVOID buffer,
-                                     DWORD bytes_to_write,
-                                     LPDWORD bytes_written, LONGLONG offset,
+                                     DWORD bytes_to_write, LONGLONG offset,
+                                     DOKAN_WRITE_RESULT *result,
                                      const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(&active_ops_[static_cast<size_t>(FsOp::kWrite)]);
-  *bytes_written = 0;
+  if (result == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  result->BytesWritten = 0;
 
-  NTSTATUS hook_status = STATUS_SUCCESS;
-  if (RunHook(FsOp::kWrite, file_name, info, &hook_status, offset,
-              bytes_to_write)) {
-    return hook_status;
+  if (OpHook hook = LookupHook(FsOp::kWrite)) {
+    OpContext ctx = MakeOpContext(FsOp::kWrite, file_name, info);
+    ctx.offset = offset;
+    ctx.length = bytes_to_write;
+    ctx.write_result = result;
+    NTSTATUS hook_status = STATUS_SUCCESS;
+    if (hook(ctx, &hook_status)) {
+      return hook_status;
+    }
   }
 
   ScopedSrwExclusive guard(&data_lock_);
@@ -986,7 +1016,7 @@ NTSTATUS ControllableFs::HandleWrite(LPCWSTR file_name, LPCVOID buffer,
   }
 
   const bool paging = info->PagingIo != FALSE;
-  const bool append = info->WriteToEndOfFile != FALSE;
+  const bool append = info->WriteToEndOfFile != FALSE || offset == -1;
   const size_t current_size = node->data.size();
   size_t start = current_size;
   if (!append && !NonNegativeToSize(offset, &start)) {
@@ -997,6 +1027,7 @@ NTSTATUS ControllableFs::HandleWrite(LPCWSTR file_name, LPCVOID buffer,
   }
 
   size_t to_write = bytes_to_write;
+  bool eof_extended = false;
   if (paging) {
     // Paging I/O must not extend logical EndOfFile.
     if (start >= current_size) {
@@ -1004,6 +1035,7 @@ NTSTATUS ControllableFs::HandleWrite(LPCWSTR file_name, LPCVOID buffer,
     }
     to_write = std::min(to_write, current_size - start);
   } else if (start + to_write > current_size) {
+    eof_extended = true;
     node->data.resize(start + to_write, 0);
     const LONGLONG min_alloc = RoundUpAlloc(node->data.size());
     if (node->allocation_size < min_alloc) {
@@ -1019,7 +1051,25 @@ NTSTATUS ControllableFs::HandleWrite(LPCWSTR file_name, LPCVOID buffer,
     node->last_write_time = now;
     node->change_time = now;
   }
-  *bytes_written = static_cast<DWORD>(to_write);
+  result->BytesWritten = static_cast<ULONG>(to_write);
+  if (paging || to_write == 0) {
+    return STATUS_SUCCESS;
+  }
+  result->EndOffset.QuadPart = static_cast<LONGLONG>(start + to_write);
+  result->Flags |= DOKAN_WRITE_RESULT_HAS_END_OFFSET;
+  if (!report_write_growth_and_sizes_.load(std::memory_order_acquire)) {
+    return STATUS_SUCCESS;
+  }
+  result->Flags |=
+      DOKAN_WRITE_RESULT_GROWTH_KNOWN | DOKAN_WRITE_RESULT_HAS_SIZES;
+  if (eof_extended) {
+    result->Flags |= DOKAN_WRITE_RESULT_EOF_EXTENDED;
+  }
+  result->EndOfFile.QuadPart = static_cast<LONGLONG>(node->data.size());
+  // Guard DOKAN_ALLOCATION_SIZE_ZERO (-1) overrides: result structs take raw
+  // non-negative AllocationSize.
+  result->AllocationSize.QuadPart =
+      (node->allocation_size >= 0) ? node->allocation_size : 0;
   return STATUS_SUCCESS;
 }
 
@@ -1280,13 +1330,21 @@ NTSTATUS ControllableFs::HandleSetEndOfFile(LPCWSTR file_name,
 
 NTSTATUS ControllableFs::HandleSetAllocationSize(LPCWSTR file_name,
                                                  LONGLONG alloc_size,
+                                                 DOKAN_MUTATION_RESULT *result,
                                                  const DOKAN_FILE_INFO *info) {
   ScopedActiveCounter active(
       &active_ops_[static_cast<size_t>(FsOp::kSetAllocationSize)]);
-  NTSTATUS hook_status = STATUS_SUCCESS;
-  if (RunHook(FsOp::kSetAllocationSize, file_name, info, &hook_status,
-              alloc_size)) {
-    return hook_status;
+  if (result == nullptr) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (OpHook hook = LookupHook(FsOp::kSetAllocationSize)) {
+    OpContext ctx = MakeOpContext(FsOp::kSetAllocationSize, file_name, info);
+    ctx.offset = alloc_size;
+    ctx.mutation_result = result;
+    NTSTATUS hook_status = STATUS_SUCCESS;
+    if (hook(ctx, &hook_status)) {
+      return hook_status;
+    }
   }
   if (alloc_size < 0) {
     return STATUS_INVALID_PARAMETER;
@@ -1308,6 +1366,9 @@ NTSTATUS ControllableFs::HandleSetAllocationSize(LPCWSTR file_name,
     node->data.resize(static_cast<size_t>(node->allocation_size));
   }
   node->change_time = CurrentFileTime();
+  result->EndOfFile.QuadPart = static_cast<LONGLONG>(node->data.size());
+  result->AllocationSize.QuadPart = node->allocation_size;
+  result->Flags |= DOKAN_MUTATION_RESULT_HAS_SIZES;
   return STATUS_SUCCESS;
 }
 
@@ -1364,14 +1425,15 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkCreate(
                            : STATUS_DEVICE_REMOVED;
 }
 
-void DOKAN_CALLBACK ControllableFs::ThunkCleanup(LPCWSTR file_name,
+VOID DOKAN_CALLBACK ControllableFs::ThunkCleanup(LPCWSTR file_name,
+                                                 DOKAN_MUTATION_RESULT *result,
                                                  const DOKAN_FILE_INFO *info) {
   if (ControllableFs *self = FromInfo(info); self != nullptr) {
-    self->HandleCleanup(file_name, info);
+    self->HandleCleanup(file_name, result, info);
   }
 }
 
-void DOKAN_CALLBACK ControllableFs::ThunkClose(LPCWSTR file_name,
+VOID DOKAN_CALLBACK ControllableFs::ThunkClose(LPCWSTR file_name,
                                                const DOKAN_FILE_INFO *info) {
   if (ControllableFs *self = FromInfo(info); self != nullptr) {
     self->HandleClose(file_name, info);
@@ -1388,12 +1450,12 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkRead(
 }
 
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkWrite(
-    LPCWSTR file_name, LPCVOID buffer, DWORD bytes_to_write,
-    LPDWORD bytes_written, LONGLONG offset, const DOKAN_FILE_INFO *info) {
+    LPCWSTR file_name, LPCVOID buffer, DWORD bytes_to_write, LONGLONG offset,
+    DOKAN_WRITE_RESULT *result, const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
   return (self != nullptr)
-             ? self->HandleWrite(file_name, buffer, bytes_to_write,
-                                 bytes_written, offset, info)
+             ? self->HandleWrite(file_name, buffer, bytes_to_write, offset,
+                                 result, info)
              : STATUS_DEVICE_REMOVED;
 }
 
@@ -1488,11 +1550,12 @@ NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetEndOfFile(
 }
 
 NTSTATUS DOKAN_CALLBACK ControllableFs::ThunkSetAllocationSize(
-    LPCWSTR file_name, LONGLONG alloc_size, const DOKAN_FILE_INFO *info) {
+    LPCWSTR file_name, LONGLONG alloc_size, DOKAN_MUTATION_RESULT *result,
+    const DOKAN_FILE_INFO *info) {
   ControllableFs *self = FromInfo(info);
-  return (self != nullptr)
-             ? self->HandleSetAllocationSize(file_name, alloc_size, info)
-             : STATUS_DEVICE_REMOVED;
+  return (self != nullptr) ? self->HandleSetAllocationSize(
+                                 file_name, alloc_size, result, info)
+                           : STATUS_DEVICE_REMOVED;
 }
 
 NTSTATUS ControllableFs::HandleLockOp(FsOp op, LPCWSTR file_name,

@@ -432,6 +432,14 @@ VOID FreeIoEventResult(PEVENT_INFORMATION EventResult, ULONG EventResultSize,
   }
 }
 
+PDOKAN_IO_BATCH PopIoBatchBuffer() { return nullptr; }
+
+VOID FreeIoBatchBuffer(PDOKAN_IO_BATCH IoBatch) {
+  if (IoBatch != nullptr) {
+    _aligned_free(IoBatch);
+  }
+}
+
 VOID PushIoBatchBuffer(PDOKAN_IO_BATCH IoBatch) {
   g_stub.steps.push_back(StubStep::kPushBatch);
   g_stub.pushed_batches.push_back(IoBatch);
@@ -2953,8 +2961,21 @@ struct OrphanCallbackSpy {
 
 OrphanCallbackSpy *g_orphan_spy = nullptr;
 
-void DOKAN_CALLBACK SpyOrphanCleanup(LPCWSTR file_name,
+VOID DOKAN_CALLBACK SpyOrphanCleanup(LPCWSTR file_name,
+                                     DOKAN_MUTATION_RESULT *result,
                                      const DOKAN_FILE_INFO *info) {
+  if (result != nullptr) {
+    EXPECT_EQ(result->StructSize, sizeof(*result));
+    const auto *raw = reinterpret_cast<const UCHAR *>(result);
+    EXPECT_NE(
+        DokanIsZeroByteRange(raw, sizeof(result->StructSize), sizeof(*result)),
+        FALSE);
+    // Synthetic orphan cleanup must ignore any callback writes to Result.
+    result->Flags = 0xFFu;
+    result->Outcome = 99u;
+  } else {
+    ADD_FAILURE() << "SpyOrphanCleanup received null DOKAN_MUTATION_RESULT";
+  }
   if (g_orphan_spy == nullptr) {
     return;
   }
@@ -2965,7 +2986,7 @@ void DOKAN_CALLBACK SpyOrphanCleanup(LPCWSTR file_name,
   }
 }
 
-void DOKAN_CALLBACK SpyOrphanClose(LPCWSTR file_name,
+VOID DOKAN_CALLBACK SpyOrphanClose(LPCWSTR file_name,
                                    const DOKAN_FILE_INFO *info) {
   if (g_orphan_spy != nullptr) {
     g_orphan_spy->Record(/*is_cleanup=*/false, file_name, info);
@@ -3707,6 +3728,10 @@ struct FileInfoDispatchSpy {
   ULONG get_file_info_buf_struct_size = 0u;
   bool get_file_info_buf_body_zero = false;
   DWORD volume_serial = 0x20261231u;
+  ULONG cleanup_result_struct_size = 0u;
+  bool cleanup_result_body_zero = false;
+  bool apply_cleanup_result = false;
+  DOKAN_MUTATION_RESULT cleanup_result_out{};
   DOKAN_FILE_INFO cleanup_info{};
   DOKAN_FILE_INFO get_file_info{};
   DOKAN_BASIC_INFORMATION set_basic_info{};
@@ -3722,10 +3747,21 @@ FileInfoDispatchSpy *SpyFromOptions(const DOKAN_FILE_INFO *info) noexcept {
       static_cast<uintptr_t>(info->DokanOptions->GlobalContext));
 }
 
-void DOKAN_CALLBACK SpyDispatchCleanup(LPCWSTR, const DOKAN_FILE_INFO *info) {
+VOID DOKAN_CALLBACK SpyDispatchCleanup(LPCWSTR, DOKAN_MUTATION_RESULT *result,
+                                       const DOKAN_FILE_INFO *info) {
   if (auto *spy = SpyFromOptions(info); spy != nullptr) {
     ++spy->cleanup_calls;
     spy->cleanup_info = *info;
+    if (result != nullptr) {
+      spy->cleanup_result_struct_size = result->StructSize;
+      const auto *raw = reinterpret_cast<const UCHAR *>(result);
+      spy->cleanup_result_body_zero =
+          DokanIsZeroByteRange(raw, sizeof(result->StructSize),
+                               sizeof(*result)) != FALSE;
+      if (spy->apply_cleanup_result) {
+        *result = spy->cleanup_result_out;
+      }
+    }
   }
 }
 
@@ -9177,13 +9213,26 @@ NTSTATUS DOKAN_CALLBACK SpyCreate(LPCWSTR path,
   return plan->main_status;
 }
 
-void DOKAN_CALLBACK SpyCreateCleanup(LPCWSTR path,
+VOID DOKAN_CALLBACK SpyCreateCleanup(LPCWSTR path,
+                                     DOKAN_MUTATION_RESULT *result,
                                      const DOKAN_FILE_INFO *info) {
+  if (result != nullptr) {
+    EXPECT_EQ(result->StructSize, sizeof(*result));
+    const auto *raw = reinterpret_cast<const UCHAR *>(result);
+    EXPECT_NE(
+        DokanIsZeroByteRange(raw, sizeof(result->StructSize), sizeof(*result)),
+        FALSE);
+    // Synthetic CHILD_PROBE / rejected-create cleanup must ignore Result.
+    result->Flags = 0xFFu;
+    result->Outcome = 99u;
+  } else {
+    ADD_FAILURE() << "SpyCreateCleanup received null DOKAN_MUTATION_RESULT";
+  }
   SpyPlanFromInfo(info)->teardowns.push_back(
       CreateSpyTeardown{true, path != nullptr ? path : L"", *info});
 }
 
-void DOKAN_CALLBACK SpyCreateClose(LPCWSTR path, const DOKAN_FILE_INFO *info) {
+VOID DOKAN_CALLBACK SpyCreateClose(LPCWSTR path, const DOKAN_FILE_INFO *info) {
   SpyPlanFromInfo(info)->teardowns.push_back(
       CreateSpyTeardown{false, path != nullptr ? path : L"", *info});
 }
@@ -9730,6 +9779,509 @@ TEST(DokanEventResultSuite,
     EXPECT_EQ(h.io_event().EventResult->Context, 0u);
     ExpectSpyTeardownPair(plan.teardowns, L"\\file.bin", 0x515EULL, 99u,
                           DOKAN_FILE_INFO_FLAG_OPEN_CANCELLED);
+  }
+}
+
+struct MutationSpyPlan {
+  int calls = 0;
+  LONGLONG seen_alloc_size = 0;
+  ULONG init_struct_size = 0u;
+  bool init_body_zero = false;
+  NTSTATUS return_status = STATUS_SUCCESS;
+  bool override_struct_size = false;
+  ULONG struct_size = sizeof(DOKAN_MUTATION_RESULT);
+  ULONG flags = 0u;
+  ULONG outcome = 0u;
+  ULONG notify_filter = 0u;
+  LONGLONG eof = 0;
+  LONGLONG alloc = 0;
+};
+
+NTSTATUS DOKAN_CALLBACK SpySetAllocationSize(LPCWSTR, LONGLONG alloc_size,
+                                             DOKAN_MUTATION_RESULT *result,
+                                             const DOKAN_FILE_INFO *info) {
+  auto *plan = reinterpret_cast<MutationSpyPlan *>(
+      static_cast<uintptr_t>(info->DokanOptions->GlobalContext));
+  ++plan->calls;
+  plan->seen_alloc_size = alloc_size;
+  plan->init_struct_size = result->StructSize;
+  const auto *raw = reinterpret_cast<const UCHAR *>(result);
+  plan->init_body_zero = DokanIsZeroByteRange(raw, sizeof(result->StructSize),
+                                              sizeof(*result)) != FALSE;
+  if (plan->override_struct_size) {
+    result->StructSize = plan->struct_size;
+  }
+  result->Flags = plan->flags;
+  result->Outcome = plan->outcome;
+  result->NotifyFilter = plan->notify_filter;
+  result->EndOfFile.QuadPart = plan->eof;
+  result->AllocationSize.QuadPart = plan->alloc;
+  return plan->return_status;
+}
+
+struct WriteSpyPlan {
+  int calls = 0;
+  bool seen_non_null_buffer = false;
+  DWORD seen_len = 0u;
+  LONGLONG seen_offset = 0;
+  ULONG init_struct_size = 0u;
+  bool init_body_zero = false;
+  NTSTATUS return_status = STATUS_SUCCESS;
+  bool override_struct_size = false;
+  ULONG struct_size = sizeof(DOKAN_WRITE_RESULT);
+  ULONG flags = 0u;
+  ULONG bytes_written = 0u;
+  ULONG reserved0 = 0u;
+  LONGLONG end_offset = 0;
+  LONGLONG eof = 0;
+  LONGLONG alloc = 0;
+};
+
+NTSTATUS DOKAN_CALLBACK SpyWriteFile(LPCWSTR, LPCVOID buffer, DWORD len,
+                                     LONGLONG offset,
+                                     DOKAN_WRITE_RESULT *result,
+                                     const DOKAN_FILE_INFO *info) {
+  auto *plan = reinterpret_cast<WriteSpyPlan *>(
+      static_cast<uintptr_t>(info->DokanOptions->GlobalContext));
+  ++plan->calls;
+  plan->seen_non_null_buffer = (buffer != nullptr);
+  plan->seen_len = len;
+  plan->seen_offset = offset;
+  plan->init_struct_size = result->StructSize;
+  const auto *raw = reinterpret_cast<const UCHAR *>(result);
+  plan->init_body_zero = DokanIsZeroByteRange(raw, sizeof(result->StructSize),
+                                              sizeof(*result)) != FALSE;
+  if (plan->override_struct_size) {
+    result->StructSize = plan->struct_size;
+  }
+  result->Flags = plan->flags;
+  result->BytesWritten = plan->bytes_written;
+  result->Reserved0 = plan->reserved0;
+  result->EndOffset.QuadPart = plan->end_offset;
+  result->EndOfFile.QuadPart = plan->eof;
+  result->AllocationSize.QuadPart = plan->alloc;
+  return plan->return_status;
+}
+
+TEST(DokanEventResultSuite, DispatchCleanupValidatesAndMarshalsOutcome) {
+  constexpr ULONG kSize = static_cast<ULONG>(sizeof(DOKAN_MUTATION_RESULT));
+  struct Case {
+    const char *name;
+    ULONG wire_flags;
+    ULONG file_flags;
+    ULONG struct_size;
+    ULONG flags;
+    ULONG outcome;
+    ULONG notify_filter;
+    LONGLONG eof;
+    LONGLONG alloc;
+    ULONG expected_outcome;
+  };
+  constexpr Case kCases[] = {
+      {"unknown", 0u, 0u, kSize, 0u, DOKAN_CLEANUP_OUTCOME_UNKNOWN, 0u, 0, 0,
+       DOKAN_CLEANUP_OUTCOME_UNKNOWN},
+      {"accepted_pending", DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE, 0u, kSize,
+       0u, DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING, 0u, 0, 0,
+       DOKAN_CLEANUP_OUTCOME_ACCEPTED_PENDING},
+      {"declined", DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE, 0u, kSize, 0u,
+       DOKAN_CLEANUP_OUTCOME_DECLINED, 0u, 0, 0,
+       DOKAN_CLEANUP_OUTCOME_DECLINED},
+      {"removed", 0u, DOKAN_DELETE_ON_CLOSE, kSize, 0u,
+       DOKAN_CLEANUP_OUTCOME_REMOVED, 0u, 0, 0, DOKAN_CLEANUP_OUTCOME_REMOVED},
+      {"real_open_cancelled_removed", DOKAN_CLEANUP_FLAG_OPEN_CANCELLED,
+       DOKAN_DELETE_ON_CLOSE, kSize, 0u, DOKAN_CLEANUP_OUTCOME_REMOVED, 0u, 0,
+       0, DOKAN_CLEANUP_OUTCOME_REMOVED},
+      {"real_open_cancelled_declined",
+       DOKAN_CLEANUP_FLAG_OPEN_CANCELLED |
+           DOKAN_CLEANUP_FLAG_HANDLE_DELETE_ON_CLOSE,
+       0u, kSize, 0u, DOKAN_CLEANUP_OUTCOME_DECLINED, 0u, 0, 0,
+       DOKAN_CLEANUP_OUTCOME_DECLINED},
+      {"outcome_4", 0u, DOKAN_DELETE_ON_CLOSE, kSize, 0u, 4u, 0u, 0, 0,
+       DOKAN_CLEANUP_OUTCOME_UNKNOWN},
+      {"outcome_max", 0u, DOKAN_DELETE_ON_CLOSE, kSize, 0u, UINT32_MAX, 0u, 0,
+       0, DOKAN_CLEANUP_OUTCOME_UNKNOWN},
+      {"struct_size_zero", 0u, DOKAN_DELETE_ON_CLOSE, 0u, 0u,
+       DOKAN_CLEANUP_OUTCOME_DECLINED, 0u, 0, 0, DOKAN_CLEANUP_OUTCOME_UNKNOWN},
+      {"struct_size_grown", 0u, DOKAN_DELETE_ON_CLOSE, kSize + 8u, 0u,
+       DOKAN_CLEANUP_OUTCOME_DECLINED, 0u, 0, 0, DOKAN_CLEANUP_OUTCOME_UNKNOWN},
+      {"flags_has_sizes", 0u, DOKAN_DELETE_ON_CLOSE, kSize,
+       DOKAN_MUTATION_RESULT_HAS_SIZES, DOKAN_CLEANUP_OUTCOME_DECLINED, 0u, 0,
+       0, DOKAN_CLEANUP_OUTCOME_UNKNOWN},
+      {"flags_reserved_bit1", 0u, DOKAN_DELETE_ON_CLOSE, kSize, 1u << 1,
+       DOKAN_CLEANUP_OUTCOME_DECLINED, 0u, 0, 0, DOKAN_CLEANUP_OUTCOME_UNKNOWN},
+      {"notify_filter_nonzero", 0u, DOKAN_DELETE_ON_CLOSE, kSize, 0u,
+       DOKAN_CLEANUP_OUTCOME_DECLINED, 1u, 0, 0, DOKAN_CLEANUP_OUTCOME_UNKNOWN},
+      {"eof_nonzero", 0u, DOKAN_DELETE_ON_CLOSE, kSize, 0u,
+       DOKAN_CLEANUP_OUTCOME_DECLINED, 0u, 1, 0, DOKAN_CLEANUP_OUTCOME_UNKNOWN},
+      {"alloc_nonzero", 0u, DOKAN_DELETE_ON_CLOSE, kSize, 0u,
+       DOKAN_CLEANUP_OUTCOME_DECLINED, 0u, 0, 4096,
+       DOKAN_CLEANUP_OUTCOME_UNKNOWN},
+  };
+
+  for (const auto &tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ScopedStubState stub_guard;
+    ScopedSetFileHarness harness(L"\\cleanup_outcome.bin");
+    FileInfoDispatchSpy spy;
+    spy.apply_cleanup_result = true;
+    spy.cleanup_result_out.StructSize = tc.struct_size;
+    spy.cleanup_result_out.Flags = tc.flags;
+    spy.cleanup_result_out.Outcome = tc.outcome;
+    spy.cleanup_result_out.NotifyFilter = tc.notify_filter;
+    spy.cleanup_result_out.EndOfFile.QuadPart = tc.eof;
+    spy.cleanup_result_out.AllocationSize.QuadPart = tc.alloc;
+
+    DOKAN_OPTIONS options{};
+    options.StructSize = sizeof(options);
+    options.GlobalContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&spy));
+    harness.instance().DokanOptions = &options;
+    harness.ops().Cleanup = SpyDispatchCleanup;
+
+    EVENT_CONTEXT ctx{};
+    ctx.HeaderSize = static_cast<USHORT>(DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+    ctx.Length = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+    ctx.MajorFunction = IRP_MJ_CLEANUP;
+    ctx.SerialNumber = 77u;
+    ctx.FileFlags = tc.file_flags;
+    ctx.Operation.Cleanup.Flags = tc.wire_flags;
+
+    DOKAN_IO_EVENT &ev = harness.io_event();
+    ev.EventContext = &ctx;
+    ev.DokanFileInfo.StructSize = sizeof(DOKAN_FILE_INFO);
+    ev.DokanFileInfo.DokanContext =
+        static_cast<ULONG64>(reinterpret_cast<UINT_PTR>(&ev));
+    ev.DokanFileInfo.DokanOptions = &options;
+
+    DispatchCleanup(&ev);
+
+    EXPECT_EQ(spy.cleanup_calls, 1);
+    EXPECT_EQ(spy.cleanup_result_struct_size, kSize);
+    EXPECT_TRUE(spy.cleanup_result_body_zero);
+    EXPECT_EQ(g_stub.event_completion_calls, 1);
+    ASSERT_NE(ev.EventResult, nullptr);
+    EXPECT_EQ(ev.EventResult->Status, STATUS_SUCCESS);
+    EXPECT_EQ(ev.EventResult->BufferLength, 0u);
+    EXPECT_EQ(ev.EventResult->Operation.Cleanup.Flags, 0u);
+    EXPECT_EQ(ev.EventResult->Operation.Cleanup.Outcome, tc.expected_outcome);
+  }
+}
+
+TEST(DokanEventResultSuite,
+     DispatchSetInformationValidatesAndMarshalsAllocationResult) {
+  constexpr ULONG kHdr = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+  constexpr ULONG kSize = static_cast<ULONG>(sizeof(DOKAN_MUTATION_RESULT));
+  constexpr ULONG kHasSizes = DOKAN_MUTATION_RESULT_HAS_SIZES;
+  constexpr ULONG64 kZeroOp[4] = {0u, 0u, 0u, 0u};
+
+  struct Case {
+    const char *name;
+    NTSTATUS cb_status;
+    ULONG struct_size;
+    ULONG flags;
+    ULONG outcome;
+    ULONG notify_filter;
+    LONGLONG eof;
+    LONGLONG alloc;
+    NTSTATUS expected_status;
+    ULONG expected_wire_flags;
+    LONGLONG expected_eof;
+    LONGLONG expected_alloc;
+  };
+  constexpr Case kCases[] = {
+      {"no_sizes", STATUS_SUCCESS, kSize, 0u, 0u, 0u, 0, 0, STATUS_SUCCESS, 0u,
+       0, 0},
+      {"zero_sizes", STATUS_SUCCESS, kSize, kHasSizes, 0u, 0u, 0, 0,
+       STATUS_SUCCESS, DOKAN_SETFILE_REPLY_HAS_SIZES, 0, 0},
+      {"rounded_8k", STATUS_SUCCESS, kSize, kHasSizes, 0u, 0u, 8192, 8192,
+       STATUS_SUCCESS, DOKAN_SETFILE_REPLY_HAS_SIZES, 8192, 8192},
+      {"sparse_zero_alloc", STATUS_SUCCESS, kSize, kHasSizes, 0u, 0u, 4096, 0,
+       STATUS_SUCCESS, DOKAN_SETFILE_REPLY_HAS_SIZES, 4096, 0},
+      {"max_sizes", STATUS_SUCCESS, kSize, kHasSizes, 0u, 0u, MAXLONGLONG,
+       MAXLONGLONG, STATUS_SUCCESS, DOKAN_SETFILE_REPLY_HAS_SIZES, MAXLONGLONG,
+       MAXLONGLONG},
+      {"neg_eof", STATUS_SUCCESS, kSize, kHasSizes, 0u, 0u, -1, 0,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0},
+      {"sentinel_alloc_rejected", STATUS_SUCCESS, kSize, kHasSizes, 0u, 0u, 100,
+       DOKAN_ALLOCATION_SIZE_ZERO, STATUS_INVALID_PARAMETER, 0u, 0, 0},
+      {"unflagged_eof", STATUS_SUCCESS, kSize, 0u, 0u, 0u, 1, 0,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0},
+      {"unflagged_alloc", STATUS_SUCCESS, kSize, 0u, 0u, 0u, 0, 1,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0},
+      {"reserved_bit1", STATUS_SUCCESS, kSize, 1u << 1, 0u, 0u, 0, 0,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0},
+      {"reserved_bit2", STATUS_SUCCESS, kSize, 1u << 2, 0u, 0u, 0, 0,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0},
+      {"unknown_bit31", STATUS_SUCCESS, kSize, 1u << 31, 0u, 0u, 0, 0,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0},
+      {"nonzero_outcome", STATUS_SUCCESS, kSize, 0u, 1u, 0u, 0, 0,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0},
+      {"nonzero_notify_filter", STATUS_SUCCESS, kSize, 0u, 0u, 1u, 0, 0,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0},
+      {"struct_size_zero", STATUS_SUCCESS, 0u, 0u, 0u, 0u, 0, 0,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0},
+      {"struct_size_grown", STATUS_SUCCESS, kSize + 8u, 0u, 0u, 0u, 0, 0,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0},
+      {"status_pending", STATUS_PENDING, kSize, kHasSizes, 0u, 0u, 8192, 8192,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0},
+      {"nonzero_nt_success", static_cast<NTSTATUS>(1), kSize, 0u, 0u, 0u, 0, 0,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0},
+      {"error_ignores_dirty_result", STATUS_DISK_FULL, 0u, 0xFFu, 9u, 9u, -1,
+       -1, STATUS_DISK_FULL, 0u, 0, 0},
+  };
+
+  for (const auto &tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ScopedStubState stub_guard;
+    ScopedSetFileHarness harness(L"\\alloc.bin");
+    MutationSpyPlan plan;
+    plan.return_status = tc.cb_status;
+    plan.override_struct_size = (tc.struct_size != kSize);
+    plan.struct_size = tc.struct_size;
+    plan.flags = tc.flags;
+    plan.outcome = tc.outcome;
+    plan.notify_filter = tc.notify_filter;
+    plan.eof = tc.eof;
+    plan.alloc = tc.alloc;
+
+    DOKAN_OPTIONS options{};
+    options.StructSize = sizeof(options);
+    options.GlobalContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&plan));
+    harness.instance().DokanOptions = &options;
+    harness.ops().SetAllocationSize = SpySetAllocationSize;
+
+    FILE_ALLOCATION_INFORMATION payload{};
+    payload.AllocationSize.QuadPart = 4097;
+    const ULONG total = (kHdr + static_cast<ULONG>(sizeof(payload)) + 7u) & ~7u;
+    std::vector<uint64_t> words(total / sizeof(uint64_t), 0u);
+    auto *raw = reinterpret_cast<uint8_t *>(words.data());
+    auto *ctx = reinterpret_cast<EVENT_CONTEXT *>(raw);
+    ctx->HeaderSize = static_cast<USHORT>(kHdr);
+    ctx->Length = total;
+    ctx->MajorFunction = IRP_MJ_SET_INFORMATION;
+    ctx->SerialNumber = 88u;
+    ctx->Operation.SetFile.FileInformationClass =
+        static_cast<ULONG>(FileAllocationInformation);
+    ctx->Operation.SetFile.BufferOffset = kHdr;
+    ctx->Operation.SetFile.BufferLength = static_cast<ULONG>(sizeof(payload));
+    std::memcpy(raw + kHdr, &payload, sizeof(payload));
+
+    DOKAN_IO_EVENT &ev = harness.io_event();
+    ev.EventContext = ctx;
+    ev.DokanFileInfo.StructSize = sizeof(DOKAN_FILE_INFO);
+    ev.DokanFileInfo.DokanOptions = &options;
+
+    DispatchSetInformation(&ev);
+
+    EXPECT_EQ(plan.calls, 1);
+    EXPECT_EQ(plan.seen_alloc_size, 4097);
+    EXPECT_EQ(plan.init_struct_size, kSize);
+    EXPECT_TRUE(plan.init_body_zero);
+    EXPECT_EQ(g_stub.event_completion_calls, 1);
+    ASSERT_NE(ev.EventResult, nullptr);
+    const EVENT_INFORMATION *res = ev.EventResult;
+    EXPECT_EQ(res->Status, tc.expected_status);
+    EXPECT_EQ(res->BufferLength, 0u);
+    if (tc.expected_wire_flags == 0u) {
+      EXPECT_EQ(std::memcmp(&res->Operation, kZeroOp, sizeof(kZeroOp)), 0);
+    } else {
+      EXPECT_EQ(res->Operation.SetFile.Flags, tc.expected_wire_flags);
+      EXPECT_EQ(res->Operation.SetFile.Outcome, 0u);
+      EXPECT_EQ(res->Operation.SetFile.NotifyFilter, 0u);
+      EXPECT_EQ(res->Operation.SetFile.Reserved0, 0u);
+      EXPECT_EQ(res->Operation.SetFile.EndOfFile.QuadPart, tc.expected_eof);
+      EXPECT_EQ(res->Operation.SetFile.AllocationSize.QuadPart,
+                tc.expected_alloc);
+    }
+  }
+}
+
+TEST(DokanEventResultSuite, DispatchWriteValidatesAndMarshalsWriteResult) {
+  constexpr ULONG kHdr = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+  constexpr ULONG kSize = static_cast<ULONG>(sizeof(DOKAN_WRITE_RESULT));
+  constexpr ULONG kHasEnd = DOKAN_WRITE_RESULT_HAS_END_OFFSET;
+  constexpr ULONG kHasSizes = DOKAN_WRITE_RESULT_HAS_SIZES;
+  constexpr ULONG kGrowth = DOKAN_WRITE_RESULT_GROWTH_KNOWN;
+  constexpr ULONG kExt = DOKAN_WRITE_RESULT_EOF_EXTENDED;
+  constexpr ULONG64 kZeroOp[4] = {0u, 0u, 0u, 0u};
+
+  struct Case {
+    const char *name;
+    ULONG file_flags;
+    LONGLONG offset;
+    ULONG req_len;
+    NTSTATUS cb_status;
+    ULONG struct_size;
+    ULONG flags;
+    ULONG written;
+    ULONG reserved0;
+    LONGLONG end_offset;
+    LONGLONG eof;
+    LONGLONG alloc;
+    NTSTATUS expected_status;
+    ULONG expected_wire_flags;
+    LONGLONG expected_end;
+    LONGLONG expected_eof;
+    LONGLONG expected_alloc;
+  };
+  constexpr Case kCases[] = {
+      {"non_append_default_end", 0u, 100, 16u, STATUS_SUCCESS, kSize, 0u, 16u,
+       0u, 0, 0, 0, STATUS_SUCCESS, DOKAN_WRITE_REPLY_HAS_END_OFFSET, 116, 0,
+       0},
+      {"non_append_normalizes_end", 0u, 100, 16u, STATUS_SUCCESS, kSize,
+       kHasEnd, 16u, 0u, 999, 0, 0, STATUS_SUCCESS,
+       DOKAN_WRITE_REPLY_HAS_END_OFFSET, 116, 0, 0},
+      {"non_append_all_flags", 0u, 0, 16u, STATUS_SUCCESS, kSize,
+       kHasEnd | kHasSizes | kGrowth | kExt, 16u, 0u, 16, 16, 4096,
+       STATUS_SUCCESS,
+       DOKAN_WRITE_REPLY_HAS_END_OFFSET | DOKAN_WRITE_REPLY_HAS_SIZES |
+           DOKAN_WRITE_REPLY_GROWTH_KNOWN | DOKAN_WRITE_REPLY_EOF_EXTENDED,
+       16, 16, 4096},
+      {"non_append_sparse_zero_alloc", 0u, 0, 16u, STATUS_SUCCESS, kSize,
+       kHasSizes | kGrowth, 16u, 0u, 0, 100, 0, STATUS_SUCCESS,
+       DOKAN_WRITE_REPLY_HAS_END_OFFSET | DOKAN_WRITE_REPLY_HAS_SIZES |
+           DOKAN_WRITE_REPLY_GROWTH_KNOWN,
+       16, 100, 0},
+      {"zero_len_frame", 0u, 10, 0u, STATUS_SUCCESS, kSize, 0u, 0u, 0u, 0, 0, 0,
+       STATUS_SUCCESS, 0u, 0, 0, 0},
+      {"append_flag_valid", DOKAN_WRITE_TO_END_OF_FILE, -1, 16u, STATUS_SUCCESS,
+       kSize, kHasEnd | kGrowth | kExt, 16u, 0u, 500, 0, 0, STATUS_SUCCESS,
+       DOKAN_WRITE_REPLY_HAS_END_OFFSET | DOKAN_WRITE_REPLY_GROWTH_KNOWN |
+           DOKAN_WRITE_REPLY_EOF_EXTENDED,
+       500, 0, 0},
+      {"append_flag_exact_boundary", DOKAN_WRITE_TO_END_OF_FILE, 0, 16u,
+       STATUS_SUCCESS, kSize, kHasEnd, 16u, 0u, 16, 0, 0, STATUS_SUCCESS,
+       DOKAN_WRITE_REPLY_HAS_END_OFFSET, 16, 0, 0},
+      {"append_offset_minus1_valid", 0u, -1, 16u, STATUS_SUCCESS, kSize,
+       kHasEnd, 8u, 0u, 42, 0, 0, STATUS_SUCCESS,
+       DOKAN_WRITE_REPLY_HAS_END_OFFSET, 42, 0, 0},
+      {"append_flag_missing_end", DOKAN_WRITE_TO_END_OF_FILE, -1, 16u,
+       STATUS_SUCCESS, kSize, 0u, 1u, 0u, 0, 0, 0, STATUS_INVALID_PARAMETER, 0u,
+       0, 0, 0},
+      {"append_offset_minus1_missing_end", 0u, -1, 16u, STATUS_SUCCESS, kSize,
+       0u, 16u, 0u, 0, 0, 0, STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"append_end_lt_written", DOKAN_WRITE_TO_END_OF_FILE, -1, 16u,
+       STATUS_SUCCESS, kSize, kHasEnd, 16u, 0u, 15, 0, 0,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"append_unflagged_nonzero_end", DOKAN_WRITE_TO_END_OF_FILE, -1, 16u,
+       STATUS_SUCCESS, kSize, 0u, 16u, 0u, 16, 0, 0, STATUS_INVALID_PARAMETER,
+       0u, 0, 0, 0},
+      {"append_zero_written_no_flag", DOKAN_WRITE_TO_END_OF_FILE, -1, 16u,
+       STATUS_SUCCESS, kSize, 0u, 0u, 0u, 0, 0, 0, STATUS_SUCCESS, 0u, 0, 0, 0},
+      {"append_zero_written_with_flag", DOKAN_WRITE_TO_END_OF_FILE, -1, 16u,
+       STATUS_SUCCESS, kSize, kHasEnd, 0u, 0u, 500, 0, 0, STATUS_SUCCESS,
+       DOKAN_WRITE_REPLY_HAS_END_OFFSET, 500, 0, 0},
+      {"paging_non_append_ok", DOKAN_PAGING_IO, 4096, 16u, STATUS_SUCCESS,
+       kSize, 0u, 16u, 0u, 0, 0, 0, STATUS_SUCCESS,
+       DOKAN_WRITE_REPLY_HAS_END_OFFSET, 4112, 0, 0},
+      {"paging_append_zero_ok", DOKAN_PAGING_IO | DOKAN_WRITE_TO_END_OF_FILE,
+       -1, 16u, STATUS_SUCCESS, kSize, 0u, 0u, 0u, 0, 0, 0, STATUS_SUCCESS, 0u,
+       0, 0, 0},
+      {"paging_append_nonempty_rejected",
+       DOKAN_PAGING_IO | DOKAN_WRITE_TO_END_OF_FILE, -1, 16u, STATUS_SUCCESS,
+       kSize, kHasEnd, 4u, 0u, 4, 0, 0, STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"neg_non_append_offset_zero_written", 0u, -2, 16u, STATUS_SUCCESS, kSize,
+       0u, 0u, 0u, 0, 0, 0, STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"offset_overflow", 0u, MAXLONGLONG - 2, 16u, STATUS_SUCCESS, kSize, 0u,
+       4u, 0u, 0, 0, 0, STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"written_gt_requested", 0u, 0, 16u, STATUS_SUCCESS, kSize, 0u, 17u, 0u,
+       0, 0, 0, STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"reserved0_nonzero", 0u, 0, 16u, STATUS_SUCCESS, kSize, 0u, 4u, 1u, 0, 0,
+       0, STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"struct_size_zero", 0u, 0, 16u, STATUS_SUCCESS, 0u, 0u, 4u, 0u, 0, 0, 0,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"struct_size_grown", 0u, 0, 16u, STATUS_SUCCESS, kSize + 8u, 0u, 4u, 0u,
+       0, 0, 0, STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"unknown_bit4", 0u, 0, 16u, STATUS_SUCCESS, kSize, 1u << 4, 4u, 0u, 0, 0,
+       0, STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"unknown_bit31", 0u, 0, 16u, STATUS_SUCCESS, kSize, 1u << 31, 4u, 0u, 0,
+       0, 0, STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"eof_ext_without_growth", 0u, 0, 16u, STATUS_SUCCESS, kSize, kExt, 4u,
+       0u, 0, 0, 0, STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"has_sizes_neg_eof", 0u, 0, 16u, STATUS_SUCCESS, kSize, kHasSizes, 4u,
+       0u, 0, -1, 0, STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"has_sizes_sentinel_alloc", 0u, 0, 16u, STATUS_SUCCESS, kSize, kHasSizes,
+       4u, 0u, 0, 4, DOKAN_ALLOCATION_SIZE_ZERO, STATUS_INVALID_PARAMETER, 0u,
+       0, 0, 0},
+      {"unflagged_eof", 0u, 0, 16u, STATUS_SUCCESS, kSize, 0u, 4u, 0u, 0, 4, 0,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"unflagged_alloc", 0u, 0, 16u, STATUS_SUCCESS, kSize, 0u, 4u, 0u, 0, 0,
+       4096, STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"status_pending", 0u, 0, 16u, STATUS_PENDING, kSize, 0u, 4u, 0u, 0, 0, 0,
+       STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"nonzero_nt_success", 0u, 0, 16u, static_cast<NTSTATUS>(1), kSize, 0u,
+       4u, 0u, 0, 0, 0, STATUS_INVALID_PARAMETER, 0u, 0, 0, 0},
+      {"error_ignores_dirty_result", 0u, 0, 16u, STATUS_DISK_FULL, 0u, 0xFFu,
+       99u, 7u, -1, -1, -1, STATUS_DISK_FULL, 0u, 0, 0, 0},
+  };
+
+  for (const auto &tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ScopedStubState stub_guard;
+    ScopedSetFileHarness harness(L"\\write.bin");
+    WriteSpyPlan plan;
+    plan.return_status = tc.cb_status;
+    plan.override_struct_size = (tc.struct_size != kSize);
+    plan.struct_size = tc.struct_size;
+    plan.flags = tc.flags;
+    plan.bytes_written = tc.written;
+    plan.reserved0 = tc.reserved0;
+    plan.end_offset = tc.end_offset;
+    plan.eof = tc.eof;
+    plan.alloc = tc.alloc;
+
+    DOKAN_OPTIONS options{};
+    options.StructSize = sizeof(options);
+    options.GlobalContext =
+        static_cast<ULONG64>(reinterpret_cast<uintptr_t>(&plan));
+    harness.instance().DokanOptions = &options;
+    harness.ops().WriteFile = SpyWriteFile;
+
+    const ULONG total = (kHdr + tc.req_len + 7u) & ~7u;
+    std::vector<uint64_t> words(total / sizeof(uint64_t), 0u);
+    auto *ctx = reinterpret_cast<EVENT_CONTEXT *>(words.data());
+    ctx->HeaderSize = static_cast<USHORT>(kHdr);
+    ctx->Length = total;
+    ctx->MajorFunction = IRP_MJ_WRITE;
+    ctx->SerialNumber = 91u;
+    ctx->FileFlags = tc.file_flags;
+    ctx->Operation.Write.ByteOffset.QuadPart = tc.offset;
+    ctx->Operation.Write.BufferLength = tc.req_len;
+    ctx->Operation.Write.BufferOffset = (tc.req_len > 0u) ? kHdr : 0u;
+    ctx->Operation.Write.RequestLength = 0u;
+
+    DOKAN_IO_EVENT &ev = harness.io_event();
+    ev.EventContext = ctx;
+    ev.DokanFileInfo.StructSize = sizeof(DOKAN_FILE_INFO);
+    ev.DokanFileInfo.PagingIo = (tc.file_flags & DOKAN_PAGING_IO) != 0u;
+    ev.DokanFileInfo.WriteToEndOfFile =
+        (tc.file_flags & DOKAN_WRITE_TO_END_OF_FILE) != 0u;
+    ev.DokanFileInfo.DokanOptions = &options;
+
+    DispatchWrite(&ev);
+
+    EXPECT_EQ(plan.calls, 1);
+    EXPECT_TRUE(plan.seen_non_null_buffer);
+    EXPECT_EQ(plan.seen_len, tc.req_len);
+    EXPECT_EQ(plan.seen_offset, tc.offset);
+    EXPECT_EQ(plan.init_struct_size, kSize);
+    EXPECT_TRUE(plan.init_body_zero);
+    EXPECT_EQ(g_stub.event_completion_calls, 1);
+    ASSERT_NE(ev.EventResult, nullptr);
+    const EVENT_INFORMATION *res = ev.EventResult;
+    EXPECT_EQ(res->Status, tc.expected_status);
+    EXPECT_EQ(res->BufferLength, 0u);
+    if (tc.expected_status != STATUS_SUCCESS) {
+      EXPECT_EQ(std::memcmp(&res->Operation, kZeroOp, sizeof(kZeroOp)), 0);
+    } else {
+      EXPECT_EQ(res->Operation.Write.BytesWritten, tc.written);
+      EXPECT_EQ(res->Operation.Write.Flags, tc.expected_wire_flags);
+      EXPECT_EQ(res->Operation.Write.EndOffset.QuadPart, tc.expected_end);
+      EXPECT_EQ(res->Operation.Write.EndOfFile.QuadPart, tc.expected_eof);
+      EXPECT_EQ(res->Operation.Write.AllocationSize.QuadPart,
+                tc.expected_alloc);
+    }
   }
 }
 

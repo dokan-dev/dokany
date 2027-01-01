@@ -239,7 +239,12 @@ static VOID DokanRetireUnpublishedOpen(_In_ const DOKAN_INSTANCE *Instance,
   baseInfo.DokanOptions = Instance->DokanOptions;
   if (ops->Cleanup != NULL) {
     DOKAN_FILE_INFO cleanupInfo = baseInfo;
-    ops->Cleanup(FileName, &cleanupInfo);
+    DOKAN_MUTATION_RESULT cleanupResult;
+    RtlZeroMemory(&cleanupResult, sizeof(cleanupResult));
+    cleanupResult.StructSize = (ULONG)sizeof(cleanupResult);
+    // Synthetic cleanup (CHILD_PROBE or locally rejected create): no kernel
+    // IRP_MJ_CLEANUP exists, so cleanupResult is intentionally ignored.
+    ops->Cleanup(FileName, &cleanupResult, &cleanupInfo);
   }
   if (ops->CloseFile != NULL) {
     DOKAN_FILE_INFO closeInfo = baseInfo;
