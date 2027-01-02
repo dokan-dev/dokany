@@ -739,6 +739,9 @@ static VOID DokanDeleteVcb(__in PDokanVCB Vcb) {
              Vcb, Vcb->FcbAllocated, Vcb->FcbFreed, Vcb->CcbAllocated,
              Vcb->CcbFreed);
   ASSERT(Vcb->StreamFcbCount == 0);
+  ASSERT(IsListEmpty(&Vcb->FcbGarbageList));
+  ASSERT(Vcb->FcbGarbageCount == 0);
+  ASSERT(Vcb->FcbGarbageBytes == 0);
   ASSERT(IsListEmpty(&Vcb->ActivePosixRenames));
   ASSERT(Vcb->ActivePosixRenameCount == 0);
   ASSERT(Vcb->ActivePosixRenameBytes == 0);

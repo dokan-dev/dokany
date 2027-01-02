@@ -270,6 +270,29 @@ inline PVOID DokanAllocZero(SIZE_T size) {
 #define DOKAN_IRP_PENDING_TIMEOUT_RESET_MAX (1000 * 60 * 5) // in millisecond
 #define DOKAN_CHECK_INTERVAL (1000 * 5)                     // in millisecond
 
+// Upper bound on EVENT_START.FcbGarbageCollectionIntervalMs (5 minutes,
+// matching DOKAN_IRP_PENDING_TIMEOUT_RESET_MAX). Must stay within a positive
+// signed LONG for KeSetTimerEx's Period parameter.
+#ifndef MAX_FCB_GARBAGE_COLLECTION_INTERVAL
+#define MAX_FCB_GARBAGE_COLLECTION_INTERVAL 300000u
+#endif
+_Static_assert(MAX_FCB_GARBAGE_COLLECTION_INTERVAL >=
+                       MIN_FCB_GARBAGE_COLLECTION_INTERVAL &&
+                   MAX_FCB_GARBAGE_COLLECTION_INTERVAL <= (ULONG)MAXLONG,
+               "MAX_FCB_GARBAGE_COLLECTION_INTERVAL must be in "
+               "[MIN_FCB_GARBAGE_COLLECTION_INTERVAL, MAXLONG]");
+
+// Per-volume bounds on FCBs retained in Vcb->FcbGarbageList. When adding an
+// FCB would exceed either cap, the releasing FCB is freed immediately.
+#ifndef DOKAN_MAX_FCB_GARBAGE_COUNT
+#define DOKAN_MAX_FCB_GARBAGE_COUNT 4096u
+#endif
+_Static_assert(DOKAN_MAX_FCB_GARBAGE_COUNT <= MAXULONG,
+               "DOKAN_MAX_FCB_GARBAGE_COUNT must fit in ULONG");
+#ifndef DOKAN_MAX_FCB_GARBAGE_BYTES
+#define DOKAN_MAX_FCB_GARBAGE_BYTES (16u * 1024u * 1024u)
+#endif
+
 extern LOOKASIDE_LIST_EX DokanIrpEntryLookasideList;
 #define DokanAllocateIrpEntry() \
   ExAllocateFromLookasideListEx(&DokanIrpEntryLookasideList)
@@ -626,13 +649,18 @@ typedef struct _DokanDiskControlBlock {
 
   // How often to garbage-collect FCBs. If this is 0, we use the historical
   // default behavior of freeing them on the spot and in the current context
-  // when RefCount reaches 0 (no open handles or transient pins remaining). If
-  // this is nonzero, then a background thread frees a list of RefCount == 0
-  // FCBs at this interval, but requires them to have had RefCount == 0 for one
-  // whole interval before deleting them. The
-  // advantage of the GC approach is that it prevents filter drivers from
-  // exponentially slowing down procedures like zip file extraction due to
-  // repeatedly rebuilding state that they attach to the FCB header.
+  // when RefCount reaches 0 (no open handles or transient pins remaining).
+  // DokanEventStart maps nonzero values below
+  // MIN_FCB_GARBAGE_COLLECTION_INTERVAL to 0 and clamps values above
+  // MAX_FCB_GARBAGE_COLLECTION_INTERVAL. If this is nonzero, then a background
+  // thread frees eligible RefCount == 0 FCBs at this interval, requiring them
+  // to have had RefCount == 0 for one whole interval before deleting them;
+  // never-opened, detached/unlinked, and over-cap (DOKAN_MAX_FCB_GARBAGE_COUNT
+  // or DOKAN_MAX_FCB_GARBAGE_BYTES) FCBs are still freed immediately (see
+  // DokanScheduleFcbForGarbageCollection). The advantage of the GC approach is
+  // that it prevents filter drivers from exponentially slowing down procedures
+  // like zip file extraction due to repeatedly rebuilding state that they
+  // attach to the FCB header.
   ULONG FcbGarbageCollectionIntervalMs;
 
   // Contains mount options from user space. See DOKAN_EVENT_* in public.h
@@ -843,6 +871,12 @@ typedef struct _DokanVolumeControlBlock {
   PKTHREAD FcbGarbageCollectorThread;
   KEVENT FcbGarbageCollectorStopEvent;
   LIST_ENTRY FcbGarbageList;
+  // Number of FCBs and total tracked non-paged bytes (DokanFCB, NUL-terminated
+  // FileName buffer, and FcbTable AVL node) currently in FcbGarbageList.
+  // Guarded by Vcb->Resource (exclusive on writes, shared or exclusive on
+  // reads).
+  ULONG FcbGarbageCount;
+  SIZE_T FcbGarbageBytes;
   KEVENT FcbGarbageListNotEmpty;
 
   VOLUME_METRICS VolumeMetrics;
@@ -1074,6 +1108,14 @@ typedef struct _DokanFileControlBlock {
   // has been scheduled for deletion long enough to actually delete it. This is
   // owned by the VCB and guarded by the VCB lock.
   BOOLEAN GarbageCollectionGracePeriodPassed;
+
+  // Sticky TRUE once at least one IRP_MJ_CREATE succeeds on this FCB
+  // (DokanFinalizeSuccessfulCreate). Never-opened FCBs from failed creates skip
+  // Vcb->FcbGarbageList retention and are freed immediately on final release.
+  // Written under Fcb->MainResource exclusive; read in
+  // DokanScheduleFcbForGarbageCollection under Vcb->Resource and
+  // Fcb->MainResource exclusive at RefCount == 0.
+  BOOLEAN EverOpened;
 
   // Links this FCB into Vcb->ReplacedFcbList while ReplacedByRename is TRUE.
   // Guarded by Vcb->Resource.

@@ -1333,6 +1333,62 @@ typedef struct _DOKAN_CREATE_ACCESS_INPUTS {
   NTSTATUS SdAssignStatus;
 } DOKAN_CREATE_ACCESS_INPUTS, *PDOKAN_CREATE_ACCESS_INPUTS;
 
+static VOID DokanGetAccessStateNameLengths(
+    __in_opt const ACCESS_STATE *AccessState, __out PULONG OutObjNameLen,
+    __out PULONG OutObjTypeLen) {
+  *OutObjNameLen = 0;
+  *OutObjTypeLen = 0;
+  if (AccessState == NULL) {
+    return;
+  }
+  if (AccessState->ObjectName.Length > 0 &&
+      AccessState->ObjectName.Buffer != NULL) {
+    *OutObjNameLen = AccessState->ObjectName.Length;
+  }
+  if (AccessState->ObjectTypeName.Length > 0 &&
+      AccessState->ObjectTypeName.Buffer != NULL) {
+    *OutObjTypeLen = AccessState->ObjectTypeName.Length;
+  }
+}
+
+// Pre-checks whether an outbound IRP_MJ_CREATE EVENT_CONTEXT frame can fit
+// within EVENT_CONTEXT_MAX_SIZE (assuming sd_len == 0) before resolving or
+// allocating an FCB or CCB. Uses the untrimmed FileNameLength from
+// DokanBuildCreateFileName (after UNC-prefix and trailing-backslash
+// stripping): DokanComputeCreateLookupKey sets useOriginalFileNameForEvent for
+// both SL_OPEN_TARGET_DIRECTORY and trimmed :$DATA / ::$DATA paths, and
+// otherwise Fcb->FileName.Length equals FileNameLength, so
+// DokanBuildCreateEventContext always forwards FileNameLength bytes.
+// Un-encodable creates therefore return STATUS_INVALID_PARAMETER before FCB
+// lookup (ahead of delete-pending, FILE_CREATE collision, and SeAssignSecurity
+// checks). DokanBuildCreateEventContext keeps the full DokanCorePlanCreateEvent
+// check for security-descriptor-driven overflows after SeAssignSecurity.
+static NTSTATUS DokanPrecheckCreateEventFrameSize(
+    __in PREQUEST_CONTEXT RequestContext, __in ULONG FileNameLength) {
+  const PIO_SECURITY_CONTEXT secCtx =
+      RequestContext->IrpSp->Parameters.Create.SecurityContext;
+  ULONG objNameLen = 0;
+  ULONG objTypeLen = 0;
+  DokanGetAccessStateNameLengths((secCtx != NULL) ? secCtx->AccessState : NULL,
+                                 &objNameLen, &objTypeLen);
+  DOKAN_CORE_CREATE_EVENT_LAYOUT layout;
+  if (!DokanCorePlanCreateEvent(
+          (uint32_t)sizeof(EVENT_CONTEXT),
+          (uint32_t)FIELD_OFFSET(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer),
+          (uint32_t)sizeof(DOKAN_UNICODE_STRING_INTERMEDIATE),
+          /*slot_align=*/8u, /*sd_len=*/0u, objNameLen, objTypeLen,
+          FileNameLength, EVENT_CONTEXT_MAX_SIZE, &layout)) {
+    InterlockedIncrement64((LONG64 *)&RequestContext->Vcb->VolumeMetrics
+                               .LargeIRPRegistrationCanceled);
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Create event frame exceeds EVENT_CONTEXT_MAX_SIZE "
+                       "before FCB lookup (obj=%lu type=%lu name=%lu)",
+                       objNameLen, objTypeLen, FileNameLength);
+    return STATUS_INVALID_PARAMETER;
+  }
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS DokanCaptureCreateAccessStateInputs(
     __in const IO_STACK_LOCATION *IrpSp, __in ULONG EffectiveDisposition,
     __out PDOKAN_CREATE_ACCESS_INPUTS OutInputs) {
@@ -1375,14 +1431,8 @@ static NTSTATUS DokanCaptureCreateAccessStateInputs(
       OutInputs->SdAssignStatus = sdStatus;
     }
   }
-  if (accessState->ObjectName.Length > 0 &&
-      accessState->ObjectName.Buffer != NULL) {
-    OutInputs->ObjNameLen = accessState->ObjectName.Length;
-  }
-  if (accessState->ObjectTypeName.Length > 0 &&
-      accessState->ObjectTypeName.Buffer != NULL) {
-    OutInputs->ObjTypeLen = accessState->ObjectTypeName.Length;
-  }
+  DokanGetAccessStateNameLengths(accessState, &OutInputs->ObjNameLen,
+                                 &OutInputs->ObjTypeLen);
   return STATUS_SUCCESS;
 }
 
@@ -1422,8 +1472,8 @@ static VOID DokanPopulateCreateAccessState(
 // frame. Always releases any SeAssignSecurity descriptor before returning. Must
 // be called with DokanFCBLockRW(Fcb) held exclusively.
 static NTSTATUS DokanBuildCreateEventContext(
-    __in PREQUEST_CONTEXT RequestContext, __in PDOKAN_LOGGER Logger,
-    __in PDokanFCB Fcb, __in PDokanCCB Ccb,
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
+    __in PDokanCCB Ccb,
     __in_bcount_opt(EventFileNameLength) const WCHAR *EventFileName,
     __in ULONG EventFileNameLength, __in BOOLEAN IsReadOnly,
     __in BOOLEAN OpenTargetDirectory, __out PEVENT_CONTEXT *OutEventContext) {
@@ -1474,11 +1524,7 @@ static NTSTATUS DokanBuildCreateEventContext(
                        "(sd=%lu obj=%lu type=%lu name=%lu)",
                        inputs.SdLen, inputs.ObjNameLen, inputs.ObjTypeLen,
                        EventFileNameLength);
-    return DokanLogError(Logger, STATUS_INVALID_PARAMETER,
-                         L"Create event frame failed bounds validation "
-                         L"(sd=%lu obj=%lu type=%lu name=%lu), canceling IRP.",
-                         inputs.SdLen, inputs.ObjNameLen, inputs.ObjTypeLen,
-                         EventFileNameLength);
+    return STATUS_INVALID_PARAMETER;
   }
 
   PEVENT_CONTEXT eventContext =
@@ -1740,6 +1786,11 @@ Return Value:
       __leave;
     }
 
+    status = DokanPrecheckCreateEventFrameSize(RequestContext, fileNameLength);
+    if (!NT_SUCCESS(status)) {
+      __leave;
+    }
+
     status = DokanResolveAndLockCreateFcb(
         RequestContext, fileObject, openTargetDirectory, fileName,
         fileNameLength, &fcb, &ccb, &useOriginalFileNameForEvent);
@@ -1793,7 +1844,7 @@ Return Value:
     ULONG eventFileNameLength =
         useOriginalFileNameForEvent ? fileNameLength : fcb->FileName.Length;
     status = DokanBuildCreateEventContext(
-        RequestContext, &logger, fcb, ccb, eventFileName, eventFileNameLength,
+        RequestContext, fcb, ccb, eventFileName, eventFileNameLength,
         isReadOnly, openTargetDirectory, &eventContext);
     if (!NT_SUCCESS(status)) {
       __leave;
@@ -2329,6 +2380,7 @@ static VOID DokanFinalizeSuccessfulCreate(
   }
 
   DokanCCBFlagsSetBit(Ccb, DOKAN_FILE_OPENED);
+  Fcb->EverOpened = TRUE;
 
   // On Windows 8 and above, you can mark the file for delete-on-close at
   // create time, which is acted on during cleanup. Suppress delete-on-close

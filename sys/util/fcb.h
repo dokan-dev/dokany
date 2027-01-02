@@ -53,9 +53,13 @@ PDokanFCB DokanGetFCB(__in PREQUEST_CONTEXT RequestContext,
 NTSTATUS DokanStartFcbGarbageCollector(__in PDokanVCB Vcb);
 
 // Schedules the given FCB for garbage collection, and returns whether
-// scheduling it was successful. Fails when garbage collection is disabled,
-// ReplacedByRename is set, Unlinked is set, or RenameOutcomeUnknown is set.
-// Must be called with the VCB locked RW.
+// scheduling it was successful. Returns FALSE when garbage collection is
+// disabled, the FCB was never successfully opened (EverOpened == FALSE),
+// ReplacedByRename/Unlinked/RenameOutcomeUnknown/PosixUnlinked is set, or
+// retaining it would exceed DOKAN_MAX_FCB_GARBAGE_COUNT or
+// DOKAN_MAX_FCB_GARBAGE_BYTES. Never evicts another queued FCB so callers
+// preserve single-FCB lock ordering. Must be called with both Vcb->Resource
+// and Fcb->MainResource locked RW at RefCount == 0.
 BOOLEAN DokanScheduleFcbForGarbageCollection(__in PDokanVCB Vcb,
                                              __in PDokanFCB Fcb);
 

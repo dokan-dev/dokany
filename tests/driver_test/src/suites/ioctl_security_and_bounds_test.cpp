@@ -24189,6 +24189,742 @@ TEST(IoctlSecurityAndBoundsSuite,
   slot_guard.Disarm();
 }
 
+// Matches MAX_FCB_GARBAGE_COLLECTION_INTERVAL, DOKAN_MAX_FCB_GARBAGE_COUNT, and
+// DOKAN_MAX_FCB_GARBAGE_BYTES in kernel-only sys/dokan.h.
+constexpr ULONG kFcbGcBoundsIntervalMs = 300000u;
+constexpr uint64_t kExpectedMaxFcbGarbageCount = 4096u;
+constexpr uint64_t kExpectedMaxFcbGarbageBytes = 16u * 1024u * 1024u;
+constexpr uint64_t kFcbGcLiveCountSlack = 32u;
+constexpr ULONG64 kFcbGcUntrackedCtx = 1u;
+constexpr ULONG64 kFcbGcTrackedCtx = 2u;
+
+#if defined(_WIN64)
+// Four LOOKASIDE_LIST_EX caches (FCB, AVL node, CCB, IRP_ENTRY; max depth 256
+// each) plus incidental driver pool stay well below 2 MiB; 24 MiB covers the
+// 16 MiB GC byte cap plus page rounding on ~7.7 KiB FileName buffers and
+// lookaside slack (vs ~85+ MiB for 10,200 uncapped long-path FCBs).
+constexpr uint64_t kFcbGcPoolSlackBytes = 2u * 1024u * 1024u;
+constexpr uint64_t kFcbGcMaxTotalPoolGrowthBytes = 24u * 1024u * 1024u;
+constexpr uint64_t kFcbGcMinSaturationBytes = 4u * 1024u * 1024u;
+#endif  // defined(_WIN64)
+
+struct FcbGcBoundsPumpState {
+  fstest::core::UniqueHandle disk;
+  fstest::core::UniqueHandle pump_ready;
+  fstest::core::UniqueHandle dispatch_ready;
+  DWORD self_pid = 0;
+  DWORD timeout_ms = 15000;
+  std::atomic<bool> stop{false};
+  std::atomic<bool> fail_self_creates{false};
+  std::atomic<bool> track_self_closes{false};
+  std::atomic<uint64_t> tracked_opens_seen{0};
+  std::atomic<uint64_t> tracked_closes_seen{0};
+  std::atomic<uint64_t> failed_creates_seen{0};
+  std::atomic<uint64_t> external_creates_seen{0};
+  std::atomic<ULONG> watched_name_bytes{0};
+  std::atomic<uint64_t> watched_creates_seen{0};
+  std::atomic<uint64_t> max_watched_fcb_id{0};
+  std::atomic<uint64_t> min_watched_fcb_id{~uint64_t{0}};
+  std::atomic<NTSTATUS> last_status{STATUS_SUCCESS};
+  std::atomic<bool> last_timed_out{false};
+};
+
+void RecordWatchedFcbId(FcbGcBoundsPumpState *st, const EVENT_CONTEXT &ev) {
+  const ULONG watched = st->watched_name_bytes.load(std::memory_order_acquire);
+  if (watched == 0u || ev.Operation.Create.FileNameLength != watched) {
+    return;
+  }
+  const uint64_t fcb_id = ev.Operation.Create.FcbId;
+  if (fcb_id > st->max_watched_fcb_id.load(std::memory_order_acquire)) {
+    st->max_watched_fcb_id.store(fcb_id, std::memory_order_release);
+  }
+  if (fcb_id < st->min_watched_fcb_id.load(std::memory_order_acquire)) {
+    st->min_watched_fcb_id.store(fcb_id, std::memory_order_release);
+  }
+  st->watched_creates_seen.fetch_add(1u, std::memory_order_release);
+}
+
+EVENT_INFORMATION *ResetFcbGcReply(std::vector<uint64_t> *reply_words,
+                                   ULONG64 serial, ULONG64 context) {
+  std::fill(reply_words->begin(), reply_words->end(), 0u);
+  auto *reply = reinterpret_cast<EVENT_INFORMATION *>(reply_words->data());
+  reply->Length = static_cast<ULONG>(sizeof(EVENT_INFORMATION));
+  reply->SerialNumber = serial;
+  reply->Context = context;
+  return reply;
+}
+
+bool HandleFcbGcPumpEvent(FcbGcBoundsPumpState *st, const EVENT_CONTEXT &ev,
+                          std::vector<uint64_t> *reply_words) {
+  if (ev.MajorFunction == kIrpMjClose) {
+    if (ev.Context == kFcbGcTrackedCtx) {
+      st->tracked_closes_seen.fetch_add(1u, std::memory_order_release);
+    }
+    return false;
+  }
+  if (ev.SerialNumber == 0u || ev.MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
+    return false;
+  }
+  if (ev.MajorFunction != kIrpMjCreate) {
+    EVENT_INFORMATION *reply = ResetFcbGcReply(reply_words, ev.SerialNumber, 0);
+    reply->Status = (ev.MajorFunction == kIrpMjCleanup)
+                        ? STATUS_SUCCESS
+                        : STATUS_NOT_IMPLEMENTED;
+    return true;
+  }
+  ::SetEvent(st->dispatch_ready.get());
+  const ACCESS_MASK desired = ev.Operation.Create.SecurityContext.DesiredAccess;
+  if (ev.ProcessId != st->self_pid || (desired & MAXIMUM_ALLOWED) != 0u) {
+    st->external_creates_seen.fetch_add(1u, std::memory_order_release);
+    EVENT_INFORMATION *reply = ResetFcbGcReply(reply_words, ev.SerialNumber, 0);
+    reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+    reply->Status = STATUS_ACCESS_DENIED;
+    return true;
+  }
+  RecordWatchedFcbId(st, ev);
+  if (st->fail_self_creates.load(std::memory_order_acquire)) {
+    st->failed_creates_seen.fetch_add(1u, std::memory_order_release);
+    EVENT_INFORMATION *reply = ResetFcbGcReply(reply_words, ev.SerialNumber, 0);
+    reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+    reply->Status = STATUS_OBJECT_NAME_NOT_FOUND;
+    return true;
+  }
+  const bool track = st->track_self_closes.load(std::memory_order_acquire);
+  const ULONG64 ctx = track ? kFcbGcTrackedCtx : kFcbGcUntrackedCtx;
+  if (track) {
+    st->tracked_opens_seen.fetch_add(1u, std::memory_order_release);
+  }
+  EVENT_INFORMATION *reply = ResetFcbGcReply(reply_words, ev.SerialNumber, ctx);
+  reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+  reply->Status = STATUS_SUCCESS;
+  reply->Operation.Create.Information = kFileOpened;
+  if ((ev.Operation.Create.CreateOptions & FILE_DIRECTORY_FILE) != 0u) {
+    reply->Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
+  }
+  return true;
+}
+
+FsctlOutcome FlushFcbGcReplyNoPull(HANDLE disk,
+                                   std::vector<uint64_t> *reply_words,
+                                   DWORD timeout_ms) {
+  auto *hdr = reinterpret_cast<EVENT_INFORMATION *>(reply_words->data());
+  hdr->Flags |= DOKAN_EVENT_INFO_NO_PULL;
+  std::vector<uint64_t> orphan_words(
+      DOKAN_EVENT_CONTEXT_V3_0_SIZE / sizeof(uint64_t), 0u);
+  const bool needs_orphan =
+      (hdr->Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u &&
+      fstest::nt::NtSuccess(hdr->Status);
+  return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, reply_words->data(),
+                          static_cast<ULONG>(sizeof(EVENT_INFORMATION)),
+                          needs_orphan ? orphan_words.data() : nullptr,
+                          needs_orphan ? DOKAN_EVENT_CONTEXT_V3_0_SIZE : 0u,
+                          timeout_ms);
+}
+
+void RecordFcbGcPumpError(FcbGcBoundsPumpState *st, NTSTATUS status,
+                          bool timed_out) {
+  if (!st->stop.load(std::memory_order_acquire)) {
+    st->last_status.store(status, std::memory_order_release);
+  }
+  if (timed_out) {
+    st->last_timed_out.store(true, std::memory_order_release);
+  }
+}
+
+bool ProcessFcbGcPullBuffer(FcbGcBoundsPumpState *st, const uint8_t *buf,
+                            size_t total_bytes,
+                            std::vector<uint64_t> *reply_words,
+                            bool *has_reply) {
+  *has_reply = false;
+  size_t offset = 0u;
+  while (offset + sizeof(EVENT_CONTEXT) <= total_bytes) {
+    EVENT_CONTEXT ev{};
+    std::memcpy(&ev, buf + offset, sizeof(ev));
+    if (ev.Length < sizeof(EVENT_CONTEXT) ||
+        static_cast<size_t>(ev.Length) > total_bytes - offset) {
+      RecordFcbGcPumpError(st, STATUS_INVALID_BUFFER_SIZE, false);
+      return false;
+    }
+    if (*has_reply) {
+      const FsctlOutcome flush =
+          FlushFcbGcReplyNoPull(st->disk.get(), reply_words, st->timeout_ms);
+      *has_reply = false;
+      if (!flush.ok()) {
+        RecordFcbGcPumpError(st, flush.status, flush.timed_out);
+        return false;
+      }
+    }
+    *has_reply = HandleFcbGcPumpEvent(st, ev, reply_words);
+    offset += static_cast<size_t>(ev.Length);
+  }
+  return true;
+}
+
+void RunFcbGcBoundsPump(const std::shared_ptr<FcbGcBoundsPumpState> &st) {
+  // Heap-backed uint64_t buffers guarantee 8-byte alignment on Win32 and x64.
+  std::vector<uint64_t> out_words(EVENT_CONTEXT_MAX_SIZE / sizeof(uint64_t),
+                                  0u);
+  std::vector<uint64_t> reply_words(
+      (sizeof(EVENT_INFORMATION) + sizeof(uint64_t) - 1u) / sizeof(uint64_t),
+      0u);
+  bool has_reply = false;
+  ::SetEvent(st->pump_ready.get());
+  while (!st->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome res = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL,
+        has_reply ? reply_words.data() : nullptr,
+        has_reply ? static_cast<ULONG>(sizeof(EVENT_INFORMATION)) : 0u,
+        out_words.data(), static_cast<ULONG>(EVENT_CONTEXT_MAX_SIZE),
+        st->timeout_ms);
+    has_reply = false;
+    if (!res.ok()) {
+      RecordFcbGcPumpError(st.get(), res.status, res.timed_out);
+      return;
+    }
+    if (!ProcessFcbGcPullBuffer(
+            st.get(), reinterpret_cast<const uint8_t *>(out_words.data()),
+            static_cast<size_t>(res.information), &reply_words, &has_reply)) {
+      return;
+    }
+  }
+  if (has_reply) {
+    static_cast<void>(
+        FlushFcbGcReplyNoPull(st->disk.get(), &reply_words, st->timeout_ms));
+  }
+}
+
+bool WaitForFcbGcPasses(std::wstring_view device_name, uint64_t min_passes,
+                        DWORD timeout_ms, std::string *error_out) {
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  for (;;) {
+    VolumeMetricsSnapshot snap{};
+    if (!QueryVolumeMetricsRaw(device_name, &snap, timeout_ms, error_out)) {
+      return false;
+    }
+    if (snap.normal_gc_passes >= min_passes) {
+      return true;
+    }
+    if (::GetTickCount64() >= deadline) {
+      *error_out = "Timed out waiting for normal_gc_passes >= " +
+                   std::to_string(min_passes) + " (got " +
+                   std::to_string(snap.normal_gc_passes) + ")";
+      return false;
+    }
+    WaitBoundedMs(20u);
+  }
+}
+
+bool WaitForTrackedFcbCloses(const FcbGcBoundsPumpState &st, uint64_t min_opens,
+                             DWORD timeout_ms) {
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  for (;;) {
+    const uint64_t opens =
+        st.tracked_opens_seen.load(std::memory_order_acquire);
+    const uint64_t closes =
+        st.tracked_closes_seen.load(std::memory_order_acquire);
+    if (opens >= min_opens && closes >= opens) {
+      return true;
+    }
+    if (::GetTickCount64() >= deadline) {
+      return false;
+    }
+    WaitBoundedMs(10u);
+  }
+}
+
+uint64_t LiveFcbCount(const VolumeMetricsSnapshot &m) noexcept {
+  return (m.fcb_allocations >= m.fcb_deletions)
+             ? (m.fcb_allocations - m.fcb_deletions)
+             : 0u;
+}
+
+void WriteFiveDigits(wchar_t *dst, size_t value) noexcept {
+  for (size_t i = 5u; i > 0u; --i) {
+    dst[i - 1u] = static_cast<wchar_t>(L'0' + (value % 10u));
+    value /= 10u;
+  }
+}
+
+struct FcbGcBoundsSession {
+  MountSlot slot;
+  std::unique_ptr<SlotAbandonGuard> slot_guard;
+  RawDriverSession session;
+  std::shared_ptr<FcbGcBoundsPumpState> st;
+  std::unique_ptr<ScopedWorker> pump;
+  std::unique_ptr<RawSessionStopGuard> release_guard;
+  std::wstring mount_point;
+  std::wstring dev_nt;
+  std::wstring nt_root;
+  DWORD timeout_ms = 15000;
+
+  void Start(DWORD wait_ms) {
+    timeout_ms = wait_ms;
+    std::string error;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    slot_guard = std::make_unique<SlotAbandonGuard>(&slot);
+    mount_point = slot.mount_point();
+    ASSERT_TRUE(session.Start(mount_point, /*event_flags=*/0u,
+                              kFcbGcBoundsIntervalMs, timeout_ms, &error))
+        << error;
+    dev_nt = KernelDeviceToNtPath(session.info().device_name);
+    auto pump_disk = OpenNtObject(dev_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  /*create_options=*/0u);
+    ASSERT_TRUE(pump_disk.ok())
+        << fstest::core::FormatNtStatus(pump_disk.status);
+
+    st = std::make_shared<FcbGcBoundsPumpState>();
+    st->disk = std::move(*pump_disk.value);
+    st->self_pid = ::GetCurrentProcessId();
+    st->timeout_ms = timeout_ms;
+    st->pump_ready.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    st->dispatch_ready.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    ASSERT_TRUE(st->pump_ready.valid() && st->dispatch_ready.valid());
+
+    pump = std::make_unique<ScopedWorker>(timeout_ms);
+    release_guard = std::make_unique<RawSessionStopGuard>(
+        &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop),
+        timeout_ms);
+    ASSERT_TRUE(pump->Start([state = st] { RunFcbGcBoundsPump(state); }));
+    ASSERT_EQ(::WaitForSingleObject(st->pump_ready.get(), timeout_ms),
+              WAIT_OBJECT_0);
+
+    nt_root = L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":";
+    const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+    while (::WaitForSingleObject(st->dispatch_ready.get(), 0u) !=
+               WAIT_OBJECT_0 &&
+           ::GetTickCount64() < deadline) {
+      auto probe =
+          OpenNtObject(nt_root + L"\\gc_bounds_probe.bin",
+                       FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                       FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+      if (probe.ok()) {
+        probe.value->reset();
+      }
+      WaitBoundedMs(10u);
+    }
+    ASSERT_EQ(::WaitForSingleObject(st->dispatch_ready.get(), 0u),
+              WAIT_OBJECT_0);
+
+    // Consume the GC thread's zero-due-time initial timer signal so the full
+    // 300 s period stays armed and no periodic reap runs during the bursts.
+    auto warmup = OpenNtObject(
+        nt_root + L"\\gc_bounds_warmup.bin", FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        kShareAll, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    ASSERT_TRUE(warmup.ok()) << fstest::core::FormatNtStatus(warmup.status);
+    warmup.value->reset();
+    ASSERT_TRUE(
+        WaitForFcbGcPasses(session.info().device_name, 2u, timeout_ms, &error))
+        << error;
+  }
+
+  void Stop() {
+    release_guard->ReleaseNow();
+    ASSERT_TRUE(pump->Join(timeout_ms));
+    st->disk.reset();
+    EXPECT_FALSE(st->last_timed_out.load(std::memory_order_acquire));
+    EXPECT_EQ(st->last_status.load(std::memory_order_acquire), STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(
+               st->last_status.load(std::memory_order_acquire));
+    ASSERT_TRUE(release_guard->released);
+    ASSERT_TRUE(WaitUntilMountAbsent(mount_point, timeout_ms));
+    ASSERT_TRUE(WaitUntilMountDeviceAbsent(dev_nt, timeout_ms));
+    slot_guard->Disarm();
+  }
+};
+
+void RunIndexedCreateLoop(const std::wstring &nt_root,
+                          const std::wstring &vol_prefix, wchar_t leaf_tag,
+                          size_t start_index, size_t count,
+                          NTSTATUS expected_status) {
+  std::wstring path = nt_root + vol_prefix + L"\\";
+  path.push_back(leaf_tag);
+  const size_t digits_pos = path.size();
+  path.append(L"00000.bin");
+  for (size_t i = 0u; i < count; ++i) {
+    WriteFiveDigits(path.data() + digits_pos, start_index + i);
+    auto res =
+        OpenNtObject(path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                     FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    if (res.status != expected_status) {
+      FAIL() << "index=" << (start_index + i)
+             << " expected=" << fstest::core::FormatNtStatus(expected_status)
+             << " got=" << fstest::core::FormatNtStatus(res.status);
+    }
+  }
+}
+
+void OpenFirstRetainedGcEntry(const FcbGcBoundsSession &env,
+                              const std::wstring &vol_prefix, wchar_t leaf_tag,
+                              fstest::core::UniqueHandle *held_out,
+                              VolumeMetricsSnapshot *after_out) {
+  // Probe a small range in case an unrelated background open briefly removed
+  // index 0 while a concurrent burst close claimed the last GC slot.
+  constexpr size_t kCandidateCount = 8u;
+  const std::wstring &dev_name = env.session.info().device_name;
+  std::wstring path = env.nt_root + vol_prefix + L"\\";
+  path.push_back(leaf_tag);
+  const size_t digits_pos = path.size();
+  path.append(L"00000.bin");
+  std::string error;
+  for (size_t i = 0u; i < kCandidateCount; ++i) {
+    WriteFiveDigits(path.data() + digits_pos, i);
+    VolumeMetricsSnapshot before{};
+    ASSERT_TRUE(
+        QueryVolumeMetricsRaw(dev_name, &before, env.timeout_ms, &error))
+        << error;
+    auto res =
+        OpenNtObject(path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                     FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    ASSERT_TRUE(res.ok()) << fstest::core::FormatNtStatus(res.status);
+    VolumeMetricsSnapshot after{};
+    ASSERT_TRUE(QueryVolumeMetricsRaw(dev_name, &after, env.timeout_ms, &error))
+        << error;
+    if (after.fcb_gc_cancellations > before.fcb_gc_cancellations &&
+        after.fcb_allocations == before.fcb_allocations) {
+      *held_out = std::move(*res.value);
+      *after_out = after;
+      return;
+    }
+  }
+  FAIL() << "None of the first " << kCandidateCount
+         << " entries remained queued on Vcb->FcbGarbageList";
+}
+
+#if defined(_WIN64)
+void ExpectFcbGcBytesBounded(const char *prefix, uint64_t before,
+                             uint64_t after_failed, uint64_t mid,
+                             uint64_t after_long, uint64_t unmounted,
+                             bool require_saturation) {
+  const std::string p(prefix);
+  ::testing::Test::RecordProperty(p + "_before", std::to_string(before));
+  ::testing::Test::RecordProperty(p + "_after_failed",
+                                  std::to_string(after_failed));
+  ::testing::Test::RecordProperty(p + "_mid", std::to_string(mid));
+  ::testing::Test::RecordProperty(p + "_after_long",
+                                  std::to_string(after_long));
+  ::testing::Test::RecordProperty(p + "_unmounted", std::to_string(unmounted));
+  if (require_saturation) {
+    EXPECT_GE(mid, before + kFcbGcMinSaturationBytes) << prefix;
+  }
+  EXPECT_LE(after_failed, before + kFcbGcPoolSlackBytes) << prefix;
+  EXPECT_LE(after_long, before + kFcbGcMaxTotalPoolGrowthBytes) << prefix;
+  EXPECT_LE(after_long, mid + kFcbGcPoolSlackBytes) << prefix;
+  EXPECT_LE(unmounted, before + kFcbGcPoolSlackBytes) << prefix;
+}
+#endif  // defined(_WIN64)
+
+void CheckFcbGcPoolBounds(const DokaPoolSample &before,
+                          const DokaPoolSample &after_failed,
+                          const DokaPoolSample &mid,
+                          const DokaPoolSample &after_long,
+                          const DokaPoolSample &unmounted) {
+#if !defined(_WIN64)
+  static_cast<void>(before);
+  static_cast<void>(after_failed);
+  static_cast<void>(mid);
+  static_cast<void>(after_long);
+  static_cast<void>(unmounted);
+  ::testing::Test::RecordProperty("fcb_gc_pool_check", "unsupported_win32");
+#else
+  const bool special_pool = before.verifier.special_pool_active;
+  const bool use_verifier =
+      special_pool && before.verifier.pool_tracking_active;
+  const bool have_tags = before.tag.available && before.tag.found &&
+                         after_failed.tag.available && after_failed.tag.found &&
+                         mid.tag.available && mid.tag.found &&
+                         after_long.tag.available && after_long.tag.found &&
+                         unmounted.tag.available && unmounted.tag.found;
+  if (!special_pool) {
+    EXPECT_TRUE(have_tags) << "DOKA pool tag unavailable without Special Pool";
+  }
+  if (have_tags) {
+    ExpectFcbGcBytesBounded(
+        "fcb_gc_tag", before.tag.non_paged_used,
+        after_failed.tag.non_paged_used, mid.tag.non_paged_used,
+        after_long.tag.non_paged_used, unmounted.tag.non_paged_used,
+        /*require_saturation=*/!special_pool);
+  }
+  if (!use_verifier) {
+    return;
+  }
+  ASSERT_TRUE(before.verifier.has_pool_stats()) << before.verifier.detail;
+  ASSERT_TRUE(after_failed.verifier.has_pool_stats())
+      << after_failed.verifier.detail;
+  ASSERT_TRUE(mid.verifier.has_pool_stats()) << mid.verifier.detail;
+  ASSERT_TRUE(after_long.verifier.has_pool_stats())
+      << after_long.verifier.detail;
+  ASSERT_TRUE(unmounted.verifier.has_pool_stats()) << unmounted.verifier.detail;
+  ExpectFcbGcBytesBounded(
+      "fcb_gc_dv", before.verifier.current_np_bytes,
+      after_failed.verifier.current_np_bytes, mid.verifier.current_np_bytes,
+      after_long.verifier.current_np_bytes, unmounted.verifier.current_np_bytes,
+      /*require_saturation=*/true);
+#endif  // !defined(_WIN64)
+}
+
+// Verifies > 10,000 failed unique long-path creates are freed immediately
+// (never retained in Vcb->FcbGarbageList) and > 10,000 succeeded unique
+// long-path open/close cycles stay bounded by DOKAN_MAX_FCB_GARBAGE_BYTES with
+// DOKA NonPagedPoolNx plateauing and returning to baseline on unmount.
+TEST(IoctlSecurityAndBoundsSuite,
+     FcbGarbageListBoundsFailedAndLongPathCreates) {
+  constexpr size_t kFailedCount = 10200u;
+  constexpr size_t kLongBurstCount = 5100u;  // 2 bursts = 10,200 (> 10,000)
+  // 15 * 256 WCHARs (7,680 B) + "\o00000.bin" (22 B) = 7,702 B (7,704 B with
+  // NUL): fits in EVENT_CONTEXT_MAX_SIZE even if AccessState.ObjectName echoes
+  // the path, and hits DOKAN_MAX_FCB_GARBAGE_BYTES (16 MiB) well below 4,096.
+  constexpr size_t kLongSegments = 15u;
+  constexpr size_t kLeafChars = 11u;
+  constexpr uint64_t kLongNameBytesWithNul = static_cast<uint64_t>(
+      (kLongSegments * 256u + kLeafChars + 1u) * sizeof(WCHAR));
+  constexpr uint64_t kMaxLongRetained =
+      kExpectedMaxFcbGarbageBytes / kLongNameBytesWithNul;
+  static_assert(kMaxLongRetained < kExpectedMaxFcbGarbageCount);
+
+  const DWORD timeout_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{15000});
+  std::string error;
+  std::vector<MountEntrySnapshot> before_mounts;
+  ASSERT_TRUE(SnapshotActiveMountEntries(&before_mounts, &error)) << error;
+  const std::vector<std::wstring> before_devices =
+      ExtractDeviceNames(before_mounts);
+
+  FcbGcBoundsSession env;
+  ASSERT_NO_FATAL_FAILURE(env.Start(timeout_ms));
+  const std::wstring &dev_name = env.session.info().device_name;
+
+  const DokaPoolSample pool_before =
+      QueryDokaPoolSample(/*query_verifier=*/true, timeout_ms);
+  const bool track_verifier = pool_before.verifier.special_pool_active &&
+                              pool_before.verifier.pool_tracking_active;
+  VolumeMetricsSnapshot m0{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(dev_name, &m0, timeout_ms, &error))
+      << error;
+
+  // Phase A: 10,200 unique failed creates must not retain FCBs in the GC list.
+  const std::wstring fail_prefix = MakeSegmentedCreatePath(kLongSegments, L'm');
+  const ULONG long_name_bytes =
+      static_cast<ULONG>((fail_prefix.size() + kLeafChars) * sizeof(WCHAR));
+  env.st->max_watched_fcb_id.store(0u, std::memory_order_release);
+  env.st->watched_creates_seen.store(0u, std::memory_order_release);
+  env.st->watched_name_bytes.store(long_name_bytes, std::memory_order_release);
+  env.st->fail_self_creates.store(true, std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(RunIndexedCreateLoop(env.nt_root, fail_prefix, L'm',
+                                               0u, kFailedCount,
+                                               STATUS_OBJECT_NAME_NOT_FOUND));
+  const uint64_t max_failed_fcb_id =
+      env.st->max_watched_fcb_id.load(std::memory_order_acquire);
+  ASSERT_GT(max_failed_fcb_id, 0u);
+  env.st->min_watched_fcb_id.store(~uint64_t{0}, std::memory_order_release);
+  env.st->watched_creates_seen.store(0u, std::memory_order_release);
+  const uint64_t ext_before_reprobe =
+      env.st->external_creates_seen.load(std::memory_order_acquire);
+  VolumeMetricsSnapshot m_before_reprobe{};
+  ASSERT_TRUE(
+      QueryVolumeMetricsRaw(dev_name, &m_before_reprobe, timeout_ms, &error))
+      << error;
+  // Re-probe the first 16 failed paths to verify every one receives a fresh
+  // monotonic FcbId (none were cached for GC).
+  constexpr size_t kReprobeCount = 16u;
+  ASSERT_NO_FATAL_FAILURE(RunIndexedCreateLoop(env.nt_root, fail_prefix, L'm',
+                                               0u, kReprobeCount,
+                                               STATUS_OBJECT_NAME_NOT_FOUND));
+  env.st->fail_self_creates.store(false, std::memory_order_release);
+  env.st->watched_name_bytes.store(0u, std::memory_order_release);
+
+  VolumeMetricsSnapshot m_failed{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(dev_name, &m_failed, timeout_ms, &error))
+      << error;
+  const uint64_t ext_after_reprobe =
+      env.st->external_creates_seen.load(std::memory_order_acquire);
+  const DokaPoolSample pool_after_failed =
+      QueryDokaPoolSample(track_verifier, timeout_ms);
+  EXPECT_GE(env.st->failed_creates_seen.load(std::memory_order_acquire),
+            kFailedCount + kReprobeCount);
+  EXPECT_GE(env.st->watched_creates_seen.load(std::memory_order_acquire),
+            kReprobeCount);
+  const uint64_t min_reprobe_fcb_id =
+      env.st->min_watched_fcb_id.load(std::memory_order_acquire);
+  EXPECT_NE(min_reprobe_fcb_id, ~uint64_t{0});
+  EXPECT_GT(min_reprobe_fcb_id, max_failed_fcb_id);
+  EXPECT_GE(m_before_reprobe.fcb_allocations - m0.fcb_allocations,
+            kFailedCount);
+  EXPECT_GE(m_failed.fcb_allocations - m_before_reprobe.fcb_allocations,
+            kReprobeCount);
+  EXPECT_LE(LiveFcbCount(m_failed), LiveFcbCount(m0) + kFcbGcLiveCountSlack);
+  // Allow unrelated background opens (which cancel GC before user-mode dispatch
+  // rejects them) while bounding cancellations far below kReprobeCount.
+  EXPECT_LE(
+      m_failed.fcb_gc_cancellations - m_before_reprobe.fcb_gc_cancellations,
+      (ext_after_reprobe - ext_before_reprobe) + 2u);
+
+  // Phase B: two bursts of 5,100 unique long-path open/closes (10,200 total).
+  const std::wstring open_prefix = MakeSegmentedCreatePath(kLongSegments, L'g');
+  env.st->track_self_closes.store(true, std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(RunIndexedCreateLoop(
+      env.nt_root, open_prefix, L'o', 0u, kLongBurstCount, STATUS_SUCCESS));
+  ASSERT_TRUE(WaitForTrackedFcbCloses(*env.st, kLongBurstCount, timeout_ms));
+
+  VolumeMetricsSnapshot m_mid{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(dev_name, &m_mid, timeout_ms, &error))
+      << error;
+  const DokaPoolSample pool_mid =
+      QueryDokaPoolSample(track_verifier, timeout_ms);
+  const uint64_t live_mid = LiveFcbCount(m_mid);
+  ::testing::Test::RecordProperty("fcb_gc_long_live_mid",
+                                  std::to_string(live_mid));
+  EXPECT_GE(live_mid, 500u);
+  EXPECT_LE(live_mid, kMaxLongRetained + kFcbGcLiveCountSlack);
+  EXPECT_LE(m_mid.normal_gc_passes, m_failed.normal_gc_passes + 1u);
+
+  const uint64_t opens_before_second =
+      env.st->tracked_opens_seen.load(std::memory_order_acquire);
+  ASSERT_NO_FATAL_FAILURE(RunIndexedCreateLoop(env.nt_root, open_prefix, L'o',
+                                               kLongBurstCount, kLongBurstCount,
+                                               STATUS_SUCCESS));
+  ASSERT_TRUE(WaitForTrackedFcbCloses(
+      *env.st, opens_before_second + kLongBurstCount, timeout_ms));
+
+  VolumeMetricsSnapshot m_after{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(dev_name, &m_after, timeout_ms, &error))
+      << error;
+  const DokaPoolSample pool_after =
+      QueryDokaPoolSample(track_verifier, timeout_ms);
+  const uint64_t live_after = LiveFcbCount(m_after);
+  ::testing::Test::RecordProperty("fcb_gc_long_live_after",
+                                  std::to_string(live_after));
+  EXPECT_LE(live_after, kMaxLongRetained + kFcbGcLiveCountSlack);
+  EXPECT_LE(live_after, live_mid + kFcbGcLiveCountSlack);
+  EXPECT_LE(m_after.normal_gc_passes, m_failed.normal_gc_passes + 1u);
+
+  // Hold a resurrected long-path entry open and verify an equal-length new
+  // entry claims its freed byte budget (reopening it cancels GC).
+  env.st->track_self_closes.store(false, std::memory_order_release);
+  fstest::core::UniqueHandle held_long;
+  VolumeMetricsSnapshot m_held{};
+  ASSERT_NO_FATAL_FAILURE(
+      OpenFirstRetainedGcEntry(env, open_prefix, L'o', &held_long, &m_held));
+
+  const uint64_t opens_before_slot =
+      env.st->tracked_opens_seen.load(std::memory_order_acquire);
+  env.st->track_self_closes.store(true, std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(RunIndexedCreateLoop(env.nt_root, open_prefix, L'o',
+                                               99999u, 1u, STATUS_SUCCESS));
+  ASSERT_TRUE(
+      WaitForTrackedFcbCloses(*env.st, opens_before_slot + 1u, timeout_ms));
+  const uint64_t opens_before_reopen =
+      env.st->tracked_opens_seen.load(std::memory_order_acquire);
+  ASSERT_NO_FATAL_FAILURE(RunIndexedCreateLoop(env.nt_root, open_prefix, L'o',
+                                               99999u, 1u, STATUS_SUCCESS));
+  ASSERT_TRUE(
+      WaitForTrackedFcbCloses(*env.st, opens_before_reopen + 1u, timeout_ms));
+  VolumeMetricsSnapshot m_reopen{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(dev_name, &m_reopen, timeout_ms, &error))
+      << error;
+  EXPECT_GE(m_reopen.fcb_gc_cancellations, m_held.fcb_gc_cancellations + 1u);
+  held_long.reset();
+
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+  const DokaPoolSample pool_unmounted =
+      QueryDokaPoolSample(track_verifier, timeout_ms);
+  CheckFcbGcPoolBounds(pool_before, pool_after_failed, pool_mid, pool_after,
+                       pool_unmounted);
+  ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+}
+
+// Verifies short-path open/close cycles cap Vcb->FcbGarbageList at
+// DOKAN_MAX_FCB_GARBAGE_COUNT (4,096) and that cancelling GC on a retained
+// entry releases its slot for a newly closed FCB.
+TEST(IoctlSecurityAndBoundsSuite, FcbGarbageListBoundsShortPathCount) {
+  constexpr size_t kFirstBurst = 4600u;
+  constexpr size_t kSecondBurst = 1000u;
+  const DWORD timeout_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{15000});
+  std::string error;
+  std::vector<MountEntrySnapshot> before_mounts;
+  ASSERT_TRUE(SnapshotActiveMountEntries(&before_mounts, &error)) << error;
+  const std::vector<std::wstring> before_devices =
+      ExtractDeviceNames(before_mounts);
+
+  FcbGcBoundsSession env;
+  ASSERT_NO_FATAL_FAILURE(env.Start(timeout_ms));
+  const std::wstring &dev_name = env.session.info().device_name;
+
+  VolumeMetricsSnapshot m0{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(dev_name, &m0, timeout_ms, &error))
+      << error;
+
+  env.st->track_self_closes.store(true, std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(RunIndexedCreateLoop(env.nt_root, L"", L's', 0u,
+                                               kFirstBurst, STATUS_SUCCESS));
+  ASSERT_TRUE(WaitForTrackedFcbCloses(*env.st, kFirstBurst, timeout_ms));
+
+  VolumeMetricsSnapshot m_mid{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(dev_name, &m_mid, timeout_ms, &error))
+      << error;
+  const uint64_t live_mid = LiveFcbCount(m_mid);
+  ::testing::Test::RecordProperty("fcb_gc_short_live_mid",
+                                  std::to_string(live_mid));
+  EXPECT_GE(live_mid, 3500u);
+  EXPECT_LE(live_mid, kExpectedMaxFcbGarbageCount + kFcbGcLiveCountSlack);
+
+  const uint64_t opens_before_second =
+      env.st->tracked_opens_seen.load(std::memory_order_acquire);
+  ASSERT_NO_FATAL_FAILURE(RunIndexedCreateLoop(
+      env.nt_root, L"", L's', kFirstBurst, kSecondBurst, STATUS_SUCCESS));
+  ASSERT_TRUE(WaitForTrackedFcbCloses(
+      *env.st, opens_before_second + kSecondBurst, timeout_ms));
+
+  VolumeMetricsSnapshot m_after{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(dev_name, &m_after, timeout_ms, &error))
+      << error;
+  const uint64_t live_after = LiveFcbCount(m_after);
+  ::testing::Test::RecordProperty("fcb_gc_short_live_after",
+                                  std::to_string(live_after));
+  EXPECT_LE(live_after, kExpectedMaxFcbGarbageCount + kFcbGcLiveCountSlack);
+  EXPECT_LE(live_after, live_mid + kFcbGcLiveCountSlack);
+  EXPECT_LE(m_after.normal_gc_passes, m0.normal_gc_passes + 1u);
+
+  // Hold a resurrected entry open to free one GC slot, verify a new file takes
+  // that slot (reopening it cancels GC), then close the held entry cleanly.
+  env.st->track_self_closes.store(false, std::memory_order_release);
+  fstest::core::UniqueHandle held;
+  VolumeMetricsSnapshot m_held{};
+  ASSERT_NO_FATAL_FAILURE(
+      OpenFirstRetainedGcEntry(env, L"", L's', &held, &m_held));
+
+  const uint64_t opens_before_slot =
+      env.st->tracked_opens_seen.load(std::memory_order_acquire);
+  env.st->track_self_closes.store(true, std::memory_order_release);
+  {
+    auto slot_file = OpenNtObject(
+        env.nt_root + L"\\s_slot.bin", FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        kShareAll, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    ASSERT_TRUE(slot_file.ok())
+        << fstest::core::FormatNtStatus(slot_file.status);
+  }
+  ASSERT_TRUE(
+      WaitForTrackedFcbCloses(*env.st, opens_before_slot + 1u, timeout_ms));
+  const uint64_t opens_before_slot_reopen =
+      env.st->tracked_opens_seen.load(std::memory_order_acquire);
+  {
+    auto slot_reopen = OpenNtObject(
+        env.nt_root + L"\\s_slot.bin", FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        kShareAll, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    ASSERT_TRUE(slot_reopen.ok())
+        << fstest::core::FormatNtStatus(slot_reopen.status);
+  }
+  ASSERT_TRUE(WaitForTrackedFcbCloses(*env.st, opens_before_slot_reopen + 1u,
+                                      timeout_ms));
+  VolumeMetricsSnapshot m_slot{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(dev_name, &m_slot, timeout_ms, &error))
+      << error;
+  EXPECT_GE(m_slot.fcb_gc_cancellations, m_held.fcb_gc_cancellations + 1u);
+  held.reset();
+
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+  ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+}
+
 // Verifies global (Vcb == NULL) driver log caching stays active across a
 // 2 -> 1 unmount of overlapping logging mounts, drains and disables on the
 // 1 -> 0 unmount (dropping both pre-unmount entries and idle-period
