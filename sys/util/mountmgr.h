@@ -73,9 +73,10 @@ DokanSendVolumeCreatePoint(__in PDRIVER_OBJECT DriverObject,
                            __in PUNICODE_STRING MountPoint);
 
 // Request mount manager to delete a specific mount point attached to the
-// DeviceName.
+// DeviceName, or all mount points for DeviceName when MountPoint is NULL or
+// empty. At least one of MountPoint or DeviceName must be non-empty.
 NTSTATUS
-DokanSendVolumeDeletePoints(__in PUNICODE_STRING MountPoint,
-                            __in PUNICODE_STRING DeviceName);
+DokanSendVolumeDeletePoints(_In_opt_ PUNICODE_STRING MountPoint,
+                            _In_opt_ PUNICODE_STRING DeviceName);
 
 #endif  // MOUNTMGR_H_

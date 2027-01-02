@@ -26,6 +26,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "harness/gate.h"
 #include "harness/mount_allocator.h"
 #include "harness/notify_helpers.h"
+#include "harness/nt_object_directory.h"
 #include "harness/raw_ioctl.h"
 #include "harness/scoped_mount.h"
 #include "harness/subprocess_helpers.h"
@@ -35,6 +36,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/handle.h"
 #include "fstest/core/nt_types.h"
 #include "fstest/core/ntdll.h"
+#include "fstest/core/os_info.h"
 #include "fstest/core/path.h"
 #include "fstest/core/status.h"
 #include "sys/public.h"
@@ -49,6 +51,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <functional>
 #include <memory>
 #include <string>
@@ -3888,6 +3891,1153 @@ TEST(TeardownAndMountSuite, UnmountDeletesVolumeDevicePromptly) {
                                           &last_status))
       << "Device still present after unmount; last status="
       << fstest::core::FormatNtStatus(last_status);
+}
+
+constexpr DWORD kIoctlMountMgrCreatePoint =
+    CTL_CODE(kMountMgrControlType, 0u, METHOD_BUFFERED,
+             FILE_READ_ACCESS | FILE_WRITE_ACCESS);
+constexpr DWORD kIoctlMountMgrDeletePoints =
+    CTL_CODE(kMountMgrControlType, 1u, METHOD_BUFFERED,
+             FILE_READ_ACCESS | FILE_WRITE_ACCESS);
+constexpr DWORD kIoctlMountMgrQueryPoints =
+    CTL_CODE(kMountMgrControlType, 2u, METHOD_BUFFERED, FILE_ANY_ACCESS);
+constexpr DWORD kIoctlMountMgrDeletePointsDbOnly =
+    CTL_CODE(kMountMgrControlType, 3u, METHOD_BUFFERED,
+             FILE_READ_ACCESS | FILE_WRITE_ACCESS);
+constexpr ULONG kMountMgrInitialDeletePointsBytes = 32u + 1024u;
+constexpr uint32_t kBuildWin10_2004 = 19041u;
+
+// Mirrors WDK km/mountmgr.h layouts so user-mode tests avoid kernel headers.
+struct MountMgrCreatePointInput {
+  USHORT symbolic_link_name_offset;
+  USHORT symbolic_link_name_length;
+  USHORT device_name_offset;
+  USHORT device_name_length;
+};
+static_assert(sizeof(MountMgrCreatePointInput) == 8u);
+
+struct MountMgrMountPoint {
+  ULONG symbolic_link_name_offset;
+  USHORT symbolic_link_name_length;
+  USHORT reserved1;
+  ULONG unique_id_offset;
+  USHORT unique_id_length;
+  USHORT reserved2;
+  ULONG device_name_offset;
+  USHORT device_name_length;
+  USHORT reserved3;
+};
+static_assert(sizeof(MountMgrMountPoint) == 24u);
+
+struct MountMgrMountPoints {
+  ULONG size;
+  ULONG number_of_mount_points;
+  MountMgrMountPoint mount_points[1];
+};
+static_assert(sizeof(MountMgrMountPoints) == 32u);
+static_assert(offsetof(MountMgrMountPoints, mount_points) == 8u);
+static_assert(sizeof(MountMgrMountPoints) + 1024u ==
+              kMountMgrInitialDeletePointsBytes);
+
+struct MountMgrPointRecord {
+  std::wstring device_name;
+  std::wstring symbolic_link;
+};
+
+std::vector<uint8_t> PackMountMgrPoint(std::wstring_view symbolic_link,
+                                       std::wstring_view device_name) {
+  const size_t sym_bytes = symbolic_link.size() * sizeof(wchar_t);
+  const size_t dev_bytes = device_name.size() * sizeof(wchar_t);
+  std::vector<uint8_t> buf(sizeof(MountMgrMountPoint) + sym_bytes + dev_bytes,
+                           0u);
+  MountMgrMountPoint hdr{};
+  ULONG next_offset = static_cast<ULONG>(sizeof(MountMgrMountPoint));
+  if (sym_bytes > 0u) {
+    hdr.symbolic_link_name_offset = next_offset;
+    hdr.symbolic_link_name_length = static_cast<USHORT>(sym_bytes);
+    std::memcpy(buf.data() + next_offset, symbolic_link.data(), sym_bytes);
+    next_offset += static_cast<ULONG>(sym_bytes);
+  }
+  if (dev_bytes > 0u) {
+    hdr.device_name_offset = next_offset;
+    hdr.device_name_length = static_cast<USHORT>(dev_bytes);
+    std::memcpy(buf.data() + next_offset, device_name.data(), dev_bytes);
+  }
+  std::memcpy(buf.data(), &hdr, sizeof(hdr));
+  return buf;
+}
+
+FsctlOutcome SendMountMgrCreatePoint(HANDLE mgr, std::wstring_view sym_link,
+                                     std::wstring_view device_name,
+                                     DWORD timeout_ms) {
+  const size_t sym_bytes = sym_link.size() * sizeof(wchar_t);
+  const size_t dev_bytes = device_name.size() * sizeof(wchar_t);
+  std::vector<uint8_t> buf(
+      sizeof(MountMgrCreatePointInput) + sym_bytes + dev_bytes, 0u);
+  MountMgrCreatePointInput hdr{};
+  hdr.symbolic_link_name_offset =
+      static_cast<USHORT>(sizeof(MountMgrCreatePointInput));
+  hdr.symbolic_link_name_length = static_cast<USHORT>(sym_bytes);
+  hdr.device_name_offset =
+      static_cast<USHORT>(sizeof(MountMgrCreatePointInput) + sym_bytes);
+  hdr.device_name_length = static_cast<USHORT>(dev_bytes);
+  std::memcpy(buf.data(), &hdr, sizeof(hdr));
+  std::memcpy(buf.data() + hdr.symbolic_link_name_offset, sym_link.data(),
+              sym_bytes);
+  std::memcpy(buf.data() + hdr.device_name_offset, device_name.data(),
+              dev_bytes);
+  return SendNtDeviceIoctlBounded(mgr, kIoctlMountMgrCreatePoint, buf.data(),
+                                  static_cast<ULONG>(buf.size()), nullptr, 0u,
+                                  timeout_ms);
+}
+
+bool ReadMountMgrUtf16(const std::vector<uint8_t> &buf, size_t valid_bytes,
+                       ULONG offset, USHORT length, std::wstring *out) {
+  out->clear();
+  if (length == 0u) {
+    return true;
+  }
+  if ((length % sizeof(wchar_t)) != 0u ||
+      static_cast<uint64_t>(offset) + length > valid_bytes) {
+    return false;
+  }
+  out->assign(length / sizeof(wchar_t), L'\0');
+  std::memcpy(out->data(), buf.data() + offset, length);
+  return true;
+}
+
+bool QueryMountMgrPoints(HANDLE mgr, std::wstring_view device_filter,
+                         DWORD timeout_ms,
+                         std::vector<MountMgrPointRecord> *records_out,
+                         ULONG *required_bytes_out, std::string *error_out) {
+  records_out->clear();
+  if (required_bytes_out != nullptr) {
+    *required_bytes_out = 0u;
+  }
+  const std::vector<uint8_t> in_buf = PackMountMgrPoint(L"", device_filter);
+  constexpr size_t kHeaderBytes = offsetof(MountMgrMountPoints, mount_points);
+  constexpr ULONG kMaxBytes = 16u * 1024u * 1024u;
+  std::vector<uint8_t> out_buf(sizeof(MountMgrMountPoints), 0u);
+  FsctlOutcome res{};
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    res = SendNtDeviceIoctlBounded(
+        mgr, kIoctlMountMgrQueryPoints, in_buf.data(),
+        static_cast<ULONG>(in_buf.size()), out_buf.data(),
+        static_cast<ULONG>(out_buf.size()), timeout_ms);
+    if (res.succeeded_strict()) {
+      break;
+    }
+    if (res.timed_out || res.status != STATUS_BUFFER_OVERFLOW ||
+        res.information < sizeof(ULONG)) {
+      *error_out = "IOCTL_MOUNTMGR_QUERY_POINTS failed: " +
+                   fstest::core::FormatNtStatus(res.status);
+      return false;
+    }
+    ULONG needed = 0u;
+    std::memcpy(&needed, out_buf.data(), sizeof(needed));
+    if (needed <= out_buf.size() || needed > kMaxBytes) {
+      *error_out =
+          "IOCTL_MOUNTMGR_QUERY_POINTS invalid Size=" + std::to_string(needed);
+      return false;
+    }
+    out_buf.assign(needed, 0u);
+  }
+  if (!res.succeeded_strict() || res.information < kHeaderBytes ||
+      res.information > out_buf.size()) {
+    *error_out = "IOCTL_MOUNTMGR_QUERY_POINTS incomplete: status=" +
+                 fstest::core::FormatNtStatus(res.status) +
+                 " info=" + std::to_string(res.information);
+    return false;
+  }
+  MountMgrMountPoints hdr{};
+  std::memcpy(&hdr, out_buf.data(), kHeaderBytes);
+  const size_t valid = static_cast<size_t>(res.information);
+  if (hdr.number_of_mount_points >
+      (valid - kHeaderBytes) / sizeof(MountMgrMountPoint)) {
+    *error_out = "IOCTL_MOUNTMGR_QUERY_POINTS truncated entry array";
+    return false;
+  }
+  for (ULONG i = 0; i < hdr.number_of_mount_points; ++i) {
+    MountMgrMountPoint entry{};
+    std::memcpy(&entry,
+                out_buf.data() + kHeaderBytes +
+                    static_cast<size_t>(i) * sizeof(MountMgrMountPoint),
+                sizeof(entry));
+    MountMgrPointRecord rec;
+    if (!ReadMountMgrUtf16(out_buf, valid, entry.device_name_offset,
+                           entry.device_name_length, &rec.device_name) ||
+        !ReadMountMgrUtf16(out_buf, valid, entry.symbolic_link_name_offset,
+                           entry.symbolic_link_name_length,
+                           &rec.symbolic_link)) {
+      *error_out = "IOCTL_MOUNTMGR_QUERY_POINTS invalid UTF-16 slice";
+      return false;
+    }
+    records_out->push_back(std::move(rec));
+  }
+  if (required_bytes_out != nullptr) {
+    *required_bytes_out = hdr.size;
+  }
+  return true;
+}
+
+std::wstring_view NtPathLeaf(std::wstring_view path) noexcept {
+  const size_t slash = path.rfind(L'\\');
+  return (slash == std::wstring_view::npos) ? path : path.substr(slash + 1u);
+}
+
+bool LookupNtDirEntry(std::wstring_view dir_path, std::wstring_view leaf,
+                      bool *found_out, std::wstring *target_out,
+                      std::string *error_out) {
+  *found_out = false;
+  if (target_out != nullptr) {
+    target_out->clear();
+  }
+  std::vector<std::wstring> entries;
+  if (!ListNtObjectDirectory(dir_path, &entries, error_out)) {
+    return false;
+  }
+  constexpr std::wstring_view kArrow = L" -> ";
+  for (const std::wstring &entry : entries) {
+    const size_t sep = entry.find(kArrow);
+    const std::wstring_view name =
+        (sep == std::wstring::npos) ? std::wstring_view(entry)
+                                    : std::wstring_view(entry).substr(0u, sep);
+    if (!fstest::core::EqualsIgnoreCase(name, leaf)) {
+      continue;
+    }
+    *found_out = true;
+    if (target_out != nullptr && sep != std::wstring::npos) {
+      *target_out = entry.substr(sep + kArrow.size());
+    }
+    return true;
+  }
+  return true;
+}
+
+bool ContainsSymbolicLink(const std::vector<MountMgrPointRecord> &records,
+                          std::wstring_view sym_link) {
+  for (const MountMgrPointRecord &rec : records) {
+    if (fstest::core::EqualsIgnoreCase(rec.symbolic_link, sym_link)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ContainsWideIgnoreCase(const std::vector<std::wstring> &items,
+                            std::wstring_view needle) {
+  for (const std::wstring &item : items) {
+    if (fstest::core::EqualsIgnoreCase(item, needle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct ScopedRegKey {
+  HKEY key = nullptr;
+  ScopedRegKey() = default;
+  ScopedRegKey(const ScopedRegKey &) = delete;
+  ScopedRegKey &operator=(const ScopedRegKey &) = delete;
+  ~ScopedRegKey() {
+    if (key != nullptr) {
+      static_cast<void>(::RegCloseKey(key));
+    }
+  }
+};
+
+enum class MountedDeviceState { kAbsent, kMatches, kOther };
+
+// Checks HKLM\SYSTEM\MountedDevices\<value_name> against the raw UTF-16LE
+// UniqueId reported by IOCTL_MOUNTDEV_QUERY_UNIQUE_ID (DiskDeviceName without
+// trailing NUL). HKLM\SYSTEM is shared across WoW64.
+bool QueryMountedDevicesValue(const std::wstring &value_name,
+                              std::wstring_view expected_device_nt,
+                              MountedDeviceState *state_out,
+                              std::string *detail_out) {
+  *state_out = MountedDeviceState::kOther;
+  detail_out->clear();
+  ScopedRegKey key;
+  LSTATUS rc = ::RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\MountedDevices",
+                               0u, KEY_QUERY_VALUE, &key.key);
+  if (rc != ERROR_SUCCESS) {
+    *detail_out = "RegOpenKeyExW(MountedDevices) failed: " +
+                  fstest::core::FormatWin32Error(static_cast<DWORD>(rc));
+    return false;
+  }
+  DWORD type = 0u;
+  DWORD size = 0u;
+  rc = ::RegQueryValueExW(key.key, value_name.c_str(), nullptr, &type, nullptr,
+                          &size);
+  if (rc == ERROR_FILE_NOT_FOUND) {
+    *state_out = MountedDeviceState::kAbsent;
+    return true;
+  }
+  if (rc != ERROR_SUCCESS) {
+    *detail_out = "RegQueryValueExW(size) failed: " +
+                  fstest::core::FormatWin32Error(static_cast<DWORD>(rc));
+    return false;
+  }
+  const size_t expected_bytes = expected_device_nt.size() * sizeof(wchar_t);
+  if (type != REG_BINARY || size != expected_bytes || size == 0u) {
+    *detail_out = "type=" + std::to_string(type) +
+                  " size=" + std::to_string(size) +
+                  " expected=" + std::to_string(expected_bytes);
+    return true;
+  }
+  std::vector<uint8_t> data(size, 0u);
+  rc = ::RegQueryValueExW(key.key, value_name.c_str(), nullptr, &type,
+                          data.data(), &size);
+  if (rc == ERROR_FILE_NOT_FOUND) {
+    *state_out = MountedDeviceState::kAbsent;
+    return true;
+  }
+  if (rc == ERROR_MORE_DATA) {
+    *detail_out =
+        "value grew past expected size " + std::to_string(expected_bytes);
+    return true;
+  }
+  if (rc != ERROR_SUCCESS) {
+    *detail_out = "RegQueryValueExW(data) failed: " +
+                  fstest::core::FormatWin32Error(static_cast<DWORD>(rc));
+    return false;
+  }
+  if (type == REG_BINARY && size == expected_bytes &&
+      std::memcmp(data.data(), expected_device_nt.data(), expected_bytes) ==
+          0) {
+    *state_out = MountedDeviceState::kMatches;
+  } else {
+    *detail_out = "value bytes did not match expected device UniqueId";
+  }
+  return true;
+}
+
+bool WaitUntilRawMountAbsentByDevice(HANDLE global_handle,
+                                     std::wstring_view disk_nt,
+                                     DWORD timeout_ms) {
+  const std::wstring target(disk_nt);
+  return WaitUntilRawMountAbsent(
+      global_handle, timeout_ms, [&target](const RawMountPointEntry &entry) {
+        return fstest::core::EqualsIgnoreCase(
+            KernelDeviceToNtPath(entry.device_name), target);
+      });
+}
+
+void AbandonSlotWithLeak(MountSlot *slot, SlotAbandonGuard *slot_guard) {
+  if (slot != nullptr) {
+    slot->Abandon();
+  }
+  MarkHarnessLeaked();
+  RecordFatalTeardownFailure();
+  if (slot_guard != nullptr) {
+    slot_guard->Disarm();
+  }
+}
+
+bool CleanupVerifiedMountMgrLink(HANDLE mgr, const std::wstring &link,
+                                 std::wstring_view device_nt, DWORD timeout_ms,
+                                 std::vector<uint8_t> *out_buf) {
+  bool ok = true;
+  MountedDeviceState reg_state = MountedDeviceState::kOther;
+  std::string detail;
+  if (!QueryMountedDevicesValue(link, device_nt, &reg_state, &detail)) {
+    ADD_FAILURE() << "Cleanup query failed for MountedDevices\\"
+                  << fstest::core::WideToUtf8(link) << ": " << detail;
+    ok = false;
+  } else if (reg_state == MountedDeviceState::kMatches) {
+    const std::vector<uint8_t> by_link = PackMountMgrPoint(link, L"");
+    static_cast<void>(SendNtDeviceIoctlBounded(
+        mgr, kIoctlMountMgrDeletePointsDbOnly, by_link.data(),
+        static_cast<ULONG>(by_link.size()), out_buf->data(),
+        static_cast<ULONG>(out_buf->size()), timeout_ms));
+    if (!QueryMountedDevicesValue(link, device_nt, &reg_state, &detail) ||
+        reg_state == MountedDeviceState::kMatches) {
+      ADD_FAILURE() << "Failed to remove MountedDevices\\"
+                    << fstest::core::WideToUtf8(link);
+      ok = false;
+    }
+  }
+
+  bool found = false;
+  std::wstring target;
+  const std::wstring_view leaf = NtPathLeaf(link);
+  if (!LookupNtDirEntry(L"\\GLOBAL??", leaf, &found, &target, &detail)) {
+    ADD_FAILURE() << "Cleanup lookup failed for \\GLOBAL??\\"
+                  << fstest::core::WideToUtf8(leaf) << ": " << detail;
+    return false;
+  }
+  if (found && fstest::core::EqualsIgnoreCase(target, device_nt)) {
+    const std::wstring global_link = L"\\GLOBAL??\\" + std::wstring(leaf);
+    if (!TryDeleteNtSymbolicLink(global_link)) {
+      ADD_FAILURE() << "Failed to remove "
+                    << fstest::core::WideToUtf8(global_link);
+      ok = false;
+    }
+  }
+  return ok;
+}
+
+// Removes owned Mount Manager symbolic links on assertion failure so a failed
+// run never leaves entries in \GLOBAL?? or HKLM\SYSTEM\MountedDevices. Declare
+// before ScopedRawDeviceRelease (and call Arm once disk_nt is known) so
+// synchronous FSCTL_EVENT_RELEASE finishes before fallback link deletion.
+struct ScopedMountMgrLinksGuard {
+  HANDLE mgr = nullptr;
+  HANDLE global_handle = nullptr;
+  MountSlot *slot = nullptr;
+  SlotAbandonGuard *slot_guard = nullptr;
+  std::wstring device_nt;
+  std::vector<std::wstring> links;
+  DWORD timeout_ms = 0;
+  bool active = false;
+
+  ScopedMountMgrLinksGuard(HANDLE mgr_handle, HANDLE global,
+                           MountSlot *mount_slot, SlotAbandonGuard *guard,
+                           DWORD ioctl_timeout_ms)
+      : mgr(mgr_handle),
+        global_handle(global),
+        slot(mount_slot),
+        slot_guard(guard),
+        timeout_ms(ioctl_timeout_ms) {}
+  ScopedMountMgrLinksGuard(const ScopedMountMgrLinksGuard &) = delete;
+  ScopedMountMgrLinksGuard &operator=(const ScopedMountMgrLinksGuard &) =
+      delete;
+
+  void Arm(std::wstring dev_nt) {
+    device_nt = std::move(dev_nt);
+    active = !device_nt.empty();
+  }
+
+  ~ScopedMountMgrLinksGuard() {
+    if (!active) {
+      return;
+    }
+    const bool mount_absent =
+        WaitUntilRawMountAbsentByDevice(global_handle, device_nt, timeout_ms);
+    std::vector<uint8_t> out_buf(64u * 1024u, 0u);
+    const std::vector<uint8_t> by_dev = PackMountMgrPoint(L"", device_nt);
+    static_cast<void>(SendNtDeviceIoctlBounded(
+        mgr, kIoctlMountMgrDeletePoints, by_dev.data(),
+        static_cast<ULONG>(by_dev.size()), out_buf.data(),
+        static_cast<ULONG>(out_buf.size()), timeout_ms));
+    bool links_clean = true;
+    for (const std::wstring &link : links) {
+      if (!CleanupVerifiedMountMgrLink(mgr, link, device_nt, timeout_ms,
+                                       &out_buf)) {
+        links_clean = false;
+      }
+    }
+    const bool device_absent =
+        WaitUntilDeviceObjectAbsent(device_nt, global_handle, 5000u, nullptr);
+    if (!mount_absent || !device_absent || !links_clean) {
+      AbandonSlotWithLeak(slot, slot_guard);
+    }
+  }
+};
+
+void VerifyMountMgrLinksPresent(const std::vector<MountMgrPointRecord> &records,
+                                const std::vector<std::wstring> &expected_links,
+                                std::wstring_view expected_target,
+                                const char *stage) {
+  std::string error;
+  for (const std::wstring &link : expected_links) {
+    ASSERT_TRUE(ContainsSymbolicLink(records, link))
+        << stage << ": missing MountMgr link "
+        << fstest::core::WideToUtf8(link);
+    bool found = false;
+    std::wstring target;
+    ASSERT_TRUE(LookupNtDirEntry(L"\\GLOBAL??", NtPathLeaf(link), &found,
+                                 &target, &error))
+        << stage << ": " << error;
+    ASSERT_TRUE(found) << stage << ": missing \\GLOBAL??\\"
+                       << fstest::core::WideToUtf8(NtPathLeaf(link));
+    EXPECT_TRUE(fstest::core::EqualsIgnoreCase(target, expected_target))
+        << stage << ": unexpected target " << fstest::core::WideToUtf8(target);
+    // Also verify HKLM\SYSTEM\MountedDevices persistence so the post-unmount
+    // absence check proves IOCTL_MOUNTMGR_DELETE_POINTS succeeded even on
+    // build 19041+ where IOCTL_MOUNTMGR_VOLUME_REMOVAL_NOTIFICATION drops
+    // in-memory records and online \GLOBAL?? links.
+    MountedDeviceState reg_state = MountedDeviceState::kOther;
+    ASSERT_TRUE(
+        QueryMountedDevicesValue(link, expected_target, &reg_state, &error))
+        << stage << ": " << error;
+    ASSERT_EQ(reg_state, MountedDeviceState::kMatches)
+        << stage << ": MountedDevices\\" << fstest::core::WideToUtf8(link)
+        << " mismatch (" << error << ")";
+  }
+}
+
+void VerifyMountMgrLinksAbsentAfterUnmount(
+    HANDLE mgr, std::wstring_view disk_nt,
+    const std::vector<std::wstring> &expected_links, DWORD timeout_ms,
+    bool *all_clean_out) {
+  *all_clean_out = false;
+  bool clean = true;
+  std::vector<MountMgrPointRecord> all_records;
+  std::string error;
+  ASSERT_TRUE(
+      QueryMountMgrPoints(mgr, L"", timeout_ms, &all_records, nullptr, &error))
+      << error;
+  const fstest::core::OsInfo &os = fstest::core::GetOsInfo();
+  const bool expects_device_removed =
+      os.major > 10u ||
+      (os.major == 10u && (os.minor > 0u || os.build >= kBuildWin10_2004));
+  for (const MountMgrPointRecord &rec : all_records) {
+    const bool same_dev =
+        fstest::core::EqualsIgnoreCase(rec.device_name, disk_nt);
+    const bool known_link =
+        !rec.symbolic_link.empty() &&
+        ContainsWideIgnoreCase(expected_links, rec.symbolic_link);
+    if (known_link || (same_dev && !rec.symbolic_link.empty())) {
+      clean = false;
+      ADD_FAILURE() << "Lingering MountMgr point after unmount: dev="
+                    << fstest::core::WideToUtf8(rec.device_name)
+                    << " sym=" << fstest::core::WideToUtf8(rec.symbolic_link);
+    } else if (same_dev && expects_device_removed) {
+      clean = false;
+      ADD_FAILURE() << "Lingering MountMgr device record after unmount: "
+                    << fstest::core::WideToUtf8(rec.device_name);
+    }
+  }
+  for (const std::wstring &link : expected_links) {
+    bool found = false;
+    std::wstring target;
+    ASSERT_TRUE(LookupNtDirEntry(L"\\GLOBAL??", NtPathLeaf(link), &found,
+                                 &target, &error))
+        << error;
+    if (found) {
+      clean = false;
+      ADD_FAILURE() << "Lingering \\GLOBAL??\\"
+                    << fstest::core::WideToUtf8(NtPathLeaf(link)) << " -> "
+                    << fstest::core::WideToUtf8(target);
+    }
+    MountedDeviceState reg_state = MountedDeviceState::kOther;
+    ASSERT_TRUE(QueryMountedDevicesValue(link, disk_nt, &reg_state, &error))
+        << error;
+    if (reg_state != MountedDeviceState::kAbsent) {
+      clean = false;
+      ADD_FAILURE() << "Lingering MountedDevices\\"
+                    << fstest::core::WideToUtf8(link) << " (" << error << ")";
+    }
+  }
+  *all_clean_out = clean;
+}
+
+void VerifyInitialMountMgrLinks(
+    const std::vector<MountMgrPointRecord> &initial_records,
+    bool directory_mount, wchar_t actual_drive_letter,
+    std::vector<std::wstring> *expected_links_out,
+    ScopedMountMgrLinksGuard *links_guard) {
+  constexpr std::wstring_view kVolPrefix = L"\\??\\Volume{";
+  bool has_volume_guid = false;
+  for (const MountMgrPointRecord &rec : initial_records) {
+    if (rec.symbolic_link.empty()) {
+      continue;
+    }
+    expected_links_out->push_back(rec.symbolic_link);
+    links_guard->links.push_back(rec.symbolic_link);
+    if (rec.symbolic_link.size() > kVolPrefix.size() &&
+        fstest::core::EqualsIgnoreCase(
+            std::wstring_view(rec.symbolic_link).substr(0u, kVolPrefix.size()),
+            kVolPrefix)) {
+      has_volume_guid = true;
+    }
+  }
+  ASSERT_TRUE(has_volume_guid)
+      << "Mount Manager did not report a \\??\\Volume{GUID} link";
+  if (!directory_mount) {
+    const std::wstring drive_link =
+        L"\\DosDevices\\" + std::wstring(1u, actual_drive_letter) + L":";
+    ASSERT_TRUE(ContainsSymbolicLink(initial_records, drive_link))
+        << "Missing initial drive-letter link "
+        << fstest::core::WideToUtf8(drive_link);
+  }
+}
+
+void AddExtraMountMgrLinksAndProbeOverflow(
+    HANDLE mgr, std::wstring_view disk_nt, DWORD timeout_ms,
+    std::vector<std::wstring> *expected_links,
+    ScopedMountMgrLinksGuard *links_guard) {
+  LARGE_INTEGER qpc{};
+  ::QueryPerformanceCounter(&qpc);
+  const DWORD pid = ::GetCurrentProcessId();
+  const std::wstring padding(40u, L'x');
+  constexpr int kExtraLinkCount = 6;
+  for (int i = 0; i < kExtraLinkCount; ++i) {
+    const std::wstring link =
+        L"\\DosDevices\\DokanMmOvf_" + std::to_wstring(pid) + L"_" +
+        std::to_wstring(static_cast<uint64_t>(qpc.QuadPart)) + L"_" +
+        std::to_wstring(i) + L"_" + padding;
+    const FsctlOutcome create_out =
+        SendMountMgrCreatePoint(mgr, link, disk_nt, timeout_ms);
+    if (create_out.succeeded_strict() || create_out.timed_out) {
+      links_guard->links.push_back(link);
+    }
+    ASSERT_TRUE(create_out.succeeded_strict())
+        << "IOCTL_MOUNTMGR_CREATE_POINT(" << fstest::core::WideToUtf8(link)
+        << ") failed: " << fstest::core::FormatNtStatus(create_out.status);
+    expected_links->push_back(link);
+  }
+
+  std::string error;
+  std::vector<MountMgrPointRecord> before_records;
+  ULONG required_bytes = 0u;
+  ASSERT_TRUE(QueryMountMgrPoints(mgr, disk_nt, timeout_ms, &before_records,
+                                  &required_bytes, &error))
+      << error;
+  ASSERT_GT(required_bytes, kMountMgrInitialDeletePointsBytes);
+  ASSERT_NO_FATAL_FAILURE(VerifyMountMgrLinksPresent(
+      before_records, *expected_links, disk_nt, "before_overflow_probe"));
+
+  // Confirm mountmgr.sys reports STATUS_BUFFER_OVERFLOW on the driver's initial
+  // 1,056-byte buffer and deletes none of the matching triples on overflow.
+  const std::vector<uint8_t> del_in = PackMountMgrPoint(L"", disk_nt);
+  std::vector<uint8_t> small_out(kMountMgrInitialDeletePointsBytes, 0u);
+  const FsctlOutcome probe_out = SendNtDeviceIoctlBounded(
+      mgr, kIoctlMountMgrDeletePoints, del_in.data(),
+      static_cast<ULONG>(del_in.size()), small_out.data(),
+      static_cast<ULONG>(small_out.size()), timeout_ms);
+  ASSERT_FALSE(probe_out.timed_out);
+  ASSERT_EQ(probe_out.status, STATUS_BUFFER_OVERFLOW)
+      << fstest::core::FormatNtStatus(probe_out.status);
+  ASSERT_GE(probe_out.information, sizeof(ULONG));
+  ULONG probe_needed = 0u;
+  std::memcpy(&probe_needed, small_out.data(), sizeof(probe_needed));
+  EXPECT_GT(probe_needed, kMountMgrInitialDeletePointsBytes);
+
+  std::vector<MountMgrPointRecord> after_probe;
+  ASSERT_TRUE(QueryMountMgrPoints(mgr, disk_nt, timeout_ms, &after_probe,
+                                  nullptr, &error))
+      << error;
+  ASSERT_EQ(after_probe.size(), before_records.size());
+  ASSERT_NO_FATAL_FAILURE(VerifyMountMgrLinksPresent(
+      after_probe, *expected_links, disk_nt, "after_overflow_probe"));
+}
+
+void RunMountMgrDeletePointsOverflowCase(HANDLE mgr, HANDLE global_handle,
+                                         bool directory_mount,
+                                         DWORD timeout_ms) {
+  MountSlot slot;
+  std::string error;
+  if (directory_mount) {
+    ASSERT_TRUE(MountSlot::ReserveJunctionDir(&slot, &error)) << error;
+  } else {
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  }
+  SlotAbandonGuard slot_guard(&slot);
+  ScopedMountMgrLinksGuard links_guard(mgr, global_handle, &slot, &slot_guard,
+                                       timeout_ms);
+  ScopedRawDeviceRelease release_guard(timeout_ms);
+
+  EVENT_DRIVER_INFO info{};
+  const FsctlOutcome start_out = SendRawMountManagerStart(
+      global_handle, slot.mount_point(), &info, timeout_ms);
+  std::wstring actual_mp = slot.mount_point();
+  if (!directory_mount && start_out.ok() && info.ActualDriveLetter >= L'A' &&
+      info.ActualDriveLetter <= L'Z') {
+    actual_mp = std::wstring(1u, info.ActualDriveLetter) + L":\\";
+  }
+  if (start_out.ok() && info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+    release_guard.Arm(info, actual_mp);
+  }
+  ASSERT_TRUE(start_out.succeeded_strict())
+      << fstest::core::FormatNtStatus(start_out.status);
+  ASSERT_EQ(info.Status, static_cast<ULONG>(DOKAN_MOUNTED));
+  ASSERT_TRUE(release_guard.active);
+  if (directory_mount) {
+    const DWORD pre_attrs = ::GetFileAttributesW(slot.mount_point().c_str());
+    ASSERT_NE(pre_attrs, INVALID_FILE_ATTRIBUTES);
+    ASSERT_NE(pre_attrs & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+  } else {
+    ASSERT_GE(info.ActualDriveLetter, L'A');
+    ASSERT_LE(info.ActualDriveLetter, L'Z');
+  }
+
+  const std::wstring disk_nt = KernelDeviceToNtPath(release_guard.device_name);
+  links_guard.Arm(disk_nt);
+
+  std::vector<MountMgrPointRecord> initial_records;
+  ASSERT_TRUE(QueryMountMgrPoints(mgr, disk_nt, timeout_ms, &initial_records,
+                                  nullptr, &error))
+      << error;
+  std::vector<std::wstring> expected_links;
+  ASSERT_NO_FATAL_FAILURE(VerifyInitialMountMgrLinks(
+      initial_records, directory_mount, info.ActualDriveLetter, &expected_links,
+      &links_guard));
+  ASSERT_NO_FATAL_FAILURE(AddExtraMountMgrLinksAndProbeOverflow(
+      mgr, disk_nt, timeout_ms, &expected_links, &links_guard));
+
+  ASSERT_TRUE(release_guard.ReleaseNow(&error)) << error;
+  // Wait by device name rather than slot.mount_point() because adding
+  // \DosDevices\ aliases can update Dcb->MountPoint via
+  // IOCTL_MOUNTDEV_LINK_CREATED.
+  const bool mount_absent =
+      WaitUntilRawMountAbsentByDevice(global_handle, disk_nt, timeout_ms);
+  EXPECT_TRUE(mount_absent) << "Mount entry still registered for "
+                            << fstest::core::WideToUtf8(disk_nt);
+  NTSTATUS last_status = STATUS_SUCCESS;
+  const bool device_absent =
+      WaitUntilDeviceObjectAbsent(disk_nt, global_handle, 5000u, &last_status);
+  EXPECT_TRUE(device_absent)
+      << "Device still present after unmount; last status="
+      << fstest::core::FormatNtStatus(last_status);
+
+  bool all_clean = false;
+  ASSERT_NO_FATAL_FAILURE(VerifyMountMgrLinksAbsentAfterUnmount(
+      mgr, disk_nt, expected_links, timeout_ms, &all_clean));
+  if (all_clean) {
+    links_guard.active = false;
+  }
+
+  bool junction_clean = true;
+  if (directory_mount) {
+    const DWORD post_attrs = ::GetFileAttributesW(slot.mount_point().c_str());
+    EXPECT_NE(post_attrs, INVALID_FILE_ATTRIBUTES);
+    if (post_attrs == INVALID_FILE_ATTRIBUTES ||
+        (post_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+      EXPECT_EQ(post_attrs & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+      junction_clean = false;
+    }
+  }
+  if (all_clean && mount_absent && device_absent && junction_clean) {
+    slot_guard.Disarm();
+  } else {
+    AbandonSlotWithLeak(&slot, &slot_guard);
+  }
+}
+
+TEST(TeardownAndMountSuite, MountMgrDeletePointsRetriesOnBufferOverflow) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  fstest::core::UniqueHandle mgr(
+      ::CreateFileW(L"\\\\.\\MountPointManager", GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(mgr.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  {
+    SCOPED_TRACE("drive_letter");
+    ASSERT_NO_FATAL_FAILURE(RunMountMgrDeletePointsOverflowCase(
+        mgr.get(), global.value->get(), /*directory_mount=*/false, timeout_ms));
+  }
+  {
+    SCOPED_TRACE("directory_mount");
+    ASSERT_NO_FATAL_FAILURE(RunMountMgrDeletePointsOverflowCase(
+        mgr.get(), global.value->get(), /*directory_mount=*/true, timeout_ms));
+  }
+}
+
+bool QueryCurrentProcessAuthId(LUID *auth_id_out, std::string *error_out) {
+  HANDLE raw_token = nullptr;
+  if (::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw_token) ==
+      FALSE) {
+    *error_out = "OpenProcessToken failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle token(raw_token);
+  TOKEN_STATISTICS stats{};
+  DWORD return_len = 0u;
+  if (::GetTokenInformation(token.get(), TokenStatistics, &stats,
+                            static_cast<DWORD>(sizeof(stats)),
+                            &return_len) == FALSE) {
+    *error_out = "GetTokenInformation(TokenStatistics) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  *auth_id_out = stats.AuthenticationId;
+  return true;
+}
+
+// Queries `nt_name` with the exact `(Length + sizeof(WCHAR))` buffer capacity
+// and `ReturnedLength = nullptr` used by DeleteVerifiedSymbolicLink in
+// sys/init.c. Optionally records the full `ReturnedLength` (including any
+// multi-sz tail) so callers can verify a link was not mutated in place.
+bool VerifySymlinkMatchesExactQuery(const std::wstring &nt_name,
+                                    std::wstring_view expected_target,
+                                    ULONG *raw_ret_len_out,
+                                    std::string *error_out) {
+  using NtOpenSymbolicLinkObjectFn =
+      NTSTATUS(NTAPI *)(PHANDLE, ACCESS_MASK, fstest::nt::ObjectAttributes *);
+  using NtQuerySymbolicLinkObjectFn =
+      NTSTATUS(NTAPI *)(HANDLE, fstest::nt::UnicodeString *, PULONG);
+  constexpr ACCESS_MASK kSymbolicLinkQueryAccess = 0x0001u;
+  constexpr size_t kRetLenProbeExtraChars = 64u;
+
+  if (nt_name.empty() || nt_name.size() > fstest::nt::kMaxUnicodeStringChars ||
+      expected_target.empty() ||
+      expected_target.size() >
+          fstest::nt::kMaxUnicodeStringChars - kRetLenProbeExtraChars) {
+    *error_out = "Symbolic link path or expected target out of range";
+    return false;
+  }
+  const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+  NtOpenSymbolicLinkObjectFn open_fn = nullptr;
+  NtQuerySymbolicLinkObjectFn query_fn = nullptr;
+  if (ntdll == nullptr ||
+      !ResolveProc(ntdll, "NtOpenSymbolicLinkObject", &open_fn) ||
+      !ResolveProc(ntdll, "NtQuerySymbolicLinkObject", &query_fn)) {
+    *error_out = "Failed to resolve NtOpen/QuerySymbolicLinkObject";
+    return false;
+  }
+
+  std::wstring name_copy = nt_name;
+  fstest::nt::UnicodeString name_us =
+      fstest::nt::MakeUnicodeString(name_copy.data(), name_copy.size());
+  fstest::nt::ObjectAttributes oa = fstest::nt::MakeObjectAttributes(
+      &name_us, fstest::nt::kObjCaseInsensitive);
+  HANDLE raw_handle = nullptr;
+  const NTSTATUS open_st = open_fn(&raw_handle, kSymbolicLinkQueryAccess, &oa);
+  if (!fstest::nt::NtSuccess(open_st) || raw_handle == nullptr) {
+    *error_out = "NtOpenSymbolicLinkObject(" +
+                 fstest::core::WideToUtf8(nt_name) +
+                 ") failed: " + fstest::core::FormatNtStatus(open_st);
+    return false;
+  }
+  fstest::core::UniqueHandle handle(raw_handle);
+
+  std::vector<wchar_t> exact_buf(expected_target.size() + 1u, L'\0');
+  fstest::nt::UnicodeString exact_us{};
+  exact_us.length = 0u;
+  exact_us.maximum_length =
+      static_cast<USHORT>(exact_buf.size() * sizeof(wchar_t));
+  exact_us.buffer = exact_buf.data();
+  const NTSTATUS query_st = query_fn(handle.get(), &exact_us, nullptr);
+  if (!fstest::nt::NtSuccess(query_st)) {
+    *error_out =
+        "NtQuerySymbolicLinkObject(" + fstest::core::WideToUtf8(nt_name) +
+        ") exact query failed: " + fstest::core::FormatNtStatus(query_st);
+    return false;
+  }
+  const size_t expected_bytes = expected_target.size() * sizeof(wchar_t);
+  if (exact_us.length != expected_bytes) {
+    *error_out = "Unexpected target length for " +
+                 fstest::core::WideToUtf8(nt_name) + ": " +
+                 std::to_string(exact_us.length);
+    return false;
+  }
+  const std::wstring_view actual(exact_us.buffer, expected_target.size());
+  if (!fstest::core::EqualsIgnoreCase(actual, expected_target)) {
+    *error_out = "Unexpected target for " + fstest::core::WideToUtf8(nt_name) +
+                 ": " + fstest::core::WideToUtf8(actual);
+    return false;
+  }
+
+  if (raw_ret_len_out != nullptr) {
+    std::vector<wchar_t> probe_buf(
+        expected_target.size() + kRetLenProbeExtraChars, L'\0');
+    fstest::nt::UnicodeString probe_us{};
+    probe_us.length = 0u;
+    probe_us.maximum_length =
+        static_cast<USHORT>(probe_buf.size() * sizeof(wchar_t));
+    probe_us.buffer = probe_buf.data();
+    ULONG ret_len = 0u;
+    const NTSTATUS probe_st = query_fn(handle.get(), &probe_us, &ret_len);
+    if (!fstest::nt::NtSuccess(probe_st) &&
+        probe_st != STATUS_BUFFER_TOO_SMALL) {
+      *error_out =
+          "NtQuerySymbolicLinkObject(" + fstest::core::WideToUtf8(nt_name) +
+          ") length probe failed: " + fstest::core::FormatNtStatus(probe_st);
+      return false;
+    }
+    *raw_ret_len_out = ret_len;
+  }
+  return true;
+}
+
+struct ScopedPerLogonDosLink {
+  std::wstring session_dir;
+  std::wstring dos_name;
+  std::vector<std::wstring> owned_targets;
+
+  ScopedPerLogonDosLink(std::wstring dir, std::wstring name)
+      : session_dir(std::move(dir)), dos_name(std::move(name)) {}
+  ScopedPerLogonDosLink(const ScopedPerLogonDosLink &) = delete;
+  ScopedPerLogonDosLink &operator=(const ScopedPerLogonDosLink &) = delete;
+
+  void AddOwnedTarget(std::wstring target) {
+    if (!ContainsWideIgnoreCase(owned_targets, target)) {
+      owned_targets.push_back(std::move(target));
+    }
+  }
+
+  void RemoveNow() {
+    if (owned_targets.empty()) {
+      return;
+    }
+    std::vector<std::wstring> targets;
+    targets.swap(owned_targets);
+    bool found = false;
+    std::wstring actual_target;
+    std::string error;
+    // Re-check the direct per-logon directory entry (NtQueryDirectoryObject,
+    // without shadow fallback) before every DefineDosDeviceW removal so removal
+    // can never fall through and delete a same-letter \GLOBAL?? entry.
+    for (size_t attempt = 0u; attempt < targets.size(); ++attempt) {
+      if (!LookupNtDirEntry(session_dir, dos_name, &found, &actual_target,
+                            &error)) {
+        ADD_FAILURE() << "Skipping per-logon symlink cleanup; lookup failed: "
+                      << error;
+        return;
+      }
+      if (!found) {
+        return;
+      }
+      if (!ContainsWideIgnoreCase(targets, actual_target)) {
+        ADD_FAILURE()
+            << "Skipping per-logon symlink cleanup; unexpected target "
+            << fstest::core::WideToUtf8(actual_target);
+        return;
+      }
+      static_cast<void>(::DefineDosDeviceW(
+          DDD_REMOVE_DEFINITION | DDD_RAW_TARGET_PATH |
+              DDD_EXACT_MATCH_ON_REMOVE | DDD_NO_BROADCAST_SYSTEM,
+          dos_name.c_str(), actual_target.c_str()));
+    }
+    if (!LookupNtDirEntry(session_dir, dos_name, &found, &actual_target,
+                          &error)) {
+      ADD_FAILURE() << "Post-remove per-logon symlink lookup failed: " << error;
+      return;
+    }
+    if (found && ContainsWideIgnoreCase(targets, actual_target) &&
+        !TryDeleteNtSymbolicLink(session_dir + L"\\" + dos_name)) {
+      ADD_FAILURE() << "Failed to remove per-logon symlink "
+                    << fstest::core::WideToUtf8(session_dir + L"\\" + dos_name);
+    }
+  }
+
+  ~ScopedPerLogonDosLink() { RemoveNow(); }
+};
+
+// Seeds a direct permanent per-logon symlink before the global mount exists.
+// When \GLOBAL??\<X>: already exists with no direct per-logon entry,
+// BaseSrvDefineDosDevice follows the shadow lookup and updates \GLOBAL??\<X>:
+// in place instead of creating \Sessions\0\DosDevices\<LUID>\<X>:.
+void SeedPerLogonPlaceholderLink(const std::wstring &session_dir,
+                                 const std::wstring &dos_name,
+                                 const wchar_t *placeholder_target,
+                                 ScopedPerLogonDosLink *session_link) {
+  bool found = false;
+  std::wstring target;
+  std::string error;
+  ASSERT_TRUE(
+      LookupNtDirEntry(L"\\GLOBAL??", dos_name, &found, &target, &error))
+      << error;
+  ASSERT_FALSE(found) << "Unexpected pre-existing \\GLOBAL??\\"
+                      << fstest::core::WideToUtf8(dos_name);
+  ASSERT_TRUE(LookupNtDirEntry(session_dir, dos_name, &found, &target, &error))
+      << error;
+  ASSERT_FALSE(found) << "Unexpected pre-existing per-logon "
+                      << fstest::core::WideToUtf8(dos_name);
+
+  ASSERT_NE(::DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_NO_BROADCAST_SYSTEM,
+                               dos_name.c_str(), placeholder_target),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  session_link->AddOwnedTarget(placeholder_target);
+
+  ASSERT_TRUE(
+      LookupNtDirEntry(L"\\GLOBAL??", dos_name, &found, &target, &error))
+      << error;
+  if (found && fstest::core::EqualsIgnoreCase(target, placeholder_target)) {
+    static_cast<void>(TryDeleteNtSymbolicLink(L"\\GLOBAL??\\" + dos_name));
+  }
+  ASSERT_FALSE(found) << "DefineDosDeviceW created \\GLOBAL??\\"
+                      << fstest::core::WideToUtf8(dos_name)
+                      << " instead of a per-logon entry";
+
+  ASSERT_TRUE(LookupNtDirEntry(session_dir, dos_name, &found, &target, &error))
+      << error;
+  ASSERT_TRUE(found);
+  ASSERT_TRUE(fstest::core::EqualsIgnoreCase(target, placeholder_target));
+}
+
+// Replaces the seeded per-logon placeholder with `disk_nt` by pushing `disk_nt`
+// onto the direct per-logon entry and removing `placeholder_target`, then
+// verifies both that \DosDevices\<X>: matches DeleteVerifiedSymbolicLink's
+// exact query and that \GLOBAL??\<X>: was not mutated.
+void RetargetPerLogonShadowLink(const std::wstring &session_dir,
+                                const std::wstring &dos_name,
+                                const wchar_t *placeholder_target,
+                                const std::wstring &disk_nt,
+                                ULONG global_ret_len_before,
+                                ScopedPerLogonDosLink *session_link) {
+  ASSERT_NE(::DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_NO_BROADCAST_SYSTEM,
+                               dos_name.c_str(), disk_nt.c_str()),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  session_link->AddOwnedTarget(disk_nt);
+
+  bool session_found = false;
+  std::wstring session_target;
+  std::string error;
+  ASSERT_TRUE(LookupNtDirEntry(session_dir, dos_name, &session_found,
+                               &session_target, &error))
+      << error;
+  ASSERT_TRUE(session_found);
+  ASSERT_TRUE(fstest::core::EqualsIgnoreCase(session_target, disk_nt));
+
+  ASSERT_NE(::DefineDosDeviceW(DDD_REMOVE_DEFINITION | DDD_RAW_TARGET_PATH |
+                                   DDD_EXACT_MATCH_ON_REMOVE |
+                                   DDD_NO_BROADCAST_SYSTEM,
+                               dos_name.c_str(), placeholder_target),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  ASSERT_TRUE(LookupNtDirEntry(session_dir, dos_name, &session_found,
+                               &session_target, &error))
+      << error;
+  ASSERT_TRUE(session_found);
+  ASSERT_TRUE(fstest::core::EqualsIgnoreCase(session_target, disk_nt));
+
+  bool global_found = false;
+  std::wstring global_target;
+  ASSERT_TRUE(LookupNtDirEntry(L"\\GLOBAL??", dos_name, &global_found,
+                               &global_target, &error))
+      << error;
+  ASSERT_TRUE(global_found);
+  ASSERT_TRUE(fstest::core::EqualsIgnoreCase(global_target, disk_nt));
+
+  ASSERT_TRUE(VerifySymlinkMatchesExactQuery(L"\\DosDevices\\" + dos_name,
+                                             disk_nt, nullptr, &error))
+      << error;
+  ULONG global_ret_len_after = 0u;
+  ASSERT_TRUE(VerifySymlinkMatchesExactQuery(
+      L"\\GLOBAL??\\" + dos_name, disk_nt, &global_ret_len_after, &error))
+      << error;
+  ASSERT_EQ(global_ret_len_after, global_ret_len_before);
+}
+
+TEST(TeardownAndMountSuite,
+     GlobalLegacyUnmountPreservesCallerPerSessionSymlink) {
+  LUID auth_id{};
+  std::string error;
+  ASSERT_TRUE(QueryCurrentProcessAuthId(&auth_id, &error)) << error;
+  const LUID system_luid = SYSTEM_LUID;
+  if (auth_id.LowPart == system_luid.LowPart &&
+      auth_id.HighPart == system_luid.HighPart) {
+    GTEST_SKIP() << "SYSTEM_LUID maps \\DosDevices directly to \\GLOBAL??.";
+  }
+
+  wchar_t session_dir_buf[64]{};
+  const int dir_len = std::swprintf(session_dir_buf, std::size(session_dir_buf),
+                                    L"\\Sessions\\0\\DosDevices\\%08x-%08x",
+                                    static_cast<unsigned int>(auth_id.HighPart),
+                                    static_cast<unsigned int>(auth_id.LowPart));
+  ASSERT_GT(dir_len, 0);
+  const std::wstring session_dir(session_dir_buf, static_cast<size_t>(dir_len));
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring dos_name = std::wstring(1u, slot.drive_letter()) + L":";
+
+  // Declare session_link before release_guard so unwind tears down the global
+  // mount first and removes the direct per-logon entry second.
+  constexpr wchar_t kPlaceholderTarget[] = L"\\Device\\Null";
+  ScopedPerLogonDosLink session_link(session_dir, dos_name);
+  ASSERT_NO_FATAL_FAILURE(SeedPerLogonPlaceholderLink(
+      session_dir, dos_name, kPlaceholderTarget, &session_link));
+
+  RawEventStartParams params;
+  params.mount_point = slot.mount_point();
+  params.flags = 0ULL;
+  const std::vector<uint8_t> start_buf = PackEventStart(params);
+  EVENT_DRIVER_INFO info{};
+  ScopedRawDeviceRelease release_guard(timeout_ms);
+  const FsctlOutcome start_out =
+      SendFsctlBounded(global.value->get(), FSCTL_EVENT_START, start_buf.data(),
+                       static_cast<ULONG>(start_buf.size()), &info,
+                       static_cast<ULONG>(sizeof(info)), timeout_ms);
+  if (start_out.ok() && info.Status == static_cast<ULONG>(DOKAN_MOUNTED)) {
+    release_guard.Arm(info, slot.mount_point());
+  }
+  ASSERT_TRUE(start_out.succeeded_strict())
+      << fstest::core::FormatNtStatus(start_out.status);
+  ASSERT_EQ(info.Status, static_cast<ULONG>(DOKAN_MOUNTED));
+  ASSERT_TRUE(release_guard.active);
+
+  const std::wstring disk_nt = KernelDeviceToNtPath(release_guard.device_name);
+  bool global_found = false;
+  std::wstring global_target;
+  ASSERT_TRUE(LookupNtDirEntry(L"\\GLOBAL??", dos_name, &global_found,
+                               &global_target, &error))
+      << error;
+  ASSERT_TRUE(global_found);
+  ASSERT_TRUE(fstest::core::EqualsIgnoreCase(global_target, disk_nt));
+  ULONG global_ret_len_before = 0u;
+  ASSERT_TRUE(VerifySymlinkMatchesExactQuery(
+      L"\\GLOBAL??\\" + dos_name, disk_nt, &global_ret_len_before, &error))
+      << error;
+
+  // Point the caller's per-logon symlink at the same disk_nt target so opening
+  // \DosDevices\<X>: instead of \GLOBAL??\<X>: would pass target verification
+  // and delete the wrong directory entry.
+  ASSERT_NO_FATAL_FAILURE(RetargetPerLogonShadowLink(
+      session_dir, dos_name, kPlaceholderTarget, disk_nt, global_ret_len_before,
+      &session_link));
+
+  ASSERT_TRUE(release_guard.ReleaseNow(&error)) << error;
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+
+  bool session_found = false;
+  std::wstring session_target;
+
+  bool global_still_present = true;
+  if (!LookupNtDirEntry(L"\\GLOBAL??", dos_name, &global_found, &global_target,
+                        &error)) {
+    ADD_FAILURE() << error;
+  } else {
+    EXPECT_FALSE(global_found) << "Global symlink remained: "
+                               << fstest::core::WideToUtf8(global_target);
+    global_still_present = global_found;
+    if (global_found &&
+        fstest::core::EqualsIgnoreCase(global_target, disk_nt)) {
+      static_cast<void>(TryDeleteNtSymbolicLink(L"\\GLOBAL??\\" + dos_name));
+      if (!LookupNtDirEntry(L"\\GLOBAL??", dos_name, &global_still_present,
+                            nullptr, &error)) {
+        global_still_present = true;
+      }
+    }
+  }
+
+  if (!LookupNtDirEntry(session_dir, dos_name, &session_found, &session_target,
+                        &error)) {
+    ADD_FAILURE() << error;
+  } else {
+    EXPECT_TRUE(session_found)
+        << "Caller per-logon symlink was deleted during global mount teardown";
+    if (session_found) {
+      EXPECT_TRUE(fstest::core::EqualsIgnoreCase(session_target, disk_nt));
+    }
+  }
+
+  session_link.RemoveNow();
+  bool session_after = false;
+  if (!LookupNtDirEntry(session_dir, dos_name, &session_after, nullptr,
+                        &error)) {
+    ADD_FAILURE() << error;
+    session_after = true;
+  }
+  EXPECT_FALSE(session_after);
+
+  NTSTATUS last_status = STATUS_SUCCESS;
+  const bool device_absent = WaitUntilDeviceObjectAbsent(
+      disk_nt, global.value->get(), 5000u, &last_status);
+  EXPECT_TRUE(device_absent)
+      << "Device still present after unmount; last status="
+      << fstest::core::FormatNtStatus(last_status);
+  if (!global_still_present && !session_after && device_absent) {
+    slot_guard.Disarm();
+  } else {
+    AbandonSlotWithLeak(&slot, &slot_guard);
+  }
 }
 
 TEST(TeardownAndMountSuite,
