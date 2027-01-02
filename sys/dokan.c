@@ -914,6 +914,12 @@ DokanCheckCCB(__in PREQUEST_CONTEXT RequestContext,
 NTSTATUS
 DokanAllocateMdl(__in PREQUEST_CONTEXT RequestContext, __in ULONG Length) {
   if (RequestContext->Irp->MdlAddress == NULL) {
+    if (Length == 0 || RequestContext->Irp->UserBuffer == NULL) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Invalid MDL buffer (UserBuffer=%p, Length=%lu)",
+                         RequestContext->Irp->UserBuffer, Length);
+      return STATUS_INVALID_PARAMETER;
+    }
     RequestContext->Irp->MdlAddress =
         IoAllocateMdl(RequestContext->Irp->UserBuffer, Length, FALSE, FALSE,
                       RequestContext->Irp);
@@ -927,10 +933,12 @@ DokanAllocateMdl(__in PREQUEST_CONTEXT RequestContext, __in ULONG Length) {
                           RequestContext->Irp->RequestorMode, IoWriteAccess);
 
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "MmProveAndLockPages error");
+      const NTSTATUS ex = (NTSTATUS)GetExceptionCode();
+      DOKAN_LOG_FINE_IRP(RequestContext, "MmProbeAndLockPages error 0x%08lX",
+                         (ULONG)ex);
       IoFreeMdl(RequestContext->Irp->MdlAddress);
       RequestContext->Irp->MdlAddress = NULL;
-      return STATUS_INSUFFICIENT_RESOURCES;
+      return NT_SUCCESS(ex) ? STATUS_INVALID_USER_BUFFER : ex;
     }
   }
   return STATUS_SUCCESS;

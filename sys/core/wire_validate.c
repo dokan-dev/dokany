@@ -250,7 +250,7 @@ bool DokanCoreCalcEventInfoLength(uint32_t min_struct_size,
 }
 
 static uint16_t ReadLeU16(const uint8_t *p) {
-  return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8u));
+  return (uint16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8u));
 }
 
 static uint32_t ReadLeU32(const uint8_t *p) {
@@ -382,6 +382,25 @@ bool DokanCoreValidateCountedUtf16LE(const uint8_t *bytes, uint32_t length,
   const uint32_t pair_count = length / 2u;
   for (uint32_t i = 0u; i < pair_count; ++i) {
     if (bytes[i * 2u] == 0u && bytes[i * 2u + 1u] == 0u) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool DokanCoreValidateEntryNameUtf16LE(const uint8_t *bytes, uint32_t byte_len,
+                                       bool allow_colon) {
+  if (byte_len == 0u) {
+    return true;
+  }
+  if (bytes == NULL || (byte_len & 1u) != 0u) {
+    return false;
+  }
+  const uint32_t unit_count = byte_len / 2u;
+  for (uint32_t i = 0u; i < unit_count; ++i) {
+    const uint16_t ch = ReadLeU16(bytes + (size_t)i * 2u);
+    if (ch == 0x0000u || ch == 0x005Cu || ch == 0x002Fu ||
+        (!allow_colon && ch == 0x003Au)) {
       return false;
     }
   }
@@ -582,7 +601,8 @@ bool DokanCoreValidateDirEntryChain(const uint8_t *buf, uint32_t buf_bytes,
                                     uint32_t name_length_offset,
                                     uint32_t name_offset,
                                     uint32_t entry_alignment,
-                                    bool allow_truncated_single_entry) {
+                                    bool allow_truncated_single_entry,
+                                    bool allow_colon) {
   if (buf == NULL || !IsValidDirEntryGeometry(name_length_offset, name_offset,
                                               entry_alignment)) {
     return false;
@@ -608,20 +628,29 @@ bool DokanCoreValidateDirEntryChain(const uint8_t *buf, uint32_t buf_bytes,
     if (next_entry_offset == 0u) {
       const uint32_t avail_name_bytes = remaining - name_offset;
       if (file_name_length <= avail_name_bytes) {
-        return true;
+        return DokanCoreValidateEntryNameUtf16LE(entry + name_offset,
+                                                 file_name_length, allow_colon);
+      }
+      if (!allow_truncated_single_entry) {
+        return false;
       }
       // Non-zero NextEntryOffset is rejected below when
       // allow_truncated_single_entry is true, so this truncated-entry return is
       // reachable only at pos == 0. Odd avail_name_bytes is allowed because
       // NTFS fills every remaining byte of an odd-length buffer on
-      // STATUS_BUFFER_OVERFLOW ([MS-FSA] 2.1.5.6.3).
-      return allow_truncated_single_entry;
+      // STATUS_BUFFER_OVERFLOW ([MS-FSA] 2.1.5.6.3); check every complete
+      // UTF-16LE code unit in the truncated prefix (a lone trailing low byte
+      // cannot be classified without its high byte).
+      return DokanCoreValidateEntryNameUtf16LE(
+          entry + name_offset, avail_name_bytes & ~1u, allow_colon);
     }
 
     if (allow_truncated_single_entry || next_entry_offset < name_offset ||
         (next_entry_offset & align_mask) != 0u ||
         next_entry_offset > remaining ||
-        file_name_length > next_entry_offset - name_offset) {
+        file_name_length > next_entry_offset - name_offset ||
+        !DokanCoreValidateEntryNameUtf16LE(entry + name_offset,
+                                           file_name_length, allow_colon)) {
       return false;
     }
     pos += next_entry_offset;

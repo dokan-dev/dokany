@@ -143,8 +143,12 @@ DokanFreeCCB(__in PREQUEST_CONTEXT RequestContext, __in PDokanCCB ccb) {
 
   DokanFCBUnlock(fcb);
 
-  if (ccb->SearchPattern) {
-    DokanFree(ccb->SearchPattern);
+  if (ccb->SearchPattern != NULL || ccb->SearchPatternQuotaProcess != NULL) {
+    DokanFreeSearchPattern(ccb->SearchPattern, ccb->SearchPatternQuotaProcess,
+                           ccb->SearchPatternQuotaBytes);
+    ccb->SearchPattern = NULL;
+    ccb->SearchPatternQuotaProcess = NULL;
+    ccb->SearchPatternQuotaBytes = 0;
   }
 
   ExFreeToLookasideListEx(&g_DokanCCBLookasideList, ccb);
