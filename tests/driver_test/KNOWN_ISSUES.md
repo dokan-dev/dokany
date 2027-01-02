@@ -39,7 +39,11 @@ timeout on unpatched build `26100`, `#1497`), `GAP-03` (synchronous
 commit `f89cc0d9`), `GAP-13` (`DokanNotifyXAttrUpdate` emitting
 `FILE_NOTIFY_CHANGE_ATTRIBUTES` instead of `FILE_NOTIFY_CHANGE_EA`), `GAP-17`
 (open-descendant directory rename succeeding
-instead of returning `STATUS_ACCESS_DENIED`), `GAP-29` (case-sensitive pre-start
+instead of returning `STATUS_ACCESS_DENIED`), `GAP-21`
+(`FSCTL_MOUNTPOINT_CLEANUP` retained as self-scoped by `SessionId`, logon
+`AuthenticationId`, and owner SID/privilege state while rejecting sandboxed,
+sub-`SecurityImpersonation`, and non-privileged deny-only `TokenUser` callers,
+`#1401`), `GAP-29` (case-sensitive pre-start
 `\System Volume Information` prefix matching, `#1488`), `GAP-31` (missing
 kernel byte-range lock check on non-paging non-append `IRP_MJ_WRITE`, `#894`;
 `FILE_WRITE_TO_END_OF_FILE` / `FILE_APPEND_DATA` writes still skip the check
@@ -60,7 +64,6 @@ have been fixed and removed.
 | [GAP-11](#gap-11-zero-allocationsize-placeholders-skip-read-oplock-breaks) | Zero AllocationSize Placeholders Skip Read Oplock Breaks | [#1411](https://github.com/dokan-dev/dokany/issues/1411) | Medium |
 | [GAP-15](#gap-15-dokannotifyrename-on-alternate-streams-diverges-from-ntfs) | DokanNotifyRename on Alternate Streams Diverges From NTFS | Unfiled | Low |
 | [GAP-18](#gap-18-filefslabelinformation-validation-diverges-from-ntfs) | FileFsLabelInformation Validation Diverges From NTFS | [#1495](https://github.com/dokan-dev/dokany/issues/1495) | Medium |
-| [GAP-21](#gap-21-fsctl_mountpoint_cleanup-accepts-unprivileged-and-filtered-admin-callers) | FSCTL_MOUNTPOINT_CLEANUP Accepts Unprivileged and Filtered-Admin Callers | [#1401](https://github.com/dokan-dev/dokany/issues/1401) | Medium |
 | [GAP-26](#gap-26-ioctl_disk_get_length_info-hardcodes-500-mib-instead-of-dokan_default_disk_size) | IOCTL_DISK_GET_LENGTH_INFO Hardcodes 500 MiB Instead of DOKAN_DEFAULT_DISK_SIZE | Unfiled | Low |
 | [GAP-35](#gap-35-directory-enumeration-omits-reparsetag-from-easize-and-dwreserved0) | Directory Enumeration Omits ReparseTag From EaSize and dwReserved0 | [#716](https://github.com/dokan-dev/dokany/issues/716) | Medium |
 | [GAP-36](#gap-36-network-mount-causes-fltmc-instances-to-fail-with-0x80070057) | Network Mount Causes fltmc instances to Fail With 0x80070057 | [#1305](https://github.com/dokan-dev/dokany/issues/1305) | Medium |
@@ -165,30 +168,6 @@ covered test remains baselined for its `FileFsLabelInformation` assertions.
 **Covered Tests:**
 
 - `IoctlSecurityAndBoundsSuite.VolumeLabelAndQueryOverflowMatchNtfsContract` (`dokan_driver`)
-
-<!-- markdownlint-enable MD013 -->
-
----
-
-### GAP-21: FSCTL_MOUNTPOINT_CLEANUP Accepts Unprivileged and Filtered-Admin Callers
-
-**Tracking Issue:** [#1401](https://github.com/dokan-dev/dokany/issues/1401)
-
-`sys/fscontrol.c` (`DokanGlobalUserFsRequest`) rejects sandboxed and
-sub-`SecurityImpersonation` callers and scopes cleanup to the caller's logon
-`AuthenticationId` LUID and owner SID (opening verified links with kernel access
-because `IoCreateSymbolicLink` assigns a protected descriptor without `DELETE`
-for non-elevated users), but still returns `STATUS_SUCCESS` to unprivileged and
-filtered-admin callers. Whether to require privileged callers or narrow the test
-contract remains open under `#1401` because `dokan/dokan.c`
-(`CheckDriveLetterAvailability`, called by `DokanCreateFileSystem` and
-`DokanStart`) calls `DokanMountPointsCleanUp` for unprivileged callers.
-
-<!-- markdownlint-disable MD013 -->
-
-**Covered Tests:**
-
-- `IoctlSecurityAndBoundsSuite.MountpointCleanupRejectsUnauthorizedCallers` (`dokan_driver`)
 
 <!-- markdownlint-enable MD013 -->
 

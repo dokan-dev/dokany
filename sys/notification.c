@@ -910,19 +910,91 @@ ULONG GetCurrentSessionId(__in PREQUEST_CONTEXT RequestContext) {
   return sessionNumber;
 }
 
-// Returns TRUE (fail-closed) when the caller token is restricted, an
-// AppContainer token, or runs below Medium integrity level. Because
-// FSCTL_EVENT_RELEASE and FSCTL_SET_DEBUG_MODE use FILE_ANY_ACCESS on the
-// global control device (DOKAN_GLOBAL_DEVICE_NAME, on which
-// DokanApplyDefaultDeviceOwnerAndLabel via DokanCreateSecureDevice explicitly
-// sets O:SY, G:SY, and S:(ML;;NW;;;ME) rather than relying on an implicit
-// default), a Low/Untrusted-IL or restricted caller matching sddl (such as RC)
-// can still open the control device for FILE_READ_ATTRIBUTES, and an
-// AppContainer caller (omitted from sddl, so denied a direct open) could still
-// issue FSCTLs on an already-open handle. Rejecting sandboxed tokens at
-// dispatch time before both privilege and owner checks prevents sandboxed
-// processes from unmounting volumes or changing the global debug mode.
-static BOOLEAN IsSandboxedTokenHandle(__in HANDLE TokenHandle) {
+_IRQL_requires_max_(DISPATCH_LEVEL) BOOLEAN
+    DokanIsInRequestorContext(_In_ const REQUEST_CONTEXT *RequestContext) {
+  if (RequestContext == NULL || RequestContext->Irp == NULL) {
+    return FALSE;
+  }
+  PIRP irp = RequestContext->Irp;
+  if (irp->RequestorMode == KernelMode) {
+    return TRUE;
+  }
+  PEPROCESS reqProc = IoGetRequestorProcess(irp);
+  PEPROCESS currentProc = PsGetCurrentProcess();
+  if (reqProc == NULL || currentProc == PsInitialSystemProcess ||
+      currentProc != reqProc) {
+    return FALSE;
+  }
+  PETHREAD reqThread = irp->Tail.Overlay.Thread;
+  return (BOOLEAN)(reqThread != NULL && PsGetCurrentThread() == reqThread);
+}
+
+_IRQL_requires_max_(APC_LEVEL) BOOLEAN
+    DokanIsMandatoryLabelSid(_In_opt_ PSID Sid) {
+  static const SID_IDENTIFIER_AUTHORITY kMandatoryLabelAuthority =
+      SECURITY_MANDATORY_LABEL_AUTHORITY;
+  if (Sid == NULL || !RtlValidSid(Sid)) {
+    return FALSE;
+  }
+  // RtlIdentifierAuthoritySid is declared in ntifs.h but not exported by
+  // ntoskrnl.lib; read IdentifierAuthority from the validated SID_REVISION (1)
+  // header directly.
+  const SID *rawSid = (const SID *)Sid;
+  return (BOOLEAN)(RtlCompareMemory(&rawSid->IdentifierAuthority,
+                                    &kMandatoryLabelAuthority,
+                                    sizeof(kMandatoryLabelAuthority)) ==
+                   sizeof(kMandatoryLabelAuthority));
+}
+
+_IRQL_requires_(PASSIVE_LEVEL) BOOLEAN
+    DokanQueryTokenIntegrityRid(_In_ HANDLE TokenHandle, _Out_ PULONG RidOut) {
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled());
+  *RidOut = 0;
+  union {
+    TOKEN_MANDATORY_LABEL Label;
+    UCHAR Buffer[TOKEN_INTEGRITY_LEVEL_MAX_SIZE];
+  } labelStorage;
+  ULONG returnLength = 0;
+  RtlZeroMemory(&labelStorage, sizeof(labelStorage));
+  NTSTATUS status =
+      ZwQueryInformationToken(TokenHandle, TokenIntegrityLevel, &labelStorage,
+                              sizeof(labelStorage), &returnLength);
+  if (!NT_SUCCESS(status) || returnLength < sizeof(TOKEN_MANDATORY_LABEL)) {
+    return FALSE;
+  }
+  PSID sid = labelStorage.Label.Label.Sid;
+  if (!DokanIsMandatoryLabelSid(sid)) {
+    return FALSE;
+  }
+  PUCHAR subAuthorityCount = RtlSubAuthorityCountSid(sid);
+  if (*subAuthorityCount == 0) {
+    return FALSE;
+  }
+  *RidOut = *RtlSubAuthoritySid(sid, (ULONG)(*subAuthorityCount - 1));
+  return TRUE;
+}
+
+// Returns TRUE (fail-closed) when the caller token is restricted,
+// write-restricted, an AppContainer token, or runs below Medium integrity
+// level. Because FSCTL_EVENT_RELEASE and FSCTL_SET_DEBUG_MODE use
+// FILE_ANY_ACCESS on the global control device (DOKAN_GLOBAL_DEVICE_NAME, on
+// which DokanApplyDefaultDeviceOwnerAndLabel via DokanCreateSecureDevice
+// explicitly sets O:SY, G:SY, and S:(ML;;NW;;;ME) rather than relying on an
+// implicit default), a Low/Untrusted-IL or restricted caller matching sddl
+// (such as RC) can still open the control device for FILE_READ_ATTRIBUTES, and
+// an AppContainer caller (omitted from sddl, so denied a direct open) could
+// still issue FSCTLs on an already-open handle. Rejecting sandboxed tokens at
+// dispatch time before both privilege and owner checks keeps sandboxed
+// processes from invoking control FSCTLs. Compiled unconditionally here so
+// both full and minimal (DOKAN_ENABLE_OPTIONAL_FSCTLS=0) builds share one
+// implementation with sys/access.c.
+_IRQL_requires_(PASSIVE_LEVEL) BOOLEAN
+    DokanIsSandboxedToken(_In_ PACCESS_TOKEN Token, _In_ HANDLE TokenHandle) {
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled());
+  if (SeTokenIsRestricted(Token) || SeTokenIsWriteRestricted(Token)) {
+    return TRUE;
+  }
+
   ULONG isAppContainer = 0;
   ULONG returnLength = 0;
   NTSTATUS status =
@@ -933,33 +1005,16 @@ static BOOLEAN IsSandboxedTokenHandle(__in HANDLE TokenHandle) {
     return TRUE;
   }
 
-  union {
-    TOKEN_MANDATORY_LABEL Label;
-    UCHAR Buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
-  } labelStorage;
-  RtlZeroMemory(&labelStorage, sizeof(labelStorage));
-  status =
-      ZwQueryInformationToken(TokenHandle, TokenIntegrityLevel, &labelStorage,
-                              sizeof(labelStorage), &returnLength);
-  if (!NT_SUCCESS(status) || returnLength < sizeof(TOKEN_MANDATORY_LABEL) ||
-      labelStorage.Label.Label.Sid == NULL ||
-      !RtlValidSid(labelStorage.Label.Label.Sid)) {
+  ULONG integrityRid = 0;
+  if (!DokanQueryTokenIntegrityRid(TokenHandle, &integrityRid)) {
     return TRUE;
   }
-
-  PUCHAR subAuthorityCount =
-      RtlSubAuthorityCountSid(labelStorage.Label.Label.Sid);
-  if (*subAuthorityCount == 0) {
-    return TRUE;
-  }
-
-  ULONG integrityRid = *RtlSubAuthoritySid(labelStorage.Label.Label.Sid,
-                                           (ULONG)(*subAuthorityCount - 1));
-  return integrityRid < SECURITY_MANDATORY_MEDIUM_RID;
+  return (BOOLEAN)(integrityRid < SECURITY_MANDATORY_MEDIUM_RID);
 }
 
-static BOOLEAN IsSandboxedCallerToken(__in PACCESS_TOKEN Token) {
-  if (SeTokenIsRestricted(Token)) {
+static _IRQL_requires_(PASSIVE_LEVEL) BOOLEAN
+    IsSandboxedCallerToken(_In_ PACCESS_TOKEN Token) {
+  if (SeTokenIsRestricted(Token) || SeTokenIsWriteRestricted(Token)) {
     return TRUE;
   }
 
@@ -971,18 +1026,51 @@ static BOOLEAN IsSandboxedCallerToken(__in PACCESS_TOKEN Token) {
     return TRUE;
   }
 
-  BOOLEAN sandboxed = IsSandboxedTokenHandle(tokenHandle);
+  BOOLEAN sandboxed = DokanIsSandboxedToken(Token, tokenHandle);
   ZwClose(tokenHandle);
   return sandboxed;
 }
 
+// Queries TokenUser and verifies the SID is valid and not marked
+// SE_GROUP_USE_FOR_DENY_ONLY (returning STATUS_ACCESS_DENIED when deny-only).
+// When UserOut is non-NULL and the call succeeds, the caller must free
+// *UserOut with ExFreePoolWithTag(*UserOut, 0).
+static _IRQL_requires_(PASSIVE_LEVEL) NTSTATUS
+    QueryEnabledTokenUser(_In_ PACCESS_TOKEN Token,
+                          _Outptr_opt_result_maybenull_ PTOKEN_USER *UserOut) {
+  if (UserOut != NULL) {
+    *UserOut = NULL;
+  }
+  PTOKEN_USER tokenUser = NULL;
+  NTSTATUS status =
+      SeQueryInformationToken(Token, TokenUser, (PVOID *)&tokenUser);
+  if (!NT_SUCCESS(status) || tokenUser == NULL || tokenUser->User.Sid == NULL ||
+      !RtlValidSid(tokenUser->User.Sid)) {
+    if (tokenUser != NULL) {
+      ExFreePoolWithTag(tokenUser, 0);
+    }
+    return NT_SUCCESS(status) ? STATUS_INVALID_SECURITY_DESCR : status;
+  }
+  if ((tokenUser->User.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) != 0) {
+    ExFreePoolWithTag(tokenUser, 0);
+    return STATUS_ACCESS_DENIED;
+  }
+  if (UserOut != NULL) {
+    *UserOut = tokenUser;
+  } else {
+    ExFreePoolWithTag(tokenUser, 0);
+  }
+  return STATUS_SUCCESS;
+}
+
 // Checks whether the captured caller subject context represents an unsandboxed
 // administrator or holds SeLoadDriverPrivilege (with at least
-// SecurityImpersonation when impersonating). Optionally outputs the effective
-// token so callers that perform additional owner checks avoid a second capture.
-static BOOLEAN IsCallerPrivilegedSubjectContext(
-    __inout PSECURITY_SUBJECT_CONTEXT SubjectContext,
-    __in KPROCESSOR_MODE AccessMode, __out_opt PACCESS_TOKEN *EffectiveToken) {
+// SecurityImpersonation when impersonating, and with both the primary token and
+// any impersonation token unsandboxed). Optionally outputs the effective token
+// so callers that perform additional owner checks avoid a second capture.
+static _IRQL_requires_(PASSIVE_LEVEL) BOOLEAN IsCallerPrivilegedSubjectContext(
+    _Inout_ PSECURITY_SUBJECT_CONTEXT SubjectContext,
+    _In_ KPROCESSOR_MODE AccessMode, _Out_opt_ PACCESS_TOKEN *EffectiveToken) {
   if (EffectiveToken != NULL) {
     *EffectiveToken = NULL;
   }
@@ -994,8 +1082,20 @@ static BOOLEAN IsCallerPrivilegedSubjectContext(
     return FALSE;
   }
 
+  // Check both PrimaryToken and any active ClientToken (matching
+  // CaptureAndValidateCallerTokens in sys/access.c) so a sandboxed process
+  // cannot invoke control operations while impersonating an unsandboxed token.
+  if (SubjectContext->PrimaryToken == NULL ||
+      IsSandboxedCallerToken(SubjectContext->PrimaryToken)) {
+    return FALSE;
+  }
+  if (SubjectContext->ClientToken != NULL &&
+      IsSandboxedCallerToken(SubjectContext->ClientToken)) {
+    return FALSE;
+  }
+
   PACCESS_TOKEN token = SeQuerySubjectContextToken(SubjectContext);
-  if (token == NULL || IsSandboxedCallerToken(token)) {
+  if (token == NULL) {
     return FALSE;
   }
 
@@ -1024,9 +1124,14 @@ static BOOLEAN IsCallerPrivilegedSubjectContext(
   return hasLoadDriverPrivilege;
 }
 
-BOOLEAN DokanIsCallerPrivileged(__in PREQUEST_CONTEXT RequestContext) {
+_IRQL_requires_(PASSIVE_LEVEL) BOOLEAN
+    DokanIsCallerPrivileged(__in PREQUEST_CONTEXT RequestContext) {
   if (RequestContext->Irp->RequestorMode == KernelMode) {
     return TRUE;
+  }
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled());
+  if (!DokanIsInRequestorContext(RequestContext)) {
+    return FALSE;
   }
 
   SECURITY_SUBJECT_CONTEXT subjectContext;
@@ -1038,10 +1143,15 @@ BOOLEAN DokanIsCallerPrivileged(__in PREQUEST_CONTEXT RequestContext) {
   return privileged;
 }
 
-BOOLEAN DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
-                                          __in_opt PDokanDCB Dcb) {
+_IRQL_requires_(PASSIVE_LEVEL) BOOLEAN
+    DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
+                                      __in_opt PDokanDCB Dcb) {
   if (RequestContext->Irp->RequestorMode == KernelMode) {
     return TRUE;
+  }
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled());
+  if (!DokanIsInRequestorContext(RequestContext)) {
+    return FALSE;
   }
 
   BOOLEAN authorized = FALSE;
@@ -1058,7 +1168,16 @@ BOOLEAN DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
     }
 
     if (token == NULL || Dcb == NULL ||
-        ReadAcquire(&Dcb->AuthContext.HasOwnerSid) == 0) {
+        ReadAcquire(&Dcb->AuthContext.HasOwnerSid) == 0 ||
+        Dcb->AuthContext.RequiresPrivilegedCaller) {
+      __leave;
+    }
+
+    // Scope non-privileged callers of CURRENT_SESSION mounts to the owning
+    // session. GetCurrentSessionId returns DOKAN_GLOBAL_SESSION_ID on failure,
+    // which cannot equal a non-global Dcb->SessionId, so this fails closed.
+    if (Dcb->SessionId != DOKAN_GLOBAL_SESSION_ID &&
+        GetCurrentSessionId(RequestContext) != Dcb->SessionId) {
       __leave;
     }
 
@@ -1067,14 +1186,12 @@ BOOLEAN DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
     // carry an explicit O:SY owner (set via DokanCreateSecureDevice), and a
     // permissive VolumeSecurityDescriptor granting WRITE_OWNER or WRITE_DAC on
     // a disk device would otherwise allow a non-owner to replace the device
-    // owner SID. TokenOwner matches what ObAssignSecurity assigns by default
-    // (user SID for standard users; BUILTIN\Administrators for elevated admins,
-    // keeping filtered admin tokens rejected because they fail SeTokenIsAdmin
-    // above).
-    NTSTATUS status =
-        SeQueryInformationToken(token, TokenUser, (PVOID *)&callerUser);
+    // owner SID. RequiresPrivilegedCaller above also keeps mounts started by
+    // elevated admins or SeLoadDriverPrivilege holders restricted to privileged
+    // callers even when TokenOwner was set to the user SID, and
+    // QueryEnabledTokenUser rejects deny-only TokenUser SIDs.
+    NTSTATUS status = QueryEnabledTokenUser(token, &callerUser);
     if (NT_SUCCESS(status) && callerUser != NULL &&
-        callerUser->User.Sid != NULL &&
         RtlEqualSid(callerUser->User.Sid, (PSID)Dcb->AuthContext.OwnerSid)) {
       authorized = TRUE;
     }
@@ -1089,12 +1206,17 @@ BOOLEAN DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
 }
 
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
-NTSTATUS DokanAuthorizeMountPointListCaller(
-    __in PREQUEST_CONTEXT RequestContext, __out PBOOLEAN IsPrivileged) {
+_IRQL_requires_(PASSIVE_LEVEL) NTSTATUS
+    DokanAuthorizeMountPointListCaller(__in PREQUEST_CONTEXT RequestContext,
+                                       __out PBOOLEAN IsPrivileged) {
   *IsPrivileged = FALSE;
   if (RequestContext->Irp->RequestorMode == KernelMode) {
     *IsPrivileged = TRUE;
     return STATUS_SUCCESS;
+  }
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled());
+  if (!DokanIsInRequestorContext(RequestContext)) {
+    return STATUS_ACCESS_DENIED;
   }
 
   SECURITY_SUBJECT_CONTEXT subjectContext;
@@ -1111,20 +1233,15 @@ NTSTATUS DokanAuthorizeMountPointListCaller(
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS CopyTokenUserSid(__in PACCESS_TOKEN Token,
-                                 _Out_writes_bytes_to_(BufferSize, *LengthOut)
-                                     PUCHAR Buffer,
-                                 __in ULONG BufferSize,
-                                 __out PULONG LengthOut) {
+static _IRQL_requires_(PASSIVE_LEVEL) NTSTATUS
+    CopyTokenUserSid(__in PACCESS_TOKEN Token,
+                     _Out_writes_bytes_to_(BufferSize, *LengthOut)
+                         PUCHAR Buffer,
+                     __in ULONG BufferSize, __out PULONG LengthOut) {
   *LengthOut = 0;
   PTOKEN_USER callerUser = NULL;
-  NTSTATUS status =
-      SeQueryInformationToken(Token, TokenUser, (PVOID *)&callerUser);
-  if (!NT_SUCCESS(status) || callerUser == NULL ||
-      callerUser->User.Sid == NULL || !RtlValidSid(callerUser->User.Sid)) {
-    if (callerUser != NULL) {
-      ExFreePoolWithTag(callerUser, 0);
-    }
+  NTSTATUS status = QueryEnabledTokenUser(Token, &callerUser);
+  if (!NT_SUCCESS(status) || callerUser == NULL) {
     return NT_SUCCESS(status) ? STATUS_INVALID_SECURITY_DESCR : status;
   }
   ULONG sidLength = RtlLengthSid(callerUser->User.Sid);
@@ -1138,10 +1255,14 @@ static NTSTATUS CopyTokenUserSid(__in PACCESS_TOKEN Token,
   return STATUS_SUCCESS;
 }
 
-NTSTATUS DokanCaptureSessionCleanupCaller(__in PREQUEST_CONTEXT RequestContext,
-                                          __out PDOKAN_SESSION_CLEANUP_CALLER
-                                              Caller) {
+_IRQL_requires_(PASSIVE_LEVEL) NTSTATUS DokanCaptureSessionCleanupCaller(
+    __in PREQUEST_CONTEXT RequestContext,
+    __out PDOKAN_SESSION_CLEANUP_CALLER Caller) {
   RtlZeroMemory(Caller, sizeof(*Caller));
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled());
+  if (!DokanIsInRequestorContext(RequestContext)) {
+    return STATUS_ACCESS_DENIED;
+  }
   Caller->SessionId = GetCurrentSessionId(RequestContext);
 
   NTSTATUS status = STATUS_ACCESS_DENIED;
@@ -1210,37 +1331,47 @@ static __inline LONG64 ReadModifiedId(__in LONG64 const volatile *Target) {
 }
 
 // Ensures the cached process primary token itself satisfies the same policy as
-// DokanIsCallerAuthorizedForRelease against AuthContext->OwnerSid (ignoring
-// SeLoadDriverPrivilege, which safely falls back to the slow path).
-static BOOLEAN IsPrimaryTokenAuthorizedForOwner(
-    __in PACCESS_TOKEN PrimaryToken, __in HANDLE TokenHandle,
-    __in PDOKAN_AUTH_CONTEXT AuthContext) {
+// DokanIsCallerAuthorizedForRelease against AuthContext (ignoring
+// SeLoadDriverPrivilege, which safely falls back to the slow path, including
+// when RequiresPrivilegedCaller is TRUE for a non-admin caller).
+static _IRQL_requires_(PASSIVE_LEVEL) BOOLEAN
+    IsPrimaryTokenAuthorizedForOwner(_In_ PACCESS_TOKEN PrimaryToken,
+                                     _In_ HANDLE TokenHandle,
+                                     _In_ PDOKAN_AUTH_CONTEXT AuthContext) {
   if (SeTokenIsAdmin(PrimaryToken)) {
     return TRUE;
   }
-  if (ReadAcquire(&AuthContext->HasOwnerSid) == 0) {
+  if (ReadAcquire(&AuthContext->HasOwnerSid) == 0 ||
+      AuthContext->RequiresPrivilegedCaller) {
     return FALSE;
   }
   union {
     TOKEN_USER User;
-    UCHAR Buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    UCHAR Buffer[TOKEN_USER_MAX_SIZE];
   } userStorage;
+  RtlZeroMemory(&userStorage, sizeof(userStorage));
   ULONG returnLength = 0;
   NTSTATUS status = ZwQueryInformationToken(
       TokenHandle, TokenUser, &userStorage, sizeof(userStorage), &returnLength);
-  return NT_SUCCESS(status) && returnLength >= sizeof(TOKEN_USER) &&
-         userStorage.User.User.Sid != NULL &&
-         RtlValidSid(userStorage.User.User.Sid) &&
-         RtlEqualSid(userStorage.User.User.Sid, (PSID)AuthContext->OwnerSid);
+  return (
+      BOOLEAN)(NT_SUCCESS(status) && returnLength >= sizeof(TOKEN_USER) &&
+               userStorage.User.User.Sid != NULL &&
+               (userStorage.User.User.Attributes &
+                SE_GROUP_USE_FOR_DENY_ONLY) == 0 &&
+               RtlValidSid(userStorage.User.User.Sid) &&
+               RtlEqualSid(userStorage.User.User.Sid, AuthContext->OwnerSid));
 }
 
-// Reads TokenStatistics.ModifiedId BEFORE validating sandbox and owner/admin
-// status so any concurrent in-place downgrade advances the live ModifiedId past
-// *ModifiedIdOut and forces a subsequent cache miss. Caller must have already
-// confirmed !SeTokenIsRestricted(PrimaryToken) (immutable per token object).
-static BOOLEAN ValidateAndReadPrimaryTokenModifiedId(
-    __in PACCESS_TOKEN PrimaryToken, __in HANDLE TokenHandle,
-    __in PDOKAN_AUTH_CONTEXT AuthContext, __out PLONG64 ModifiedIdOut) {
+// Reads TokenStatistics.ModifiedId BEFORE validating sandbox (including
+// restricted and write-restricted flags) and owner/admin status so any
+// concurrent in-place downgrade advances the live ModifiedId past
+// *ModifiedIdOut and forces a subsequent cache miss.
+static _IRQL_requires_(PASSIVE_LEVEL) BOOLEAN
+    ValidateAndReadPrimaryTokenModifiedId(_In_ PACCESS_TOKEN PrimaryToken,
+                                          _In_ HANDLE TokenHandle,
+                                          _In_ PDOKAN_AUTH_CONTEXT AuthContext,
+                                          _Out_ PLONG64 ModifiedIdOut) {
+  *ModifiedIdOut = 0;
   TOKEN_STATISTICS stats;
   ULONG returnLength = 0;
   NTSTATUS statStatus = ZwQueryInformationToken(
@@ -1248,7 +1379,7 @@ static BOOLEAN ValidateAndReadPrimaryTokenModifiedId(
   if (!NT_SUCCESS(statStatus) || returnLength < sizeof(stats)) {
     return FALSE;
   }
-  if (IsSandboxedTokenHandle(TokenHandle) ||
+  if (DokanIsSandboxedToken(PrimaryToken, TokenHandle) ||
       !IsPrimaryTokenAuthorizedForOwner(PrimaryToken, TokenHandle,
                                         AuthContext)) {
     return FALSE;
@@ -1257,31 +1388,74 @@ static BOOLEAN ValidateAndReadPrimaryTokenModifiedId(
   return TRUE;
 }
 
-NTSTATUS
-DokanCaptureStartAuthContext(__in PREQUEST_CONTEXT RequestContext,
-                             __out PDOKAN_AUTH_CONTEXT AuthContext) {
+// Caches the calling process and its primary token only when the primary token
+// itself is unsandboxed and authorized for AuthContext (preserving the fast
+// path for elevated/SYSTEM services impersonating a user and for same-user
+// mounts without widening access beyond DokanIsCallerAuthorizedForRelease).
+static _IRQL_requires_(PASSIVE_LEVEL) VOID
+    TryCachePrimaryTokenAuth(_Inout_ PDOKAN_AUTH_CONTEXT AuthContext) {
+  PEPROCESS process = PsGetCurrentProcess();
+  PACCESS_TOKEN primaryToken = PsReferencePrimaryToken(process);
+  if (primaryToken == NULL) {
+    return;
+  }
+  if (SeTokenIsRestricted(primaryToken) ||
+      SeTokenIsWriteRestricted(primaryToken)) {
+    PsDereferencePrimaryToken(primaryToken);
+    return;
+  }
+  HANDLE tokenHandle = NULL;
+  NTSTATUS openStatus =
+      ObOpenObjectByPointer(primaryToken, OBJ_KERNEL_HANDLE, NULL, TOKEN_QUERY,
+                            *SeTokenObjectType, KernelMode, &tokenHandle);
+  if (!NT_SUCCESS(openStatus) || tokenHandle == NULL) {
+    PsDereferencePrimaryToken(primaryToken);
+    return;
+  }
+  LONG64 modifiedId = 0;
+  if (!ValidateAndReadPrimaryTokenModifiedId(primaryToken, tokenHandle,
+                                             AuthContext, &modifiedId)) {
+    ZwClose(tokenHandle);
+    PsDereferencePrimaryToken(primaryToken);
+    return;
+  }
+  ObReferenceObject(process);
+  AuthContext->Process = process;
+  AuthContext->PrimaryToken = primaryToken;
+  AuthContext->PrimaryTokenHandle = tokenHandle;
+  AuthContext->PrimaryTokenModifiedId = modifiedId;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL) NTSTATUS
+    DokanCaptureStartAuthContext(__in PREQUEST_CONTEXT RequestContext,
+                                 __out PDOKAN_AUTH_CONTEXT AuthContext) {
   RtlZeroMemory(AuthContext, sizeof(*AuthContext));
   if (RequestContext->Irp->RequestorMode == KernelMode) {
+    AuthContext->RequiresPrivilegedCaller = TRUE;
     return STATUS_SUCCESS;
+  }
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled());
+  if (!DokanIsInRequestorContext(RequestContext)) {
+    return STATUS_ACCESS_DENIED;
   }
 
   NTSTATUS status = STATUS_ACCESS_DENIED;
   SECURITY_SUBJECT_CONTEXT subjectContext;
   PTOKEN_OWNER tokenOwner = NULL;
-  PACCESS_TOKEN primaryToken = NULL;
-  HANDLE tokenHandle = NULL;
 
   SeCaptureSubjectContext(&subjectContext);
   __try {
-    if (subjectContext.ClientToken != NULL &&
-        subjectContext.ImpersonationLevel < SecurityImpersonation) {
+    PACCESS_TOKEN effectiveToken = NULL;
+    BOOLEAN isPrivileged = IsCallerPrivilegedSubjectContext(
+        &subjectContext, RequestContext->Irp->RequestorMode, &effectiveToken);
+    if (effectiveToken == NULL) {
       status = STATUS_ACCESS_DENIED;
       __leave;
     }
 
-    PACCESS_TOKEN effectiveToken = SeQuerySubjectContextToken(&subjectContext);
-    if (effectiveToken == NULL || IsSandboxedCallerToken(effectiveToken)) {
-      status = STATUS_ACCESS_DENIED;
+    NTSTATUS userStatus = QueryEnabledTokenUser(effectiveToken, NULL);
+    if (!NT_SUCCESS(userStatus)) {
+      status = userStatus;
       __leave;
     }
 
@@ -1314,43 +1488,14 @@ DokanCaptureStartAuthContext(__in PREQUEST_CONTEXT RequestContext,
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
     RtlCopyMemory(AuthContext->OwnerSid, tokenOwner->Owner, sidLength);
+    AuthContext->RequiresPrivilegedCaller = (BOOLEAN)(isPrivileged != FALSE);
     AuthContext->HasOwnerSid = 1;
     status = STATUS_SUCCESS;
 
-    // Cache the calling process and its primary token only when the primary
-    // token itself is unsandboxed and authorized for AuthContext->OwnerSid
-    // (preserving the fast path for elevated/SYSTEM services impersonating a
-    // user and for same-user mounts without ever widening access beyond
-    // DokanIsCallerAuthorizedForRelease).
-    PEPROCESS process = PsGetCurrentProcess();
-    primaryToken = PsReferencePrimaryToken(process);
-    if (primaryToken != NULL && !SeTokenIsRestricted(primaryToken)) {
-      NTSTATUS openStatus = ObOpenObjectByPointer(
-          primaryToken, OBJ_KERNEL_HANDLE, NULL, TOKEN_QUERY,
-          *SeTokenObjectType, KernelMode, &tokenHandle);
-      if (NT_SUCCESS(openStatus) && tokenHandle != NULL) {
-        LONG64 modifiedId = 0;
-        if (ValidateAndReadPrimaryTokenModifiedId(primaryToken, tokenHandle,
-                                                  AuthContext, &modifiedId)) {
-          ObReferenceObject(process);
-          AuthContext->Process = process;
-          AuthContext->PrimaryToken = primaryToken;
-          AuthContext->PrimaryTokenHandle = tokenHandle;
-          AuthContext->PrimaryTokenModifiedId = modifiedId;
-          primaryToken = NULL;
-          tokenHandle = NULL;
-        }
-      }
-    }
+    TryCachePrimaryTokenAuth(AuthContext);
   } __finally {
     if (tokenOwner != NULL) {
       ExFreePoolWithTag(tokenOwner, 0);
-    }
-    if (tokenHandle != NULL) {
-      ZwClose(tokenHandle);
-    }
-    if (primaryToken != NULL) {
-      PsDereferencePrimaryToken(primaryToken);
     }
     SeReleaseSubjectContext(&subjectContext);
   }
@@ -1367,10 +1512,14 @@ VOID DokanCommitDcbAuthContext(__inout PDokanDCB Dcb,
   ASSERT(Dcb->AuthContext.Process == NULL &&
          Dcb->AuthContext.PrimaryToken == NULL &&
          Dcb->AuthContext.PrimaryTokenHandle == NULL &&
-         Dcb->AuthContext.HasOwnerSid == 0);
+         Dcb->AuthContext.HasOwnerSid == 0 &&
+         !Dcb->AuthContext.RequiresPrivilegedCaller);
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
   ASSERT(Dcb->AuthContext.HasAuthenticationId == 0);
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
+  // Publish RequiresPrivilegedCaller before WriteRelease on HasOwnerSid (and
+  // Process) so readers pairing with ReadAcquire(&HasOwnerSid) observe it.
+  Dcb->AuthContext.RequiresPrivilegedCaller = Source->RequiresPrivilegedCaller;
   if (Source->HasOwnerSid != 0) {
     RtlCopyMemory(Dcb->AuthContext.OwnerSid, Source->OwnerSid,
                   sizeof(Dcb->AuthContext.OwnerSid));
@@ -1399,10 +1548,10 @@ VOID DokanReleaseAuthContext(__inout PDOKAN_AUTH_CONTEXT AuthContext) {
   if (AuthContext == NULL) {
     return;
   }
-  // Keep OwnerSid, HasOwnerSid, and (when optional FSCTLs are enabled)
-  // OwnerSidLength, AuthenticationId, and HasAuthenticationId intact so
-  // DokanGlobalEventRelease callers and per-session mount point cleanup never
-  // race reads against teardown.
+  // Keep OwnerSid, HasOwnerSid, RequiresPrivilegedCaller, and (when optional
+  // FSCTLs are enabled) OwnerSidLength, AuthenticationId, and
+  // HasAuthenticationId intact so DokanGlobalEventRelease callers and
+  // per-session mount point cleanup never race reads against teardown.
   PEPROCESS process = (PEPROCESS)InterlockedExchangePointer(
       (PVOID volatile *)&AuthContext->Process, NULL);
   HANDLE tokenHandle = (HANDLE)InterlockedExchangePointer(
@@ -1420,8 +1569,12 @@ VOID DokanReleaseAuthContext(__inout PDOKAN_AUTH_CONTEXT AuthContext) {
   }
 }
 
-static BOOLEAN MatchesCachedMountAuth(__in PDokanDCB Dcb) {
-  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+// Caller must hold Dcb->RemoveLock and have verified DokanIsInRequestorContext
+// (so PsGetCurrentProcess() == mountProcess also guarantees the same immutable
+// EPROCESS session ID captured at FSCTL_EVENT_START).
+static _IRQL_requires_(PASSIVE_LEVEL) BOOLEAN
+    MatchesCachedMountAuth(__in PDokanDCB Dcb) {
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled());
   PEPROCESS mountProcess = (PEPROCESS)ReadPointerAcquire(
       (PVOID const volatile *)&Dcb->AuthContext.Process);
   if (mountProcess == NULL || PsGetCurrentProcess() != mountProcess) {
@@ -1473,8 +1626,8 @@ static BOOLEAN MatchesCachedMountAuth(__in PDokanDCB Dcb) {
   return match;
 }
 
-NTSTATUS
-DokanAuthorizeDiskControlCaller(__in PREQUEST_CONTEXT RequestContext) {
+_IRQL_requires_(PASSIVE_LEVEL) NTSTATUS
+    DokanAuthorizeDiskControlCaller(__in PREQUEST_CONTEXT RequestContext) {
   PDokanDCB dcb = RequestContext->Dcb;
   if (dcb == NULL) {
     return STATUS_INVALID_DEVICE_REQUEST;
@@ -1483,8 +1636,19 @@ DokanAuthorizeDiskControlCaller(__in PREQUEST_CONTEXT RequestContext) {
       RequestContext->Vcb == NULL) {
     return STATUS_INVALID_DEVICE_REQUEST;
   }
-  if (RequestContext->Irp->RequestorMode == KernelMode ||
-      MatchesCachedMountAuth(dcb)) {
+  if (RequestContext->Irp->RequestorMode == KernelMode) {
+    return STATUS_SUCCESS;
+  }
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled());
+  if (!DokanIsInRequestorContext(RequestContext)) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Caller context does not match IRP requestor for disk control FSCTL "
+        "0x%lx",
+        RequestContext->IrpSp->Parameters.FileSystemControl.FsControlCode);
+    return STATUS_ACCESS_DENIED;
+  }
+  if (MatchesCachedMountAuth(dcb)) {
     return STATUS_SUCCESS;
   }
   if (!DokanIsCallerAuthorizedForRelease(RequestContext, dcb)) {
@@ -1646,7 +1810,40 @@ static NTSTATUS ReleaseGlobalMountByMountPoint(
   return status;
 }
 
+// Pre-checks whether a global FSCTL_EVENT_RELEASE caller can possibly be
+// authorized to release any mount before parsing, allocating a normalized
+// mount-point buffer, or looking up the mount table.
+static _IRQL_requires_(PASSIVE_LEVEL) BOOLEAN IsCallerEligibleForGlobalRelease(
+    _In_ const REQUEST_CONTEXT *RequestContext) {
+  if (RequestContext->Irp->RequestorMode == KernelMode) {
+    return TRUE;
+  }
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled());
+  if (!DokanIsInRequestorContext(RequestContext)) {
+    return FALSE;
+  }
+
+  SECURITY_SUBJECT_CONTEXT subjectContext;
+  PACCESS_TOKEN token = NULL;
+  SeCaptureSubjectContext(&subjectContext);
+  BOOLEAN isPrivileged = IsCallerPrivilegedSubjectContext(
+      &subjectContext, RequestContext->Irp->RequestorMode, &token);
+  BOOLEAN eligible = FALSE;
+  if (token != NULL) {
+    eligible = (BOOLEAN)(isPrivileged ||
+                         NT_SUCCESS(QueryEnabledTokenUser(token, NULL)));
+  }
+  SeReleaseSubjectContext(&subjectContext);
+  return eligible;
+}
+
 NTSTATUS DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext) {
+  if (!IsCallerEligibleForGlobalRelease(RequestContext)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Caller is not authorized for global event release");
+    return STATUS_ACCESS_DENIED;
+  }
+
   PDOKAN_UNICODE_STRING_INTERMEDIATE szMountPoint;
   UNICODE_STRING mountPoint;
   WCHAR stackMountPoint[MAX_PATH];

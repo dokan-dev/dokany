@@ -374,9 +374,16 @@ typedef struct _DOKAN_GLOBAL {
 
 #define DOKAN_KEEPALIVE_FILE_OBJECT_RETIRED ((PVOID)(ULONG_PTR)1)
 
+// Group attribute flag declared in user-mode winnt.h rather than kernel-mode
+// ntifs.h/wdm.h.
+#ifndef SE_GROUP_USE_FOR_DENY_ONLY
+#define SE_GROUP_USE_FOR_DENY_ONLY 0x00000010UL
+#endif
+
 // Immutable caller-ownership snapshot and cached fast-path credentials
-// captured during UserMode FSCTL_EVENT_START. OwnerSid (and, when optional
-// FSCTLs are enabled, OwnerSidLength and AuthenticationId) stay valid inline
+// captured during FSCTL_EVENT_START. OwnerSid, HasOwnerSid, and
+// RequiresPrivilegedCaller (plus, when optional FSCTLs are enabled,
+// OwnerSidLength, AuthenticationId, and HasAuthenticationId) stay valid inline
 // for the lifetime of the disk DEVICE_OBJECT (read by DokanGlobalEventRelease
 // while holding a pointer reference, and by per-session mount point cleanup).
 // Process, PrimaryToken, and PrimaryTokenHandle are released idempotently by
@@ -385,6 +392,7 @@ typedef struct _DOKAN_GLOBAL {
 typedef struct _DOKAN_AUTH_CONTEXT {
   DECLSPEC_ALIGN(4) UCHAR OwnerSid[SECURITY_MAX_SID_SIZE];
   LONG HasOwnerSid;
+  BOOLEAN RequiresPrivilegedCaller;
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
   ULONG OwnerSidLength;
   LUID AuthenticationId;
@@ -1940,36 +1948,70 @@ DokanEventRelease(__in_opt PREQUEST_CONTEXT RequestContext,
 NTSTATUS
 DokanGlobalEventRelease(__in PREQUEST_CONTEXT RequestContext);
 
-BOOLEAN
-DokanIsCallerPrivileged(__in PREQUEST_CONTEXT RequestContext);
+// Returns TRUE for KernelMode IRPs, or for UserMode IRPs executing in the
+// originating non-System process and originating thread context (rejecting
+// cross-process attaches and worker-thread re-dispatch before token capture).
+_IRQL_requires_max_(DISPATCH_LEVEL) BOOLEAN
+    DokanIsInRequestorContext(_In_ const REQUEST_CONTEXT *RequestContext);
 
-BOOLEAN
-DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
-                                  __in_opt PDokanDCB Dcb);
+// Returns TRUE when Sid is non-NULL, valid, and carries
+// SECURITY_MANDATORY_LABEL_AUTHORITY (S-1-16-*).
+_IRQL_requires_max_(APC_LEVEL) BOOLEAN
+    DokanIsMandatoryLabelSid(_In_opt_ PSID Sid);
 
-// Validates a caller starting a mount in DokanEventStart (rejecting sandboxed
-// tokens and sub-SecurityImpersonation impersonation tokens with
-// STATUS_ACCESS_DENIED), snapshots the immutable TokenOwner SID, and caches
-// unsandboxed primary-token fast-path credentials into AuthContext.
-NTSTATUS
-DokanCaptureStartAuthContext(__in PREQUEST_CONTEXT RequestContext,
-                             __out PDOKAN_AUTH_CONTEXT AuthContext);
+// Queries TokenIntegrityLevel on a TOKEN_QUERY kernel handle and writes the
+// trailing sub-authority RID to *RidOut after verifying
+// DokanIsMandatoryLabelSid and a non-zero sub-authority count. Returns FALSE
+// (fail-closed) on any query or validation failure. Call at PASSIVE_LEVEL with
+// special kernel APCs enabled.
+_IRQL_requires_(PASSIVE_LEVEL) BOOLEAN
+    DokanQueryTokenIntegrityRid(_In_ HANDLE TokenHandle, _Out_ PULONG RidOut);
+
+// Returns TRUE (fail-closed) when Token is restricted or write-restricted, is
+// an AppContainer token, runs below Medium integrity level, or any query on
+// TokenHandle (opened with TOKEN_QUERY) fails. Call at PASSIVE_LEVEL with
+// special kernel APCs enabled.
+_IRQL_requires_(PASSIVE_LEVEL) BOOLEAN
+    DokanIsSandboxedToken(_In_ PACCESS_TOKEN Token, _In_ HANDLE TokenHandle);
+
+_IRQL_requires_(PASSIVE_LEVEL) BOOLEAN
+    DokanIsCallerPrivileged(__in PREQUEST_CONTEXT RequestContext);
+
+_IRQL_requires_(PASSIVE_LEVEL) BOOLEAN
+    DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
+                                      __in_opt PDokanDCB Dcb);
+
+// Validates a caller starting a mount in DokanEventStart (requiring originating
+// process/thread context and rejecting sandboxed primary or impersonation
+// tokens, sub-SecurityImpersonation tokens, and deny-only TokenUser SIDs with
+// STATUS_ACCESS_DENIED), snapshots the immutable TokenOwner SID and
+// RequiresPrivilegedCaller flag (TRUE for KernelMode or privileged UserMode
+// callers), and caches unsandboxed primary-token fast-path credentials into
+// AuthContext. Call at PASSIVE_LEVEL with special kernel APCs enabled.
+_IRQL_requires_(PASSIVE_LEVEL) NTSTATUS
+    DokanCaptureStartAuthContext(__in PREQUEST_CONTEXT RequestContext,
+                                 __out PDOKAN_AUTH_CONTEXT AuthContext);
 
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
-// Validates a caller invoking FSCTL_EVENT_MOUNTPOINT_LIST (rejecting sandboxed
-// and sub-SecurityImpersonation UserMode callers with STATUS_ACCESS_DENIED) and
-// sets *IsPrivileged to TRUE for KernelMode or DokanIsCallerPrivileged callers.
-NTSTATUS
-DokanAuthorizeMountPointListCaller(__in PREQUEST_CONTEXT RequestContext,
-                                   __out PBOOLEAN IsPrivileged);
+// Validates a caller invoking FSCTL_EVENT_MOUNTPOINT_LIST (requiring
+// originating process/thread context and rejecting sandboxed primary or
+// impersonation tokens and sub-SecurityImpersonation UserMode callers with
+// STATUS_ACCESS_DENIED) and sets *IsPrivileged to TRUE for KernelMode or
+// DokanIsCallerPrivileged callers. Call at PASSIVE_LEVEL with special kernel
+// APCs enabled.
+_IRQL_requires_(PASSIVE_LEVEL) NTSTATUS
+    DokanAuthorizeMountPointListCaller(__in PREQUEST_CONTEXT RequestContext,
+                                       __out PBOOLEAN IsPrivileged);
 
-// Validates a caller invoking FSCTL_MOUNTPOINT_CLEANUP (rejecting sandboxed
-// and sub-SecurityImpersonation UserMode callers with STATUS_ACCESS_DENIED) and
-// captures session ID, logon AuthenticationId LUID, privilege state, and
-// TokenUser SID (when unprivileged).
-NTSTATUS
-DokanCaptureSessionCleanupCaller(__in PREQUEST_CONTEXT RequestContext,
-                                 __out PDOKAN_SESSION_CLEANUP_CALLER Caller);
+// Validates a caller invoking FSCTL_MOUNTPOINT_CLEANUP (requiring originating
+// process/thread context and rejecting sandboxed primary or impersonation
+// tokens, sub-SecurityImpersonation tokens, and non-privileged deny-only
+// TokenUser SIDs with STATUS_ACCESS_DENIED) and captures session ID, logon
+// AuthenticationId LUID, privilege state, and TokenUser SID (when
+// unprivileged). Call at PASSIVE_LEVEL with special kernel APCs enabled.
+_IRQL_requires_(PASSIVE_LEVEL) NTSTATUS DokanCaptureSessionCleanupCaller(
+    __in PREQUEST_CONTEXT RequestContext,
+    __out PDOKAN_SESSION_CLEANUP_CALLER Caller);
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
 // Moves ownership of a captured DOKAN_AUTH_CONTEXT onto a freshly created DCB
@@ -1978,14 +2020,15 @@ VOID DokanCommitDcbAuthContext(__inout PDokanDCB Dcb,
                                __inout PDOKAN_AUTH_CONTEXT Source);
 
 // Idempotently releases the process reference, primary token reference, and
-// kernel token handle stored in AuthContext (leaving inline OwnerSid intact).
+// kernel token handle stored in AuthContext (leaving inline OwnerSid,
+// HasOwnerSid, and RequiresPrivilegedCaller intact).
 VOID DokanReleaseAuthContext(__inout PDOKAN_AUTH_CONTEXT AuthContext);
 
 // Authorizes a caller invoking a control FSCTL routed to
 // DokanDiskUserFsRequest. Expects RequestContext->Vcb to be populated from
-// Dcb->Vcb beforehand.
-NTSTATUS
-DokanAuthorizeDiskControlCaller(__in PREQUEST_CONTEXT RequestContext);
+// Dcb->Vcb beforehand. Call at PASSIVE_LEVEL with special kernel APCs enabled.
+_IRQL_requires_(PASSIVE_LEVEL) NTSTATUS
+    DokanAuthorizeDiskControlCaller(__in PREQUEST_CONTEXT RequestContext);
 
 NTSTATUS
 DokanExceptionFilter(__in PIRP Irp, __in PEXCEPTION_POINTERS ExceptionPointer);

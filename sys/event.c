@@ -2862,11 +2862,14 @@ DokanCompleteIrp(__in PREQUEST_CONTEXT RequestContext) {
   return result;
 }
 
-// Compares the immutable TokenOwner SIDs captured at UserMode FSCTL_EVENT_START
-// so a permissive VolumeSecurityDescriptor granting WRITE_OWNER or WRITE_DAC
-// cannot let a non-owner replace an existing mount via
-// DOKAN_EVENT_MOUNT_MANAGER on an occupied mount point. Fails closed when
-// either mount lacks a captured owner SID (for example KernelMode mounts).
+// Compares the immutable TokenOwner SIDs and RequiresPrivilegedCaller flags
+// captured at UserMode FSCTL_EVENT_START so a permissive
+// VolumeSecurityDescriptor granting WRITE_OWNER or WRITE_DAC cannot let a
+// non-owner replace an existing mount via DOKAN_EVENT_MOUNT_MANAGER on an
+// occupied mount point, and a non-privileged caller cannot replace a mount
+// started by a privileged caller (even when TokenOwner is the user SID). Fails
+// closed when either mount lacks a captured owner SID (for example KernelMode
+// mounts).
 static BOOLEAN HasSameMountOwner(__in PDOKAN_LOGGER Logger,
                                  __in_opt const DOKAN_AUTH_CONTEXT *NewAuth,
                                  __in_opt const DOKAN_AUTH_CONTEXT *OldAuth) {
@@ -2874,6 +2877,12 @@ static BOOLEAN HasSameMountOwner(__in PDOKAN_LOGGER Logger,
       ReadAcquire(&NewAuth->HasOwnerSid) == 0 ||
       ReadAcquire(&OldAuth->HasOwnerSid) == 0) {
     DokanLogInfo(Logger, L"Missing captured owner SID for drive replacement.");
+    return FALSE;
+  }
+  if (OldAuth->RequiresPrivilegedCaller && !NewAuth->RequiresPrivilegedCaller) {
+    DokanLogInfo(
+        Logger,
+        L"Not replacing privileged mount from a non-privileged caller.");
     return FALSE;
   }
   if (!RtlEqualSid((PSID)NewAuth->OwnerSid, (PSID)OldAuth->OwnerSid)) {
@@ -2885,8 +2894,9 @@ static BOOLEAN HasSameMountOwner(__in PDOKAN_LOGGER Logger,
 
 // Unmounts OldDcb so the caller can replace it at MountPoint. Caller must
 // pin OldDcb->DeviceObject and must not hold DokanGlobal->Resource or its
-// critical region. Returns FALSE if ownership differs or the mount entry is
-// still present after unmount.
+// critical region. Returns FALSE if ownership or privilege requirements are not
+// met, if a non-privileged caller targets a CURRENT_SESSION mount from a
+// different session, or if the mount entry is still present after unmount.
 BOOLEAN MaybeUnmountOldDrive(__in PREQUEST_CONTEXT RequestContext,
                              __in PDOKAN_LOGGER Logger,
                              __in PDOKAN_GLOBAL DokanGlobal,
@@ -2901,6 +2911,17 @@ BOOLEAN MaybeUnmountOldDrive(__in PREQUEST_CONTEXT RequestContext,
   if (!HasSameMountOwner(Logger, NewAuth, &OldDcb->AuthContext)) {
     DokanLogInfo(Logger,
                  L"Not replacing existing drive with different owner.");
+    return FALSE;
+  }
+  // Match DokanIsCallerAuthorizedForRelease: non-privileged callers may only
+  // replace a CURRENT_SESSION mount from the same session (failing closed if
+  // GetCurrentSessionId returns DOKAN_GLOBAL_SESSION_ID).
+  if (!NewAuth->RequiresPrivilegedCaller &&
+      OldDcb->SessionId != DOKAN_GLOBAL_SESSION_ID &&
+      GetCurrentSessionId(RequestContext) != OldDcb->SessionId) {
+    DokanLogInfo(
+        Logger,
+        L"Not replacing existing per-session drive from a different session.");
     return FALSE;
   }
   DokanLogInfo(Logger, L"Unmounting the existing drive.");
@@ -3358,7 +3379,7 @@ static NTSTATUS ParseEventStartRequest(__in PREQUEST_CONTEXT RequestContext,
   return status;
 }
 
-static NTSTATUS ResolveBaseVolumeGuid(__in PREQUEST_CONTEXT RequestContext,
+static NTSTATUS ResolveBaseVolumeGuid(__in BOOLEAN CallerIsPrivileged,
                                       __in const GUID *RequestedGuid,
                                       __in BOOLEAN IsDriveLetter,
                                       __out GUID *OutGuid) {
@@ -3368,7 +3389,7 @@ static NTSTATUS ResolveBaseVolumeGuid(__in PREQUEST_CONTEXT RequestContext,
     *OutGuid = IsDriveLetter ? kDriveBaseGuid : kDirBaseGuid;
     return STATUS_SUCCESS;
   }
-  if (!DokanIsCallerPrivileged(RequestContext)) {
+  if (!CallerIsPrivileged) {
     return STATUS_ACCESS_DENIED;
   }
   *OutGuid = *RequestedGuid;
@@ -3570,7 +3591,7 @@ static NTSTATUS ResolvePrePublishMountFailureStatus(
 
 // Validates Tier 2 EVENT_START version, unknown header tail, string capacity,
 // device type, standard flag/feature negotiation, per-mount geometry fields,
-// and mount-point normalization before capturing caller authorization context.
+// and mount-point normalization after capturing caller authorization context.
 static NTSTATUS ValidateEventStartNegotiation(
     _Inout_ PPARSED_EVENT_START Parsed, _Out_ DEVICE_TYPE *OutDeviceType,
     _Out_ PULONG OutDeviceCharacteristics, _In_ PDOKAN_LOGGER Logger) {
@@ -3733,8 +3754,26 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 
   DOKAN_INIT_LOGGER(logger, RequestContext->DeviceObject->DriverObject, 0);
 
-  DokanLogInfo(&logger, L"Entered event start.");
   DOKAN_LOG_FINE_IRP(RequestContext, "Event start");
+
+  // Authorize and snapshot caller credentials before buffer-size checks,
+  // parsing, allocating, or emitting Tier 2 EVENT_DRIVER_INFO / Event Log
+  // entries (matching DokanGlobalEventRelease and FSCTL_SET_DEBUG_MODE).
+  // Subsequent direct privilege checks in DokanEventStart reuse
+  // authContext.RequiresPrivilegedCaller so they stay consistent with the
+  // snapshot committed to the DCB (directory reparse setup in
+  // OpenDirectoryReparseHandle still checks the live token alongside
+  // OBJ_FORCE_ACCESS_CHECK when requesting FILE_OPEN_FOR_BACKUP_INTENT).
+  DOKAN_AUTH_CONTEXT authContext;
+  status = DokanCaptureStartAuthContext(RequestContext, &authContext);
+  if (!NT_SUCCESS(status)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Caller is not authorized to start a mount: 0x%lx",
+                       (ULONG)status);
+    return status;
+  }
+
+  DokanLogInfo(&logger, L"Entered event start.");
 
   // DokanBuildRequestContext zeroes Irp->IoStatus.Information on entry, and
   // nothing sets it non-zero until CompleteEventStartFailed or final
@@ -3744,17 +3783,20 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   outBufferLen = GetProvidedOutputSize(RequestContext->Irp);
   const ULONG driverInfoCopyLen = GetEventDriverInfoPrefixSize(outBufferLen);
   if (inBufferLen < DOKAN_EVENT_START_V3_0_SIZE || driverInfoCopyLen == 0u) {
+    DokanReleaseAuthContext(&authContext);
     return DokanLogError(
         &logger, STATUS_BUFFER_TOO_SMALL,
         L"Buffer IN/OUT received do not match the expected size.");
   }
   if (RequestContext->Irp->AssociatedIrp.SystemBuffer == NULL) {
+    DokanReleaseAuthContext(&authContext);
     return DokanLogError(&logger, STATUS_INVALID_PARAMETER,
                          L"Missing SystemBuffer in event start.");
   }
 
   status = ParseEventStartRequest(RequestContext, &parsed);
   if (!NT_SUCCESS(status)) {
+    DokanReleaseAuthContext(&authContext);
     return DokanLogError(&logger, status,
                          L"Invalid EVENT_START payload in event start.");
   }
@@ -3762,6 +3804,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   status = ValidateEventStartNegotiation(&parsed, &deviceType,
                                          &deviceCharacteristics, &logger);
   if (!NT_SUCCESS(status)) {
+    DokanReleaseAuthContext(&authContext);
     FreeParsedEventStart(&parsed);
     return CompleteEventStartFailed(RequestContext, status, outBufferLen);
   }
@@ -3769,6 +3812,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
 
   baseGuidString = DokanAllocZero(64 * sizeof(WCHAR));
   if (baseGuidString == NULL) {
+    DokanReleaseAuthContext(&authContext);
     FreeParsedEventStart(&parsed);
     return DokanLogError(&logger, STATUS_INSUFFICIENT_RESOURCES,
                          L"Failed to allocate buffers in event start.");
@@ -3784,16 +3828,8 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   BOOLEAN isDirectoryMountPoint =
       (BOOLEAN)(normalizedMountUnicode.Length > 0 && !isMountPointDriveLetter);
 
-  DOKAN_AUTH_CONTEXT authContext;
-  status = DokanCaptureStartAuthContext(RequestContext, &authContext);
-  if (!NT_SUCCESS(status)) {
-    FreeParsedEventStart(&parsed);
-    DokanFree(baseGuidString);
-    return DokanLogError(&logger, status,
-                         L"Caller is not authorized to start a mount.");
-  }
-
-  status = ResolveBaseVolumeGuid(RequestContext, &parsed.Header.BaseVolumeGuid,
+  status = ResolveBaseVolumeGuid(authContext.RequiresPrivilegedCaller,
+                                 &parsed.Header.BaseVolumeGuid,
                                  isMountPointDriveLetter, &baseGuid);
   if (!NT_SUCCESS(status)) {
     DokanReleaseAuthContext(&authContext);
@@ -3807,7 +3843,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
   if ((parsed.Header.Flags &
        (DOKAN_EVENT_DEBUG_LOCK | DOKAN_EVENT_DEBUG_OPLOCKS |
         DOKAN_EVENT_DISPATCH_DRIVER_LOGS)) != 0 &&
-      !DokanIsCallerPrivileged(RequestContext)) {
+      !authContext.RequiresPrivilegedCaller) {
     DokanReleaseAuthContext(&authContext);
     FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);
@@ -3854,7 +3890,7 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
       (BOOLEAN)(DokanIsNetworkFileSystem(deviceType) &&
                 parsed.UNCName != NULL && parsed.UNCName[0] != L'\0');
   if ((requiresGlobalMountPrivilege || registersUncProvider) &&
-      !DokanIsCallerPrivileged(RequestContext)) {
+      !authContext.RequiresPrivilegedCaller) {
     DokanReleaseAuthContext(&authContext);
     FreeParsedEventStart(&parsed);
     DokanFree(baseGuidString);

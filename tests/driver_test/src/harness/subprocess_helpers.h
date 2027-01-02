@@ -67,8 +67,19 @@ class ChildHelperProcess {
   ChildHelperProcess(const ChildHelperProcess &) = delete;
   ChildHelperProcess &operator=(const ChildHelperProcess &) = delete;
 
+  // When `inherit_handles` is non-empty, each handle must be a valid, distinct,
+  // non-console handle with HANDLE_FLAG_INHERIT set; only those handles are
+  // inherited (via PROC_THREAD_ATTRIBUTE_HANDLE_LIST) and child std handles are
+  // cleared. When `initial_thread_token` is non-null, the child is started with
+  // DETACHED_PROCESS and that impersonation token (TOKEN_IMPERSONATE, readable
+  // with TOKEN_QUERY via OpenAsSelf=TRUE) is assigned to the suspended main
+  // thread before ResumeThread and verified to stay >= SecurityImpersonation,
+  // letting early loader initialization complete under heavily restricted
+  // primary tokens without changing the child's primary token.
   bool Launch(std::wstring_view mode, const std::vector<std::wstring> &args,
-              std::string *error_out, HANDLE token = nullptr);
+              std::string *error_out, HANDLE token = nullptr,
+              const std::vector<HANDLE> &inherit_handles = {},
+              HANDLE initial_thread_token = nullptr);
   bool Wait(DWORD timeout_ms, DWORD *exit_code_out) const;
   bool Terminate(UINT exit_code, DWORD wait_timeout_ms);
   void Close() noexcept;

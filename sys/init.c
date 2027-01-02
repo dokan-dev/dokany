@@ -287,6 +287,7 @@ typedef struct _SESSION_MOUNT_POINT_ENTRY {
   LUID AuthenticationId;
   DECLSPEC_ALIGN(4) UCHAR OwnerSid[SECURITY_MAX_SID_SIZE];
   ULONG OwnerSidLength;
+  BOOLEAN RequiresPrivilegedCaller;
   UNICODE_STRING MountPoint;
   UNICODE_STRING TargetDeviceName;
 } SESSION_MOUNT_POINT_ENTRY, *PSESSION_MOUNT_POINT_ENTRY;
@@ -345,7 +346,8 @@ static BOOLEAN FindSessionMountPointStateLocked(
                            Cand->SessionId, &Cand->AuthenticationId)) {
       continue;
     }
-    if (AreSidBytesEqual(existing->OwnerSid, existing->OwnerSidLength,
+    if (existing->RequiresPrivilegedCaller == Cand->RequiresPrivilegedCaller &&
+        AreSidBytesEqual(existing->OwnerSid, existing->OwnerSidLength,
                          Cand->OwnerSid, Cand->OwnerSidLength) &&
         AreSessionStringsEqualBytes(&existing->MountPoint, &Cand->MountPoint) &&
         AreSessionStringsEqualBytes(&existing->TargetDeviceName,
@@ -427,6 +429,7 @@ static VOID DokanRecordSessionMountPoint(
   entry->SessionId = SessionId;
   entry->AuthenticationId = AuthContext->AuthenticationId;
   entry->OwnerSidLength = ownerSidLength;
+  entry->RequiresPrivilegedCaller = AuthContext->RequiresPrivilegedCaller;
   RtlCopyMemory(entry->OwnerSid, AuthContext->OwnerSid, ownerSidLength);
   if (!DokanDuplicateUnicodeString(&entry->MountPoint, MountPoint) ||
       !DokanDuplicateUnicodeString(&entry->TargetDeviceName,
@@ -459,8 +462,9 @@ static BOOLEAN CallerMatchesEntryLocked(
     return FALSE;
   }
   return (BOOLEAN)(Caller->IsPrivileged ||
-                   AreSidBytesEqual(Entry->OwnerSid, Entry->OwnerSidLength,
-                                    Caller->UserSid, Caller->UserSidLength));
+                   (!Entry->RequiresPrivilegedCaller &&
+                    AreSidBytesEqual(Entry->OwnerSid, Entry->OwnerSidLength,
+                                     Caller->UserSid, Caller->UserSidLength)));
 }
 
 static VOID DetachSessionMountPoints(
