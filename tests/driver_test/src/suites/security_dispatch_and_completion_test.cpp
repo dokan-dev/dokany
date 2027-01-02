@@ -3333,10 +3333,11 @@ struct DeferredSectionCreateGuard {
   }
 };
 
-void RunImageSectionMaxAllowedCase(RawSectionPumpState *st,
-                                   const std::wstring &img_nt, ULONG mount_id,
-                                   ULONG reply_flags, ACCESS_MASK granted,
-                                   ULONG64 ctx_id, NTSTATUS expected_status) {
+void RunImageSectionMaxAllowedCase(
+    RawSectionPumpState *st, const std::wstring &img_nt, ULONG mount_id,
+    ULONG reply_flags, ACCESS_MASK granted, ULONG64 ctx_id,
+    NTSTATUS expected_status,
+    ULONG create_options = fstest::nt::kFileNonDirectoryFile) {
   {
     std::lock_guard<std::mutex> lock(st->mu);
     st->orphans.clear();
@@ -3349,7 +3350,7 @@ void RunImageSectionMaxAllowedCase(RawSectionPumpState *st,
   }
   auto res = fstest::core::NtCreateFilePath(
       img_nt, MAXIMUM_ALLOWED, FILE_ATTRIBUTE_NORMAL, kShareAll,
-      fstest::nt::kFileOpen, fstest::nt::kFileNonDirectoryFile);
+      fstest::nt::kFileOpen, create_options);
   EXPECT_EQ(res.status, expected_status)
       << fstest::core::FormatNtStatus(res.status);
   // Wait for the pump thread to finish recording any inline 0x21 frame after
@@ -3423,9 +3424,10 @@ TEST(SecurityDispatchAndCompletionSuite,
       nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
 
   // (1) Active SEC_IMAGE mapping rejects MAXIMUM_ALLOWED replies granting
-  // FILE_WRITE_DATA, FILE_APPEND_DATA, or FILE_WRITE_DATA with a spoofed
-  // DOKAN_CREATE_REPLY_DIRECTORY flag, emitting 0x21 without leaking
-  // ShareAccess.Writers or DOKAN_FILE_DIRECTORY.
+  // FILE_WRITE_DATA or FILE_APPEND_DATA with STATUS_SHARING_VIOLATION, and
+  // rejects a mismatched DOKAN_CREATE_REPLY_DIRECTORY flag earlier with
+  // STATUS_INVALID_PARAMETER (before access/share reconciliation), emitting
+  // 0x21 without leaking ShareAccess.Writers or DOKAN_FILE_DIRECTORY.
   {
     auto h_img = fstest::core::NtCreateFilePath(
         img_nt,
@@ -3457,11 +3459,11 @@ TEST(SecurityDispatchAndCompletionSuite,
           STATUS_SHARING_VIOLATION));
     }
     {
-      SCOPED_TRACE("sec_image_spoofed_directory");
+      SCOPED_TRACE("sec_image_mismatched_directory");
       ASSERT_NO_FATAL_FAILURE(RunImageSectionMaxAllowedCase(
           st.get(), img_nt, mount_id,
           kHasGranted | DOKAN_CREATE_REPLY_DIRECTORY, FILE_WRITE_DATA, 0x903u,
-          STATUS_SHARING_VIOLATION));
+          STATUS_INVALID_PARAMETER));
     }
 
     if (fstest::core::Ntdll().NtQueryDirectoryFile != nullptr) {
@@ -3491,6 +3493,19 @@ TEST(SecurityDispatchAndCompletionSuite,
         << fstest::core::FormatNtStatus(peer_no_write.status);
     peer_no_write.value.reset();
 
+    // Close h_img before opening img_anchor so UncleanCount == 0 while the
+    // active SEC_IMAGE view keeps ImageSectionObject != NULL (and Fcb alive),
+    // then verify a directory reply with neutral options and read-only granted
+    // access is rejected solely by the ImageSectionObject check.
+    h_img.value.reset();
+    {
+      SCOPED_TRACE("sec_image_closed_handle_mismatched_directory");
+      ASSERT_NO_FATAL_FAILURE(RunImageSectionMaxAllowedCase(
+          st.get(), img_nt, mount_id,
+          kHasGranted | DOKAN_CREATE_REPLY_DIRECTORY, FILE_GENERIC_READ, 0x907u,
+          STATUS_INVALID_PARAMETER, /*create_options=*/0u));
+    }
+
     // Anchor the FCB with a metadata-only handle (leaving
     // ShareAccess.OpenCount == 0 while keeping Fcb->OpenCount >= 1) so
     // post-rejection and post-unmap opens always run DokanCheckShareAccess.
@@ -3502,7 +3517,6 @@ TEST(SecurityDispatchAndCompletionSuite,
 
     // Even with h_img closed (ShareAccess.OpenCount == 0), the active
     // SEC_IMAGE view alone still blocks FILE_WRITE_DATA.
-    h_img.value.reset();
     {
       SCOPED_TRACE("sec_image_no_open_handle");
       ASSERT_NO_FATAL_FAILURE(RunImageSectionMaxAllowedCase(

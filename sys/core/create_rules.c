@@ -95,6 +95,42 @@ bool DokanCoreShouldMarkDeleteOnClose(uint32_t create_options,
          !open_target_dir && !is_volume_root;
 }
 
+static bool IsValidSuccessCreateInfo(uint32_t effective_disposition,
+                                     bool open_target_dir, uint64_t info) {
+  if (effective_disposition > DOKAN_CORE_FILE_OVERWRITE_IF) {
+    return false;
+  }
+  if (open_target_dir) {
+    return info == DOKAN_CORE_FILE_EXISTS ||
+           info == DOKAN_CORE_FILE_DOES_NOT_EXIST;
+  }
+  switch (effective_disposition) {
+    case DOKAN_CORE_FILE_OPEN:
+      return info == DOKAN_CORE_FILE_OPENED;
+    case DOKAN_CORE_FILE_CREATE:
+      return info == DOKAN_CORE_FILE_CREATED;
+    case DOKAN_CORE_FILE_OPEN_IF:
+      return info == DOKAN_CORE_FILE_OPENED || info == DOKAN_CORE_FILE_CREATED;
+    case DOKAN_CORE_FILE_OVERWRITE:
+      return info == DOKAN_CORE_FILE_OVERWRITTEN;
+    case DOKAN_CORE_FILE_OVERWRITE_IF:
+      return info == DOKAN_CORE_FILE_OVERWRITTEN ||
+             info == DOKAN_CORE_FILE_CREATED;
+    case DOKAN_CORE_FILE_SUPERSEDE:
+      return info == DOKAN_CORE_FILE_SUPERSEDED ||
+             info == DOKAN_CORE_FILE_CREATED;
+    default:
+      return false;
+  }
+}
+
+static uint64_t NormalizeFailureCreateInfo(uint32_t status, uint64_t info) {
+  if (status == DOKAN_CORE_STATUS_OBJECT_NAME_COLLISION) {
+    return (info == DOKAN_CORE_FILE_EXISTS) ? info : 0u;
+  }
+  return (info == DOKAN_CORE_FILE_DOES_NOT_EXIST) ? info : 0u;
+}
+
 bool DokanCoreNormalizeCreateReply(uint32_t reply_status, uint64_t reply_info,
                                    bool is_read_only, uint32_t orig_disposition,
                                    bool open_target_dir, uint32_t *out_status,
@@ -102,19 +138,61 @@ bool DokanCoreNormalizeCreateReply(uint32_t reply_status, uint64_t reply_info,
   if (out_status == NULL || out_info == NULL) {
     return false;
   }
+  const bool is_ro_open_if = is_read_only && !open_target_dir &&
+                             orig_disposition == DOKAN_CORE_FILE_OPEN_IF;
   uint32_t status = reply_status;
   uint64_t info = reply_info;
-  if (is_read_only && orig_disposition == DOKAN_CORE_FILE_OPEN_IF &&
-      !open_target_dir && status == DOKAN_CORE_STATUS_OBJECT_NAME_NOT_FOUND) {
-    status = DOKAN_CORE_STATUS_MEDIA_WRITE_PROTECTED;
-  }
-  if (IsNtSuccess(status) && status != DOKAN_CORE_STATUS_SUCCESS) {
+  if (status == DOKAN_CORE_STATUS_SUCCESS) {
+    const uint32_t effective_disp =
+        is_ro_open_if ? DOKAN_CORE_FILE_OPEN : orig_disposition;
+    if (!IsValidSuccessCreateInfo(effective_disp, open_target_dir, info)) {
+      status = DOKAN_CORE_STATUS_INVALID_PARAMETER;
+      info = 0u;
+    }
+  } else if (IsNtSuccess(status)) {
     status = DOKAN_CORE_STATUS_INVALID_PARAMETER;
     info = 0u;
+  } else {
+    if (is_ro_open_if && status == DOKAN_CORE_STATUS_OBJECT_NAME_NOT_FOUND) {
+      status = DOKAN_CORE_STATUS_MEDIA_WRITE_PROTECTED;
+    }
+    info = NormalizeFailureCreateInfo(status, info);
   }
   *out_status = status;
   *out_info = info;
   return true;
+}
+
+bool DokanCoreValidateCreateReplyDirectory(uint32_t create_options,
+                                           uint32_t effective_disposition,
+                                           bool open_target_dir,
+                                           bool fcb_is_dir, bool fcb_known_file,
+                                           bool reply_is_dir) {
+  if (effective_disposition > DOKAN_CORE_FILE_OVERWRITE_IF) {
+    return false;
+  }
+  const bool want_dir = (create_options & DOKAN_CORE_FILE_DIRECTORY_FILE) != 0u;
+  const bool want_non_dir =
+      (create_options & DOKAN_CORE_FILE_NON_DIRECTORY_FILE) != 0u;
+  if (fcb_known_file && (reply_is_dir || want_dir)) {
+    return false;
+  }
+  if (fcb_is_dir && !reply_is_dir) {
+    return false;
+  }
+  if (open_target_dir) {
+    return reply_is_dir;
+  }
+  if (reply_is_dir && (effective_disposition == DOKAN_CORE_FILE_SUPERSEDE ||
+                       effective_disposition == DOKAN_CORE_FILE_OVERWRITE ||
+                       effective_disposition == DOKAN_CORE_FILE_OVERWRITE_IF)) {
+    return false;
+  }
+  if (want_dir && !reply_is_dir) {
+    return false;
+  }
+  // fcb_is_dir implies reply_is_dir after the check above.
+  return !(want_non_dir && reply_is_dir);
 }
 
 bool DokanCoreValidateCreateReplyFlags(uint32_t flags, uint32_t reserved0,

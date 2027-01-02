@@ -58,6 +58,23 @@ _Static_assert(DOKAN_CORE_CREATE_REPLY_HAS_SIZES ==
 _Static_assert(DOKAN_CORE_CREATE_REPLY_VALID_FLAGS ==
                    DOKAN_CREATE_REPLY_VALID_FLAGS,
                "DOKAN_CORE_CREATE_REPLY_VALID_FLAGS drift");
+_Static_assert(DOKAN_CORE_FILE_SUPERSEDED == FILE_SUPERSEDED,
+               "DOKAN_CORE_FILE_SUPERSEDED drift");
+_Static_assert(DOKAN_CORE_FILE_OPENED == FILE_OPENED,
+               "DOKAN_CORE_FILE_OPENED drift");
+_Static_assert(DOKAN_CORE_FILE_CREATED == FILE_CREATED,
+               "DOKAN_CORE_FILE_CREATED drift");
+_Static_assert(DOKAN_CORE_FILE_OVERWRITTEN == FILE_OVERWRITTEN,
+               "DOKAN_CORE_FILE_OVERWRITTEN drift");
+_Static_assert(DOKAN_CORE_FILE_EXISTS == FILE_EXISTS,
+               "DOKAN_CORE_FILE_EXISTS drift");
+_Static_assert(DOKAN_CORE_FILE_DOES_NOT_EXIST == FILE_DOES_NOT_EXIST,
+               "DOKAN_CORE_FILE_DOES_NOT_EXIST drift");
+_Static_assert(DOKAN_CORE_FILE_NON_DIRECTORY_FILE == FILE_NON_DIRECTORY_FILE,
+               "DOKAN_CORE_FILE_NON_DIRECTORY_FILE drift");
+_Static_assert(DOKAN_CORE_STATUS_OBJECT_NAME_COLLISION ==
+                   (uint32_t)STATUS_OBJECT_NAME_COLLISION,
+               "DOKAN_CORE_STATUS_OBJECT_NAME_COLLISION drift");
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, DokanDispatchCreate)
@@ -2108,11 +2125,11 @@ static NTSTATUS DokanReconcileCreateShareAccess(
 
   // Reject newly granted write/append access against an active SEC_IMAGE
   // mapping (serialized with DokanFilterCallbackAcquireForCreateSection via
-  // DokanFCBLockRW). Do not skip on DOKAN_CREATE_REPLY_DIRECTORY or
-  // FILE_DIRECTORY_FILE: real directories always have ImageSectionObject ==
-  // NULL, and trusting the reply flag would let a spoofed directory reply
-  // bypass this guard on a mapped image file. Do not call FsRtlOplockBreakH on
-  // the pull thread.
+  // DokanFCBLockRW). Keep this unconditional (do not skip on
+  // DOKAN_CREATE_REPLY_DIRECTORY or FILE_DIRECTORY_FILE) as defense-in-depth
+  // behind DokanValidateCreateReplyDirectory: real directories always have
+  // ImageSectionObject == NULL. Do not call FsRtlOplockBreakH on the pull
+  // thread.
   if (FlagOn(EffectiveAccess, FILE_WRITE_DATA | FILE_APPEND_DATA) &&
       Fcb->SectionObjectPointers.ImageSectionObject != NULL &&
       !MmFlushImageSection(&Fcb->SectionObjectPointers, MmFlushForWrite)) {
@@ -2148,7 +2165,8 @@ static NTSTATUS DokanReconcileCreateShareAccess(
 // verifies SeSecurityPrivilege for newly granted ACCESS_SYSTEM_SECURITY,
 // reconciles Fcb->ShareAccess, and updates AccessState only after every check
 // succeeds. Must run at PASSIVE_LEVEL with DokanFCBLockRW(Fcb) held
-// exclusively.
+// exclusively. Keep in sync with DokanCreateReplyCannotFailAccess
+// (sys/event.c).
 static NTSTATUS DokanValidateAndApplyCreateReplyAccess(
     __in PREQUEST_CONTEXT RequestContext,
     __in const EVENT_INFORMATION *EventInfo, __inout PDokanFCB Fcb,
@@ -2416,6 +2434,48 @@ static VOID DokanFinalizeSuccessfulCreate(
   }
 }
 
+// Validates DOKAN_CREATE_REPLY_DIRECTORY on a STATUS_SUCCESS IRP_MJ_CREATE
+// reply against the live FCB state and request options. Must run at
+// PASSIVE_LEVEL with DokanFCBLockRW(Fcb) held exclusively, before
+// DokanValidateAndApplyCreateReplyAccess (so AccessState and any standby
+// ImageSectionObject stay untouched on rejection) and before
+// DokanFinalizeSuccessfulCreate increments Fcb->UncleanCount.
+//
+// Matches destKnownFile in sys/fileinfo.c and intentionally ignores sticky
+// Fcb->EverOpened and Fcb->OpenCount > 1: GC-window resurrection clears
+// DOKAN_FILE_DIRECTORY via DokanResetFcbOpenLifetimeFlags while keeping
+// EverOpened, and concurrent in-flight first creates of a directory increment
+// OpenCount in DokanGetFCB before UncleanCount is incremented on completion.
+// Keep in sync with DokanClassifyCreateSizeEffect (sys/event.c).
+static BOOLEAN DokanValidateCreateReplyDirectory(
+    __in PREQUEST_CONTEXT RequestContext,
+    __in const EVENT_INFORMATION *EventInfo, __in const DokanFCB *Fcb,
+    __in ULONG Options, __in ULONG EffectiveDisposition,
+    __in BOOLEAN OpenTargetDirectory) {
+  const BOOLEAN fcbIsDir =
+      (BOOLEAN)(DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY) != 0);
+  const BOOLEAN knownFile =
+      (BOOLEAN)(!fcbIsDir &&
+                (Fcb->UncleanCount > 0 ||
+                 Fcb->SectionObjectPointers.DataSectionObject != NULL ||
+                 Fcb->SectionObjectPointers.ImageSectionObject != NULL));
+  const BOOLEAN replyIsDir = BooleanFlagOn(EventInfo->Operation.Create.Flags,
+                                           DOKAN_CREATE_REPLY_DIRECTORY);
+  if (DokanCoreValidateCreateReplyDirectory(
+          (uint32_t)Options, (uint32_t)EffectiveDisposition,
+          OpenTargetDirectory != FALSE, fcbIsDir != FALSE, knownFile != FALSE,
+          replyIsDir != FALSE)) {
+    return TRUE;
+  }
+  DOKAN_LOG_FINE_IRP(
+      RequestContext,
+      "Rejecting create reply directory mismatch FCB=%p fcbIsDir=%u "
+      "knownFile=%u replyIsDir=%u openTargetDir=%u effDisp=%lu Options=0x%08lx",
+      Fcb, fcbIsDir, knownFile, replyIsDir, OpenTargetDirectory,
+      EffectiveDisposition, Options);
+  return FALSE;
+}
+
 VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
                          __in PEVENT_INFORMATION EventInfo) {
   PDokanCCB ccb = NULL;
@@ -2448,9 +2508,12 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
   // Normalize user-mode create replies: translate STATUS_OBJECT_NAME_NOT_FOUND
   // to STATUS_MEDIA_WRITE_PROTECTED only when FILE_OPEN_IF was downgraded to
   // FILE_OPEN on a read-only mount (preserving non-missing errors such as
-  // STATUS_NOT_A_DIRECTORY or STATUS_OBJECT_PATH_NOT_FOUND), and reject any
+  // STATUS_NOT_A_DIRECTORY or STATUS_OBJECT_PATH_NOT_FOUND), reject any
   // non-zero NT_SUCCESS reply code so STATUS_PENDING/STATUS_REPARSE cannot
-  // bypass failure cleanup or leak Vcb->OpenFileCount.
+  // bypass failure cleanup or leak Vcb->OpenFileCount, validate
+  // Operation.Create.Information against the effective disposition and
+  // SL_OPEN_TARGET_DIRECTORY on STATUS_SUCCESS, and clamp !NT_SUCCESS
+  // Information to FILE_EXISTS (collision only), FILE_DOES_NOT_EXIST, or 0.
   uint32_t normalizedStatus = (uint32_t)EventInfo->Status;
   uint64_t normalizedInfo = (uint64_t)EventInfo->Operation.Create.Information;
   DokanCoreNormalizeCreateReply(
@@ -2458,6 +2521,14 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
       (uint64_t)EventInfo->Operation.Create.Information, isReadOnly != FALSE,
       origDisposition, openTargetDirectory != FALSE, &normalizedStatus,
       &normalizedInfo);
+  if (EventInfo->Status == STATUS_SUCCESS &&
+      normalizedStatus != DOKAN_CORE_STATUS_SUCCESS) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Rejecting invalid create reply Information=0x%08lx "
+                       "(disposition=%lu openTargetDir=%u readOnly=%u)",
+                       EventInfo->Operation.Create.Information, origDisposition,
+                       openTargetDirectory, isReadOnly);
+  }
   RequestContext->Irp->IoStatus.Status = (NTSTATUS)normalizedStatus;
   RequestContext->Irp->IoStatus.Information = (ULONG_PTR)normalizedInfo;
 
@@ -2487,6 +2558,19 @@ VOID DokanCompleteCreate(__in PREQUEST_CONTEXT RequestContext,
         "Rejecting FILE_CREATED reply after SeAssignSecurity failure: 0x%08x",
         ccb->SdAssignStatus);
     RequestContext->Irp->IoStatus.Status = ccb->SdAssignStatus;
+    RequestContext->Irp->IoStatus.Information = 0;
+  }
+
+  const ULONG effectiveDisposition =
+      (DokanCoreEffectiveCreateOptions(isReadOnly != FALSE, (uint32_t)options,
+                                       openTargetDirectory != FALSE) >>
+       24u) &
+      0xFFu;
+  if (RequestContext->Irp->IoStatus.Status == STATUS_SUCCESS &&
+      !DokanValidateCreateReplyDirectory(RequestContext, EventInfo, fcb,
+                                         options, effectiveDisposition,
+                                         openTargetDirectory)) {
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
     RequestContext->Irp->IoStatus.Information = 0;
   }
 

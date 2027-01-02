@@ -6635,6 +6635,19 @@ ULONG64 SelectRawSrcCreateContext(ACCESS_MASK desired, bool is_dir) noexcept {
   return kRawFcbDefaultCtx;
 }
 
+// Always report the volume root as a directory so a background open without
+// FILE_DIRECTORY_FILE cannot leave the root FCB open as a regular file. Returns
+// false when the volume root is requested with FILE_NON_DIRECTORY_FILE.
+bool ClassifyRawFcbCreateDir(bool has_key, std::wstring_view ev_key,
+                             ULONG create_opts, bool *is_dir_out) {
+  const bool is_root = has_key && ev_key == L"\\";
+  if (is_root && (create_opts & FILE_NON_DIRECTORY_FILE) != 0u) {
+    return false;
+  }
+  *is_dir_out = is_root || (create_opts & FILE_DIRECTORY_FILE) != 0u;
+  return true;
+}
+
 bool HandleRawFcbCreate(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
                         ULONG_PTR bytes_received,
                         RawFcbReplyBuffer *reply_buf) {
@@ -6645,11 +6658,17 @@ bool HandleRawFcbCreate(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
   st->total_creates_seen.fetch_add(1u, std::memory_order_release);
   st->self_creates_seen.fetch_add(static_cast<uint64_t>(is_self),
                                   std::memory_order_release);
-  bool is_dir =
-      (ev->Operation.Create.CreateOptions & FILE_DIRECTORY_FILE) != 0u;
-  ULONG64 ctx = is_dir ? kRawFcbDirCtx : kRawFcbDefaultCtx;
   std::wstring ev_key;
   const bool has_key = ExtractCreateEventKey(ev, bytes_received, &ev_key);
+  bool is_dir = false;
+  if (!ClassifyRawFcbCreateDir(has_key, ev_key,
+                               ev->Operation.Create.CreateOptions, &is_dir)) {
+    EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u);
+    reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+    reply->Status = STATUS_FILE_IS_A_DIRECTORY;
+    return true;
+  }
+  ULONG64 ctx = is_dir ? kRawFcbDirCtx : kRawFcbDefaultCtx;
   bool reject_external = false;
   bool held = false;
   {

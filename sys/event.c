@@ -20,6 +20,7 @@ You should have received a copy of the GNU Lesser General Public License along
 with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "core/create_rules.h"
 #include "core/path_rules.h"
 #include "core/wire_validate.h"
 #include "dokan.h"
@@ -2169,17 +2170,23 @@ static ULONG RewriteOrphanCreateFramesInPlace(
 #define DOKAN_SIZE_BARRIER_STACK_MAX (DOKAN_SIZE_BARRIER_STACK_SLOTS / 2u)
 // 512K slots * 24 bytes = 12 MiB cap for the grown size-barrier hash table.
 #define DOKAN_SIZE_BARRIER_MAX_CAPACITY (1u << 19)
-// PendingOverwriteCount is a signed LONG (at most MAXLONG == 0x7FFFFFFF), so
-// bit 31 of OverwriteState is free and records an earlier successful
-// IRP_MJ_CREATE in the same batch that sets DOKAN_FILE_DIRECTORY
-// (sys/create.c).
-#define DOKAN_SIZE_BARRIER_RELEASE_MASK 0x7FFFFFFFu
+// Each reply frame in a ULONG-sized InputBufferLength occupies at least
+// DOKAN_EVENT_INFO_HEADER_SIZE (128) bytes, so a single batch can release at
+// most UINT32_MAX / 128 reservations. Bits 30 and 31 of OverwriteState record
+// earlier successful IRP_MJ_CREATE transitions in the same batch that mark an
+// FCB as a live regular file or set DOKAN_FILE_DIRECTORY (sys/create.c).
+#define DOKAN_SIZE_BARRIER_RELEASE_MASK 0x3FFFFFFFu
+#define DOKAN_SIZE_BARRIER_FILE_FLAG 0x40000000u
 #define DOKAN_SIZE_BARRIER_DIR_FLAG 0x80000000u
+_Static_assert((UINT32_MAX / DOKAN_EVENT_INFO_HEADER_SIZE) <=
+                   DOKAN_SIZE_BARRIER_RELEASE_MASK,
+               "Release counter must cover the maximum frames in one batch");
 
 #define DOKAN_SIZE_EFFECT_NONE 0u
 #define DOKAN_SIZE_EFFECT_RELEASE_OVERWRITE 1u
 #define DOKAN_SIZE_EFFECT_MARK_DIR 2u
 #define DOKAN_SIZE_EFFECT_BARRIER 4u
+#define DOKAN_SIZE_EFFECT_MARK_FILE 8u
 
 typedef struct _DOKAN_SIZE_BARRIER_SLOT {
   const DokanFCB *Fcb;
@@ -2239,89 +2246,201 @@ static BOOLEAN DokanFileAllReplyMayBumpSizeEpoch(__in const IRP_ENTRY *IrpEntry,
                    DokanReadFcbFileSize(Fcb) != stdInfo.EndOfFile.QuadPart);
 }
 
-// Returns TRUE when a valid DOKAN_CREATE_REPLY_HAS_SIZES reply carries an
-// EndOfFile or (EOF-clamped) AllocationSize differing from the cached FCB
-// values on a non-directory open. Conservatively marks a size-epoch barrier
-// whether or not DokanCompleteCreate applies the reported sizes; keep in sync
-// with DokanCompleteCreate and DokanHandleCreateCompletionMetadataAndNotify
+// Returns TRUE when a DOKAN_CREATE_REPLY_HAS_SIZES reply carries an EndOfFile
+// or (EOF-clamped) AllocationSize differing from the cached FCB values on a
+// non-directory open. Caller must already have validated Flags, Reserved0,
+// EndOfFile, and AllocationSize via DokanCoreValidateCreateReplyFlags with
+// is_success == true. Conservatively marks a size-epoch barrier whether or not
+// DokanCompleteCreate applies the reported sizes; keep in sync with
+// DokanCompleteCreate and DokanHandleCreateCompletionMetadataAndNotify
 // (sys/create.c).
 static BOOLEAN DokanCreateReplyHasSizeChange(
     __in const EVENT_INFORMATION *EventInfo, __in const DokanFCB *Fcb) {
-  const ULONG createFlags = EventInfo->Operation.Create.Flags;
-  if ((createFlags & DOKAN_CREATE_REPLY_HAS_SIZES) == 0u ||
-      (createFlags & ~DOKAN_CREATE_REPLY_VALID_FLAGS) != 0u ||
-      EventInfo->Operation.Create.Reserved0 != 0u) {
+  if ((EventInfo->Operation.Create.Flags & DOKAN_CREATE_REPLY_HAS_SIZES) ==
+      0u) {
     return FALSE;
   }
   const LONG64 endOfFile = EventInfo->Operation.Create.EndOfFile.QuadPart;
   const LONG64 allocSize = EventInfo->Operation.Create.AllocationSize.QuadPart;
-  if (endOfFile < 0 || allocSize < 0) {
-    return FALSE;
-  }
   const LONG64 clampedAlloc = allocSize < endOfFile ? endOfFile : allocSize;
   return (BOOLEAN)(DokanReadFcbFileSize(Fcb) != endOfFile ||
                    DokanReadFcbAllocationSize(Fcb) != clampedAlloc);
 }
 
+// Reads Fcb's live open-handle and section indicators without holding
+// Fcb->MainResource. Callers must invoke this before
+// DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY): DokanFinalizeSuccessfulCreate
+// sets DOKAN_FILE_DIRECTORY before incrementing UncleanCount (both with
+// interlocked barriers), so reading UncleanCount first avoids treating a
+// concurrently completing directory create as a known regular file.
+static BOOLEAN DokanFcbHasLiveOpenOrSection(__in const DokanFCB *Fcb) {
+  return (BOOLEAN)(ReadAcquire((LONG const volatile *)&Fcb->UncleanCount) > 0 ||
+                   ReadPointerAcquire(
+                       (PVOID const volatile *)&Fcb->SectionObjectPointers
+                           .DataSectionObject) != NULL ||
+                   ReadPointerAcquire(
+                       (PVOID const volatile *)&Fcb->SectionObjectPointers
+                           .ImageSectionObject) != NULL);
+}
+
+// Mirrors the status, Information, Flags/Reserved0/sizes, and SeAssignSecurity
+// checks that DokanCompleteCreate executes before directory-flag validation.
+static BOOLEAN DokanValidateCreateReplyForSizeEffect(
+    __in const IO_STACK_LOCATION *IrpSp,
+    __in const EVENT_INFORMATION *EventInfo, __in const DokanCCB *Ccb,
+    __in ULONG OrigDisposition, __in BOOLEAN OpenTargetDir,
+    __out ULONG *EffectiveDispositionOut, __out uint64_t *NormalizedInfoOut) {
+  *EffectiveDispositionOut = OrigDisposition;
+  *NormalizedInfoOut = 0u;
+  const BOOLEAN isReadOnly =
+      (BOOLEAN)(IrpSp->DeviceObject != NULL &&
+                IS_DEVICE_READ_ONLY(IrpSp->DeviceObject) != 0);
+  uint32_t normalizedStatus = 0u;
+  uint64_t normalizedInfo = 0u;
+  if (!DokanCoreNormalizeCreateReply(
+          (uint32_t)EventInfo->Status,
+          (uint64_t)EventInfo->Operation.Create.Information,
+          isReadOnly != FALSE, OrigDisposition, OpenTargetDir != FALSE,
+          &normalizedStatus, &normalizedInfo) ||
+      normalizedStatus != DOKAN_CORE_STATUS_SUCCESS) {
+    return FALSE;
+  }
+  if (!DokanCoreValidateCreateReplyFlags(
+          (uint32_t)EventInfo->Operation.Create.Flags,
+          (uint32_t)EventInfo->Operation.Create.Reserved0, /*is_success=*/true,
+          (int64_t)EventInfo->Operation.Create.EndOfFile.QuadPart,
+          (int64_t)EventInfo->Operation.Create.AllocationSize.QuadPart)) {
+    return FALSE;
+  }
+  // DokanCompleteCreate rejects FILE_CREATED replies when SeAssignSecurity
+  // failed at dispatch (Ccb->SdAssignFailed is written before
+  // DokanRegisterPendingIrp and stays immutable while the IRP is pending).
+  if (Ccb->SdAssignFailed && normalizedInfo == FILE_CREATED) {
+    return FALSE;
+  }
+  *EffectiveDispositionOut =
+      (DokanCoreEffectiveCreateOptions(
+           isReadOnly != FALSE, (uint32_t)IrpSp->Parameters.Create.Options,
+           OpenTargetDir != FALSE) >>
+       24u) &
+      0xFFu;
+  *NormalizedInfoOut = normalizedInfo;
+  return TRUE;
+}
+
+// Returns TRUE only when DokanValidateAndApplyCreateReplyAccess (sys/create.c)
+// is guaranteed to return STATUS_SUCCESS without invoking privilege or
+// share-access reconciliation. Used to gate 0 -> 1 DOKAN_SIZE_EFFECT_MARK_DIR
+// so a directory reply later rejected on access checks cannot suppress a
+// subsequent overwrite or size-change barrier in the same batch. Called from
+// DokanSuppressOvertakingSizeQueries after PendingIrp.ListLock is released
+// (<= APC_LEVEL), so reading paged ACCESS_STATE is safe. Keep in sync with
+// DokanValidateAndApplyCreateReplyAccess.
+static BOOLEAN DokanCreateReplyCannotFailAccess(
+    __in const IO_STACK_LOCATION *IrpSp,
+    __in const EVENT_INFORMATION *EventInfo) {
+  const IO_SECURITY_CONTEXT *secCtx = IrpSp->Parameters.Create.SecurityContext;
+  if (secCtx == NULL || BooleanFlagOn(EventInfo->Operation.Create.Flags,
+                                      DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS)) {
+    return FALSE;
+  }
+  const ACCESS_STATE *accessState = secCtx->AccessState;
+  const ACCESS_MASK remaining = (accessState != NULL)
+                                    ? accessState->RemainingDesiredAccess
+                                    : secCtx->DesiredAccess;
+  const ACCESS_MASK prev =
+      (accessState != NULL) ? accessState->PreviouslyGrantedAccess : 0u;
+  // RtlMapGenericMask with IoGetFileObjectGenericMapping() maps only GENERIC_*
+  // bits to FILE_GENERIC_* and never sets or clears MAXIMUM_ALLOWED.
+  return (BOOLEAN)(DokanCoreValidateCreateGrantedAccess(
+                       /*has_granted_access=*/false,
+                       (uint32_t)EventInfo->Operation.Create.GrantedAccess,
+                       (uint32_t)remaining, (uint32_t)prev,
+                       /*require_on_max_allowed=*/true) ==
+                   DOKAN_CORE_STATUS_SUCCESS);
+}
+
 // Mirrors DokanCompleteCreate, DokanCoreNormalizeCreateReply,
+// DokanCoreValidateCreateReplyFlags, DokanCoreValidateCreateReplyDirectory,
+// DokanValidateAndApplyCreateReplyAccess (conservatively for MARK_DIR; rejected
+// non-directory replies may still emit a conservative BARRIER or MARK_FILE),
 // DokanFinalizeSuccessfulCreate, and
 // DokanHandleCreateCompletionMetadataAndNotify (sys/create.c,
 // sys/core/create_rules.c); keep in sync with those functions. Only exact
-// STATUS_SUCCESS survives
-// DokanCoreNormalizeCreateReply as NT_SUCCESS (all non-zero NT_SUCCESS codes
-// are rewritten to STATUS_INVALID_PARAMETER). Reading
+// STATUS_SUCCESS with a disposition-valid Operation.Create.Information survives
+// DokanCoreNormalizeCreateReply as NT_SUCCESS. Reading
 // Ccb->PendingOverwriteCounted is race-free here because the IRP is detached
 // from PendingIrp with its cancel routine cleared and !ForcedCanceled, so only
 // our subsequent DokanCompleteCreate call can clear it.
 static ULONG DokanClassifyCreateSizeEffect(
     __in const IO_STACK_LOCATION *IrpSp,
     __in const EVENT_INFORMATION *EventInfo, __in const DokanCCB *Ccb,
-    __in const DokanFCB *Fcb, __in BOOLEAN AlreadyMarkedDir) {
+    __in const DokanFCB *Fcb, __in ULONG OverwriteState) {
   const ULONG releaseFlag = Ccb->PendingOverwriteCounted
                                 ? DOKAN_SIZE_EFFECT_RELEASE_OVERWRITE
                                 : DOKAN_SIZE_EFFECT_NONE;
   if (EventInfo->Status != STATUS_SUCCESS) {
     return releaseFlag;
   }
-  // DokanCompleteCreate rejects FILE_CREATED replies when SeAssignSecurity
-  // failed at dispatch (Ccb->SdAssignFailed is written before
-  // DokanRegisterPendingIrp and stays immutable while the IRP is pending).
-  // Return releaseFlag before checking setsDir/wasDir so no spurious MARK_DIR
-  // or BARRIER is emitted.
-  if (Ccb->SdAssignFailed &&
-      EventInfo->Operation.Create.Information == FILE_CREATED) {
-    return releaseFlag;
-  }
   const ULONG options = IrpSp->Parameters.Create.Options;
-  const BOOLEAN setsDir = (BOOLEAN)((options & FILE_DIRECTORY_FILE) != 0 ||
-                                    (EventInfo->Operation.Create.Flags &
-                                     DOKAN_CREATE_REPLY_DIRECTORY) != 0);
-  const BOOLEAN wasDir =
-      (BOOLEAN)(AlreadyMarkedDir ||
-                DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY) != 0);
-  // DokanFinalizeSuccessfulCreate sets DOKAN_FILE_DIRECTORY before checking
-  // SL_OPEN_TARGET_DIRECTORY. Only record a 0 -> 1 transition so opens of
-  // already-known directories do not occupy a barrier-table slot.
-  if (setsDir || wasDir) {
-    return releaseFlag |
-           ((setsDir && !wasDir) ? DOKAN_SIZE_EFFECT_MARK_DIR : 0u);
-  }
-  if (BooleanFlagOn(IrpSp->Flags, SL_OPEN_TARGET_DIRECTORY)) {
+  const ULONG origDisposition = (options >> 24) & 0xFFu;
+  const BOOLEAN openTargetDir =
+      BooleanFlagOn(IrpSp->Flags, SL_OPEN_TARGET_DIRECTORY);
+  ULONG effectiveDisposition = origDisposition;
+  uint64_t normalizedInfo = 0u;
+  if (!DokanValidateCreateReplyForSizeEffect(
+          IrpSp, EventInfo, Ccb, origDisposition, openTargetDir,
+          &effectiveDisposition, &normalizedInfo)) {
     return releaseFlag;
   }
-  const ULONG origDisposition = (options >> 24) & 0xFFu;
-  const ULONG createInfo = EventInfo->Operation.Create.Information;
+  const BOOLEAN markedFile =
+      (BOOLEAN)((OverwriteState & DOKAN_SIZE_BARRIER_FILE_FLAG) != 0);
+  const BOOLEAN hasLiveFileState =
+      (BOOLEAN)(markedFile || DokanFcbHasLiveOpenOrSection(Fcb));
+  const BOOLEAN wasDir =
+      (BOOLEAN)((OverwriteState & DOKAN_SIZE_BARRIER_DIR_FLAG) != 0 ||
+                DokanFCBFlagsIsSet(Fcb, DOKAN_FILE_DIRECTORY) != 0);
+  const BOOLEAN knownFile = (BOOLEAN)(!wasDir && hasLiveFileState);
+  const BOOLEAN replyIsDir = BooleanFlagOn(EventInfo->Operation.Create.Flags,
+                                           DOKAN_CREATE_REPLY_DIRECTORY);
+  if (!DokanCoreValidateCreateReplyDirectory(
+          (uint32_t)options, (uint32_t)effectiveDisposition,
+          openTargetDir != FALSE, wasDir != FALSE, knownFile != FALSE,
+          replyIsDir != FALSE)) {
+    return releaseFlag;
+  }
+  // DokanCoreValidateCreateReplyDirectory guarantees replyIsDir is TRUE
+  // whenever wasDir, FILE_DIRECTORY_FILE, or SL_OPEN_TARGET_DIRECTORY is set.
+  // Only record a 0 -> 1 transition when the reply cannot later be rejected by
+  // DokanValidateAndApplyCreateReplyAccess, and skip already-known directories
+  // so they do not occupy a barrier-table slot.
+  if (replyIsDir) {
+    const BOOLEAN markDir =
+        (BOOLEAN)(!wasDir &&
+                  DokanCreateReplyCannotFailAccess(IrpSp, EventInfo));
+    return releaseFlag | (markDir ? DOKAN_SIZE_EFFECT_MARK_DIR : 0u);
+  }
   const BOOLEAN isOverwritten =
       (BOOLEAN)((origDisposition == FILE_OVERWRITE ||
                  origDisposition == FILE_OVERWRITE_IF) &&
-                createInfo == FILE_OVERWRITTEN);
+                normalizedInfo == FILE_OVERWRITTEN);
   const BOOLEAN isSuperseded = (BOOLEAN)(origDisposition == FILE_SUPERSEDE &&
-                                         createInfo == FILE_SUPERSEDED);
+                                         normalizedInfo == FILE_SUPERSEDED);
   if (isOverwritten || isSuperseded ||
       DokanCreateReplyHasSizeChange(EventInfo, Fcb)) {
     return DOKAN_SIZE_EFFECT_BARRIER;
   }
-  return releaseFlag;
+  // Latch a same-batch regular-file marker whenever another open or pending
+  // IRP shares Fcb (OpenCount > 1), gated on !markedFile rather than
+  // !knownFile: a live UncleanCount or section pointer observed here can drop
+  // to zero/NULL (via Mm section teardown or concurrent cleanup) before a
+  // later directory reply in the same scan, while this create will still
+  // increment UncleanCount ahead of it in DrainCompleteReplyList. Solitary
+  // first opens (OpenCount == 1) still do not occupy a barrier-table slot.
+  const BOOLEAN markFile =
+      (BOOLEAN)(!markedFile &&
+                ReadAcquire((LONG const volatile *)&Fcb->OpenCount) > 1);
+  return releaseFlag | (markFile ? DOKAN_SIZE_EFFECT_MARK_FILE : 0u);
 }
 
 // Mirrors DokanTryCompleteWrite / DokanAdvanceFcbSizesMax (sys/write.c) via
@@ -2362,9 +2481,9 @@ static ULONG DokanClassifyWriteSizeEffect(
 // sys/write.c DokanAdvanceFcbSizesMax) and both PendingOverwriteCount holders
 // (DOKAN_PENDING_TRUNCATE_COUNTED and Ccb->PendingOverwriteCounted); keep in
 // sync with those call sites. OverwriteState carries earlier non-bumping
-// reservation releases and 0 -> 1 DOKAN_FILE_DIRECTORY transitions on Fcb from
-// earlier entries in the same batch, so a covered write after a failed
-// resize/overwrite is not misclassified as bumping SizeEpoch.
+// reservation releases and 0 -> 1 regular-file / DOKAN_FILE_DIRECTORY
+// transitions on Fcb from earlier entries in the same batch, so a covered write
+// after a failed resize/overwrite is not misclassified as bumping SizeEpoch.
 static ULONG DokanClassifySizeEpochEffect(__in const IRP_ENTRY *IrpEntry,
                                           __in const DokanCCB *Ccb,
                                           __in const DokanFCB *Fcb,
@@ -2377,9 +2496,8 @@ static ULONG DokanClassifySizeEpochEffect(__in const IRP_ENTRY *IrpEntry,
       (BOOLEAN)(NT_SUCCESS(status) && status != STATUS_PENDING);
   switch (irpSp->MajorFunction) {
     case IRP_MJ_CREATE:
-      return DokanClassifyCreateSizeEffect(
-          irpSp, eventInfo, Ccb, Fcb,
-          (BOOLEAN)((OverwriteState & DOKAN_SIZE_BARRIER_DIR_FLAG) != 0));
+      return DokanClassifyCreateSizeEffect(irpSp, eventInfo, Ccb, Fcb,
+                                           OverwriteState);
     case IRP_MJ_SET_INFORMATION: {
       const FILE_INFORMATION_CLASS infoClass =
           irpSp->Parameters.SetFile.FileInformationClass;
@@ -2414,11 +2532,15 @@ static ULONG DokanAdvanceOverwriteState(__in ULONG State, __in ULONG Effect) {
       released < DOKAN_SIZE_BARRIER_RELEASE_MASK) {
     ++released;
   }
-  ULONG dirFlag = State & DOKAN_SIZE_BARRIER_DIR_FLAG;
+  ULONG flags =
+      State & (DOKAN_SIZE_BARRIER_DIR_FLAG | DOKAN_SIZE_BARRIER_FILE_FLAG);
   if ((Effect & DOKAN_SIZE_EFFECT_MARK_DIR) != 0) {
-    dirFlag = DOKAN_SIZE_BARRIER_DIR_FLAG;
+    flags |= DOKAN_SIZE_BARRIER_DIR_FLAG;
   }
-  return dirFlag | released;
+  if ((Effect & DOKAN_SIZE_EFFECT_MARK_FILE) != 0) {
+    flags |= DOKAN_SIZE_BARRIER_FILE_FLAG;
+  }
+  return flags | released;
 }
 
 static ULONG DokanHashFcbSlot(__in const DokanFCB *Fcb, __in ULONG Mask) {
