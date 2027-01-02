@@ -6018,6 +6018,1248 @@ TEST(IoctlSecurityAndBoundsSuite,
       timeout_ms));
 }
 
+constexpr DWORD kRaceLargeWriteSize = 16u * 1024u * 1024u;
+static_assert(kRaceLargeWriteSize > EVENT_CONTEXT_MAX_SIZE);
+static_assert((kRaceLargeWriteSize % kBlockSize) == 0u);
+constexpr ULONG kRaceLargeWriteRequestLength =
+    static_cast<ULONG>(sizeof(EVENT_CONTEXT)) + kRaceLargeWriteSize;
+static_assert((kRaceLargeWriteRequestLength & 7u) == 0u);
+// Floor --timeout-ms so waits cover DOKAN_IRP_PENDING_TIMEOUT (15 s) plus one
+// DOKAN_CHECK_INTERVAL (5 s) sweep and 16 MiB I/O headroom.
+constexpr DWORD kLargeEventWriteMinTimeoutMs = 20000u;
+
+void FillLargeWritePattern(uint8_t *buf, size_t len, uint64_t seed) noexcept {
+  uint64_t state = seed ^ 0x9E3779B97F4A7C15ULL;
+  size_t off = 0;
+  while (off + sizeof(uint64_t) <= len) {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    std::memcpy(buf + off, &state, sizeof(state));
+    off += sizeof(uint64_t);
+  }
+  while (off < len) {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    buf[off] = static_cast<uint8_t>(state >> 56);
+    ++off;
+  }
+}
+
+bool ValidateStagedWriteFrame(const uint8_t *frame, size_t frame_cap,
+                              ULONG64 expected_serial, ULONG expected_req_len,
+                              const uint8_t *expected_payload,
+                              DWORD expected_write_len,
+                              LONGLONG expected_offset) noexcept {
+  if (frame == nullptr || frame_cap < expected_req_len ||
+      expected_req_len < sizeof(EVENT_CONTEXT) ||
+      expected_req_len - sizeof(EVENT_CONTEXT) < expected_write_len) {
+    return false;
+  }
+  EVENT_CONTEXT ev{};
+  std::memcpy(&ev, frame, sizeof(ev));
+  if (ev.SerialNumber != expected_serial || ev.Length != expected_req_len ||
+      ev.HeaderSize != DOKAN_EVENT_CONTEXT_V3_0_SIZE || ev.Reserved0 != 0u ||
+      ev.EventFlags != 0u || ev.MajorFunction != kIrpMjWrite ||
+      ev.Operation.Write.BufferLength != expected_write_len ||
+      ev.Operation.Write.BufferOffset != sizeof(EVENT_CONTEXT) ||
+      ev.Operation.Write.RequestLength != 0u ||
+      ev.Operation.Write.ByteOffset.QuadPart != expected_offset) {
+    return false;
+  }
+  if (std::memcmp(frame + sizeof(EVENT_CONTEXT), expected_payload,
+                  expected_write_len) != 0) {
+    return false;
+  }
+  return AllBytesEqual(frame, sizeof(EVENT_CONTEXT) + expected_write_len,
+                       expected_req_len, 0u);
+}
+
+// Heap-owned state for a direct NtFsControlFile(FSCTL_EVENT_WRITE) call.
+// Avoids SendFsctlBounded's pre/post output-buffer copies so barrier-released
+// 16 MiB fetches enter the kernel concurrently and keep memory bounded on
+// Win32 WoW64 and 6 GiB VMs.
+struct DirectEventWriteCall {
+  fstest::core::UniqueHandle event;
+  fstest::nt::IoStatusBlock iosb{};
+  EVENT_INFORMATION req{};
+  VirtualBuffer out_buf;
+
+  explicit DirectEventWriteCall(DWORD out_bytes) : out_buf(out_bytes) {
+    event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                               /*bInitialState=*/FALSE, nullptr));
+  }
+  bool valid() const noexcept {
+    return event.valid() && out_buf.ptr != nullptr;
+  }
+  uint8_t *bytes() noexcept { return static_cast<uint8_t *>(out_buf.ptr); }
+  const uint8_t *bytes() const noexcept {
+    return static_cast<const uint8_t *>(out_buf.ptr);
+  }
+};
+
+void RecordAbandonedDirectEventWrite() noexcept {
+  MarkHarnessLeaked();
+  RecordFatalTeardownFailure();
+  std::fprintf(stderr,
+               "[ioctl_test] FSCTL_EVENT_WRITE 0x%08lX did not drain within "
+               "%lu ms; abandoning async state to avoid late-completion "
+               "UAF.\n",
+               static_cast<unsigned long>(FSCTL_EVENT_WRITE),
+               kCancelDrainTimeoutMs);
+  if (!IsRunningGtestCase()) {
+    return;
+  }
+  try {
+    ADD_FAILURE() << "[ioctl_test] FSCTL_EVENT_WRITE did not drain within "
+                  << kCancelDrainTimeoutMs << " ms; abandoning async state.";
+  } catch (...) {
+  }
+}
+
+FsctlOutcome ExecuteDirectEventWrite(
+    HANDLE disk, ULONG64 serial, std::unique_ptr<DirectEventWriteCall> *call_io,
+    DWORD timeout_ms) {
+  FsctlOutcome outcome;
+  const auto fn = fstest::core::Ntdll().NtFsControlFile;
+  if (fn == nullptr || call_io == nullptr || *call_io == nullptr) {
+    outcome.status = STATUS_PROCEDURE_NOT_FOUND;
+    return outcome;
+  }
+  DirectEventWriteCall *call = call_io->get();
+  call->iosb = {};
+  call->req = {};
+  call->req.Length = DOKAN_EVENT_INFO_HEADER_SIZE;
+  call->req.SerialNumber = serial;
+  ::ResetEvent(call->event.get());
+
+  const NTSTATUS st =
+      fn(disk, call->event.get(), nullptr, &call->iosb, &call->iosb,
+         FSCTL_EVENT_WRITE, &call->req, DOKAN_EVENT_INFO_HEADER_SIZE,
+         call->out_buf.ptr, call->out_buf.size);
+  if (st != STATUS_PENDING) {
+    outcome.status = st;
+    outcome.information = call->iosb.information;
+    return outcome;
+  }
+  if (::WaitForSingleObject(call->event.get(), timeout_ms) != WAIT_OBJECT_0) {
+    static_cast<void>(
+        ::CancelIoEx(disk, reinterpret_cast<LPOVERLAPPED>(&call->iosb)));
+    if (::WaitForSingleObject(call->event.get(), kCancelDrainTimeoutMs) !=
+        WAIT_OBJECT_0) {
+      // Abandon the heap-owned buffer if cancellation does not drain in time
+      // so a late kernel completion cannot write into freed memory, matching
+      // RecordAbandonedControlRequest in harness/raw_ioctl.cpp.
+      RecordAbandonedDirectEventWrite();
+      static_cast<void>(call_io->release());
+    }
+    outcome.timed_out = true;
+    outcome.status = STATUS_IO_TIMEOUT;
+    return outcome;
+  }
+  outcome.status = call->iosb.status;
+  outcome.information = call->iosb.information;
+  return outcome;
+}
+
+struct EventWriteRaceBarrier {
+  std::atomic<size_t> ready{0};
+  std::atomic<bool> abort{false};
+  fstest::core::UniqueHandle go;
+
+  EventWriteRaceBarrier() {
+    go.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                            /*bInitialState=*/FALSE, nullptr));
+  }
+  bool valid() const noexcept { return go.valid(); }
+
+  bool WaitUntilReady(size_t expected, DWORD timeout_ms) const noexcept {
+    const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+    while (ready.load(std::memory_order_acquire) < expected) {
+      if (::GetTickCount64() >= deadline) {
+        return false;
+      }
+      WaitBoundedMs(1);
+    }
+    return true;
+  }
+
+  void Release() const noexcept {
+    if (go.valid()) {
+      ::SetEvent(go.get());
+    }
+  }
+};
+
+struct EventWriteBarrierGuard {
+  std::shared_ptr<EventWriteRaceBarrier> barrier;
+  bool released = false;
+
+  ~EventWriteBarrierGuard() {
+    if (!released && barrier != nullptr) {
+      barrier->abort.store(true, std::memory_order_release);
+      barrier->Release();
+    }
+  }
+
+  void ReleaseNow() noexcept {
+    if (!released && barrier != nullptr) {
+      released = true;
+      barrier->Release();
+    }
+  }
+};
+
+struct EventWriteFetchResult {
+  bool alloc_failed = false;
+  bool wait_failed = false;
+  bool aborted = false;
+  FsctlOutcome outcome{};
+  std::unique_ptr<DirectEventWriteCall> call;
+};
+
+void StartEventWriteFetcher(
+    ScopedWorker *worker,
+    const std::shared_ptr<fstest::core::UniqueHandle> &disk,
+    const std::shared_ptr<EventWriteRaceBarrier> &barrier,
+    const std::shared_ptr<EventWriteFetchResult> &result, ULONG64 serial,
+    DWORD out_bytes, DWORD delay_ms, DWORD timeout_ms) {
+  ASSERT_TRUE(worker->Start([disk, barrier, result, serial, out_bytes, delay_ms,
+                             timeout_ms] {
+    result->call = std::make_unique<DirectEventWriteCall>(out_bytes);
+    if (!result->call->valid()) {
+      result->alloc_failed = true;
+      result->call.reset();
+      barrier->ready.fetch_add(1, std::memory_order_release);
+      return;
+    }
+    std::memset(result->call->bytes(), kRejectPoisonByte, out_bytes);
+    barrier->ready.fetch_add(1, std::memory_order_release);
+    if (::WaitForSingleObject(barrier->go.get(), timeout_ms) != WAIT_OBJECT_0) {
+      result->wait_failed = true;
+      return;
+    }
+    if (barrier->abort.load(std::memory_order_acquire)) {
+      result->aborted = true;
+      return;
+    }
+    if (delay_ms > 0) {
+      WaitBoundedMs(delay_ms);
+    }
+    result->outcome =
+        ExecuteDirectEventWrite(disk->get(), serial, &result->call, timeout_ms);
+  }));
+}
+
+struct CapturedStagedWrite {
+  ULONG64 serial = 0;
+  ULONG request_length = 0;
+  LONGLONG byte_offset = 0;
+};
+
+struct LargeEventWritePumpState {
+  fstest::core::UniqueHandle disk;
+  fstest::core::UniqueHandle pump_ready;
+  fstest::core::UniqueHandle write_ready;
+  fstest::core::UniqueHandle create_ready;
+  DWORD self_pid = ::GetCurrentProcessId();
+  DWORD timeout_ms = 0;
+  std::atomic<bool> stop{false};
+  std::atomic<bool> arm_failed{false};
+  std::atomic<NTSTATUS> arm_status{STATUS_SUCCESS};
+  std::mutex mu;
+  std::vector<CapturedStagedWrite> writes;
+  std::wstring hold_create_suffix;
+  ULONG64 held_create_serial = 0;
+  bool create_held = false;
+
+  explicit LargeEventWritePumpState(DWORD timeout) : timeout_ms(timeout) {
+    pump_ready.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    write_ready.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    create_ready.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  }
+
+  bool valid() const noexcept {
+    return pump_ready.valid() && write_ready.valid() && create_ready.valid();
+  }
+
+  void ArmHoldCreate(std::wstring suffix) {
+    std::lock_guard<std::mutex> lock(mu);
+    hold_create_suffix = std::move(suffix);
+    held_create_serial = 0;
+    create_held = false;
+    ::ResetEvent(create_ready.get());
+  }
+
+  ULONG64 ClearHoldCreate() {
+    std::lock_guard<std::mutex> lock(mu);
+    const ULONG64 serial = create_held ? held_create_serial : 0u;
+    hold_create_suffix.clear();
+    held_create_serial = 0;
+    create_held = false;
+    return serial;
+  }
+
+  bool WaitForWrites(size_t count, DWORD wait_ms,
+                     std::vector<CapturedStagedWrite> *out) {
+    const ULONGLONG deadline = ::GetTickCount64() + wait_ms;
+    for (;;) {
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        if (writes.size() >= count) {
+          *out = std::move(writes);
+          writes.clear();
+          ::ResetEvent(write_ready.get());
+          return true;
+        }
+        ::ResetEvent(write_ready.get());
+      }
+      const ULONGLONG now = ::GetTickCount64();
+      if (now >= deadline) {
+        return false;
+      }
+      const DWORD remaining = static_cast<DWORD>(deadline - now);
+      if (::WaitForSingleObject(write_ready.get(), remaining) !=
+          WAIT_OBJECT_0) {
+        return false;
+      }
+    }
+  }
+};
+
+FsctlOutcome SendNoPullEventReply(HANDLE disk, EVENT_INFORMATION reply,
+                                  DWORD timeout_ms) {
+  reply.Length = static_cast<ULONG>(sizeof(EVENT_INFORMATION));
+  reply.Flags |= DOKAN_EVENT_INFO_NO_PULL;
+  const bool is_ok_create =
+      (reply.Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u && reply.Status >= 0;
+  EVENT_CONTEXT orphan_out{};
+  return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &reply,
+                          static_cast<ULONG>(sizeof(EVENT_INFORMATION)),
+                          is_ok_create ? &orphan_out : nullptr,
+                          is_ok_create ? DOKAN_EVENT_CONTEXT_V3_0_SIZE : 0u,
+                          timeout_ms);
+}
+
+FsctlOutcome SendWriteSuccessReply(HANDLE disk, ULONG64 serial,
+                                   LONGLONG byte_offset, DWORD bytes_written,
+                                   DWORD timeout_ms) {
+  EVENT_INFORMATION reply{};
+  reply.SerialNumber = serial;
+  reply.Status = STATUS_SUCCESS;
+  reply.Operation.Write.BytesWritten = bytes_written;
+  reply.Operation.Write.Flags = DOKAN_WRITE_REPLY_HAS_END_OFFSET;
+  reply.Operation.Write.EndOffset.QuadPart =
+      byte_offset + static_cast<LONGLONG>(bytes_written);
+  return SendNoPullEventReply(disk, reply, timeout_ms);
+}
+
+void HandleLargeEventWriteFrame(LargeEventWritePumpState *st,
+                                const EVENT_CONTEXT *ev, ULONG frame_len,
+                                std::vector<EVENT_INFORMATION> *replies) {
+  if (ev->SerialNumber == 0u || ev->MajorFunction == kIrpMjClose ||
+      ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjWrite && ev->ProcessId == st->self_pid &&
+      ev->Operation.Write.RequestLength > 0u &&
+      ev->Operation.Write.BufferLength == kRaceLargeWriteSize) {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->writes.push_back({ev->SerialNumber, ev->Operation.Write.RequestLength,
+                          ev->Operation.Write.ByteOffset.QuadPart});
+    ::SetEvent(st->write_ready.get());
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjCreate && ev->ProcessId == st->self_pid) {
+    std::lock_guard<std::mutex> lock(st->mu);
+    if (!st->hold_create_suffix.empty() && !st->create_held &&
+        CreateEventMatchesSuffix(ev, frame_len, st->hold_create_suffix)) {
+      st->held_create_serial = ev->SerialNumber;
+      st->create_held = true;
+      ::SetEvent(st->create_ready.get());
+      return;
+    }
+  }
+
+  EVENT_INFORMATION reply{};
+  reply.SerialNumber = ev->SerialNumber;
+  if (ev->MajorFunction == kIrpMjCreate) {
+    reply.Status = STATUS_SUCCESS;
+    reply.Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+    reply.Context = 1;
+    reply.Operation.Create.Information = kFileOpened;
+  } else if (ev->MajorFunction == kIrpMjCleanup ||
+             ev->MajorFunction == kIrpMjFlushBuffers) {
+    reply.Status = STATUS_SUCCESS;
+  } else {
+    reply.Status = STATUS_NOT_IMPLEMENTED;
+  }
+  replies->push_back(reply);
+}
+
+void ProcessLargeEventWriteBatch(LargeEventWritePumpState *st,
+                                 const uint8_t *data, ULONG_PTR info_bytes) {
+  const size_t total = static_cast<size_t>(info_bytes);
+  std::vector<EVENT_INFORMATION> replies;
+  size_t off = 0;
+  while (off < total && total - off >= sizeof(EVENT_CONTEXT)) {
+    EVENT_CONTEXT hdr{};
+    std::memcpy(&hdr, data + off, sizeof(hdr));
+    if (hdr.Length < sizeof(EVENT_CONTEXT) || hdr.Length > total - off ||
+        (hdr.Length & 7u) != 0u) {
+      break;
+    }
+    const auto *ev = reinterpret_cast<const EVENT_CONTEXT *>(data + off);
+    HandleLargeEventWriteFrame(st, ev, hdr.Length, &replies);
+    off += hdr.Length;
+  }
+  for (const EVENT_INFORMATION &reply : replies) {
+    static_cast<void>(
+        SendNoPullEventReply(st->disk.get(), reply, st->timeout_ms));
+  }
+}
+
+void RunLargeEventWritePump(
+    const std::shared_ptr<LargeEventWritePumpState> &st) {
+  VirtualBuffer out_buf(EVENT_CONTEXT_MAX_SIZE);
+  if (out_buf.ptr == nullptr) {
+    st->arm_status.store(STATUS_INSUFFICIENT_RESOURCES,
+                         std::memory_order_release);
+    st->arm_failed.store(true, std::memory_order_release);
+    ::SetEvent(st->pump_ready.get());
+    return;
+  }
+  auto *out_bytes = static_cast<uint8_t *>(out_buf.ptr);
+
+  // Arm Vcb->HasEventWait synchronously before signaling pump_ready so the
+  // caller's first file open does not hit the pre-start window.
+  EVENT_INFORMATION arm{};
+  arm.Length = DOKAN_EVENT_INFO_HEADER_SIZE;
+  arm.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
+  const FsctlOutcome arm_res = SendFsctlBounded(
+      st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &arm,
+      DOKAN_EVENT_INFO_HEADER_SIZE, out_bytes, out_buf.size, st->timeout_ms);
+  if (!arm_res.ok()) {
+    st->arm_status.store(arm_res.status, std::memory_order_release);
+    st->arm_failed.store(true, std::memory_order_release);
+    ::SetEvent(st->pump_ready.get());
+    return;
+  }
+  if (arm_res.information > 0u) {
+    ProcessLargeEventWriteBatch(st.get(), out_bytes, arm_res.information);
+  }
+  ::SetEvent(st->pump_ready.get());
+
+  while (!st->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome res =
+        SendFsctlBounded(st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, nullptr,
+                         0u, out_bytes, out_buf.size, st->timeout_ms);
+    if (res.timed_out) {
+      continue;
+    }
+    if (!res.ok()) {
+      return;
+    }
+    if (res.information > 0u) {
+      ProcessLargeEventWriteBatch(st.get(), out_bytes, res.information);
+    }
+  }
+}
+
+// Owns a raw mount and background multi-frame event pump that holds 16 MiB
+// staged IRP_MJ_WRITE stubs while keeping unrelated IRPs flowing. Member order
+// guarantees stop_guard releases the mount before pump joins and before
+// keepalive closes.
+struct LargeEventWriteSession {
+  DWORD timeout_ms;
+  MountSlot slot;
+  SlotAbandonGuard slot_guard;
+  RawDriverSession session;
+  fstest::core::UniqueHandle keepalive;
+  std::shared_ptr<fstest::core::UniqueHandle> fetch_disk;
+  std::shared_ptr<LargeEventWritePumpState> pump_state;
+  ScopedWorker pump;
+  RawSessionStopGuard stop_guard;
+  bool release_attempted = false;
+  bool release_ok = false;
+  bool primary_release_ok = false;
+
+  explicit LargeEventWriteSession(DWORD timeout)
+      : timeout_ms(timeout),
+        slot_guard(&slot),
+        fetch_disk(std::make_shared<fstest::core::UniqueHandle>()),
+        pump_state(std::make_shared<LargeEventWritePumpState>(timeout)),
+        pump(timeout),
+        stop_guard{
+            &session,
+            std::shared_ptr<std::atomic<bool>>(pump_state, &pump_state->stop),
+            timeout} {}
+
+  void Start(bool activate_keepalive) {
+    std::string error;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                              /*gc_interval_ms=*/0, timeout_ms, &error))
+        << error;
+    ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+    const std::wstring disk_path =
+        KernelDeviceToNtPath(session.info().device_name);
+
+    auto pump_disk =
+        OpenNtObject(disk_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+    ASSERT_TRUE(pump_disk.ok())
+        << fstest::core::FormatNtStatus(pump_disk.status);
+    auto opened_fetch =
+        OpenNtObject(disk_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+    ASSERT_TRUE(opened_fetch.ok())
+        << fstest::core::FormatNtStatus(opened_fetch.status);
+    if (activate_keepalive) {
+      auto ka = OpenNtObject(disk_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             /*create_options=*/0);
+      ASSERT_TRUE(ka.ok()) << fstest::core::FormatNtStatus(ka.status);
+      const FsctlOutcome act =
+          SendFsctlBounded(ka.value->get(), FSCTL_ACTIVATE_KEEPALIVE, nullptr,
+                           0u, nullptr, 0u, timeout_ms);
+      ASSERT_TRUE(act.ok()) << fstest::core::FormatNtStatus(act.status);
+      keepalive = std::move(*ka.value);
+    }
+
+    ASSERT_TRUE(pump_state->valid());
+    pump_state->disk = std::move(*pump_disk.value);
+    *fetch_disk = std::move(*opened_fetch.value);
+    ASSERT_TRUE(pump.Start([st = pump_state] { RunLargeEventWritePump(st); }));
+    ASSERT_EQ(::WaitForSingleObject(pump_state->pump_ready.get(), timeout_ms),
+              WAIT_OBJECT_0);
+    ASSERT_FALSE(pump_state->arm_failed.load(std::memory_order_acquire))
+        << fstest::core::FormatNtStatus(
+               pump_state->arm_status.load(std::memory_order_acquire));
+  }
+
+  std::wstring NtFilePath(std::wstring_view name) const {
+    return L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\" +
+           std::wstring(name);
+  }
+
+  void OpenAsyncWriteFile(std::wstring_view name,
+                          fstest::core::UniqueHandle *out) const {
+    auto opened = OpenNtObject(NtFilePath(name), FILE_WRITE_DATA | SYNCHRONIZE,
+                               kShareAll, FILE_NO_INTERMEDIATE_BUFFERING);
+    ASSERT_TRUE(opened.ok()) << fstest::core::FormatNtStatus(opened.status);
+    *out = std::move(*opened.value);
+  }
+
+  void ReleaseMount() {
+    if (release_attempted) {
+      return;
+    }
+    release_attempted = true;
+    pump_state->stop.store(true, std::memory_order_release);
+    bool primary_ok = false;
+    release_ok = session.Release(timeout_ms, &primary_ok);
+    primary_release_ok = primary_ok;
+    // Prevent ~RawSessionStopGuard from calling session.Release() a second time
+    // on the now-inactive session (which returns true and would mask failure).
+    stop_guard.released = true;
+  }
+
+  void Stop() {
+    ReleaseMount();
+    ASSERT_TRUE(pump.Join(timeout_ms));
+    keepalive.reset();
+    EXPECT_TRUE(release_ok);
+    EXPECT_TRUE(primary_release_ok);
+    if (release_ok) {
+      slot_guard.Disarm();
+    }
+    EXPECT_FALSE(slot_guard.is_armed());
+  }
+};
+
+void StartPendingLargeWrite(HANDLE file, AsyncRequest *req, uint64_t offset) {
+  req->Reset(offset);
+  DWORD written = 0;
+  const BOOL ok =
+      ::WriteFile(file, req->buf.ptr, kRaceLargeWriteSize, &written, &req->ov);
+  ASSERT_EQ(ok, FALSE) << "expected 16 MiB write to pend";
+  const DWORD err = ::GetLastError();
+  ASSERT_EQ(err, static_cast<DWORD>(ERROR_IO_PENDING))
+      << fstest::core::FormatWin32Error(err);
+  req->pending = true;
+}
+
+void ExpectRejectedFetchUntouched(const EventWriteFetchResult &res,
+                                  DWORD expected_buf_size) {
+  EXPECT_EQ(res.outcome.information, 0u);
+  ASSERT_NE(res.call, nullptr);
+  EXPECT_TRUE(AllBytesEqual(res.call->bytes(), 0u, expected_buf_size,
+                            kRejectPoisonByte));
+}
+
+void VerifyCompetingFetchResults(
+    const std::vector<std::shared_ptr<EventWriteFetchResult>> &results,
+    const CapturedStagedWrite &cap, const uint8_t *expected_payload,
+    bool allow_cancelled, bool allow_no_such_device,
+    size_t *success_count_out) {
+  size_t successes = 0;
+  for (const auto &res : results) {
+    ASSERT_FALSE(res->alloc_failed);
+    ASSERT_FALSE(res->wait_failed);
+    ASSERT_FALSE(res->aborted);
+    ASSERT_FALSE(res->outcome.timed_out);
+    if (res->outcome.status == STATUS_SUCCESS) {
+      ++successes;
+    }
+  }
+  EXPECT_LE(successes, 1u);
+  for (size_t i = 0; i < results.size(); ++i) {
+    SCOPED_TRACE(i);
+    const EventWriteFetchResult &res = *results[i];
+    const NTSTATUS st = res.outcome.status;
+    if (st == STATUS_SUCCESS) {
+      EXPECT_EQ(res.outcome.information, cap.request_length);
+      ASSERT_NE(res.call, nullptr);
+      EXPECT_TRUE(ValidateStagedWriteFrame(
+          res.call->bytes(), res.call->out_buf.size, cap.serial,
+          cap.request_length, expected_payload, kRaceLargeWriteSize,
+          cap.byte_offset));
+      continue;
+    }
+    const bool valid_dup = (successes == 1u && st == STATUS_INVALID_PARAMETER);
+    const bool valid_cancel = (allow_cancelled && st == STATUS_CANCELLED);
+    const bool valid_gone =
+        (allow_no_such_device && st == STATUS_NO_SUCH_DEVICE);
+    EXPECT_TRUE(valid_dup || valid_cancel || valid_gone)
+        << "unexpected FSCTL_EVENT_WRITE status="
+        << fstest::core::FormatNtStatus(st) << " successes=" << successes;
+    ExpectRejectedFetchUntouched(res, cap.request_length);
+  }
+  if (success_count_out != nullptr) {
+    *success_count_out = successes;
+  }
+}
+
+void ExpectHeaderBoundaryShortEventWrite(HANDLE disk, ULONG64 serial,
+                                         DWORD timeout_ms) {
+  // Probe directly below and at sizeof(EVENT_CONTEXT) (the opportunistic
+  // pre-mapping threshold) and verify both leave the staged payload intact.
+  const DWORD sizes[] = {static_cast<DWORD>(sizeof(EVENT_CONTEXT) - 1u),
+                         static_cast<DWORD>(sizeof(EVENT_CONTEXT))};
+  for (const DWORD sz : sizes) {
+    SCOPED_TRACE(sz);
+    EVENT_INFORMATION req{};
+    req.Length = DOKAN_EVENT_INFO_HEADER_SIZE;
+    req.SerialNumber = serial;
+    std::vector<uint8_t> buf(sz, kRejectPoisonByte);
+    const FsctlOutcome out = SendFsctlBounded(disk, FSCTL_EVENT_WRITE, &req,
+                                              DOKAN_EVENT_INFO_HEADER_SIZE,
+                                              buf.data(), sz, timeout_ms);
+    EXPECT_FALSE(out.timed_out);
+    EXPECT_EQ(out.status, STATUS_INSUFFICIENT_RESOURCES)
+        << fstest::core::FormatNtStatus(out.status);
+    EXPECT_EQ(out.information, 0u);
+    EXPECT_TRUE(AllBytesEqual(buf.data(), 0u, sz, kRejectPoisonByte));
+  }
+}
+
+void RunTwoConcurrentDistinctLargeFetches(LargeEventWriteSession *env,
+                                          HANDLE file, DWORD timeout_ms) {
+  AsyncRequestGuard wr_a{file,
+                         std::make_unique<AsyncRequest>(kRaceLargeWriteSize)};
+  AsyncRequestGuard wr_b{file,
+                         std::make_unique<AsyncRequest>(kRaceLargeWriteSize)};
+  ASSERT_TRUE(wr_a.req->valid() && wr_b.req->valid());
+  FillLargeWritePattern(wr_a.req->bytes(), kRaceLargeWriteSize, 0xA11CEULL);
+  FillLargeWritePattern(wr_b.req->bytes(), kRaceLargeWriteSize, 0xB0B55ULL);
+
+  ASSERT_NO_FATAL_FAILURE(StartPendingLargeWrite(file, wr_a.req.get(), 0u));
+  ASSERT_NO_FATAL_FAILURE(
+      StartPendingLargeWrite(file, wr_b.req.get(), kRaceLargeWriteSize));
+
+  std::vector<CapturedStagedWrite> caps;
+  ASSERT_TRUE(env->pump_state->WaitForWrites(2u, timeout_ms, &caps));
+  ASSERT_EQ(caps.size(), 2u);
+  const CapturedStagedWrite cap_a =
+      (caps[0].byte_offset == 0) ? caps[0] : caps[1];
+  const CapturedStagedWrite cap_b =
+      (caps[0].byte_offset == 0) ? caps[1] : caps[0];
+  ASSERT_EQ(cap_a.byte_offset, 0);
+  ASSERT_EQ(cap_b.byte_offset, static_cast<LONGLONG>(kRaceLargeWriteSize));
+  ASSERT_EQ(cap_a.request_length, kRaceLargeWriteRequestLength);
+  ASSERT_EQ(cap_b.request_length, kRaceLargeWriteRequestLength);
+
+  auto barrier = std::make_shared<EventWriteRaceBarrier>();
+  ASSERT_TRUE(barrier->valid());
+  auto res_a = std::make_shared<EventWriteFetchResult>();
+  auto res_b = std::make_shared<EventWriteFetchResult>();
+  ScopedWorker worker_a(timeout_ms);
+  ScopedWorker worker_b(timeout_ms);
+  EventWriteBarrierGuard barrier_guard{barrier};
+  ASSERT_NO_FATAL_FAILURE(StartEventWriteFetcher(
+      &worker_a, env->fetch_disk, barrier, res_a, cap_a.serial,
+      cap_a.request_length, /*delay_ms=*/0u, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(StartEventWriteFetcher(
+      &worker_b, env->fetch_disk, barrier, res_b, cap_b.serial,
+      cap_b.request_length, /*delay_ms=*/0u, timeout_ms));
+  ASSERT_TRUE(barrier->WaitUntilReady(2u, timeout_ms));
+  barrier_guard.ReleaseNow();
+  ASSERT_TRUE(worker_a.Join(timeout_ms));
+  ASSERT_TRUE(worker_b.Join(timeout_ms));
+
+  size_t ok_a = 0;
+  size_t ok_b = 0;
+  ASSERT_NO_FATAL_FAILURE(VerifyCompetingFetchResults(
+      {res_a}, cap_a, wr_a.req->bytes(), /*allow_cancelled=*/false,
+      /*allow_no_such_device=*/false, &ok_a));
+  ASSERT_NO_FATAL_FAILURE(VerifyCompetingFetchResults(
+      {res_b}, cap_b, wr_b.req->bytes(), /*allow_cancelled=*/false,
+      /*allow_no_such_device=*/false, &ok_b));
+  EXPECT_EQ(ok_a, 1u);
+  EXPECT_EQ(ok_b, 1u);
+
+  const FsctlOutcome rep_a =
+      SendWriteSuccessReply(env->fetch_disk->get(), cap_a.serial,
+                            cap_a.byte_offset, kRaceLargeWriteSize, timeout_ms);
+  const FsctlOutcome rep_b =
+      SendWriteSuccessReply(env->fetch_disk->get(), cap_b.serial,
+                            cap_b.byte_offset, kRaceLargeWriteSize, timeout_ms);
+  EXPECT_TRUE(rep_a.ok()) << fstest::core::FormatNtStatus(rep_a.status);
+  EXPECT_TRUE(rep_b.ok()) << fstest::core::FormatNtStatus(rep_b.status);
+
+  DWORD err_a = ERROR_SUCCESS;
+  DWORD err_b = ERROR_SUCCESS;
+  DWORD bytes_a = 0;
+  DWORD bytes_b = 0;
+  ASSERT_TRUE(
+      WaitOverlappedError(file, wr_a.req.get(), timeout_ms, &err_a, &bytes_a));
+  ASSERT_TRUE(
+      WaitOverlappedError(file, wr_b.req.get(), timeout_ms, &err_b, &bytes_b));
+  EXPECT_EQ(err_a, static_cast<DWORD>(ERROR_SUCCESS));
+  EXPECT_EQ(err_b, static_cast<DWORD>(ERROR_SUCCESS));
+  EXPECT_EQ(bytes_a, kRaceLargeWriteSize);
+  EXPECT_EQ(bytes_b, kRaceLargeWriteSize);
+}
+
+// Verifies concurrent 16 MiB FSCTL_EVENT_WRITE duplicate fetches, unmatched
+// serial probes (both mapped and zero-length), header-boundary short-buffer
+// retries, and parallel distinct 16 MiB fetches while copying outside
+// PendingIrp.ListLock.
+TEST(IoctlSecurityAndBoundsSuite,
+     LargeEventWriteConcurrentDuplicateAndUnmatchedSerial) {
+  const DWORD timeout_ms =
+      std::max(GetTestConfig().timeout_ms, kLargeEventWriteMinTimeoutMs);
+  LargeEventWriteSession env(timeout_ms);
+  ASSERT_NO_FATAL_FAILURE(env.Start(/*activate_keepalive=*/false));
+
+  fstest::core::UniqueHandle file;
+  ASSERT_NO_FATAL_FAILURE(env.OpenAsyncWriteFile(L"large_ew_dup.bin", &file));
+
+  AsyncRequestGuard wr{file.get(),
+                       std::make_unique<AsyncRequest>(kRaceLargeWriteSize)};
+  ASSERT_TRUE(wr.req->valid());
+
+  constexpr size_t kFetchers = 3u;
+  const int rounds = std::clamp(GetTestConfig().iterations, 1, 4);
+  for (int round = 0; round < rounds; ++round) {
+    SCOPED_TRACE(round);
+    FillLargeWritePattern(wr.req->bytes(), kRaceLargeWriteSize,
+                          0x1000ULL + static_cast<uint64_t>(round));
+    ASSERT_NO_FATAL_FAILURE(
+        StartPendingLargeWrite(file.get(), wr.req.get(), /*offset=*/0u));
+
+    std::vector<CapturedStagedWrite> caps;
+    ASSERT_TRUE(env.pump_state->WaitForWrites(1u, timeout_ms, &caps));
+    ASSERT_EQ(caps.size(), 1u);
+    const CapturedStagedWrite cap = caps[0];
+    ASSERT_EQ(cap.request_length, kRaceLargeWriteRequestLength);
+
+    if (round == 0) {
+      ASSERT_NO_FATAL_FAILURE(ExpectHeaderBoundaryShortEventWrite(
+          env.fetch_disk->get(), cap.serial, timeout_ms));
+    }
+
+    auto barrier = std::make_shared<EventWriteRaceBarrier>();
+    ASSERT_TRUE(barrier->valid());
+    std::vector<std::shared_ptr<EventWriteFetchResult>> results;
+    std::vector<ScopedWorker> workers;
+    results.reserve(kFetchers);
+    workers.reserve(kFetchers);
+    for (size_t i = 0; i < kFetchers; ++i) {
+      results.push_back(std::make_shared<EventWriteFetchResult>());
+      workers.emplace_back(timeout_ms);
+    }
+    auto unmatched_res = std::make_shared<EventWriteFetchResult>();
+    ScopedWorker unmatched_worker(timeout_ms);
+    EventWriteBarrierGuard barrier_guard{barrier};
+
+    for (size_t i = 0; i < kFetchers; ++i) {
+      ASSERT_NO_FATAL_FAILURE(StartEventWriteFetcher(
+          &workers[i], env.fetch_disk, barrier, results[i], cap.serial,
+          cap.request_length, /*delay_ms=*/0u, timeout_ms));
+    }
+    const ULONG64 unmatched_serial = (round % 2 == 0)
+                                         ? (cap.serial | (1ULL << 32))
+                                         : (cap.serial + 0x10000ULL);
+    ASSERT_NO_FATAL_FAILURE(StartEventWriteFetcher(
+        &unmatched_worker, env.fetch_disk, barrier, unmatched_res,
+        unmatched_serial, cap.request_length, /*delay_ms=*/0u, timeout_ms));
+
+    ASSERT_TRUE(barrier->WaitUntilReady(kFetchers + 1u, timeout_ms));
+    barrier_guard.ReleaseNow();
+    for (ScopedWorker &w : workers) {
+      ASSERT_TRUE(w.Join(timeout_ms));
+    }
+    ASSERT_TRUE(unmatched_worker.Join(timeout_ms));
+
+    size_t successes = 0;
+    ASSERT_NO_FATAL_FAILURE(VerifyCompetingFetchResults(
+        results, cap, wr.req->bytes(), /*allow_cancelled=*/false,
+        /*allow_no_such_device=*/false, &successes));
+    EXPECT_EQ(successes, 1u);
+
+    ASSERT_FALSE(unmatched_res->alloc_failed);
+    ASSERT_FALSE(unmatched_res->wait_failed);
+    ASSERT_FALSE(unmatched_res->aborted);
+    ASSERT_FALSE(unmatched_res->outcome.timed_out);
+    EXPECT_EQ(unmatched_res->outcome.status, STATUS_CANCELLED)
+        << fstest::core::FormatNtStatus(unmatched_res->outcome.status);
+    ExpectRejectedFetchUntouched(*unmatched_res, cap.request_length);
+
+    // Zero serial with a null output buffer also returns STATUS_CANCELLED.
+    EVENT_INFORMATION zero_req{};
+    zero_req.Length = DOKAN_EVENT_INFO_HEADER_SIZE;
+    zero_req.SerialNumber = 0u;
+    const FsctlOutcome zero_out =
+        SendFsctlBounded(env.fetch_disk->get(), FSCTL_EVENT_WRITE, &zero_req,
+                         DOKAN_EVENT_INFO_HEADER_SIZE, nullptr, 0u, timeout_ms);
+    EXPECT_FALSE(zero_out.timed_out);
+    EXPECT_EQ(zero_out.status, STATUS_CANCELLED)
+        << fstest::core::FormatNtStatus(zero_out.status);
+    EXPECT_EQ(zero_out.information, 0u);
+
+    const FsctlOutcome rep = SendWriteSuccessReply(
+        env.fetch_disk->get(), cap.serial, /*byte_offset=*/0,
+        kRaceLargeWriteSize, timeout_ms);
+    EXPECT_TRUE(rep.ok()) << fstest::core::FormatNtStatus(rep.status);
+
+    DWORD wr_err = ERROR_SUCCESS;
+    DWORD wr_bytes = 0;
+    ASSERT_TRUE(WaitOverlappedError(file.get(), wr.req.get(), timeout_ms,
+                                    &wr_err, &wr_bytes));
+    EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_SUCCESS));
+    EXPECT_EQ(wr_bytes, kRaceLargeWriteSize);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(
+      RunTwoConcurrentDistinctLargeFetches(&env, file.get(), timeout_ms));
+
+  wr.CancelAndDrain();
+  file.reset();
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+}
+
+// Verifies concurrent 16 MiB FSCTL_EVENT_WRITE fetches racing CancelIoEx on
+// the pending IRP_MJ_WRITE preserve payload integrity for any winning fetch,
+// leave rejected output buffers untouched, and complete the write as canceled.
+TEST(IoctlSecurityAndBoundsSuite, LargeEventWriteRacesCancel) {
+  const DWORD timeout_ms =
+      std::max(GetTestConfig().timeout_ms, kLargeEventWriteMinTimeoutMs);
+  LargeEventWriteSession env(timeout_ms);
+  ASSERT_NO_FATAL_FAILURE(env.Start(/*activate_keepalive=*/false));
+
+  fstest::core::UniqueHandle file;
+  ASSERT_NO_FATAL_FAILURE(
+      env.OpenAsyncWriteFile(L"large_ew_cancel.bin", &file));
+
+  AsyncRequestGuard wr{file.get(),
+                       std::make_unique<AsyncRequest>(kRaceLargeWriteSize)};
+  ASSERT_TRUE(wr.req->valid());
+
+  constexpr DWORD kCancelDelaysMs[] = {0u, 0u, 1u, 1u, 3u, 5u};
+  const int rounds = std::clamp(GetTestConfig().iterations, 1, 6);
+  for (int round = 0; round < rounds; ++round) {
+    SCOPED_TRACE(round);
+    FillLargeWritePattern(wr.req->bytes(), kRaceLargeWriteSize,
+                          0x2000ULL + static_cast<uint64_t>(round));
+    ASSERT_NO_FATAL_FAILURE(
+        StartPendingLargeWrite(file.get(), wr.req.get(), /*offset=*/0u));
+
+    std::vector<CapturedStagedWrite> caps;
+    ASSERT_TRUE(env.pump_state->WaitForWrites(1u, timeout_ms, &caps));
+    ASSERT_EQ(caps.size(), 1u);
+    const CapturedStagedWrite cap = caps[0];
+    ASSERT_EQ(cap.request_length, kRaceLargeWriteRequestLength);
+
+    auto barrier = std::make_shared<EventWriteRaceBarrier>();
+    ASSERT_TRUE(barrier->valid());
+    auto res0 = std::make_shared<EventWriteFetchResult>();
+    auto res1 = std::make_shared<EventWriteFetchResult>();
+    ScopedWorker w0(timeout_ms);
+    ScopedWorker w1(timeout_ms);
+    EventWriteBarrierGuard barrier_guard{barrier};
+
+    ASSERT_NO_FATAL_FAILURE(StartEventWriteFetcher(
+        &w0, env.fetch_disk, barrier, res0, cap.serial, cap.request_length,
+        /*delay_ms=*/0u, timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(StartEventWriteFetcher(
+        &w1, env.fetch_disk, barrier, res1, cap.serial, cap.request_length,
+        /*delay_ms=*/0u, timeout_ms));
+    ASSERT_TRUE(barrier->WaitUntilReady(2u, timeout_ms));
+    barrier_guard.ReleaseNow();
+
+    const DWORD cancel_delay = kCancelDelaysMs[static_cast<size_t>(round)];
+    if (cancel_delay > 0u) {
+      WaitBoundedMs(cancel_delay);
+    }
+    const BOOL canceled = ::CancelIoEx(file.get(), &wr.req->ov);
+    const DWORD cancel_err =
+        (canceled != FALSE) ? ERROR_SUCCESS : ::GetLastError();
+    EXPECT_TRUE(canceled != FALSE ||
+                cancel_err == static_cast<DWORD>(ERROR_NOT_FOUND))
+        << fstest::core::FormatWin32Error(cancel_err);
+
+    ASSERT_TRUE(w0.Join(timeout_ms));
+    ASSERT_TRUE(w1.Join(timeout_ms));
+
+    size_t successes = 0;
+    ASSERT_NO_FATAL_FAILURE(VerifyCompetingFetchResults(
+        {res0, res1}, cap, wr.req->bytes(), /*allow_cancelled=*/true,
+        /*allow_no_such_device=*/false, &successes));
+
+    DWORD wr_err = ERROR_SUCCESS;
+    DWORD wr_bytes = kRaceLargeWriteSize;
+    ASSERT_TRUE(WaitOverlappedError(file.get(), wr.req.get(), timeout_ms,
+                                    &wr_err, &wr_bytes));
+    EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED))
+        << fstest::core::FormatWin32Error(wr_err);
+    EXPECT_EQ(wr_bytes, 0u);
+
+    if (successes == 1u) {
+      // A daemon that received the detached payload before cancellation submits
+      // a late reply, which must be harmlessly ignored.
+      const FsctlOutcome late = SendWriteSuccessReply(
+          env.fetch_disk->get(), cap.serial, /*byte_offset=*/0,
+          kRaceLargeWriteSize, timeout_ms);
+      EXPECT_TRUE(late.ok()) << fstest::core::FormatNtStatus(late.status);
+    }
+
+    EVENT_INFORMATION after_req{};
+    after_req.Length = DOKAN_EVENT_INFO_HEADER_SIZE;
+    after_req.SerialNumber = cap.serial;
+    const FsctlOutcome after =
+        SendFsctlBounded(env.fetch_disk->get(), FSCTL_EVENT_WRITE, &after_req,
+                         DOKAN_EVENT_INFO_HEADER_SIZE, nullptr, 0u, timeout_ms);
+    EXPECT_FALSE(after.timed_out);
+    EXPECT_EQ(after.status, STATUS_CANCELLED)
+        << fstest::core::FormatNtStatus(after.status);
+  }
+
+  wr.CancelAndDrain();
+  file.reset();
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+}
+
+struct WakeCreateState {
+  fstest::core::UniqueHandle done;
+  std::atomic<NTSTATUS> status{STATUS_PENDING};
+
+  WakeCreateState() {
+    done.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                              /*bInitialState=*/FALSE, nullptr));
+  }
+  bool valid() const noexcept { return done.valid(); }
+};
+
+// Clears a held wake IRP_MJ_CREATE and sends a fallback STATUS_CANCELLED
+// create reply on early-return unwind so wake_worker never stalls waiting on
+// DokanTimeoutThread before the enclosing session releases.
+struct HeldCreateCleanupGuard {
+  std::shared_ptr<LargeEventWritePumpState> pump_state;
+  std::shared_ptr<fstest::core::UniqueHandle> disk;
+  DWORD timeout_ms = 0;
+  bool active = true;
+
+  ~HeldCreateCleanupGuard() {
+    if (!active || pump_state == nullptr) {
+      return;
+    }
+    const ULONG64 held = pump_state->ClearHoldCreate();
+    if (held != 0u && disk != nullptr && disk->valid()) {
+      EVENT_INFORMATION cancel_reply{};
+      cancel_reply.SerialNumber = held;
+      cancel_reply.Status = STATUS_CANCELLED;
+      cancel_reply.Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+      static_cast<void>(
+          SendNoPullEventReply(disk->get(), cancel_reply, timeout_ms));
+    }
+  }
+
+  void DisarmAndClear() {
+    if (active && pump_state != nullptr) {
+      static_cast<void>(pump_state->ClearHoldCreate());
+    }
+    active = false;
+  }
+};
+
+::testing::AssertionResult CancelWakeCreateUntilDone(HANDLE thread,
+                                                     HANDLE done_event,
+                                                     DWORD timeout_ms) {
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  bool issued = false;
+  while (::GetTickCount64() < deadline) {
+    ::SetLastError(ERROR_SUCCESS);
+    if (::CancelSynchronousIo(thread) != FALSE) {
+      issued = true;
+    } else {
+      const DWORD cancel_err = ::GetLastError();
+      if (cancel_err != ERROR_NOT_FOUND) {
+        return ::testing::AssertionFailure()
+               << "CancelSynchronousIo failed unexpectedly: "
+               << fstest::core::FormatWin32Error(cancel_err);
+      }
+    }
+    const DWORD wait_rc =
+        ::WaitForSingleObject(done_event, /*dwMilliseconds=*/10u);
+    if (wait_rc == WAIT_OBJECT_0) {
+      if (!issued) {
+        return ::testing::AssertionFailure()
+               << "wake IRP_MJ_CREATE completed before CancelSynchronousIo "
+                  "returned TRUE";
+      }
+      return ::testing::AssertionSuccess();
+    }
+    if (wait_rc != WAIT_TIMEOUT) {
+      return ::testing::AssertionFailure()
+             << "WaitForSingleObject failed: "
+             << fstest::core::FormatWin32Error(::GetLastError());
+    }
+  }
+  return ::testing::AssertionFailure()
+         << "Timed out canceling wake IRP_MJ_CREATE (issued="
+         << (issued ? "true" : "false") << ")";
+}
+
+void RunLargeEventWriteTimeoutRound(LargeEventWriteSession *env, HANDLE file,
+                                    AsyncRequest *wr, int round,
+                                    DWORD wake_delay_ms, bool wait_expire_first,
+                                    DWORD timeout_ms) {
+  SCOPED_TRACE(round);
+  FillLargeWritePattern(wr->bytes(), kRaceLargeWriteSize,
+                        0x3000ULL + static_cast<uint64_t>(round));
+  ASSERT_NO_FATAL_FAILURE(StartPendingLargeWrite(file, wr, /*offset=*/0u));
+
+  std::vector<CapturedStagedWrite> caps;
+  ASSERT_TRUE(env->pump_state->WaitForWrites(1u, timeout_ms, &caps));
+  ASSERT_EQ(caps.size(), 1u);
+  const CapturedStagedWrite cap = caps[0];
+  ASSERT_EQ(cap.request_length, kRaceLargeWriteRequestLength);
+
+  // Park a non-destructive IRP_MJ_CREATE so canceling it sets
+  // Dcb->ForceTimeoutEvent and wakes DokanTimeoutThread immediately alongside
+  // FSCTL_EVENT_WRITE instead of waiting a full 5 s sweep interval.
+  const std::wstring wake_name =
+      L"timeout_wake_" + std::to_wstring(round) + L".bin";
+  const std::wstring wake_path = env->NtFilePath(wake_name);
+  auto wake_state = std::make_shared<WakeCreateState>();
+  ASSERT_TRUE(wake_state->valid());
+  env->pump_state->ArmHoldCreate(L"\\" + wake_name);
+  ScopedWorker wake_worker(timeout_ms);
+  HeldCreateCleanupGuard hold_guard{env->pump_state, env->fetch_disk,
+                                    timeout_ms};
+  ASSERT_TRUE(wake_worker.Start([wake_path, wake_state] {
+    const auto opened =
+        OpenNtObject(wake_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                     FILE_SYNCHRONOUS_IO_NONALERT);
+    wake_state->status.store(opened.status, std::memory_order_release);
+    ::SetEvent(wake_state->done.get());
+  }));
+  ASSERT_EQ(
+      ::WaitForSingleObject(env->pump_state->create_ready.get(), timeout_ms),
+      WAIT_OBJECT_0)
+      << "wake IRP_MJ_CREATE was not observed";
+
+  // Shorten the staged write's deadline to 1 ms and let it elapse so the next
+  // DokanTimeoutThread sweep expires it.
+  EVENT_INFORMATION reset_req{};
+  reset_req.Length = DOKAN_EVENT_INFO_HEADER_SIZE;
+  reset_req.SerialNumber = cap.serial;
+  reset_req.Operation.ResetTimeout.Timeout = 1u;
+  const FsctlOutcome reset_out =
+      SendFsctlBounded(env->fetch_disk->get(), FSCTL_RESET_TIMEOUT, &reset_req,
+                       DOKAN_EVENT_INFO_HEADER_SIZE, nullptr, 0u, timeout_ms);
+  ASSERT_TRUE(reset_out.ok()) << fstest::core::FormatNtStatus(reset_out.status);
+  WaitBoundedMs(20u);
+
+  if (wait_expire_first) {
+    ASSERT_TRUE(CancelWakeCreateUntilDone(wake_worker.native_handle(),
+                                          wake_state->done.get(), timeout_ms));
+    DWORD wr_err = ERROR_SUCCESS;
+    DWORD wr_bytes = kRaceLargeWriteSize;
+    ASSERT_TRUE(WaitOverlappedError(file, wr, timeout_ms, &wr_err, &wr_bytes));
+    EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_NO_SYSTEM_RESOURCES))
+        << fstest::core::FormatWin32Error(wr_err);
+    EXPECT_EQ(wr_bytes, 0u);
+
+    auto call = std::make_unique<DirectEventWriteCall>(cap.request_length);
+    ASSERT_TRUE(call->valid());
+    std::memset(call->bytes(), kRejectPoisonByte, cap.request_length);
+    const FsctlOutcome late = ExecuteDirectEventWrite(
+        env->fetch_disk->get(), cap.serial, &call, timeout_ms);
+    EXPECT_FALSE(late.timed_out);
+    EXPECT_EQ(late.status, STATUS_CANCELLED)
+        << fstest::core::FormatNtStatus(late.status);
+    EXPECT_EQ(late.information, 0u);
+    ASSERT_NE(call, nullptr);
+    EXPECT_TRUE(AllBytesEqual(call->bytes(), 0u, cap.request_length,
+                              kRejectPoisonByte));
+  } else {
+    auto barrier = std::make_shared<EventWriteRaceBarrier>();
+    ASSERT_TRUE(barrier->valid());
+    auto res = std::make_shared<EventWriteFetchResult>();
+    ScopedWorker fetcher(timeout_ms);
+    EventWriteBarrierGuard barrier_guard{barrier};
+    ASSERT_NO_FATAL_FAILURE(StartEventWriteFetcher(
+        &fetcher, env->fetch_disk, barrier, res, cap.serial, cap.request_length,
+        /*delay_ms=*/0u, timeout_ms));
+    ASSERT_TRUE(barrier->WaitUntilReady(1u, timeout_ms));
+    barrier_guard.ReleaseNow();
+    if (wake_delay_ms > 0u) {
+      WaitBoundedMs(wake_delay_ms);
+    }
+    const ::testing::AssertionResult cancel_res = CancelWakeCreateUntilDone(
+        wake_worker.native_handle(), wake_state->done.get(), timeout_ms);
+    ASSERT_TRUE(fetcher.Join(timeout_ms));
+    ASSERT_TRUE(cancel_res);
+
+    ASSERT_NO_FATAL_FAILURE(VerifyCompetingFetchResults(
+        {res}, cap, wr->bytes(), /*allow_cancelled=*/true,
+        /*allow_no_such_device=*/false, /*success_count_out=*/nullptr));
+
+    DWORD wr_err = ERROR_SUCCESS;
+    DWORD wr_bytes = kRaceLargeWriteSize;
+    ASSERT_TRUE(WaitOverlappedError(file, wr, timeout_ms, &wr_err, &wr_bytes));
+    EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_NO_SYSTEM_RESOURCES))
+        << fstest::core::FormatWin32Error(wr_err);
+    EXPECT_EQ(wr_bytes, 0u);
+  }
+
+  hold_guard.DisarmAndClear();
+  ASSERT_TRUE(wake_worker.Join(timeout_ms));
+  const NTSTATUS wake_status =
+      wake_state->status.load(std::memory_order_acquire);
+  EXPECT_EQ(wake_status, STATUS_CANCELLED)
+      << fstest::core::FormatNtStatus(wake_status);
+}
+
+// Verifies 16 MiB FSCTL_EVENT_WRITE racing DokanTimeoutThread expiration
+// (with keepalive active so timeout does not trigger unmount) and after
+// expiration, checking payload integrity and stale-fetch rejection (any leaked
+// staged EVENT_CONTEXT surfaces under Driver Verifier pool tracking).
+TEST(IoctlSecurityAndBoundsSuite, LargeEventWriteRacesTimeout) {
+  const DWORD timeout_ms =
+      std::max(GetTestConfig().timeout_ms, kLargeEventWriteMinTimeoutMs);
+  LargeEventWriteSession env(timeout_ms);
+  ASSERT_NO_FATAL_FAILURE(env.Start(/*activate_keepalive=*/true));
+
+  fstest::core::UniqueHandle file;
+  ASSERT_NO_FATAL_FAILURE(
+      env.OpenAsyncWriteFile(L"large_ew_timeout.bin", &file));
+
+  AsyncRequestGuard wr{file.get(),
+                       std::make_unique<AsyncRequest>(kRaceLargeWriteSize)};
+  ASSERT_TRUE(wr.req->valid());
+
+  ASSERT_NO_FATAL_FAILURE(RunLargeEventWriteTimeoutRound(
+      &env, file.get(), wr.req.get(), /*round=*/0, /*wake_delay_ms=*/0u,
+      /*wait_expire_first=*/true, timeout_ms));
+
+  constexpr DWORD kWakeDelaysMs[] = {0u, 1u, 3u};
+  const int race_rounds = std::clamp(GetTestConfig().iterations, 1, 3);
+  for (int i = 0; i < race_rounds; ++i) {
+    ASSERT_NO_FATAL_FAILURE(RunLargeEventWriteTimeoutRound(
+        &env, file.get(), wr.req.get(), i + 1,
+        kWakeDelaysMs[static_cast<size_t>(i)], /*wait_expire_first=*/false,
+        timeout_ms));
+  }
+
+  wr.CancelAndDrain();
+  file.reset();
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+}
+
+// Verifies concurrent 16 MiB FSCTL_EVENT_WRITE fetches racing
+// FSCTL_EVENT_RELEASE unmount across mount-point deletion, ReleasePendingIrp,
+// and RemoveLock drain.
+TEST(IoctlSecurityAndBoundsSuite, LargeEventWriteRacesUnmount) {
+  const DWORD timeout_ms =
+      std::max(GetTestConfig().timeout_ms, kLargeEventWriteMinTimeoutMs);
+  constexpr DWORD kFetchDelaysMs[][2] = {{0u, 0u}, {0u, 2u}, {2u, 5u}};
+  const int rounds = std::clamp(GetTestConfig().iterations, 1, 3);
+  for (int round = 0; round < rounds; ++round) {
+    SCOPED_TRACE(round);
+    LargeEventWriteSession env(timeout_ms);
+    ASSERT_NO_FATAL_FAILURE(env.Start(/*activate_keepalive=*/false));
+
+    fstest::core::UniqueHandle file;
+    ASSERT_NO_FATAL_FAILURE(
+        env.OpenAsyncWriteFile(L"large_ew_unmount.bin", &file));
+
+    AsyncRequestGuard wr{file.get(),
+                         std::make_unique<AsyncRequest>(kRaceLargeWriteSize)};
+    ASSERT_TRUE(wr.req->valid());
+    FillLargeWritePattern(wr.req->bytes(), kRaceLargeWriteSize,
+                          0x4000ULL + static_cast<uint64_t>(round));
+    ASSERT_NO_FATAL_FAILURE(
+        StartPendingLargeWrite(file.get(), wr.req.get(), /*offset=*/0u));
+
+    std::vector<CapturedStagedWrite> caps;
+    ASSERT_TRUE(env.pump_state->WaitForWrites(1u, timeout_ms, &caps));
+    ASSERT_EQ(caps.size(), 1u);
+    const CapturedStagedWrite cap = caps[0];
+    ASSERT_EQ(cap.request_length, kRaceLargeWriteRequestLength);
+
+    auto barrier = std::make_shared<EventWriteRaceBarrier>();
+    ASSERT_TRUE(barrier->valid());
+    auto res0 = std::make_shared<EventWriteFetchResult>();
+    auto res1 = std::make_shared<EventWriteFetchResult>();
+    ScopedWorker w0(timeout_ms);
+    ScopedWorker w1(timeout_ms);
+    EventWriteBarrierGuard barrier_guard{barrier};
+
+    const auto &delays = kFetchDelaysMs[static_cast<size_t>(round)];
+    ASSERT_NO_FATAL_FAILURE(
+        StartEventWriteFetcher(&w0, env.fetch_disk, barrier, res0, cap.serial,
+                               cap.request_length, delays[0], timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(
+        StartEventWriteFetcher(&w1, env.fetch_disk, barrier, res1, cap.serial,
+                               cap.request_length, delays[1], timeout_ms));
+    ASSERT_TRUE(barrier->WaitUntilReady(2u, timeout_ms));
+    barrier_guard.ReleaseNow();
+    env.ReleaseMount();
+
+    ASSERT_TRUE(w0.Join(timeout_ms));
+    ASSERT_TRUE(w1.Join(timeout_ms));
+    EXPECT_TRUE(env.release_ok);
+    EXPECT_TRUE(env.primary_release_ok);
+
+    ASSERT_NO_FATAL_FAILURE(VerifyCompetingFetchResults(
+        {res0, res1}, cap, wr.req->bytes(), /*allow_cancelled=*/true,
+        /*allow_no_such_device=*/true, /*success_count_out=*/nullptr));
+
+    DWORD wr_err = ERROR_SUCCESS;
+    DWORD wr_bytes = kRaceLargeWriteSize;
+    ASSERT_TRUE(WaitOverlappedError(file.get(), wr.req.get(), timeout_ms,
+                                    &wr_err, &wr_bytes));
+    EXPECT_EQ(wr_err, static_cast<DWORD>(ERROR_OPERATION_ABORTED))
+        << fstest::core::FormatWin32Error(wr_err);
+    EXPECT_EQ(wr_bytes, 0u);
+
+    wr.CancelAndDrain();
+    file.reset();
+    ASSERT_NO_FATAL_FAILURE(env.Stop());
+  }
+}
+
 struct GetAccessTokenOnReadState {
   std::atomic<bool> observed{false};
   std::atomic<bool> timed_out{false};
