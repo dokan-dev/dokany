@@ -1852,7 +1852,61 @@ struct PreStartSizingBatch {
   NTSTATUS open_status = STATUS_UNSUCCESSFUL;
   std::vector<PreStartVarQuerySample> vol_samples;
   std::vector<PreStartVarQuerySample> attr_samples;
+  std::vector<PreStartVarQuerySample> size_samples;
+  std::vector<PreStartVarQuerySample> full_size_samples;
 };
+
+void ExpectPreStartFixedSizeSample(const PreStartVarQuerySample &sample,
+                                   bool full_size) {
+  size_t struct_size = sizeof(fstest::nt::FileFsSizeInfo);
+  if (full_size) {
+    struct_size = sizeof(fstest::nt::FileFsFullSizeInfo);
+  }
+  SCOPED_TRACE("full_size=" + std::to_string(full_size ? 1 : 0) +
+               " req_len=" + std::to_string(sample.request_len));
+  if (sample.request_len < struct_size) {
+    // NtQueryVolumeInformationFile rejects short user-mode buffers with
+    // STATUS_INFO_LENGTH_MISMATCH in the I/O Manager before issuing an IRP;
+    // dokan3.sys's STATUS_BUFFER_TOO_SMALL and NULL-SystemBuffer guards cover
+    // direct kernel-mode callers.
+    EXPECT_EQ(sample.status, STATUS_INFO_LENGTH_MISMATCH)
+        << fstest::core::FormatNtStatus(sample.status);
+    EXPECT_EQ(sample.information, 0u);
+    ExpectPoisonTail(sample.bytes, 0u);
+    return;
+  }
+  ASSERT_EQ(sample.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(sample.status);
+  EXPECT_EQ(sample.information, struct_size);
+  ASSERT_GE(sample.bytes.size(), struct_size);
+  constexpr LONGLONG kExpectedTotalUnits =
+      (1024LL * 1024LL * 1024LL) / DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE;
+  constexpr LONGLONG kExpectedFreeUnits =
+      (512LL * 1024LL * 1024LL) / DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE;
+  constexpr ULONG kExpectedSectorsPerUnit = static_cast<ULONG>(
+      DOKAN_DEFAULT_ALLOCATION_UNIT_SIZE / DOKAN_DEFAULT_SECTOR_SIZE);
+  if (full_size) {
+    fstest::nt::FileFsFullSizeInfo info{};
+    std::memcpy(&info, sample.bytes.data(), sizeof(info));
+    EXPECT_EQ(info.total_allocation_units.QuadPart, kExpectedTotalUnits);
+    EXPECT_EQ(info.caller_available_allocation_units.QuadPart,
+              kExpectedFreeUnits);
+    EXPECT_EQ(info.actual_available_allocation_units.QuadPart,
+              kExpectedFreeUnits);
+    EXPECT_EQ(info.sectors_per_allocation_unit, kExpectedSectorsPerUnit);
+    EXPECT_EQ(info.bytes_per_sector,
+              static_cast<ULONG>(DOKAN_DEFAULT_SECTOR_SIZE));
+  } else {
+    fstest::nt::FileFsSizeInfo info{};
+    std::memcpy(&info, sample.bytes.data(), sizeof(info));
+    EXPECT_EQ(info.total_allocation_units.QuadPart, kExpectedTotalUnits);
+    EXPECT_EQ(info.available_allocation_units.QuadPart, kExpectedFreeUnits);
+    EXPECT_EQ(info.sectors_per_allocation_unit, kExpectedSectorsPerUnit);
+    EXPECT_EQ(info.bytes_per_sector,
+              static_cast<ULONG>(DOKAN_DEFAULT_SECTOR_SIZE));
+  }
+  ExpectPoisonTail(sample.bytes, struct_size);
+}
 
 TEST(TeardownAndMountSuite, PreStartVolumeAndAttributeInfoSizingAndZeroing) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
@@ -1887,6 +1941,9 @@ TEST(TeardownAndMountSuite, PreStartVolumeAndAttributeInfoSizingAndZeroing) {
       {22u, STATUS_SUCCESS, 8u},
   };
 
+  static constexpr ULONG kSizeLens[] = {0u, 23u, 24u, 64u};
+  static constexpr ULONG kFullSizeLens[] = {0u, 31u, 32u, 64u};
+
   const std::wstring root_nt =
       L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":\\";
   auto batch = std::make_shared<PreStartSizingBatch>();
@@ -1908,6 +1965,16 @@ TEST(TeardownAndMountSuite, PreStartVolumeAndAttributeInfoSizingAndZeroing) {
           root.value->get(),
           fstest::nt::FsInfoClass::FileFsAttributeInformation, tc.request_len));
     }
+    for (const ULONG len : kSizeLens) {
+      batch->size_samples.push_back(QueryVolumeInfoPoisoned(
+          root.value->get(), fstest::nt::FsInfoClass::FileFsSizeInformation,
+          len));
+    }
+    for (const ULONG len : kFullSizeLens) {
+      batch->full_size_samples.push_back(QueryVolumeInfoPoisoned(
+          root.value->get(), fstest::nt::FsInfoClass::FileFsFullSizeInformation,
+          len));
+    }
   }));
   ASSERT_TRUE(worker.Join(timeout_ms))
       << "Pre-start FileFs* sizing queries deadlocked";
@@ -1922,6 +1989,14 @@ TEST(TeardownAndMountSuite, PreStartVolumeAndAttributeInfoSizingAndZeroing) {
   for (size_t i = 0; i < std::size(kAttrCases); ++i) {
     ExpectAttrInfoSample(batch->attr_samples[i], kAttrCases[i],
                          kPreStartBaseFsAttrs);
+  }
+  ASSERT_EQ(batch->size_samples.size(), std::size(kSizeLens));
+  for (const auto &sample : batch->size_samples) {
+    ExpectPreStartFixedSizeSample(sample, /*full_size=*/false);
+  }
+  ASSERT_EQ(batch->full_size_samples.size(), std::size(kFullSizeLens));
+  for (const auto &sample : batch->full_size_samples) {
+    ExpectPreStartFixedSizeSample(sample, /*full_size=*/true);
   }
 
   bool primary_release = false;

@@ -165,6 +165,7 @@ PVOID PrepareOutputWithSize(_Inout_ PIRP Irp, _In_ ULONG Size,
   PCHAR buffer = GetOutputBuffer(Irp);
   ULONG providedSize = GetProvidedOutputSize(Irp);
   if (buffer == NULL) {
+    Irp->IoStatus.Information = 0;
     return NULL;
   }
   if (providedSize < Size) {

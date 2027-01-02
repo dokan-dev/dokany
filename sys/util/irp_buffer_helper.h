@@ -348,10 +348,12 @@ static inline PEVENT_INFORMATION GetValidatedEventInfoInput(_In_ PIRP Irp) {
 // value to the passed-in Size value, sets that many bytes in the buffer to 0,
 // and returns the buffer.
 //
-// If the buffer is too small, this function optionally sets the IRP's
-// Information value to Size if SetInformationOnFailure is TRUE (some use cases
-// call for the Information to be the actual reserved size, and some call for it
-// to be the requested size, which are only different values when it fails).
+// If the buffer is NULL, this function sets the IRP's Information value to 0
+// and returns NULL. If the buffer is too small, this function sets the IRP's
+// Information value to Size if SetInformationOnFailure is TRUE (or 0 otherwise)
+// and returns NULL (some use cases call for the Information to be the actual
+// reserved size, and some call for it to be the requested size, which are only
+// different values when it fails).
 PVOID PrepareOutputWithSize(_Inout_ PIRP Irp, _In_ ULONG Size,
                             _In_ BOOLEAN SetInformationOnFailure);
 

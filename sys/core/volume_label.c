@@ -133,7 +133,7 @@ DOKAN_CORE_VOL_REPLY_STATUS DokanCoreValidateQueryVolumeReply(
     return DokanCoreVolReplyNoOutput;
   }
   if (kind == DokanCoreVolReplyFixed) {
-    if (is_buffer_overflow || written_len < min_struct_size) {
+    if (is_buffer_overflow || written_len != min_struct_size) {
       return DokanCoreVolReplyInvalid;
     }
     return DokanCoreVolReplyOk;

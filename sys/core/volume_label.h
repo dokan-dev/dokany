@@ -112,7 +112,7 @@ typedef enum _DOKAN_CORE_VOL_REPLY_KIND {
 //   written_len == 0 && caller_buffer_len < min_struct_size` (short-buffer
 //   replies to direct kernel-mode callers).
 // - For `DokanCoreVolReplyFixed`, rejects `is_buffer_overflow` and
-//   `written_len < min_struct_size`.
+//   `written_len != min_struct_size` (requires an exact-size reply).
 // - For variable-length classes, requires `written_len >= min_header_bytes` and
 //   `has_name_len`. On `is_success`, requires even `name_len <= written_len -
 //   min_header_bytes`. On `is_buffer_overflow`, `DokanCoreVolReplyVolumeInfo`

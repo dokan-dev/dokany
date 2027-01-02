@@ -163,6 +163,74 @@ static VOID DokanGetPreStartGeometry(_In_ const DokanDCB *Dcb,
   *OutAllocationUnitSize = allocUnitSize;
 }
 
+static const ULONGLONG kPreStartFreeBytes = 512ULL * 1024ULL * 1024ULL;
+static const ULONGLONG kPreStartTotalBytes = 1024ULL * 1024ULL * 1024ULL;
+
+// Validates and zeroes a fixed-size IRP_MJ_QUERY_VOLUME_INFORMATION output
+// buffer. Checks QueryVolume.Length before SystemBuffer so a short request from
+// a direct kernel-mode caller (where SystemBuffer may be NULL when Length is 0)
+// reports STATUS_BUFFER_TOO_SMALL rather than STATUS_INVALID_PARAMETER. Sets
+// *OutBuffer to non-NULL and IoStatus.Information to RequiredSize only on
+// STATUS_SUCCESS; otherwise sets *OutBuffer to NULL and IoStatus.Information to
+// 0.
+static NTSTATUS DokanPrepareFixedFsOutput(
+    _In_ const REQUEST_CONTEXT *RequestContext, _In_ ULONG RequiredSize,
+    _Outptr_result_maybenull_ PVOID *OutBuffer) {
+  *OutBuffer = NULL;
+  if (RequestContext->IrpSp->Parameters.QueryVolume.Length < RequiredSize) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    return STATUS_BUFFER_TOO_SMALL;
+  }
+  PVOID buffer = PrepareOutputWithSize(RequestContext->Irp, RequiredSize,
+                                       /*SetInformationOnFailure=*/FALSE);
+  if (buffer == NULL) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    return STATUS_INVALID_PARAMETER;
+  }
+  *OutBuffer = buffer;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS DokanQueryPreStartSizeInformation(
+    _Inout_ PREQUEST_CONTEXT RequestContext, _In_ BOOLEAN FullSize) {
+  DOKAN_LOG_FINE_IRP(RequestContext,
+                     "Still no threads for processing available");
+  ULONG requiredSize = (ULONG)sizeof(FILE_FS_SIZE_INFORMATION);
+  if (FullSize) {
+    requiredSize = (ULONG)sizeof(FILE_FS_FULL_SIZE_INFORMATION);
+  }
+  PVOID buffer = NULL;
+  const NTSTATUS status =
+      DokanPrepareFixedFsOutput(RequestContext, requiredSize, &buffer);
+  if (buffer == NULL) {
+    return status;
+  }
+
+  ULONG sectorSize = 0;
+  ULONG allocUnitSize = 0;
+  DokanGetPreStartGeometry(RequestContext->Dcb, &sectorSize, &allocUnitSize);
+  const LONGLONG totalUnits = (LONGLONG)(kPreStartTotalBytes / allocUnitSize);
+  const LONGLONG freeUnits = (LONGLONG)(kPreStartFreeBytes / allocUnitSize);
+  const ULONG sectorsPerUnit = allocUnitSize / sectorSize;
+
+  if (FullSize) {
+    PFILE_FS_FULL_SIZE_INFORMATION sizeInfo =
+        (PFILE_FS_FULL_SIZE_INFORMATION)buffer;
+    sizeInfo->TotalAllocationUnits.QuadPart = totalUnits;
+    sizeInfo->CallerAvailableAllocationUnits.QuadPart = freeUnits;
+    sizeInfo->ActualAvailableAllocationUnits.QuadPart = freeUnits;
+    sizeInfo->SectorsPerAllocationUnit = sectorsPerUnit;
+    sizeInfo->BytesPerSector = sectorSize;
+  } else {
+    PFILE_FS_SIZE_INFORMATION sizeInfo = (PFILE_FS_SIZE_INFORMATION)buffer;
+    sizeInfo->TotalAllocationUnits.QuadPart = totalUnits;
+    sizeInfo->AvailableAllocationUnits.QuadPart = freeUnits;
+    sizeInfo->SectorsPerAllocationUnit = sectorsPerUnit;
+    sizeInfo->BytesPerSector = sectorSize;
+  }
+  return STATUS_SUCCESS;
+}
+
 NTSTATUS
 DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
   NTSTATUS status = STATUS_INVALID_PARAMETER;
@@ -183,9 +251,6 @@ DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
     return STATUS_INVALID_PARAMETER;
   }
 
-  ULONGLONG freeBytesAvailable = 512 * 1024 * 1024;
-  ULONGLONG totalBytes = 1024 * 1024 * 1024;
-
   // TODO: The block below returns hard coded defaults to
   // filter drivers that make requests during mount. We should either
   // eliminate the need for this or pass real defaults in the mount options.
@@ -201,26 +266,8 @@ DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
       if (DokanHasEventWait(RequestContext->Vcb)) {
         break;
       }
-
-      DOKAN_LOG_FINE_IRP(RequestContext, "Still no threads for processing available");
-      PFILE_FS_SIZE_INFORMATION sizeInfo;
-
-      if (!PREPARE_OUTPUT(RequestContext->Irp, sizeInfo,
-                          /*SetInformationOnFailure=*/FALSE)) {
-        return STATUS_BUFFER_OVERFLOW;
-      }
-
-      ULONG sectorSize = 0;
-      ULONG allocUnitSize = 0;
-      DokanGetPreStartGeometry(RequestContext->Dcb, &sectorSize,
-                               &allocUnitSize);
-      sizeInfo->TotalAllocationUnits.QuadPart =
-          (LONGLONG)(totalBytes / allocUnitSize);
-      sizeInfo->AvailableAllocationUnits.QuadPart =
-          (LONGLONG)(freeBytesAvailable / allocUnitSize);
-      sizeInfo->SectorsPerAllocationUnit = allocUnitSize / sectorSize;
-      sizeInfo->BytesPerSector = sectorSize;
-      return STATUS_SUCCESS;
+      return DokanQueryPreStartSizeInformation(RequestContext,
+                                               /*FullSize=*/FALSE);
     }
 
     case FileFsDeviceInformation: {
@@ -255,27 +302,8 @@ DokanDispatchQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
       if (DokanHasEventWait(RequestContext->Vcb)) {
         break;
       }
-
-      DOKAN_LOG_FINE_IRP(RequestContext, "Still no threads for processing available");
-      PFILE_FS_FULL_SIZE_INFORMATION sizeInfo;
-      if (!PREPARE_OUTPUT(RequestContext->Irp, sizeInfo,
-                          /*SetInformationOnFailure=*/FALSE)) {
-        return STATUS_BUFFER_OVERFLOW;
-      }
-
-      ULONG sectorSize = 0;
-      ULONG allocUnitSize = 0;
-      DokanGetPreStartGeometry(RequestContext->Dcb, &sectorSize,
-                               &allocUnitSize);
-      sizeInfo->TotalAllocationUnits.QuadPart =
-          (LONGLONG)(totalBytes / allocUnitSize);
-      sizeInfo->CallerAvailableAllocationUnits.QuadPart =
-          (LONGLONG)(freeBytesAvailable / allocUnitSize);
-      sizeInfo->ActualAvailableAllocationUnits =
-          sizeInfo->CallerAvailableAllocationUnits;
-      sizeInfo->SectorsPerAllocationUnit = allocUnitSize / sectorSize;
-      sizeInfo->BytesPerSector = sectorSize;
-      return STATUS_SUCCESS;
+      return DokanQueryPreStartSizeInformation(RequestContext,
+                                               /*FullSize=*/TRUE);
     }
   }
 
@@ -541,15 +569,80 @@ VOID DokanCompleteQueryVolumeInformation(__in PREQUEST_CONTEXT RequestContext,
   RequestContext->Irp->IoStatus.Status = status;
 }
 
+// Checks mount state and caller authorization for FileFsLabelInformation before
+// validating, allocating, or storing the replacement label. Called before
+// acquiring Dcb->Resource so token queries never run while holding the label
+// lock; the PASSIVE_LEVEL and special-kernel-APC preconditions of
+// DokanIsCallerAuthorizedForRelease are enforced explicitly below. The
+// IsUnmountPendingVcb checks here are best-effort early-outs (matching
+// DokanDispatchMajorFunction's entry gate and DokanRegisterPendingIrp by
+// returning STATUS_NO_SUCH_DEVICE); the open FILE_OBJECT keeps
+// Vcb->OpenFileCount non-zero against DCB teardown, and
+// DokanInstallVolumeLabel re-checks under Dcb->Resource.
+static NTSTATUS DokanAuthorizeSetVolumeLabel(
+    _In_ PREQUEST_CONTEXT RequestContext, _In_ PDokanVCB Vcb,
+    _In_ PDokanDCB Dcb) {
+  if (IsUnmountPendingVcb(Vcb)) {
+    return STATUS_NO_SUCH_DEVICE;
+  }
+  if (RequestContext->Irp->RequestorMode == KernelMode) {
+    return STATUS_SUCCESS;
+  }
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled()) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
+  if (!DokanIsCallerAuthorizedForRelease(RequestContext, Dcb)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Caller is not authorized to set volume label");
+    return STATUS_ACCESS_DENIED;
+  }
+  // Re-check after token queries so a concurrent dismount skips allocating a
+  // replacement label.
+  if (IsUnmountPendingVcb(Vcb)) {
+    return STATUS_NO_SUCH_DEVICE;
+  }
+  return STATUS_SUCCESS;
+}
+
+// Transfers ownership of NewVolumeLabel to Dcb->VolumeLabel under
+// Dcb->Resource, or frees it and returns STATUS_NO_SUCH_DEVICE if unmount began
+// concurrently.
+static NTSTATUS DokanInstallVolumeLabel(_In_ PDokanVCB Vcb, _In_ PDokanDCB Dcb,
+                                        _In_ PWCHAR NewVolumeLabel) {
+  PWCHAR labelToFree = NULL;
+  NTSTATUS status = STATUS_SUCCESS;
+
+  KeEnterCriticalRegion();
+  ExAcquireResourceExclusiveLite(&Dcb->Resource, TRUE);
+  if (IsUnmountPendingVcb(Vcb)) {
+    labelToFree = NewVolumeLabel;
+    status = STATUS_NO_SUCH_DEVICE;
+  } else {
+    labelToFree = Dcb->VolumeLabel;
+    Dcb->VolumeLabel = NewVolumeLabel;
+  }
+  ExReleaseResourceLite(&Dcb->Resource);
+  KeLeaveCriticalRegion();
+
+  if (labelToFree != NULL) {
+    DokanFree(labelToFree);
+  }
+  return status;
+}
+
 NTSTATUS
 DokanDispatchSetVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
   NTSTATUS status = STATUS_INVALID_PARAMETER;
   PVOID buffer;
   FS_INFORMATION_CLASS fsInformationClass;
 
-  if (!RequestContext->Vcb) {
+  RequestContext->Irp->IoStatus.Information = 0;
+
+  PDokanVCB vcb = RequestContext->Vcb;
+  if (vcb == NULL || vcb->Dcb == NULL) {
     return STATUS_INVALID_PARAMETER;
   }
+  PDokanDCB dcb = vcb->Dcb;
 
   buffer = RequestContext->Irp->AssociatedIrp.SystemBuffer;
   fsInformationClass =
@@ -559,6 +652,12 @@ DokanDispatchSetVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
                      DokanGetFsInformationClassStr(fsInformationClass));
   switch (fsInformationClass) {
     case FileFsLabelInformation: {
+      const NTSTATUS authStatus =
+          DokanAuthorizeSetVolumeLabel(RequestContext, vcb, dcb);
+      if (!NT_SUCCESS(authStatus)) {
+        return authStatus;
+      }
+
       const ULONG headerSize =
           FIELD_OFFSET(FILE_FS_LABEL_INFORMATION, VolumeLabel);
       const ULONG inputLength =
@@ -599,16 +698,7 @@ DokanDispatchSetVolumeInformation(__in PREQUEST_CONTEXT RequestContext) {
       DOKAN_LOG_FINE_IRP(RequestContext, "Volume label changing to %ws",
                          newVolumeLabel);
 
-      KeEnterCriticalRegion();
-      ExAcquireResourceExclusiveLite(&RequestContext->Dcb->Resource, TRUE);
-      if (RequestContext->Dcb->VolumeLabel != NULL) {
-        DokanFree(RequestContext->Dcb->VolumeLabel);
-      }
-      RequestContext->Dcb->VolumeLabel = newVolumeLabel;
-      ExReleaseResourceLite(&RequestContext->Dcb->Resource);
-      KeLeaveCriticalRegion();
-
-      return STATUS_SUCCESS;
+      return DokanInstallVolumeLabel(vcb, dcb, newVolumeLabel);
     }
     default:
       DOKAN_LOG_FINE_IRP(RequestContext, "Unsupported FsInfoClass %x",

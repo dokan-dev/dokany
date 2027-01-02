@@ -8215,6 +8215,106 @@ TEST(DokanEventResultSuite, QueryVolumeReplyShortSuccessRejected) {
   }
 }
 
+TEST(DokanEventResultSuite, QueryVolumeReplyOversizedFixedClassRejected) {
+  using fstest::nt::FsInfoClass;
+
+  struct RejectedCase {
+    ScriptedVolumeCase spec;
+    NTSTATUS expected_status;
+  };
+  const std::vector<RejectedCase> rejected = {
+      {{"size_25_in_128_success", FsInfoClass::FileFsSizeInformation, 128u,
+        STATUS_SUCCESS, std::vector<uint8_t>(25u, 0x5Au), 0u},
+       STATUS_INVALID_PARAMETER},
+      {{"size_28_in_128_success", FsInfoClass::FileFsSizeInformation, 128u,
+        STATUS_SUCCESS, std::vector<uint8_t>(28u, 0x5Au), 0u},
+       STATUS_INVALID_PARAMETER},
+      {{"size_128_in_128_success", FsInfoClass::FileFsSizeInformation, 128u,
+        STATUS_SUCCESS, std::vector<uint8_t>(128u, 0x5Au), 0u},
+       STATUS_INVALID_PARAMETER},
+      {{"size_128_in_256_success", FsInfoClass::FileFsSizeInformation, 256u,
+        STATUS_SUCCESS, std::vector<uint8_t>(128u, 0x5Au), 0u},
+       STATUS_INVALID_PARAMETER},
+      {{"size_128_in_128_info_status", FsInfoClass::FileFsSizeInformation, 128u,
+        STATUS_OBJECT_NAME_EXISTS, std::vector<uint8_t>(128u, 0x5Au), 0u},
+       STATUS_INVALID_PARAMETER},
+      {{"size_128_in_24_past_caller", FsInfoClass::FileFsSizeInformation, 24u,
+        STATUS_SUCCESS, std::vector<uint8_t>(128u, 0x5Au), 0u},
+       STATUS_INSUFFICIENT_RESOURCES},
+      {{"full_size_33_in_128_success", FsInfoClass::FileFsFullSizeInformation,
+        128u, STATUS_SUCCESS, std::vector<uint8_t>(33u, 0x5Au), 0u},
+       STATUS_INVALID_PARAMETER},
+      {{"full_size_36_in_128_success", FsInfoClass::FileFsFullSizeInformation,
+        128u, STATUS_SUCCESS, std::vector<uint8_t>(36u, 0x5Au), 0u},
+       STATUS_INVALID_PARAMETER},
+      {{"full_size_128_in_128_success", FsInfoClass::FileFsFullSizeInformation,
+        128u, STATUS_SUCCESS, std::vector<uint8_t>(128u, 0x5Au), 0u},
+       STATUS_INVALID_PARAMETER},
+      {{"full_size_128_in_256_success", FsInfoClass::FileFsFullSizeInformation,
+        256u, STATUS_SUCCESS, std::vector<uint8_t>(128u, 0x5Au), 0u},
+       STATUS_INVALID_PARAMETER},
+      {{"full_size_128_in_32_past_caller",
+        FsInfoClass::FileFsFullSizeInformation, 32u, STATUS_SUCCESS,
+        std::vector<uint8_t>(128u, 0x5Au), 0u},
+       STATUS_INSUFFICIENT_RESOURCES},
+  };
+
+  fstest::nt::FileFsSizeInfo size_info{};
+  size_info.total_allocation_units.QuadPart = 1024;
+  size_info.available_allocation_units.QuadPart = 512;
+  size_info.sectors_per_allocation_unit = 8;
+  size_info.bytes_per_sector = 512;
+
+  fstest::nt::FileFsFullSizeInfo full_size_info{};
+  full_size_info.total_allocation_units.QuadPart = 2048;
+  full_size_info.caller_available_allocation_units.QuadPart = 768;
+  full_size_info.actual_available_allocation_units.QuadPart = 1024;
+  full_size_info.sectors_per_allocation_unit = 8;
+  full_size_info.bytes_per_sector = 512;
+
+  std::vector<ScriptedVolumeCase> cases;
+  cases.reserve(rejected.size() + 2u);
+  for (const RejectedCase &item : rejected) {
+    cases.push_back(item.spec);
+  }
+  // Controls: exact-size fixed-class replies succeed in larger caller buffers
+  // without modifying trailing caller bytes.
+  cases.push_back({"size_24_in_128_exact", FsInfoClass::FileFsSizeInformation,
+                   128u, STATUS_SUCCESS, ToBytes(size_info), 0u});
+  cases.push_back({"full_size_32_in_128_exact",
+                   FsInfoClass::FileFsFullSizeInformation, 128u, STATUS_SUCCESS,
+                   ToBytes(full_size_info), 0u});
+
+  std::vector<VolumeQuerySample> samples;
+  ASSERT_NO_FATAL_FAILURE(RunScriptedVolumeQueries(
+      /*write_protect=*/false, std::nullopt, cases, &samples));
+  for (size_t i = 0; i < rejected.size(); ++i) {
+    ExpectRejectedVolumeSample(rejected[i].spec, samples[i],
+                               rejected[i].expected_status);
+  }
+
+  const VolumeQuerySample &size_ok = samples[rejected.size()];
+  EXPECT_EQ(size_ok.matched_hits, 1u);
+  EXPECT_EQ(size_ok.extra_matches, 0u);
+  ASSERT_EQ(size_ok.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(size_ok.status);
+  EXPECT_EQ(size_ok.information, sizeof(size_info));
+  EXPECT_EQ(std::memcmp(size_ok.bytes.data(), &size_info, sizeof(size_info)),
+            0);
+  ExpectVolPoisonTail(size_ok.bytes, sizeof(size_info));
+
+  const VolumeQuerySample &full_ok = samples[rejected.size() + 1u];
+  EXPECT_EQ(full_ok.matched_hits, 1u);
+  EXPECT_EQ(full_ok.extra_matches, 0u);
+  ASSERT_EQ(full_ok.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(full_ok.status);
+  EXPECT_EQ(full_ok.information, sizeof(full_size_info));
+  EXPECT_EQ(std::memcmp(full_ok.bytes.data(), &full_size_info,
+                        sizeof(full_size_info)),
+            0);
+  ExpectVolPoisonTail(full_ok.bytes, sizeof(full_size_info));
+}
+
 TEST(DokanEventResultSuite, QueryVolumeReplyOversizedOrOddNameLengthRejected) {
   using fstest::nt::FsInfoClass;
   constexpr wchar_t kLabel[] = L"DOKAN";
