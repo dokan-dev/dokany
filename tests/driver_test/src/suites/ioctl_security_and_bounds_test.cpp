@@ -7102,10 +7102,14 @@ void StartEventWriteFetcher(
   }));
 }
 
+constexpr ULONG64 kLargeEwDefaultFileCtx = 1u;
+constexpr ULONG64 kLargeEwMappedFileCtx = 2u;
+
 struct CapturedStagedWrite {
   ULONG64 serial = 0;
   ULONG request_length = 0;
   LONGLONG byte_offset = 0;
+  ULONG buffer_length = 0;
 };
 
 struct LargeEventWritePumpState {
@@ -7118,9 +7122,19 @@ struct LargeEventWritePumpState {
   std::atomic<bool> stop{false};
   std::atomic<bool> arm_failed{false};
   std::atomic<NTSTATUS> arm_status{STATUS_SUCCESS};
+  std::atomic<bool> capture_all_staged_writes{false};
+  std::atomic<bool> auto_complete_inline_writes{false};
+  std::atomic<size_t> staged_paging_writes_seen{0};
+  std::atomic<size_t> inline_paging_writes_seen{0};
+  std::atomic<size_t> paging_write_errors{0};
+  std::atomic<ULONG> max_staged_paging_write_bytes{0};
   std::mutex mu;
   std::vector<CapturedStagedWrite> writes;
   std::wstring hold_create_suffix;
+  std::wstring mapped_file_suffix;
+  LONGLONG mapped_file_size = 0;
+  uint8_t mapped_read_fill = 0x3Cu;
+  uint8_t mapped_expected_write_fill = 0x77u;
   ULONG64 held_create_serial = 0;
   bool create_held = false;
 
@@ -7149,6 +7163,24 @@ struct LargeEventWritePumpState {
     held_create_serial = 0;
     create_held = false;
     return serial;
+  }
+
+  void ConfigureMappedFile(std::wstring suffix, LONGLONG size_bytes,
+                           uint8_t read_fill, uint8_t expected_write_fill) {
+    std::lock_guard<std::mutex> lock(mu);
+    mapped_file_suffix = std::move(suffix);
+    mapped_file_size = size_bytes;
+    mapped_read_fill = read_fill;
+    mapped_expected_write_fill = expected_write_fill;
+    staged_paging_writes_seen.store(0u, std::memory_order_release);
+    inline_paging_writes_seen.store(0u, std::memory_order_release);
+    paging_write_errors.store(0u, std::memory_order_release);
+    max_staged_paging_write_bytes.store(0u, std::memory_order_release);
+  }
+
+  size_t PendingWriteCount() {
+    std::lock_guard<std::mutex> lock(mu);
+    return writes.size();
   }
 
   bool WaitForWrites(size_t count, DWORD wait_ms,
@@ -7205,6 +7237,170 @@ FsctlOutcome SendWriteSuccessReply(HANDLE disk, ULONG64 serial,
   return SendNoPullEventReply(disk, reply, timeout_ms);
 }
 
+FsctlOutcome SendNoPullPayloadReply(HANDLE disk, ULONG64 serial,
+                                    NTSTATUS status, const void *payload,
+                                    ULONG payload_bytes, DWORD timeout_ms) {
+  constexpr size_t kBufOffset = offsetof(EVENT_INFORMATION, Buffer);
+  const size_t total =
+      (std::max)(sizeof(EVENT_INFORMATION),
+                 kBufOffset + static_cast<size_t>(payload_bytes));
+  const size_t word_count = (total + sizeof(uint64_t) - 1u) / sizeof(uint64_t);
+  std::vector<uint64_t> words(word_count, 0u);
+  auto *raw = reinterpret_cast<uint8_t *>(words.data());
+  auto *reply = reinterpret_cast<EVENT_INFORMATION *>(raw);
+  reply->Length = static_cast<ULONG>(total);
+  reply->SerialNumber = serial;
+  reply->Status = status;
+  reply->Flags = DOKAN_EVENT_INFO_NO_PULL;
+  reply->BufferLength = payload_bytes;
+  if (payload_bytes > 0u && payload != nullptr) {
+    std::memcpy(raw + kBufOffset, payload, payload_bytes);
+  }
+  return SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, raw,
+                          static_cast<ULONG>(total), nullptr, 0u, timeout_ms);
+}
+
+void HandleMappedFilePagingWrite(LargeEventWritePumpState *st,
+                                 const EVENT_CONTEXT *ev,
+                                 uint8_t expected_fill) {
+  const ULONG req_len = ev->Operation.Write.RequestLength;
+  const ULONG buf_len = ev->Operation.Write.BufferLength;
+  const LONGLONG offset = ev->Operation.Write.ByteOffset.QuadPart;
+  if (req_len == 0u) {
+    st->inline_paging_writes_seen.fetch_add(1u, std::memory_order_acq_rel);
+    static_cast<void>(SendWriteSuccessReply(st->disk.get(), ev->SerialNumber,
+                                            offset, buf_len, st->timeout_ms));
+    return;
+  }
+
+  auto call = std::make_unique<DirectEventWriteCall>(req_len);
+  bool ok = call->valid();
+  if (ok) {
+    const FsctlOutcome fetch = ExecuteDirectEventWrite(
+        st->disk.get(), ev->SerialNumber, &call, st->timeout_ms);
+    ok = fetch.succeeded_strict() && fetch.information == req_len &&
+         call != nullptr && req_len >= sizeof(EVENT_CONTEXT) &&
+         req_len - sizeof(EVENT_CONTEXT) >= buf_len &&
+         AllBytesEqual(call->bytes(), sizeof(EVENT_CONTEXT),
+                       sizeof(EVENT_CONTEXT) + buf_len, expected_fill);
+  }
+  if (!ok) {
+    st->paging_write_errors.fetch_add(1u, std::memory_order_acq_rel);
+    EVENT_INFORMATION err_reply{};
+    err_reply.SerialNumber = ev->SerialNumber;
+    err_reply.Status = STATUS_UNSUCCESSFUL;
+    static_cast<void>(
+        SendNoPullEventReply(st->disk.get(), err_reply, st->timeout_ms));
+    return;
+  }
+
+  st->staged_paging_writes_seen.fetch_add(1u, std::memory_order_acq_rel);
+  ULONG prev_max =
+      st->max_staged_paging_write_bytes.load(std::memory_order_acquire);
+  while (buf_len > prev_max &&
+         !st->max_staged_paging_write_bytes.compare_exchange_weak(
+             prev_max, buf_len, std::memory_order_acq_rel)) {
+  }
+  static_cast<void>(SendWriteSuccessReply(st->disk.get(), ev->SerialNumber,
+                                          offset, buf_len, st->timeout_ms));
+}
+
+bool TryHandleMappedFileQuery(LargeEventWritePumpState *st,
+                              const EVENT_CONTEXT *ev, LONGLONG file_size) {
+  const ULONG info_class = ev->Operation.File.FileInformationClass;
+  const ULONG out_len = ev->Operation.File.BufferLength;
+  if (info_class ==
+      static_cast<ULONG>(fstest::nt::FileInfoClass::FileStandardInformation)) {
+    fstest::nt::FileStandardInfo info{};
+    if (out_len < sizeof(info)) {
+      static_cast<void>(SendNoPullPayloadReply(st->disk.get(), ev->SerialNumber,
+                                               STATUS_INFO_LENGTH_MISMATCH,
+                                               nullptr, 0u, st->timeout_ms));
+      return true;
+    }
+    info.allocation_size.QuadPart = file_size;
+    info.end_of_file.QuadPart = file_size;
+    info.number_of_links = 1u;
+    info.delete_pending = FALSE;
+    info.directory = FALSE;
+    static_cast<void>(SendNoPullPayloadReply(
+        st->disk.get(), ev->SerialNumber, STATUS_SUCCESS, &info,
+        static_cast<ULONG>(sizeof(info)), st->timeout_ms));
+    return true;
+  }
+  if (info_class ==
+      static_cast<ULONG>(fstest::nt::FileInfoClass::FileBasicInformation)) {
+    fstest::nt::FileBasicInfo info{};
+    if (out_len < sizeof(info)) {
+      static_cast<void>(SendNoPullPayloadReply(st->disk.get(), ev->SerialNumber,
+                                               STATUS_INFO_LENGTH_MISMATCH,
+                                               nullptr, 0u, st->timeout_ms));
+      return true;
+    }
+    info.file_attributes = FILE_ATTRIBUTE_NORMAL;
+    static_cast<void>(SendNoPullPayloadReply(
+        st->disk.get(), ev->SerialNumber, STATUS_SUCCESS, &info,
+        static_cast<ULONG>(sizeof(info)), st->timeout_ms));
+    return true;
+  }
+  return false;
+}
+
+bool TryHandleMappedFileFrame(LargeEventWritePumpState *st,
+                              const EVENT_CONTEXT *ev) {
+  if (ev->Context != kLargeEwMappedFileCtx) {
+    return false;
+  }
+  LONGLONG file_size = 0;
+  uint8_t read_fill = 0;
+  uint8_t expected_write_fill = 0;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    file_size = st->mapped_file_size;
+    read_fill = st->mapped_read_fill;
+    expected_write_fill = st->mapped_expected_write_fill;
+  }
+  if (ev->MajorFunction == kIrpMjQueryInformation) {
+    return TryHandleMappedFileQuery(st, ev, file_size);
+  }
+  if (ev->MajorFunction == kIrpMjRead) {
+    const LONGLONG offset = ev->Operation.Read.ByteOffset.QuadPart;
+    if (offset < 0 || offset >= file_size) {
+      static_cast<void>(SendNoPullPayloadReply(st->disk.get(), ev->SerialNumber,
+                                               STATUS_END_OF_FILE, nullptr, 0u,
+                                               st->timeout_ms));
+      return true;
+    }
+    const LONGLONG avail = file_size - offset;
+    ULONG to_read = ev->Operation.Read.BufferLength;
+    if (static_cast<LONGLONG>(to_read) > avail) {
+      to_read = static_cast<ULONG>(avail);
+    }
+    std::vector<uint8_t> data(to_read, read_fill);
+    static_cast<void>(SendNoPullPayloadReply(st->disk.get(), ev->SerialNumber,
+                                             STATUS_SUCCESS, data.data(),
+                                             to_read, st->timeout_ms));
+    return true;
+  }
+  if (ev->MajorFunction == kIrpMjWrite &&
+      (ev->FileFlags & DOKAN_PAGING_IO) != 0u) {
+    HandleMappedFilePagingWrite(st, ev, expected_write_fill);
+    return true;
+  }
+  return false;
+}
+
+bool ShouldCaptureStagedWrite(const LargeEventWritePumpState *st,
+                              const EVENT_CONTEXT *ev) noexcept {
+  if (ev->MajorFunction != kIrpMjWrite || ev->ProcessId != st->self_pid ||
+      (ev->FileFlags & DOKAN_PAGING_IO) != 0u ||
+      ev->Operation.Write.RequestLength == 0u) {
+    return false;
+  }
+  return st->capture_all_staged_writes.load(std::memory_order_acquire) ||
+         ev->Operation.Write.BufferLength == kRaceLargeWriteSize;
+}
+
 void HandleLargeEventWriteFrame(LargeEventWritePumpState *st,
                                 const EVENT_CONTEXT *ev, ULONG frame_len,
                                 std::vector<EVENT_INFORMATION> *replies) {
@@ -7212,15 +7408,27 @@ void HandleLargeEventWriteFrame(LargeEventWritePumpState *st,
       ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
     return;
   }
-  if (ev->MajorFunction == kIrpMjWrite && ev->ProcessId == st->self_pid &&
-      ev->Operation.Write.RequestLength > 0u &&
-      ev->Operation.Write.BufferLength == kRaceLargeWriteSize) {
+  if (TryHandleMappedFileFrame(st, ev)) {
+    return;
+  }
+  if (ShouldCaptureStagedWrite(st, ev)) {
     std::lock_guard<std::mutex> lock(st->mu);
     st->writes.push_back({ev->SerialNumber, ev->Operation.Write.RequestLength,
-                          ev->Operation.Write.ByteOffset.QuadPart});
+                          ev->Operation.Write.ByteOffset.QuadPart,
+                          ev->Operation.Write.BufferLength});
     ::SetEvent(st->write_ready.get());
     return;
   }
+  if (ev->MajorFunction == kIrpMjWrite && ev->ProcessId == st->self_pid &&
+      ev->Operation.Write.RequestLength == 0u &&
+      st->auto_complete_inline_writes.load(std::memory_order_acquire)) {
+    static_cast<void>(SendWriteSuccessReply(
+        st->disk.get(), ev->SerialNumber,
+        ev->Operation.Write.ByteOffset.QuadPart,
+        ev->Operation.Write.BufferLength, st->timeout_ms));
+    return;
+  }
+  ULONG64 create_ctx = kLargeEwDefaultFileCtx;
   if (ev->MajorFunction == kIrpMjCreate && ev->ProcessId == st->self_pid) {
     std::lock_guard<std::mutex> lock(st->mu);
     if (!st->hold_create_suffix.empty() && !st->create_held &&
@@ -7230,6 +7438,10 @@ void HandleLargeEventWriteFrame(LargeEventWritePumpState *st,
       ::SetEvent(st->create_ready.get());
       return;
     }
+    if (!st->mapped_file_suffix.empty() &&
+        CreateEventMatchesSuffix(ev, frame_len, st->mapped_file_suffix)) {
+      create_ctx = kLargeEwMappedFileCtx;
+    }
   }
 
   EVENT_INFORMATION reply{};
@@ -7237,7 +7449,7 @@ void HandleLargeEventWriteFrame(LargeEventWritePumpState *st,
   if (ev->MajorFunction == kIrpMjCreate) {
     reply.Status = STATUS_SUCCESS;
     reply.Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
-    reply.Context = 1;
+    reply.Context = create_ctx;
     reply.Operation.Create.Information = kFileOpened;
   } else if (ev->MajorFunction == kIrpMjCleanup ||
              ev->MajorFunction == kIrpMjFlushBuffers) {
@@ -25417,6 +25629,979 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
   guard_b.Disarm();
   guard_a.Disarm();
+}
+
+// Defaults matching DOKAN_MAX_STAGED_WRITE_* and
+// DOKAN_STAGED_WRITE_PAGING_RESERVE_BYTES in kernel-only sys/dokan.h.
+constexpr DWORD kExpectedMaxStagedWriteIrpBytes = 64u * 1024u * 1024u;
+constexpr uint64_t kExpectedMaxStagedWriteDcbBytes = 256ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kExpectedMaxStagedWriteGlobalBytes =
+    512ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kExpectedStagedWritePagingReserveBytes =
+    64ULL * 1024ULL * 1024ULL;
+// 64 MiB - 4 KiB leaves room for DRIVER_EVENT_CONTEXT overhead below the 64 MiB
+// per-IRP allocation cap while keeping 4 KiB alignment for unbuffered I/O.
+// Three chunks leave < 12 KiB (< EVENT_CONTEXT_MAX_SIZE) of the 192 MiB
+// non-paging per-DCB ceiling; seven chunks leave < 28 KiB of the 448 MiB
+// non-paging global ceiling.
+constexpr DWORD kStagedBudgetChunkBytes =
+    kExpectedMaxStagedWriteIrpBytes - kBlockSize;
+constexpr DWORD kStagedBudgetProbeBytes = 64u * 1024u;
+constexpr DWORD kInlineBudgetProbeBytes = 16u * 1024u;
+constexpr size_t kStagedBudgetDcbChunks = static_cast<size_t>(
+    (kExpectedMaxStagedWriteDcbBytes - kExpectedStagedWritePagingReserveBytes) /
+    kExpectedMaxStagedWriteIrpBytes);
+constexpr size_t kStagedBudgetGlobalChunks =
+    static_cast<size_t>((kExpectedMaxStagedWriteGlobalBytes -
+                         kExpectedStagedWritePagingReserveBytes) /
+                        kExpectedMaxStagedWriteIrpBytes);
+constexpr uint64_t kStagedBudgetPoolSlackBytes = 2ULL * 1024ULL * 1024ULL;
+constexpr ULONG kStagedBudgetHoldTimeoutMs = 120000u;
+constexpr DWORD kStagedBudgetMinWaitMs = 30000u;
+constexpr DWORD kMappedReserveFileBytes = 1024u * 1024u;
+constexpr uint8_t kMappedReserveReadFill = 0x3Cu;
+constexpr uint8_t kMappedReserveDirtyFill = 0x77u;
+static_assert(kStagedBudgetDcbChunks == 3u);
+static_assert(kStagedBudgetGlobalChunks == 7u);
+static_assert(kStagedBudgetProbeBytes > EVENT_CONTEXT_MAX_SIZE);
+static_assert(kInlineBudgetProbeBytes + sizeof(EVENT_CONTEXT) <=
+              EVENT_CONTEXT_MAX_SIZE);
+
+// Heap-owned asynchronous NtWriteFile state sharing one immutable VirtualBuffer
+// across concurrent writes so 192-448 MiB kernel staging tests use only ~64 MiB
+// of user-mode virtual address space (safe on Win32 WoW64 and 6 GiB VMs).
+struct SharedBufNtWrite {
+  std::shared_ptr<VirtualBuffer> buf;
+  fstest::core::UniqueHandle event;
+  fstest::nt::IoStatusBlock iosb{};
+  bool pending = false;
+
+  explicit SharedBufNtWrite(std::shared_ptr<VirtualBuffer> shared_buf)
+      : buf(std::move(shared_buf)) {
+    event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                               /*bInitialState=*/FALSE, nullptr));
+  }
+
+  bool valid() const noexcept {
+    return buf != nullptr && buf->ptr != nullptr && event.valid();
+  }
+};
+
+struct SharedBufNtWriteGuard {
+  HANDLE file = INVALID_HANDLE_VALUE;
+  std::unique_ptr<SharedBufNtWrite> state;
+
+  SharedBufNtWriteGuard() = default;
+  SharedBufNtWriteGuard(HANDLE target_file,
+                        std::unique_ptr<SharedBufNtWrite> write_state) noexcept
+      : file(target_file), state(std::move(write_state)) {}
+  SharedBufNtWriteGuard(const SharedBufNtWriteGuard &) = delete;
+  SharedBufNtWriteGuard &operator=(const SharedBufNtWriteGuard &) = delete;
+  SharedBufNtWriteGuard(SharedBufNtWriteGuard &&other) noexcept
+      : file(other.file), state(std::move(other.state)) {
+    other.file = INVALID_HANDLE_VALUE;
+  }
+  SharedBufNtWriteGuard &operator=(SharedBufNtWriteGuard &&other) noexcept {
+    if (this != &other) {
+      CancelAndDrain();
+      file = other.file;
+      state = std::move(other.state);
+      other.file = INVALID_HANDLE_VALUE;
+    }
+    return *this;
+  }
+  ~SharedBufNtWriteGuard() { CancelAndDrain(); }
+
+  void CancelAndDrain() noexcept {
+    if (state == nullptr || !state->pending) {
+      return;
+    }
+    if (file != INVALID_HANDLE_VALUE && file != nullptr) {
+      static_cast<void>(
+          ::CancelIoEx(file, reinterpret_cast<LPOVERLAPPED>(&state->iosb)));
+    }
+    if (::WaitForSingleObject(state->event.get(), kCancelDrainTimeoutMs) ==
+        WAIT_OBJECT_0) {
+      state->pending = false;
+      return;
+    }
+    MarkHarnessLeaked();
+    RecordFatalTeardownFailure();
+    std::fprintf(stderr,
+                 "[ioctl_test] NtWriteFile did not drain within %lu ms; "
+                 "abandoning async state to avoid late-completion UAF.\n",
+                 kCancelDrainTimeoutMs);
+    if (IsRunningGtestCase()) {
+      try {
+        ADD_FAILURE() << "[ioctl_test] NtWriteFile did not drain within "
+                      << kCancelDrainTimeoutMs
+                      << " ms; abandoning async state.";
+      } catch (...) {
+      }
+    }
+    static_cast<void>(state.release());
+  }
+};
+
+struct ParkedStagedWrite {
+  SharedBufNtWriteGuard guard;
+  CapturedStagedWrite cap{};
+};
+
+::testing::AssertionResult WaitSharedNtWrite(SharedBufNtWriteGuard *guard,
+                                             DWORD timeout_ms,
+                                             NTSTATUS *status_out,
+                                             ULONG_PTR *info_out) {
+  if (guard == nullptr || guard->state == nullptr) {
+    return ::testing::AssertionFailure() << "null SharedBufNtWriteGuard";
+  }
+  SharedBufNtWrite *st = guard->state.get();
+  if (st->pending) {
+    const DWORD rc = ::WaitForSingleObject(st->event.get(), timeout_ms);
+    if (rc != WAIT_OBJECT_0) {
+      return ::testing::AssertionFailure()
+             << "WaitForSingleObject(NtWriteFile) returned " << rc;
+    }
+    st->pending = false;
+  }
+  *status_out = st->iosb.status;
+  *info_out = st->iosb.information;
+  return ::testing::AssertionSuccess();
+}
+
+void StartSharedNtWrite(HANDLE file,
+                        const std::shared_ptr<VirtualBuffer> &shared_buf,
+                        ULONG length, LONGLONG offset,
+                        SharedBufNtWriteGuard *guard_out,
+                        NTSTATUS *initial_status_out) {
+  const auto write_fn = fstest::core::Ntdll().NtWriteFile;
+  ASSERT_NE(write_fn, nullptr);
+  ASSERT_LE(length, shared_buf->size);
+  auto st = std::make_unique<SharedBufNtWrite>(shared_buf);
+  ASSERT_TRUE(st->valid());
+  st->iosb.status = STATUS_UNSUCCESSFUL;
+  st->iosb.information = ULONG_PTR{0xBEEFu};
+  LARGE_INTEGER li{};
+  li.QuadPart = offset;
+  const NTSTATUS rc =
+      write_fn(file, st->event.get(), nullptr, nullptr, &st->iosb,
+               shared_buf->ptr, length, &li, nullptr);
+  st->pending = (rc == STATUS_PENDING);
+  *guard_out = SharedBufNtWriteGuard(file, std::move(st));
+  *initial_status_out = rc;
+}
+
+void ExpectSharedNtWriteResult(HANDLE file,
+                               const std::shared_ptr<VirtualBuffer> &shared_buf,
+                               ULONG length, LONGLONG offset, DWORD timeout_ms,
+                               NTSTATUS expected_status,
+                               ULONG_PTR expected_info) {
+  SharedBufNtWriteGuard guard;
+  NTSTATUS st = STATUS_UNSUCCESSFUL;
+  ASSERT_NO_FATAL_FAILURE(
+      StartSharedNtWrite(file, shared_buf, length, offset, &guard, &st));
+  const bool was_pending = (st == STATUS_PENDING);
+  ULONG_PTR info = 0u;
+  if (was_pending) {
+    ASSERT_TRUE(WaitSharedNtWrite(&guard, timeout_ms, &st, &info));
+  } else {
+    info = guard.state->iosb.information;
+  }
+  EXPECT_EQ(st, expected_status)
+      << "len=" << length << " got=" << fstest::core::FormatNtStatus(st);
+  // On synchronous NT_ERROR returns the I/O Manager does not overwrite the
+  // caller's UserIosb; check the poisoned IOSB whenever completion was pended
+  // (including under Driver Verifier Force Pending I/O 0x200) or succeeded.
+  if (was_pending || fstest::nt::NtSuccess(st)) {
+    EXPECT_EQ(info, expected_info) << "len=" << length;
+  }
+}
+
+void ResetPendingWriteTimeout(HANDLE disk, ULONG64 serial, ULONG new_timeout_ms,
+                              DWORD fsctl_timeout_ms) {
+  EVENT_INFORMATION req{};
+  req.Length = DOKAN_EVENT_INFO_HEADER_SIZE;
+  req.SerialNumber = serial;
+  req.Operation.ResetTimeout.Timeout = new_timeout_ms;
+  const FsctlOutcome out = SendFsctlBounded(disk, FSCTL_RESET_TIMEOUT, &req,
+                                            DOKAN_EVENT_INFO_HEADER_SIZE,
+                                            nullptr, 0u, fsctl_timeout_ms);
+  ASSERT_TRUE(out.ok()) << fstest::core::FormatNtStatus(out.status);
+}
+
+void ParkStagedWriteChunk(LargeEventWriteSession *env, HANDLE file,
+                          const std::shared_ptr<VirtualBuffer> &shared_buf,
+                          ULONG length, LONGLONG offset, DWORD timeout_ms,
+                          ParkedStagedWrite *out) {
+  NTSTATUS init_st = STATUS_UNSUCCESSFUL;
+  ASSERT_NO_FATAL_FAILURE(StartSharedNtWrite(file, shared_buf, length, offset,
+                                             &out->guard, &init_st));
+  ASSERT_EQ(init_st, STATUS_PENDING)
+      << "expected staged write len=" << length
+      << " to pend, got=" << fstest::core::FormatNtStatus(init_st);
+  std::vector<CapturedStagedWrite> caps;
+  ASSERT_TRUE(env->pump_state->WaitForWrites(1u, timeout_ms, &caps));
+  ASSERT_EQ(caps.size(), 1u);
+  out->cap = caps[0];
+  ASSERT_EQ(out->cap.buffer_length, length);
+  ASSERT_EQ(out->cap.request_length,
+            static_cast<ULONG>(sizeof(EVENT_CONTEXT)) + length);
+  ASSERT_NO_FATAL_FAILURE(
+      ResetPendingWriteTimeout(env->fetch_disk->get(), out->cap.serial,
+                               kStagedBudgetHoldTimeoutMs, timeout_ms));
+}
+
+void CancelParkedStagedWrite(ParkedStagedWrite *parked, DWORD timeout_ms) {
+  ASSERT_NE(parked->guard.state, nullptr);
+  ASSERT_NE(::CancelIoEx(parked->guard.file, reinterpret_cast<LPOVERLAPPED>(
+                                                 &parked->guard.state->iosb)),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  NTSTATUS st = STATUS_SUCCESS;
+  ULONG_PTR info = 1u;
+  ASSERT_TRUE(WaitSharedNtWrite(&parked->guard, timeout_ms, &st, &info));
+  EXPECT_EQ(st, STATUS_CANCELLED) << fstest::core::FormatNtStatus(st);
+  EXPECT_EQ(info, 0u);
+}
+
+void ExpireParkedStagedWrite(LargeEventWriteSession *env,
+                             ParkedStagedWrite *parked,
+                             std::wstring_view wake_name, DWORD timeout_ms) {
+  const std::wstring wake_path = env->NtFilePath(wake_name);
+  auto wake_state = std::make_shared<WakeCreateState>();
+  ASSERT_TRUE(wake_state->valid());
+  env->pump_state->ArmHoldCreate(L"\\" + std::wstring(wake_name));
+  ScopedWorker wake_worker(timeout_ms);
+  HeldCreateCleanupGuard hold_guard{env->pump_state, env->fetch_disk,
+                                    timeout_ms};
+  ASSERT_TRUE(wake_worker.Start([wake_path, wake_state] {
+    const auto opened =
+        OpenNtObject(wake_path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                     FILE_SYNCHRONOUS_IO_NONALERT);
+    wake_state->status.store(opened.status, std::memory_order_release);
+    ::SetEvent(wake_state->done.get());
+  }));
+  ASSERT_EQ(
+      ::WaitForSingleObject(env->pump_state->create_ready.get(), timeout_ms),
+      WAIT_OBJECT_0);
+
+  ASSERT_NO_FATAL_FAILURE(
+      ResetPendingWriteTimeout(env->fetch_disk->get(), parked->cap.serial,
+                               /*new_timeout_ms=*/1u, timeout_ms));
+  WaitBoundedMs(20u);
+  ASSERT_TRUE(CancelWakeCreateUntilDone(wake_worker.native_handle(),
+                                        wake_state->done.get(), timeout_ms));
+
+  NTSTATUS st = STATUS_SUCCESS;
+  ULONG_PTR info = 1u;
+  ASSERT_TRUE(WaitSharedNtWrite(&parked->guard, timeout_ms, &st, &info));
+  EXPECT_EQ(st, STATUS_INSUFFICIENT_RESOURCES)
+      << fstest::core::FormatNtStatus(st);
+  EXPECT_EQ(info, 0u);
+
+  hold_guard.DisarmAndClear();
+  ASSERT_TRUE(wake_worker.Join(timeout_ms));
+  EXPECT_EQ(wake_state->status.load(std::memory_order_acquire),
+            STATUS_CANCELLED);
+}
+
+void FetchAndVerifyParkedStagedWrite(HANDLE fetch_disk,
+                                     const CapturedStagedWrite &cap,
+                                     const uint8_t *expected_payload,
+                                     DWORD timeout_ms) {
+  auto call = std::make_unique<DirectEventWriteCall>(cap.request_length);
+  ASSERT_TRUE(call->valid());
+  const FsctlOutcome out =
+      ExecuteDirectEventWrite(fetch_disk, cap.serial, &call, timeout_ms);
+  ASSERT_TRUE(out.succeeded_strict())
+      << fstest::core::FormatNtStatus(out.status);
+  ASSERT_EQ(out.information, cap.request_length);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(ValidateStagedWriteFrame(
+      call->bytes(), call->out_buf.size, cap.serial, cap.request_length,
+      expected_payload, cap.buffer_length, cap.byte_offset));
+}
+
+void ExpectStagedDokaPoolDelta(const DokaPoolSample &before,
+                               const DokaPoolSample &after, uint64_t min_delta,
+                               uint64_t max_delta, const char *label) {
+#if !defined(_WIN64)
+  static_cast<void>(before);
+  static_cast<void>(after);
+  static_cast<void>(min_delta);
+  static_cast<void>(max_delta);
+  static_cast<void>(label);
+#else
+  // Staged writes are > 32 KiB (> PAGE_SIZE), so Driver Verifier Special Pool
+  // does not divert them away from SystemPoolTagInformation's PoolTrackTable.
+  // Before the first > PAGE_SIZE allocation under Special Pool, DOKA may be
+  // absent from PoolTrackTable (0 bytes).
+  EXPECT_TRUE(before.tag.available)
+      << label << ": " << fstest::core::FormatNtStatus(before.tag.status);
+  EXPECT_TRUE(after.tag.available)
+      << label << ": " << fstest::core::FormatNtStatus(after.tag.status);
+  if (before.tag.available && after.tag.available) {
+    const uint64_t before_used =
+        before.tag.found ? before.tag.non_paged_used : 0u;
+    const uint64_t after_used = after.tag.found ? after.tag.non_paged_used : 0u;
+    ::testing::Test::RecordProperty(std::string("doka_pool_used_") + label,
+                                    std::to_string(after_used));
+    if (min_delta > 0u) {
+      EXPECT_GE(after_used, before_used + min_delta) << label;
+    }
+    EXPECT_LE(after_used, before_used + max_delta) << label;
+  }
+  if (before.verifier.pool_tracking_active) {
+    EXPECT_TRUE(before.verifier.has_pool_stats())
+        << label << " (verifier before): " << before.verifier.detail;
+    EXPECT_TRUE(after.verifier.has_pool_stats())
+        << label << " (verifier after): " << after.verifier.detail;
+    if (before.verifier.has_pool_stats() && after.verifier.has_pool_stats()) {
+      if (min_delta > 0u) {
+        EXPECT_GE(after.verifier.current_np_bytes,
+                  before.verifier.current_np_bytes + min_delta)
+            << label << " (verifier)";
+      }
+      EXPECT_LE(after.verifier.current_np_bytes,
+                before.verifier.current_np_bytes + max_delta)
+          << label << " (verifier)";
+    }
+  }
+#endif
+}
+
+struct MappedReserveFile {
+  fstest::core::UniqueHandle file;
+  fstest::core::UniqueHandle section;
+  UniqueMappedView view;
+
+  void OpenAndFaultIn(LargeEventWriteSession *env, std::wstring_view leaf) {
+    env->pump_state->ConfigureMappedFile(
+        L"\\" + std::wstring(leaf), kMappedReserveFileBytes,
+        kMappedReserveReadFill, kMappedReserveDirtyFill);
+    auto opened = OpenNtObject(
+        env->NtFilePath(leaf),
+        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        kShareAll, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    ASSERT_TRUE(opened.ok()) << fstest::core::FormatNtStatus(opened.status);
+    file = std::move(*opened.value);
+    section.reset(::CreateFileMappingW(file.get(), nullptr, PAGE_READWRITE, 0u,
+                                       kMappedReserveFileBytes, nullptr));
+    ASSERT_TRUE(section.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    view.reset(::MapViewOfFile(section.get(), FILE_MAP_READ | FILE_MAP_WRITE,
+                               0u, 0u, kMappedReserveFileBytes));
+    ASSERT_NE(view.get(), nullptr)
+        << fstest::core::FormatWin32Error(::GetLastError());
+    const auto *bytes = static_cast<const uint8_t *>(view.get());
+    ASSERT_TRUE(AllBytesEqual(bytes, 0u, kMappedReserveFileBytes,
+                              kMappedReserveReadFill));
+  }
+
+  void DirtyAndFlushExpectStaged(LargeEventWriteSession *env) {
+    env->pump_state->staged_paging_writes_seen.store(0u,
+                                                     std::memory_order_release);
+    env->pump_state->inline_paging_writes_seen.store(0u,
+                                                     std::memory_order_release);
+    env->pump_state->paging_write_errors.store(0u, std::memory_order_release);
+    env->pump_state->max_staged_paging_write_bytes.store(
+        0u, std::memory_order_release);
+    std::memset(view.get(), kMappedReserveDirtyFill, kMappedReserveFileBytes);
+    ASSERT_NE(::FlushViewOfFile(view.get(), kMappedReserveFileBytes), FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+    EXPECT_EQ(
+        env->pump_state->paging_write_errors.load(std::memory_order_acquire),
+        0u);
+    EXPECT_GE(env->pump_state->staged_paging_writes_seen.load(
+                  std::memory_order_acquire),
+              1u)
+        << "inline_paging_writes_seen="
+        << env->pump_state->inline_paging_writes_seen.load(
+               std::memory_order_acquire);
+    EXPECT_GT(env->pump_state->max_staged_paging_write_bytes.load(
+                  std::memory_order_acquire) +
+                  static_cast<ULONG>(sizeof(EVENT_CONTEXT)),
+              static_cast<ULONG>(EVENT_CONTEXT_MAX_SIZE));
+  }
+
+  void Close() noexcept {
+    view.reset();
+    section.reset();
+    file.reset();
+  }
+};
+
+FsctlOutcome AckStagedWriteOplockToNone(HANDLE handle, DWORD timeout_ms) {
+  REQUEST_OPLOCK_INPUT_BUFFER ack_in{};
+  ack_in.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+  ack_in.StructureLength = static_cast<WORD>(sizeof(ack_in));
+  ack_in.RequestedOplockLevel = 0u;
+  ack_in.Flags = REQUEST_OPLOCK_INPUT_FLAG_ACK;
+  REQUEST_OPLOCK_OUTPUT_BUFFER ack_out{};
+  return SendFsctlBounded(handle, FSCTL_REQUEST_OPLOCK, &ack_in,
+                          static_cast<ULONG>(sizeof(ack_in)), &ack_out,
+                          static_cast<ULONG>(sizeof(ack_out)), timeout_ms);
+}
+
+struct StagedWriteOplockAckGuard {
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  DWORD timeout_ms = 0;
+  bool acked = false;
+
+  ~StagedWriteOplockAckGuard() {
+    if (!acked && handle != INVALID_HANDLE_VALUE && handle != nullptr) {
+      static_cast<void>(AckStagedWriteOplockToNone(handle, timeout_ms));
+    }
+  }
+};
+
+// Verifies single non-paging writes whose staged DRIVER_EVENT_CONTEXT
+// allocation exceeds DOKAN_MAX_STAGED_WRITE_IRP_BYTES (64 MiB) fail with
+// STATUS_INSUFFICIENT_RESOURCES without staging, while a 64 MiB - 4 KiB write
+// succeeds and returns DOKA pool to baseline.
+TEST(IoctlSecurityAndBoundsSuite,
+     StagedWritePerIrpCapRejectsOversizedNonPagingWrite) {
+  const DWORD timeout_ms =
+      (std::max)(GetTestConfig().timeout_ms, kStagedBudgetMinWaitMs);
+  constexpr DWORD kOversizedBytes =
+      kExpectedMaxStagedWriteIrpBytes + kBlockSize;
+  auto shared_buf = std::make_shared<VirtualBuffer>(kOversizedBytes);
+  ASSERT_NE(shared_buf->ptr, nullptr);
+  const auto *payload = static_cast<const uint8_t *>(shared_buf->ptr);
+  FillLargeWritePattern(static_cast<uint8_t *>(shared_buf->ptr),
+                        kOversizedBytes, 0xB201ULL);
+
+  LargeEventWriteSession env(timeout_ms);
+  env.pump_state->capture_all_staged_writes.store(true,
+                                                  std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(env.Start(/*activate_keepalive=*/true));
+
+  fstest::core::UniqueHandle file;
+  ASSERT_NO_FATAL_FAILURE(env.OpenAsyncWriteFile(L"staged_irp_cap.bin", &file));
+
+  const DokaPoolSample pool_before =
+      QueryDokaPoolSample(/*query_verifier=*/true, timeout_ms);
+  const bool track_dv = pool_before.verifier.pool_tracking_active;
+
+  // 64 MiB + 4 KiB exceeds the per-IRP cap outright; exact 64 MiB payload also
+  // exceeds it once DRIVER_EVENT_CONTEXT header overhead is included.
+  ASSERT_NO_FATAL_FAILURE(ExpectSharedNtWriteResult(
+      file.get(), shared_buf, kOversizedBytes, /*offset=*/0, timeout_ms,
+      STATUS_INSUFFICIENT_RESOURCES, /*expected_info=*/0u));
+  ASSERT_NO_FATAL_FAILURE(ExpectSharedNtWriteResult(
+      file.get(), shared_buf, kExpectedMaxStagedWriteIrpBytes, /*offset=*/0,
+      timeout_ms, STATUS_INSUFFICIENT_RESOURCES, /*expected_info=*/0u));
+  EXPECT_EQ(env.pump_state->PendingWriteCount(), 0u);
+  ExpectStagedDokaPoolDelta(pool_before,
+                            QueryDokaPoolSample(track_dv, timeout_ms), 0u,
+                            kStagedBudgetPoolSlackBytes, "after_reject");
+
+  // Positive boundary control: 64 MiB - 4 KiB fits below the 64 MiB cap.
+  ParkedStagedWrite ok_write;
+  ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+      &env, file.get(), shared_buf, kStagedBudgetChunkBytes, /*offset=*/0,
+      timeout_ms, &ok_write));
+  ASSERT_NO_FATAL_FAILURE(FetchAndVerifyParkedStagedWrite(
+      env.fetch_disk->get(), ok_write.cap, payload, timeout_ms));
+  const FsctlOutcome rep = SendWriteSuccessReply(
+      env.fetch_disk->get(), ok_write.cap.serial, /*byte_offset=*/0,
+      kStagedBudgetChunkBytes, timeout_ms);
+  ASSERT_TRUE(rep.ok()) << fstest::core::FormatNtStatus(rep.status);
+  NTSTATUS st = STATUS_UNSUCCESSFUL;
+  ULONG_PTR info = 0u;
+  ASSERT_TRUE(WaitSharedNtWrite(&ok_write.guard, timeout_ms, &st, &info));
+  EXPECT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
+  EXPECT_EQ(info, kStagedBudgetChunkBytes);
+
+  ExpectStagedDokaPoolDelta(pool_before,
+                            QueryDokaPoolSample(track_dv, timeout_ms), 0u,
+                            kStagedBudgetPoolSlackBytes, "after_ok");
+  file.reset();
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+}
+
+// Verifies concurrent unfetched large writes enforce the per-DCB non-paging
+// staged-write ceiling (192 MiB = 256 MiB - 64 MiB paging reserve) while
+// keeping inline writes flowing, and refund StagedWriteBytes and DOKA pool
+// exactly once across FSCTL_EVENT_WRITE, cancel, timeout, reply-without-fetch,
+// and unmount.
+TEST(IoctlSecurityAndBoundsSuite, StagedWritePerDcbCapAndRefundPaths) {
+  const DWORD timeout_ms =
+      (std::max)(GetTestConfig().timeout_ms, kStagedBudgetMinWaitMs);
+  auto shared_buf = std::make_shared<VirtualBuffer>(kStagedBudgetChunkBytes);
+  ASSERT_NE(shared_buf->ptr, nullptr);
+  const auto *payload = static_cast<const uint8_t *>(shared_buf->ptr);
+  FillLargeWritePattern(static_cast<uint8_t *>(shared_buf->ptr),
+                        kStagedBudgetChunkBytes, 0xB202ULL);
+
+  LargeEventWriteSession env(timeout_ms);
+  env.pump_state->capture_all_staged_writes.store(true,
+                                                  std::memory_order_release);
+  env.pump_state->auto_complete_inline_writes.store(true,
+                                                    std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(env.Start(/*activate_keepalive=*/true));
+
+  fstest::core::UniqueHandle file;
+  ASSERT_NO_FATAL_FAILURE(env.OpenAsyncWriteFile(L"staged_dcb_cap.bin", &file));
+
+  const DokaPoolSample pool_before =
+      QueryDokaPoolSample(/*query_verifier=*/true, timeout_ms);
+  const bool track_dv = pool_before.verifier.pool_tracking_active;
+
+  std::array<ParkedStagedWrite, kStagedBudgetDcbChunks> slots;
+  for (size_t i = 0; i < slots.size(); ++i) {
+    const LONGLONG off =
+        static_cast<LONGLONG>(i) * kExpectedMaxStagedWriteIrpBytes;
+    ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(&env, file.get(), shared_buf,
+                                                 kStagedBudgetChunkBytes, off,
+                                                 timeout_ms, &slots[i]));
+  }
+
+  const uint64_t expected_full =
+      static_cast<uint64_t>(kStagedBudgetDcbChunks) * kStagedBudgetChunkBytes;
+  const uint64_t full_cap = static_cast<uint64_t>(kStagedBudgetDcbChunks) *
+                            kExpectedMaxStagedWriteIrpBytes;
+  ExpectStagedDokaPoolDelta(pool_before,
+                            QueryDokaPoolSample(track_dv, timeout_ms),
+                            expected_full - kStagedBudgetPoolSlackBytes,
+                            full_cap + kStagedBudgetPoolSlackBytes, "dcb_full");
+
+  auto expect_dcb_full = [&]() {
+    ASSERT_NO_FATAL_FAILURE(ExpectSharedNtWriteResult(
+        file.get(), shared_buf, kStagedBudgetProbeBytes, /*offset=*/0,
+        timeout_ms, STATUS_INSUFFICIENT_RESOURCES, /*expected_info=*/0u));
+    EXPECT_EQ(env.pump_state->PendingWriteCount(), 0u);
+  };
+  ASSERT_NO_FATAL_FAILURE(expect_dcb_full());
+
+  // Inline writes (<= EVENT_CONTEXT_MAX_SIZE) bypass the staged-write budget.
+  ASSERT_NO_FATAL_FAILURE(ExpectSharedNtWriteResult(
+      file.get(), shared_buf, kInlineBudgetProbeBytes, /*offset=*/0, timeout_ms,
+      STATUS_SUCCESS, kInlineBudgetProbeBytes));
+
+  // 1. FSCTL_EVENT_WRITE refunds before the write IRP reply; replying afterward
+  // must not refund a second time.
+  ParkedStagedWrite fetched = std::move(slots[0]);
+  ASSERT_NO_FATAL_FAILURE(FetchAndVerifyParkedStagedWrite(
+      env.fetch_disk->get(), fetched.cap, payload, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+      &env, file.get(), shared_buf, kStagedBudgetChunkBytes, /*offset=*/0,
+      timeout_ms, &slots[0]));
+  ASSERT_NO_FATAL_FAILURE(expect_dcb_full());
+  const FsctlOutcome fetched_rep = SendWriteSuccessReply(
+      env.fetch_disk->get(), fetched.cap.serial, fetched.cap.byte_offset,
+      fetched.cap.buffer_length, timeout_ms);
+  ASSERT_TRUE(fetched_rep.ok())
+      << fstest::core::FormatNtStatus(fetched_rep.status);
+  NTSTATUS st = STATUS_UNSUCCESSFUL;
+  ULONG_PTR info = 0u;
+  ASSERT_TRUE(WaitSharedNtWrite(&fetched.guard, timeout_ms, &st, &info));
+  EXPECT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
+  EXPECT_EQ(info, kStagedBudgetChunkBytes);
+  ASSERT_NO_FATAL_FAILURE(expect_dcb_full());
+
+  // 2. CancelIoEx refunds once.
+  ASSERT_NO_FATAL_FAILURE(CancelParkedStagedWrite(&slots[1], timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+      &env, file.get(), shared_buf, kStagedBudgetChunkBytes, /*offset=*/0,
+      timeout_ms, &slots[1]));
+  ASSERT_NO_FATAL_FAILURE(expect_dcb_full());
+
+  // 3. DokanTimeoutThread expiration refunds once.
+  ASSERT_NO_FATAL_FAILURE(ExpireParkedStagedWrite(
+      &env, &slots[2], L"staged_budget_wake_0.bin", timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+      &env, file.get(), shared_buf, kStagedBudgetChunkBytes, /*offset=*/0,
+      timeout_ms, &slots[2]));
+  ASSERT_NO_FATAL_FAILURE(expect_dcb_full());
+
+  // 4. Completing a staged write without FSCTL_EVENT_WRITE refunds once.
+  EVENT_INFORMATION err_reply{};
+  err_reply.SerialNumber = slots[0].cap.serial;
+  err_reply.Status = STATUS_DISK_FULL;
+  const FsctlOutcome err_out =
+      SendNoPullEventReply(env.fetch_disk->get(), err_reply, timeout_ms);
+  ASSERT_TRUE(err_out.ok()) << fstest::core::FormatNtStatus(err_out.status);
+  ASSERT_TRUE(WaitSharedNtWrite(&slots[0].guard, timeout_ms, &st, &info));
+  EXPECT_EQ(st, STATUS_DISK_FULL) << fstest::core::FormatNtStatus(st);
+  EXPECT_EQ(info, 0u);
+  ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+      &env, file.get(), shared_buf, kStagedBudgetChunkBytes, /*offset=*/0,
+      timeout_ms, &slots[0]));
+  ASSERT_NO_FATAL_FAILURE(expect_dcb_full());
+
+  // Drain all 3 slots (fetch+reply, cancel, timeout) and confirm DOKA pool
+  // returns to baseline while the mount stays live.
+  ASSERT_NO_FATAL_FAILURE(FetchAndVerifyParkedStagedWrite(
+      env.fetch_disk->get(), slots[0].cap, payload, timeout_ms));
+  ASSERT_TRUE(SendWriteSuccessReply(env.fetch_disk->get(), slots[0].cap.serial,
+                                    slots[0].cap.byte_offset,
+                                    slots[0].cap.buffer_length, timeout_ms)
+                  .ok());
+  ASSERT_TRUE(WaitSharedNtWrite(&slots[0].guard, timeout_ms, &st, &info));
+  EXPECT_EQ(st, STATUS_SUCCESS);
+  ASSERT_NO_FATAL_FAILURE(CancelParkedStagedWrite(&slots[1], timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(ExpireParkedStagedWrite(
+      &env, &slots[2], L"staged_budget_wake_1.bin", timeout_ms));
+  ExpectStagedDokaPoolDelta(pool_before,
+                            QueryDokaPoolSample(track_dv, timeout_ms), 0u,
+                            kStagedBudgetPoolSlackBytes, "dcb_drained");
+
+  // 5. Re-fill and unmount with all 3 staged writes still unfetched.
+  for (size_t i = 0; i < slots.size(); ++i) {
+    ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+        &env, file.get(), shared_buf, kStagedBudgetChunkBytes, /*offset=*/0,
+        timeout_ms, &slots[i]));
+  }
+  env.ReleaseMount();
+  for (ParkedStagedWrite &slot : slots) {
+    ASSERT_TRUE(WaitSharedNtWrite(&slot.guard, timeout_ms, &st, &info));
+    EXPECT_EQ(st, STATUS_CANCELLED) << fstest::core::FormatNtStatus(st);
+    EXPECT_EQ(info, 0u);
+  }
+  file.reset();
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+  ExpectStagedDokaPoolDelta(pool_before,
+                            QueryDokaPoolSample(track_dv, timeout_ms), 0u,
+                            kStagedBudgetPoolSlackBytes, "dcb_unmounted");
+}
+
+// Verifies the global non-paging staged-write ceiling (448 MiB = 512 MiB -
+// 64 MiB paging reserve) across three mounts, verifies per-DCB rollback when
+// the global reservation fails, verifies a staged IRP_PAGING_IO flush still
+// succeeds using the 64 MiB reserve while both per-DCB and global ceilings are
+// full, and verifies global refund on unmount.
+TEST(IoctlSecurityAndBoundsSuite, StagedWriteGlobalCapAcrossMountsAndRollback) {
+  const DWORD timeout_ms =
+      (std::max)(GetTestConfig().timeout_ms, kStagedBudgetMinWaitMs);
+  auto shared_buf = std::make_shared<VirtualBuffer>(kStagedBudgetChunkBytes);
+  ASSERT_NE(shared_buf->ptr, nullptr);
+  FillLargeWritePattern(static_cast<uint8_t *>(shared_buf->ptr),
+                        kStagedBudgetChunkBytes, 0xB203ULL);
+
+  const DokaPoolSample pool_before =
+      QueryDokaPoolSample(/*query_verifier=*/true, timeout_ms);
+  const bool track_dv = pool_before.verifier.pool_tracking_active;
+
+  LargeEventWriteSession env0(timeout_ms);
+  LargeEventWriteSession env1(timeout_ms);
+  LargeEventWriteSession env2(timeout_ms);
+  LargeEventWriteSession *envs[] = {&env0, &env1, &env2};
+  for (LargeEventWriteSession *env : envs) {
+    env->pump_state->capture_all_staged_writes.store(true,
+                                                     std::memory_order_release);
+    ASSERT_NO_FATAL_FAILURE(env->Start(/*activate_keepalive=*/true));
+  }
+
+  MappedReserveFile mapped;
+  ASSERT_NO_FATAL_FAILURE(
+      mapped.OpenAndFaultIn(&env0, L"global_paging_reserve.bin"));
+
+  fstest::core::UniqueHandle file0;
+  fstest::core::UniqueHandle file1;
+  fstest::core::UniqueHandle file2;
+  ASSERT_NO_FATAL_FAILURE(env0.OpenAsyncWriteFile(L"g0.bin", &file0));
+  ASSERT_NO_FATAL_FAILURE(env1.OpenAsyncWriteFile(L"g1.bin", &file1));
+  ASSERT_NO_FATAL_FAILURE(env2.OpenAsyncWriteFile(L"g2.bin", &file2));
+
+  std::array<ParkedStagedWrite, kStagedBudgetDcbChunks> m0;
+  std::array<ParkedStagedWrite, kStagedBudgetDcbChunks> m1;
+  std::array<ParkedStagedWrite, kStagedBudgetDcbChunks> m2;
+  for (size_t i = 0; i < kStagedBudgetDcbChunks; ++i) {
+    ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+        &env0, file0.get(), shared_buf, kStagedBudgetChunkBytes, /*offset=*/0,
+        timeout_ms, &m0[i]));
+    ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+        &env1, file1.get(), shared_buf, kStagedBudgetChunkBytes, /*offset=*/0,
+        timeout_ms, &m1[i]));
+  }
+  ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+      &env2, file2.get(), shared_buf, kStagedBudgetChunkBytes, /*offset=*/0,
+      timeout_ms, &m2[0]));
+
+  // Mount 2 has ~128 MiB of per-DCB headroom left, but 7 chunks fill the
+  // 448 MiB global non-paging ceiling; the probe must fail and roll back
+  // mount 2's per-DCB reservation.
+  ASSERT_NO_FATAL_FAILURE(ExpectSharedNtWriteResult(
+      file2.get(), shared_buf, kStagedBudgetProbeBytes, /*offset=*/0,
+      timeout_ms, STATUS_INSUFFICIENT_RESOURCES, /*expected_info=*/0u));
+  EXPECT_EQ(env2.pump_state->PendingWriteCount(), 0u);
+
+  // Both mount 0's per-DCB ceiling (192 MiB) and the global ceiling (448 MiB)
+  // are full; a staged IRP_PAGING_IO flush must still succeed via the reserve
+  // and refund its full charge (no over-refund and no retained charge).
+  ASSERT_NO_FATAL_FAILURE(mapped.DirtyAndFlushExpectStaged(&env0));
+  mapped.Close();
+  ASSERT_NO_FATAL_FAILURE(ExpectSharedNtWriteResult(
+      file2.get(), shared_buf, kStagedBudgetProbeBytes, /*offset=*/0,
+      timeout_ms, STATUS_INSUFFICIENT_RESOURCES, /*expected_info=*/0u));
+  // Replacing m0[0] leaves < 12 KiB per-DCB and < 28 KiB global headroom
+  // (both < EVENT_CONTEXT_MAX_SIZE), so any leaked staged paging-write charge
+  // rejects the replacement even in Release builds.
+  ASSERT_NO_FATAL_FAILURE(CancelParkedStagedWrite(&m0[0], timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+      &env0, file0.get(), shared_buf, kStagedBudgetChunkBytes, /*offset=*/0,
+      timeout_ms, &m0[0]));
+
+  // Unmount mount 0 to refund its 3 chunks globally; mount 2 must then accept
+  // 2 more full chunks (which would fail if the rejected 64 KiB probe had
+  // leaked into mount 2's Dcb->StagedWriteBytes).
+  env0.ReleaseMount();
+  for (ParkedStagedWrite &slot : m0) {
+    NTSTATUS st = STATUS_SUCCESS;
+    ULONG_PTR info = 1u;
+    ASSERT_TRUE(WaitSharedNtWrite(&slot.guard, timeout_ms, &st, &info));
+    EXPECT_EQ(st, STATUS_CANCELLED);
+    EXPECT_EQ(info, 0u);
+  }
+  file0.reset();
+  ASSERT_NO_FATAL_FAILURE(env0.Stop());
+
+  ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+      &env2, file2.get(), shared_buf, kStagedBudgetChunkBytes, /*offset=*/0,
+      timeout_ms, &m2[1]));
+  ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+      &env2, file2.get(), shared_buf, kStagedBudgetChunkBytes, /*offset=*/0,
+      timeout_ms, &m2[2]));
+  ASSERT_NO_FATAL_FAILURE(ExpectSharedNtWriteResult(
+      file2.get(), shared_buf, kStagedBudgetProbeBytes, /*offset=*/0,
+      timeout_ms, STATUS_INSUFFICIENT_RESOURCES, /*expected_info=*/0u));
+
+  // Park a 7th full chunk on a fresh mount (leaving < 28 KiB of the 448 MiB
+  // global ceiling) to verify all 3 of mount 0's chunks refunded globally on
+  // unmount without over-refunding.
+  {
+    LargeEventWriteSession env3(timeout_ms);
+    env3.pump_state->capture_all_staged_writes.store(true,
+                                                     std::memory_order_release);
+    ASSERT_NO_FATAL_FAILURE(env3.Start(/*activate_keepalive=*/true));
+    fstest::core::UniqueHandle file3;
+    ASSERT_NO_FATAL_FAILURE(env3.OpenAsyncWriteFile(L"g3.bin", &file3));
+    ParkedStagedWrite m3_0;
+    ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+        &env3, file3.get(), shared_buf, kStagedBudgetChunkBytes, /*offset=*/0,
+        timeout_ms, &m3_0));
+    ASSERT_NO_FATAL_FAILURE(ExpectSharedNtWriteResult(
+        file3.get(), shared_buf, kStagedBudgetProbeBytes, /*offset=*/0,
+        timeout_ms, STATUS_INSUFFICIENT_RESOURCES, /*expected_info=*/0u));
+    ASSERT_NO_FATAL_FAILURE(CancelParkedStagedWrite(&m3_0, timeout_ms));
+    file3.reset();
+    ASSERT_NO_FATAL_FAILURE(env3.Stop());
+  }
+
+  for (size_t i = 0; i < kStagedBudgetDcbChunks; ++i) {
+    ASSERT_NO_FATAL_FAILURE(CancelParkedStagedWrite(&m1[i], timeout_ms));
+    ASSERT_NO_FATAL_FAILURE(CancelParkedStagedWrite(&m2[i], timeout_ms));
+  }
+  file1.reset();
+  file2.reset();
+  ASSERT_NO_FATAL_FAILURE(env1.Stop());
+  ASSERT_NO_FATAL_FAILURE(env2.Stop());
+  ExpectStagedDokaPoolDelta(pool_before,
+                            QueryDokaPoolSample(track_dv, timeout_ms), 0u,
+                            kStagedBudgetPoolSlackBytes, "global_after");
+}
+
+// Verifies an MDL-backed large write blocked behind an unacknowledged R|W
+// oplock break does not allocate staged DOKA pool or consume StagedWriteBytes,
+// cancels cleanly while parked, and re-dispatches with intact payload once the
+// oplock break is acknowledged.
+TEST(IoctlSecurityAndBoundsSuite,
+     StagedWriteBlockedOnOplockDoesNotPinPoolAndRetries) {
+  constexpr DWORD kOplockRw =
+      OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE;
+  const DWORD timeout_ms =
+      (std::max)(GetTestConfig().timeout_ms, kStagedBudgetMinWaitMs);
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  auto shared_buf = std::make_shared<VirtualBuffer>(kStagedBudgetChunkBytes);
+  ASSERT_NE(shared_buf->ptr, nullptr);
+  const auto *payload = static_cast<const uint8_t *>(shared_buf->ptr);
+  FillLargeWritePattern(static_cast<uint8_t *>(shared_buf->ptr),
+                        kStagedBudgetChunkBytes, 0xB204ULL);
+
+  LargeEventWriteSession env(timeout_ms);
+  env.pump_state->capture_all_staged_writes.store(true,
+                                                  std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(env.Start(/*activate_keepalive=*/true));
+
+  const std::wstring oplock_path = env.NtFilePath(L"oplock_staged.bin");
+  auto holder_res = OpenNtObject(
+      oplock_path,
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      kShareAll, FILE_NON_DIRECTORY_FILE);
+  ASSERT_TRUE(holder_res.ok())
+      << fstest::core::FormatNtStatus(holder_res.status);
+  fstest::core::UniqueHandle holder = std::move(*holder_res.value);
+
+  AsyncRequestGuard rw_guard;
+  ASSERT_TRUE(StartPendingOplockRequest(holder.get(), kOplockRw, &rw_guard));
+
+  auto peer_res = OpenNtObject(
+      oplock_path,
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      kShareAll,
+      FILE_NON_DIRECTORY_FILE | FILE_NO_INTERMEDIATE_BUFFERING |
+          fstest::nt::kFileCompleteIfOplocked);
+  ASSERT_TRUE(peer_res.ok()) << fstest::core::FormatNtStatus(peer_res.status);
+  fstest::core::UniqueHandle peer = std::move(*peer_res.value);
+
+  DWORD break_err = ERROR_SUCCESS;
+  DWORD break_bytes = 0u;
+  ASSERT_TRUE(WaitOverlappedError(holder.get(), rw_guard.req.get(), timeout_ms,
+                                  &break_err, &break_bytes));
+  ASSERT_EQ(break_err, ERROR_SUCCESS)
+      << fstest::core::FormatWin32Error(break_err);
+  ASSERT_GE(break_bytes, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
+  REQUEST_OPLOCK_OUTPUT_BUFFER break_out{};
+  std::memcpy(&break_out, rw_guard.req->buf.ptr, sizeof(break_out));
+  ASSERT_NE(break_out.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED, 0u);
+  StagedWriteOplockAckGuard ack_guard{holder.get(), timeout_ms, false};
+
+  fstest::core::UniqueHandle other;
+  ASSERT_NO_FATAL_FAILURE(env.OpenAsyncWriteFile(L"oplock_other.bin", &other));
+
+  const DokaPoolSample pool_before =
+      QueryDokaPoolSample(/*query_verifier=*/true, timeout_ms);
+  const bool track_dv = pool_before.verifier.pool_tracking_active;
+
+  // 1. Cancel a 64 MiB - 4 KiB write while parked on the unacknowledged break.
+  {
+    ParkedStagedWrite cancel_wr;
+    NTSTATUS init_st = STATUS_UNSUCCESSFUL;
+    ASSERT_NO_FATAL_FAILURE(
+        StartSharedNtWrite(peer.get(), shared_buf, kStagedBudgetChunkBytes,
+                           /*offset=*/0, &cancel_wr.guard, &init_st));
+    ASSERT_EQ(init_st, STATUS_PENDING) << fstest::core::FormatNtStatus(init_st);
+    EXPECT_EQ(::WaitForSingleObject(cancel_wr.guard.state->event.get(), neg_ms),
+              WAIT_TIMEOUT);
+    EXPECT_EQ(env.pump_state->PendingWriteCount(), 0u);
+    ExpectStagedDokaPoolDelta(
+        pool_before, QueryDokaPoolSample(track_dv, timeout_ms), 0u,
+        kStagedBudgetPoolSlackBytes, "oplock_parked_cancel");
+    ASSERT_NO_FATAL_FAILURE(CancelParkedStagedWrite(&cancel_wr, timeout_ms));
+    EXPECT_EQ(env.pump_state->PendingWriteCount(), 0u);
+  }
+
+  // 2. Park a second 64 MiB - 4 KiB write, prove the full 192 MiB per-DCB
+  // budget remains available to other.bin, then ACK the break and verify the
+  // retried write stages and transfers intact.
+  SharedBufNtWriteGuard resume_wr;
+  NTSTATUS init_st = STATUS_UNSUCCESSFUL;
+  ASSERT_NO_FATAL_FAILURE(
+      StartSharedNtWrite(peer.get(), shared_buf, kStagedBudgetChunkBytes,
+                         /*offset=*/0, &resume_wr, &init_st));
+  ASSERT_EQ(init_st, STATUS_PENDING) << fstest::core::FormatNtStatus(init_st);
+  EXPECT_EQ(::WaitForSingleObject(resume_wr.state->event.get(), neg_ms),
+            WAIT_TIMEOUT);
+  EXPECT_EQ(env.pump_state->PendingWriteCount(), 0u);
+  ExpectStagedDokaPoolDelta(
+      pool_before, QueryDokaPoolSample(track_dv, timeout_ms), 0u,
+      kStagedBudgetPoolSlackBytes, "oplock_parked_resume");
+
+  {
+    std::array<ParkedStagedWrite, kStagedBudgetDcbChunks> other_slots;
+    for (size_t i = 0; i < other_slots.size(); ++i) {
+      ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+          &env, other.get(), shared_buf, kStagedBudgetChunkBytes, /*offset=*/0,
+          timeout_ms, &other_slots[i]));
+    }
+    for (ParkedStagedWrite &slot : other_slots) {
+      ASSERT_NO_FATAL_FAILURE(CancelParkedStagedWrite(&slot, timeout_ms));
+    }
+  }
+
+  const FsctlOutcome ack = AckStagedWriteOplockToNone(holder.get(), timeout_ms);
+  ack_guard.acked = true;
+  ASSERT_TRUE(ack.ok()) << fstest::core::FormatNtStatus(ack.status);
+
+  std::vector<CapturedStagedWrite> caps;
+  ASSERT_TRUE(env.pump_state->WaitForWrites(1u, timeout_ms, &caps));
+  ASSERT_EQ(caps.size(), 1u);
+  ASSERT_EQ(caps[0].buffer_length, kStagedBudgetChunkBytes);
+  ASSERT_NO_FATAL_FAILURE(FetchAndVerifyParkedStagedWrite(
+      env.fetch_disk->get(), caps[0], payload, timeout_ms));
+  ASSERT_TRUE(SendWriteSuccessReply(env.fetch_disk->get(), caps[0].serial,
+                                    caps[0].byte_offset, caps[0].buffer_length,
+                                    timeout_ms)
+                  .ok());
+
+  NTSTATUS st = STATUS_UNSUCCESSFUL;
+  ULONG_PTR info = 0u;
+  ASSERT_TRUE(WaitSharedNtWrite(&resume_wr, timeout_ms, &st, &info));
+  EXPECT_EQ(st, STATUS_SUCCESS) << fstest::core::FormatNtStatus(st);
+  EXPECT_EQ(info, kStagedBudgetChunkBytes);
+
+  ExpectStagedDokaPoolDelta(pool_before,
+                            QueryDokaPoolSample(track_dv, timeout_ms), 0u,
+                            kStagedBudgetPoolSlackBytes, "oplock_after");
+  other.reset();
+  peer.reset();
+  holder.reset();
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+}
+
+// Verifies a staged (> EVENT_CONTEXT_MAX_SIZE) IRP_PAGING_IO write from
+// FlushViewOfFile succeeds using DOKAN_STAGED_WRITE_PAGING_RESERVE_BYTES while
+// the mount's normal non-paging staged-write ceiling is full, without
+// perturbing the held non-paging budget accounting.
+TEST(IoctlSecurityAndBoundsSuite,
+     StagedPagingWriteUsesReserveWhenNormalBudgetFull) {
+  const DWORD timeout_ms =
+      (std::max)(GetTestConfig().timeout_ms, kStagedBudgetMinWaitMs);
+  auto shared_buf = std::make_shared<VirtualBuffer>(kStagedBudgetChunkBytes);
+  ASSERT_NE(shared_buf->ptr, nullptr);
+  FillLargeWritePattern(static_cast<uint8_t *>(shared_buf->ptr),
+                        kStagedBudgetChunkBytes, 0xB205ULL);
+
+  LargeEventWriteSession env(timeout_ms);
+  env.pump_state->capture_all_staged_writes.store(true,
+                                                  std::memory_order_release);
+  ASSERT_NO_FATAL_FAILURE(env.Start(/*activate_keepalive=*/true));
+
+  MappedReserveFile mapped;
+  ASSERT_NO_FATAL_FAILURE(
+      mapped.OpenAndFaultIn(&env, L"dcb_paging_reserve.bin"));
+
+  fstest::core::UniqueHandle fill_file;
+  ASSERT_NO_FATAL_FAILURE(
+      env.OpenAsyncWriteFile(L"dcb_paging_fill.bin", &fill_file));
+
+  const DokaPoolSample pool_before =
+      QueryDokaPoolSample(/*query_verifier=*/true, timeout_ms);
+  const bool track_dv = pool_before.verifier.pool_tracking_active;
+
+  std::array<ParkedStagedWrite, kStagedBudgetDcbChunks> slots;
+  for (size_t i = 0; i < slots.size(); ++i) {
+    ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+        &env, fill_file.get(), shared_buf, kStagedBudgetChunkBytes,
+        /*offset=*/0, timeout_ms, &slots[i]));
+  }
+  ASSERT_NO_FATAL_FAILURE(ExpectSharedNtWriteResult(
+      fill_file.get(), shared_buf, kStagedBudgetProbeBytes, /*offset=*/0,
+      timeout_ms, STATUS_INSUFFICIENT_RESOURCES, /*expected_info=*/0u));
+
+  ASSERT_NO_FATAL_FAILURE(mapped.DirtyAndFlushExpectStaged(&env));
+
+  // Normal non-paging budget must remain full after the paging write refunds
+  // (no over-refund), and replacing one full chunk (leaving < 12 KiB <
+  // EVENT_CONTEXT_MAX_SIZE below 192 MiB) proves the staged paging-write
+  // charge was actually refunded in Release builds.
+  ASSERT_NO_FATAL_FAILURE(ExpectSharedNtWriteResult(
+      fill_file.get(), shared_buf, kStagedBudgetProbeBytes, /*offset=*/0,
+      timeout_ms, STATUS_INSUFFICIENT_RESOURCES, /*expected_info=*/0u));
+  mapped.Close();
+  ASSERT_NO_FATAL_FAILURE(CancelParkedStagedWrite(&slots[0], timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(ParkStagedWriteChunk(
+      &env, fill_file.get(), shared_buf, kStagedBudgetChunkBytes, /*offset=*/0,
+      timeout_ms, &slots[0]));
+  for (ParkedStagedWrite &slot : slots) {
+    ASSERT_NO_FATAL_FAILURE(CancelParkedStagedWrite(&slot, timeout_ms));
+  }
+  ExpectStagedDokaPoolDelta(pool_before,
+                            QueryDokaPoolSample(track_dv, timeout_ms), 0u,
+                            kStagedBudgetPoolSlackBytes, "paging_after");
+  fill_file.reset();
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
 }
 
 struct RawLogMountGuard {

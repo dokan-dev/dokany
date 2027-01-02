@@ -640,6 +640,7 @@ Return Value:
   if (deviceObject != NULL) {
     PDOKAN_GLOBAL dokanGlobal = deviceObject->DeviceExtension;
     DokanScanForDismountedVcb(dokanGlobal);
+    ASSERT(ReadAcquire64(&dokanGlobal->StagedWriteBytes) == 0);
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
     if (ReadAcquire(&dokanGlobal->UnloadState) == DglGlobalDevicesDeleted) {
       ASSERT(ReadAcquire(&dokanGlobal->ActiveWorkItems) == 0);

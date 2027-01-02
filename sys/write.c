@@ -24,26 +24,57 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "util/irp_buffer_helper.h"
 #include "core/irp_math.h"
 
+_Static_assert((EVENT_CONTEXT_MAX_SIZE & 7u) == 0u,
+               "EVENT_CONTEXT_MAX_SIZE must be 8-byte aligned so raw and "
+               "aligned lengths agree on the staged-write threshold");
+
+typedef struct _DOKAN_WRITE_PLAN {
+  ULONG WriteLength;
+  ULONG EventLength;
+  SIZE_T StagedAllocBytes;
+  LARGE_INTEGER ByteOffset;
+  BOOLEAN FromUserBuffer;
+  BOOLEAN WriteToEof;
+  BOOLEAN IsPagingIo;
+  BOOLEAN IsNonCached;
+  BOOLEAN IsSynchronousIo;
+  BOOLEAN UseOplockRetry;
+} DOKAN_WRITE_PLAN;
+
+// Validates the write source buffer without mapping system PTEs so oversized or
+// oplock-parked MDL-backed writes do not consume system VA before staging.
 static _Must_inspect_result_ NTSTATUS
-DokanResolveWriteBuffer(_In_ const IRP *Irp, _In_ ULONG WriteLength,
-                        _Outptr_result_nullonfailure_ PVOID *OutBuffer,
-                        _Out_ PBOOLEAN OutFromUserBuffer) {
-  *OutBuffer = NULL;
+DokanValidateWriteBuffer(_In_ const IRP *Irp, _In_ ULONG WriteLength,
+                         _Out_ PBOOLEAN OutFromUserBuffer) {
   *OutFromUserBuffer = FALSE;
   if (Irp->MdlAddress != NULL) {
-    return DokanMapSingleMdl(Irp->MdlAddress, WriteLength, OutBuffer);
+    return DokanHasSingleMdlSpan(Irp->MdlAddress, WriteLength)
+               ? STATUS_SUCCESS
+               : STATUS_INVALID_PARAMETER;
   }
   // Do not call DokanAllocateMdl here: it locks pages with IoWriteAccess and
   // would reject read-only source buffers.
   if (Irp->UserBuffer == NULL) {
-    if (Irp->RequestorMode != KernelMode) {
-      return STATUS_INVALID_USER_BUFFER;
-    }
-    return STATUS_INVALID_PARAMETER;
+    return (Irp->RequestorMode != KernelMode) ? STATUS_INVALID_USER_BUFFER
+                                              : STATUS_INVALID_PARAMETER;
   }
-  *OutBuffer = Irp->UserBuffer;
   *OutFromUserBuffer = TRUE;
   return STATUS_SUCCESS;
+}
+
+static _IRQL_requires_max_(DISPATCH_LEVEL) _Must_inspect_result_ NTSTATUS
+    DokanMapWriteBuffer(_In_ const IRP *Irp, _In_ ULONG WriteLength,
+                        _In_ BOOLEAN FromUserBuffer,
+                        _Outptr_result_nullonfailure_ PVOID *OutBuffer) {
+  *OutBuffer = NULL;
+  if (FromUserBuffer) {
+    if (Irp->UserBuffer == NULL) {
+      return STATUS_INVALID_PARAMETER;
+    }
+    *OutBuffer = Irp->UserBuffer;
+    return STATUS_SUCCESS;
+  }
+  return DokanMapSingleMdl(Irp->MdlAddress, WriteLength, OutBuffer);
 }
 
 static _IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ NTSTATUS
@@ -111,274 +142,559 @@ _IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ BOOLEAN
   return FsRtlCheckLockForWriteAccess(&Fcb->FileLock, irp);
 }
 
+typedef struct _DOKAN_STAGED_WRITE_OPLOCK_CONTEXT {
+  PEVENT_CONTEXT Event;
+  PEVENT_CONTEXT Stub;
+} DOKAN_STAGED_WRITE_OPLOCK_CONTEXT;
+
+// Non-paged PostIrpRoutine for the post-staging UseOplockRetry re-check.
+// FsRtlCheckOplock invokes this synchronously on the caller's thread before
+// queueing Irp or exposing it to ACK/cancel, so detaching and freeing the
+// staged contexts here (while the stack-local context is still live) refunds
+// StagedWriteBytes before a fast retry on NotificationThread or a
+// STATUS_CANCELLED completion can run, without ever overshooting the pool cap.
+static VOID DokanPrePostStagedWriteIrp(_In_opt_ PVOID Context, _In_ PIRP Irp) {
+  DokanPrePostIrp(NULL, Irp);
+  DOKAN_STAGED_WRITE_OPLOCK_CONTEXT *staged =
+      (DOKAN_STAGED_WRITE_OPLOCK_CONTEXT *)Context;
+  if (staged == NULL) {
+    return;
+  }
+  PEVENT_CONTEXT stub = staged->Stub;
+  PEVENT_CONTEXT event = staged->Event;
+  staged->Stub = NULL;
+  staged->Event = NULL;
+  if (stub != NULL) {
+    DokanFreeEventContext(stub);
+  }
+  if (event != NULL) {
+    DokanFreeEventContext(event);
+  }
+}
+
+// Non-paged completion wrapper paired with DokanPrePostStagedWriteIrp. Context
+// is DokanSubmitNonPagingWrite's stack-local DOKAN_STAGED_WRITE_OPLOCK_CONTEXT,
+// valid only during the synchronous PostIrpRoutine call; never dereference it
+// here and resolve DeviceObject from the current IRP stack location instead
+// (matching DokanOplockComplete and DokanPrePostIrp).
+static VOID DokanRetryStagedWriteAfterOplockBreak(_In_opt_ PVOID Context,
+                                                  _In_ PIRP Irp) {
+  UNREFERENCED_PARAMETER(Context);
+  if (Irp == NULL) {
+    DOKAN_LOG("NULL Irp received");
+    return;
+  }
+  DokanRetryIrpAfterOplockBreak(IoGetCurrentIrpStackLocation(Irp)->DeviceObject,
+                                Irp);
+}
+
 static _IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ NTSTATUS
-    DokanCheckWriteOplockAndLock(__in const REQUEST_CONTEXT *RequestContext,
-                                 __in PDokanFCB Fcb,
-                                 __in PEVENT_CONTEXT NotifyContext,
-                                 __in LARGE_INTEGER ResolvedOffset,
-                                 __in BOOLEAN WriteToEof) {
+    DokanCheckWriteOplockAndLock(
+        _In_ const REQUEST_CONTEXT *RequestContext, _Inout_ PDokanFCB Fcb,
+        _In_ PVOID OplockContext,
+        _In_ POPLOCK_WAIT_COMPLETE_ROUTINE CompletionRoutine,
+        _In_ POPLOCK_FS_PREPOST_IRP PostIrpRoutine,
+        _In_ const DOKAN_WRITE_PLAN *Plan) {
   // Check oplocks before byte-range locks per [MS-FSA] 2.1.5.4 and FastFAT.
   // A non-NULL completion routine keeps FsRtlCheckOplock non-blocking.
-  NTSTATUS status = DokanCheckOplock(Fcb, RequestContext->Irp, NotifyContext,
-                                     DokanOplockComplete, DokanPrePostIrp);
+  NTSTATUS status = DokanCheckOplock(Fcb, RequestContext->Irp, OplockContext,
+                                     CompletionRoutine, PostIrpRoutine);
   if (status != STATUS_SUCCESS) {
     return status;
   }
   // FsRtlCheckLockForWriteAccess and FsRtlFastCheckLockForWrite do not block.
-  if (!DokanCheckWriteByteRangeLock(RequestContext, Fcb, ResolvedOffset,
-                                    WriteToEof)) {
+  if (!DokanCheckWriteByteRangeLock(RequestContext, Fcb, Plan->ByteOffset,
+                                    Plan->WriteToEof)) {
     RequestContext->Irp->IoStatus.Information = 0;
     return STATUS_FILE_LOCK_CONFLICT;
   }
   return STATUS_SUCCESS;
 }
 
-NTSTATUS
-DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
-  PFILE_OBJECT fileObject;
-  NTSTATUS status = STATUS_INVALID_PARAMETER;
-  PEVENT_CONTEXT eventContext = NULL;
-  PEVENT_CONTEXT eventWriteContext = NULL;
-  ULONG eventLength;
-  ULONG writeLength;
-  LARGE_INTEGER byteOffset = {0};
-  PDokanCCB ccb;
-  PDokanFCB fcb = NULL;
-  PVOID buffer = NULL;
-  BOOLEAN fromUserBuffer = FALSE;
-  BOOLEAN writeToEoF = FALSE;
-  BOOLEAN isPagingIo = FALSE;
-  BOOLEAN isNonCached = FALSE;
-  BOOLEAN isSynchronousIo = FALSE;
-  BOOLEAN fcbLocked = FALSE;
-
-  __try {
-    // Clear any stale caller-left value so teardown and completion paths never
-    // treat it as a staged large-write EVENT_CONTEXT on inline or early-failing
-    // IRP_MJ_WRITE requests.
-    RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] =
-        NULL;
-    fileObject = RequestContext->IrpSp->FileObject;
-    writeLength = RequestContext->IrpSp->Parameters.Write.Length;
-    DOKAN_LOG_FINE_IRP(
-        RequestContext,
-        "FileObject=%p MdlAddress=%p UserBuffer=%p Length=%ld ByteOffset=%I64u",
-        fileObject, RequestContext->Irp->MdlAddress,
-        RequestContext->Irp->UserBuffer,
-        RequestContext->IrpSp->Parameters.Write.Length,
-        RequestContext->IrpSp->Parameters.Write.ByteOffset.QuadPart);
-    isPagingIo = BooleanFlagOn(RequestContext->Irp->Flags, IRP_PAGING_IO);
-    //
-    //  Validate the offset on zero-length writes and complete immediately
-    //  without forwarding to user mode.
-    //
-    if (writeLength == 0) {
-      status = DokanValidateZeroLengthIoOffset(
-          fileObject, RequestContext->IrpSp->Parameters.Write.ByteOffset,
-          /*IsWrite=*/TRUE, isPagingIo);
-      __leave;
-    }
-
-    if (fileObject == NULL || !RequestContext->Vcb ||
-        !DokanCheckCCB(RequestContext, fileObject->FsContext2)) {
-      status = STATUS_INVALID_PARAMETER;
-      __leave;
-    }
-
+static _IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ NTSTATUS
+    DokanPlanWriteEventLength(_In_ PREQUEST_CONTEXT RequestContext,
+                              _Inout_ DOKAN_WRITE_PLAN *Plan) {
+  const ULONGLONG totalEventLength =
+      (ULONGLONG)sizeof(EVENT_CONTEXT) + (ULONGLONG)Plan->WriteLength;
+  if (totalEventLength > (ULONGLONG)MAXULONG) {
     DOKAN_INIT_LOGGER(logger, RequestContext->DeviceObject->DriverObject,
                       IRP_MJ_WRITE);
+    DokanLogError(&logger, STATUS_INVALID_PARAMETER,
+                  L"Write with unsupported total size: %I64u",
+                  totalEventLength);
+    return STATUS_INVALID_PARAMETER;
+  }
 
-    ccb = fileObject->FsContext2;
-    ASSERT(ccb != NULL);
+  Plan->EventLength = (ULONG)totalEventLength;
+  Plan->StagedAllocBytes = 0;
+  Plan->UseOplockRetry = FALSE;
+  if (Plan->EventLength <= EVENT_CONTEXT_MAX_SIZE) {
+    return STATUS_SUCCESS;
+  }
 
-    fcb = ccb->Fcb;
-    ASSERT(fcb != NULL);
+  ULONG alignedEventLength = 0;
+  ULONG allocBytes = 0;
+  if (!DokanCalcEventContextAllocLength(Plan->EventLength, &alignedEventLength,
+                                        &allocBytes)) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  ASSERT(alignedEventLength > EVENT_CONTEXT_MAX_SIZE);
+  UNREFERENCED_PARAMETER(alignedEventLength);
 
-    OplockDebugRecordMajorFunction(fcb, IRP_MJ_WRITE);
-    if (DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY)) {
-      status = STATUS_INVALID_PARAMETER;
-      __leave;
-    }
+  if (!Plan->IsPagingIo &&
+      (ULONGLONG)allocBytes > (ULONGLONG)(DOKAN_MAX_STAGED_WRITE_IRP_BYTES)) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejected oversized non-paging write Length=%lu Alloc=%lu Cap=%llu",
+        Plan->WriteLength, allocBytes,
+        (ULONGLONG)(DOKAN_MAX_STAGED_WRITE_IRP_BYTES));
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
 
-    isNonCached = BooleanFlagOn(RequestContext->Irp->Flags, IRP_NOCACHE);
-    isSynchronousIo = BooleanFlagOn(fileObject->Flags, FO_SYNCHRONOUS_IO);
+  Plan->StagedAllocBytes = (SIZE_T)allocBytes;
+  Plan->UseOplockRetry = (BOOLEAN)(!Plan->IsPagingIo && !Plan->FromUserBuffer);
+  return STATUS_SUCCESS;
+}
 
-    // Resolve and validate the byte range before mapping the buffer or
-    // flushing the section; on NTFS, invalid/overflowing write ranges fail with
-    // STATUS_INVALID_PARAMETER ahead of buffer checks, and paging writes to EOF
-    // complete as a zero-byte no-op without touching the caller buffer.
-    const DOKAN_CORE_IO_RANGE_STATUS rangeStatus = DokanResolveIrpIoRange(
-        fileObject, RequestContext->IrpSp->Parameters.Write.ByteOffset,
-        writeLength, /*IsWrite=*/TRUE, isPagingIo, &byteOffset);
-    if (rangeStatus == DokanCoreIoRangePagingWriteToEof) {
-      // Cannot write at end of the file when using paging IO.
-      DOKAN_LOG_FINE_IRP(RequestContext, "WriteToEoF & isPagingIo");
+// Pre-checks oplocks for a large MDL-backed non-paging write before flushing
+// sections, reserving staged-write budget, mapping system PTEs, or allocating
+// NonPagedPoolNx. On STATUS_PENDING, Irp is owned by
+// DokanRetryIrpAfterOplockBreak (re-dispatched on NotificationThread in the
+// System process at PASSIVE_LEVEL, safe because Irp->MdlAddress is already
+// locked) and the caller must not touch Irp, Fcb, Vcb, or Dcb afterward.
+static _IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ NTSTATUS
+    DokanPrecheckStagedWriteOplock(_In_ PREQUEST_CONTEXT RequestContext,
+                                   _Inout_ PDokanFCB Fcb) {
+  NTSTATUS status = STATUS_SUCCESS;
+  DokanFCBLockRO(Fcb);
+  __try {
+    status =
+        DokanCheckOplock(Fcb, RequestContext->Irp, RequestContext->DeviceObject,
+                         DokanRetryIrpAfterOplockBreak, DokanPrePostIrp);
+    if (status == STATUS_PENDING) {
+      // MainResource RO is still held, blocking DokanDispatchClose from freeing
+      // Fcb/Vcb while logging the stack-copied Irp pointer value.
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Pre-stage FsRtlCheckOplock returned STATUS_PENDING");
+    } else if (status != STATUS_SUCCESS) {
       RequestContext->Irp->IoStatus.Information = 0;
-      status = STATUS_SUCCESS;
-      __leave;
     }
-    if (rangeStatus == DokanCoreIoRangeWriteToEof) {
-      writeToEoF = TRUE;
-    } else if (rangeStatus != DokanCoreIoRangeOk) {
-      RequestContext->Irp->IoStatus.Information = 0;
-      status = STATUS_INVALID_PARAMETER;
-      __leave;
-    }
+  } __finally {
+    DokanFCBUnlock(Fcb);
+  }
+  return status;
+}
 
-    status = DokanResolveWriteBuffer(RequestContext->Irp, writeLength, &buffer,
-                                     &fromUserBuffer);
-    if (!NT_SUCCESS(status)) {
-      RequestContext->Irp->IoStatus.Information = 0;
-      __leave;
-    }
+static _IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ NTSTATUS
+    DokanFlushWriteSection(_In_ PREQUEST_CONTEXT RequestContext,
+                           _In_ const FILE_OBJECT *FileObject,
+                           _Inout_ PDokanFCB Fcb,
+                           _In_ const DOKAN_WRITE_PLAN *Plan) {
+  if (Plan->IsPagingIo || FileObject->SectionObjectPointer == NULL) {
+    return STATUS_SUCCESS;
+  }
+  // On DokanRetryIrpAfterOplockBreak re-entry (NotificationThread), any
+  // triggered IRP_PAGING_IO write bypasses oplocks/PendingRetryIrp and is
+  // delivered inline via PullIrpCsq (or NotifyEvent).
+  LARGE_INTEGER offset = Plan->ByteOffset;
+  const NTSTATUS status =
+      DokanFlushAndPurgeFcbRange(RequestContext, Fcb, /*FileObject=*/NULL,
+                                 Plan->WriteToEof ? NULL : &offset,
+                                 Plan->WriteToEof ? 0 : Plan->WriteLength,
+                                 /*Purge=*/TRUE, /*FlushImageSection=*/FALSE);
+  if (!NT_SUCCESS(status)) {
+    RequestContext->Irp->IoStatus.Information = 0;
+  }
+  return status;
+}
 
-    if (!isPagingIo && (fileObject->SectionObjectPointer != NULL)) {
-      status = DokanFlushAndPurgeFcbRange(
-          RequestContext, fcb, /*FileObject=*/NULL,
-          writeToEoF ? NULL : &byteOffset, writeToEoF ? 0 : writeLength,
-          /*Purge=*/TRUE, /*FlushImageSection=*/FALSE);
-      if (!NT_SUCCESS(status)) {
-        RequestContext->Irp->IoStatus.Information = 0;
-        __leave;
-      }
-    }
+static VOID DokanPopulateWriteEventHeader(_In_ PREQUEST_CONTEXT RequestContext,
+                                          _In_ const DokanCCB *Ccb,
+                                          _In_ const DOKAN_WRITE_PLAN *Plan,
+                                          _Inout_ PEVENT_CONTEXT EventContext) {
+  EventContext->Context = Ccb->UserContext;
+  if (Plan->IsPagingIo) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Paging IO");
+    EventContext->FileFlags |= DOKAN_PAGING_IO;
+  }
+  if (Plan->IsSynchronousIo) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Synchronous IO");
+    EventContext->FileFlags |= DOKAN_SYNCHRONOUS_IO;
+  }
+  if (Plan->IsNonCached) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Nocache");
+    EventContext->FileFlags |= DOKAN_NOCACHE;
+  }
+  // Offset of file to write (stays -1 / FILE_WRITE_TO_END_OF_FILE when
+  // WriteToEof is TRUE; IrpSp->Parameters.Write.ByteOffset is left intact).
+  EventContext->Operation.Write.ByteOffset = Plan->ByteOffset;
+  if (Plan->WriteToEof) {
+    EventContext->FileFlags |= DOKAN_WRITE_TO_END_OF_FILE;
+    DOKAN_LOG_FINE_IRP(RequestContext, "WriteOffset = end of file");
+  }
+  EventContext->Operation.Write.BufferLength = Plan->WriteLength;
+  // Zero-length writes complete earlier in-kernel, so the payload always starts
+  // immediately after the fixed EVENT_CONTEXT header.
+  EventContext->Operation.Write.BufferOffset = sizeof(EVENT_CONTEXT);
+  // Reserved for 3.x USER_LOCK_EX (feature bit 9, #1571); zero in 3.0.0.
+  EventContext->Operation.Write.Key = 0;
+}
 
-    // the length of EventContext is the header plus the bytes to write
-    LARGE_INTEGER safeEventLength;
-    safeEventLength.QuadPart =
-        sizeof(EVENT_CONTEXT) +
-        (ULONGLONG)RequestContext->IrpSp->Parameters.Write.Length;
-    if (safeEventLength.HighPart != 0 ||
-        (ULONGLONG)safeEventLength.QuadPart < sizeof(EVENT_CONTEXT)) {
-      DokanLogError(&logger,
-                    STATUS_INVALID_PARAMETER,
-                    L"Write with unsupported total size: %I64u",
-                    safeEventLength.QuadPart);
-      status = STATUS_INVALID_PARAMETER;
-      __leave;
-    }
-    eventLength = safeEventLength.LowPart;
-    eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
+static _IRQL_requires_max_(APC_LEVEL) _Ret_maybenull_ PEVENT_CONTEXT
+    DokanAllocateStagedWriteStub(_In_ PREQUEST_CONTEXT RequestContext,
+                                 _In_ PDokanCCB Ccb,
+                                 _In_ const EVENT_CONTEXT *EventContext) {
+  const ULONG stubLength = (ULONG)sizeof(EVENT_CONTEXT);
+  PEVENT_CONTEXT stub = AllocateEventContext(RequestContext, stubLength, Ccb);
+  if (stub == NULL) {
+    return NULL;
+  }
+  // Copy the fixed EventContext header without the write payload; the stub
+  // carries no inline slice so BufferOffset must be 0.
+  RtlCopyMemory(stub, EventContext, sizeof(EVENT_CONTEXT));
+  stub->Length = stubLength;
+  stub->Operation.Write.BufferOffset = 0;
+  // Request enough space to copy EventContext (already 8-byte aligned).
+  stub->Operation.Write.RequestLength = EventContext->Length;
+  return stub;
+}
 
-    // no more memory!
-    if (eventContext == NULL) {
-      status = STATUS_INSUFFICIENT_RESOURCES;
-      __leave;
-    }
+// Reserves staged-write budget (when Plan->StagedAllocBytes > 0), maps the
+// source buffer, and allocates the EVENT_CONTEXT. On success, any staged budget
+// charge is owned by *OutEventContext and refunded by DokanFreeEventContext.
+static _IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ NTSTATUS
+    DokanReserveAndAllocWriteEvent(
+        _In_ PREQUEST_CONTEXT RequestContext, _In_ PDokanCCB Ccb,
+        _In_ const DOKAN_WRITE_PLAN *Plan,
+        _Outptr_result_nullonfailure_ PVOID *OutSourceBuffer,
+        _Outptr_result_nullonfailure_ PEVENT_CONTEXT *OutEventContext) {
+  *OutSourceBuffer = NULL;
+  *OutEventContext = NULL;
+  PDokanDCB dcb = RequestContext->Dcb;
+  const SIZE_T stagedBytes = Plan->StagedAllocBytes;
 
-    eventContext->Context = ccb->UserContext;
+  if (stagedBytes > 0 &&
+      !DokanReserveStagedWriteBytes(dcb, stagedBytes, Plan->IsPagingIo)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Staged write budget exhausted Bytes=%Iu Paging=%lu",
+                       stagedBytes, (ULONG)Plan->IsPagingIo);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
 
-    if (isPagingIo) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "Paging IO");
-      eventContext->FileFlags |= DOKAN_PAGING_IO;
-    }
-    if (isSynchronousIo) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "Synchronous IO");
-      eventContext->FileFlags |= DOKAN_SYNCHRONOUS_IO;
-    }
-    if (isNonCached) {
-      DOKAN_LOG_FINE_IRP(RequestContext, "Nocache");
-      eventContext->FileFlags |= DOKAN_NOCACHE;
-    }
+  // Map after reserving budget (skipping system PTE allocation when full) and
+  // before AllocateEventContext (skipping large zeroed pool allocation if
+  // mapping fails).
+  PVOID sourceBuffer = NULL;
+  NTSTATUS status = DokanMapWriteBuffer(RequestContext->Irp, Plan->WriteLength,
+                                        Plan->FromUserBuffer, &sourceBuffer);
+  if (!NT_SUCCESS(status)) {
+    DokanReleaseStagedWriteBytes(dcb, stagedBytes);
+    return status;
+  }
 
-    // offset of file to write (stays -1 / FILE_WRITE_TO_END_OF_FILE when
-    // writeToEoF is TRUE; IrpSp->Parameters.Write.ByteOffset is left intact).
-    eventContext->Operation.Write.ByteOffset = byteOffset;
+  PEVENT_CONTEXT eventContext =
+      AllocateEventContext(RequestContext, Plan->EventLength, Ccb);
+  if (eventContext == NULL) {
+    DokanReleaseStagedWriteBytes(dcb, stagedBytes);
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
 
-    if (writeToEoF) {
-      eventContext->FileFlags |= DOKAN_WRITE_TO_END_OF_FILE;
-      DOKAN_LOG_FINE_IRP(RequestContext, "WriteOffset = end of file");
-    }
+  ASSERT((eventContext->Length > EVENT_CONTEXT_MAX_SIZE) == (stagedBytes > 0));
+  if (stagedBytes > 0) {
+    PDRIVER_EVENT_CONTEXT driverEventContext =
+        CONTAINING_RECORD(eventContext, DRIVER_EVENT_CONTEXT, EventContext);
+    driverEventContext->ChargedStagedWriteBytes = stagedBytes;
+    driverEventContext->ChargedStagedWriteDcb = dcb;
+  }
 
-    // the size of buffer to write
-    eventContext->Operation.Write.BufferLength =
-        RequestContext->IrpSp->Parameters.Write.Length;
+  *OutSourceBuffer = sourceBuffer;
+  *OutEventContext = eventContext;
+  return STATUS_SUCCESS;
+}
 
-    // the offset from the beginning of EVENT_CONTEXT where write contents are
-    // copied (zero-length writes complete earlier in-kernel)
-    eventContext->Operation.Write.BufferOffset = sizeof(EVENT_CONTEXT);
-    // Reserved for 3.x USER_LOCK_EX (feature bit 9, #1571); zero in 3.0.0.
-    eventContext->Operation.Write.Key = 0;
+// Allocates and fills the write EVENT_CONTEXT (plus the fixed-size NotifyEvent
+// stub for staged writes) and copies the payload without holding
+// Fcb->MainResource, avoiding deadlock if reading an MDL-less UserBuffer faults
+// a mapped view of the same file. Does not write DRIVER_CONTEXT_EVENT.
+static _IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ NTSTATUS
+    DokanBuildWriteEventContexts(
+        _In_ PREQUEST_CONTEXT RequestContext, _In_ PDokanCCB Ccb,
+        _In_ const DOKAN_WRITE_PLAN *Plan,
+        _Outptr_result_nullonfailure_ PEVENT_CONTEXT *OutEventContext,
+        _Outptr_result_maybenull_ PEVENT_CONTEXT *OutStubContext) {
+  *OutEventContext = NULL;
+  *OutStubContext = NULL;
 
-    // Copy the write payload without holding Fcb->MainResource, before staging
-    // eventContext in DRIVER_CONTEXT_EVENT or acquiring it for the oplock
-    // check.
-    status = DokanCopyWritePayload(
-        (PCHAR)eventContext + eventContext->Operation.Write.BufferOffset,
-        buffer, writeLength, fromUserBuffer,
-        RequestContext->Irp->RequestorMode);
-    if (!NT_SUCCESS(status)) {
-      RequestContext->Irp->IoStatus.Information = 0;
-      __leave;
-    }
+  PVOID sourceBuffer = NULL;
+  PEVENT_CONTEXT eventContext = NULL;
+  NTSTATUS status = DokanReserveAndAllocWriteEvent(
+      RequestContext, Ccb, Plan, &sourceBuffer, &eventContext);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
 
-    PEVENT_CONTEXT notifyContext = eventContext;
-    if (eventContext->Length > EVENT_CONTEXT_MAX_SIZE) {
-      // Request a larger user-mode buffer via FSCTL_EVENT_WRITE; stage the
-      // full payload only after the copy and header allocation succeed.
-      ULONG eventWriteContextLength = sizeof(EVENT_CONTEXT);
-      eventWriteContext =
-          AllocateEventContext(RequestContext, eventWriteContextLength, ccb);
-      if (eventWriteContext == NULL) {
+  PEVENT_CONTEXT stubContext = NULL;
+  BOOLEAN succeeded = FALSE;
+  __try {
+    DokanPopulateWriteEventHeader(RequestContext, Ccb, Plan, eventContext);
+    if (Plan->StagedAllocBytes > 0) {
+      stubContext =
+          DokanAllocateStagedWriteStub(RequestContext, Ccb, eventContext);
+      if (stubContext == NULL) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         __leave;
       }
-
-      // Copy the fixed EventContext header without the write payload; the stub
-      // carries no inline slice so BufferOffset must be 0.
-      RtlCopyMemory(eventWriteContext, eventContext, sizeof(EVENT_CONTEXT));
-      eventWriteContext->Length = eventWriteContextLength;
-      eventWriteContext->Operation.Write.BufferOffset = 0;
-      // Request enough space to copy EventContext (already 8-byte aligned).
-      eventWriteContext->Operation.Write.RequestLength = eventContext->Length;
-      RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] =
-          eventContext;
-      notifyContext = eventWriteContext;
     }
 
-    // Check whether we can proceed based on file oplocks and byte-range locks.
-    if (!isPagingIo) {
-      DokanFCBLockRO(fcb);
-      fcbLocked = TRUE;
-      status = DokanCheckWriteOplockAndLock(RequestContext, fcb, notifyContext,
-                                            byteOffset, writeToEoF);
-      if (status != STATUS_SUCCESS) {
-        if (status == STATUS_PENDING) {
-          // DokanOplockComplete now owns notifyContext and any staged
-          // DRIVER_CONTEXT_EVENT payload; do not touch the IRP on unwind.
-          eventContext = NULL;
-          eventWriteContext = NULL;
-          DOKAN_LOG_FINE_IRP(RequestContext,
-                             "FsRtlCheckOplock returned STATUS_PENDING");
-        }
-        __leave;
-      }
+    status = DokanCopyWritePayload(
+        (PCHAR)eventContext + eventContext->Operation.Write.BufferOffset,
+        sourceBuffer, Plan->WriteLength, Plan->FromUserBuffer,
+        RequestContext->Irp->RequestorMode);
+    if (!NT_SUCCESS(status)) {
+      __leave;
     }
 
-    // DokanRegisterPendingIrp always takes ownership of notifyContext and any
-    // staged DRIVER_CONTEXT_EVENT payload, including on error returns.
-    eventContext = NULL;
-    eventWriteContext = NULL;
-    status = DokanRegisterPendingIrp(RequestContext, notifyContext);
-
+    *OutEventContext = eventContext;
+    *OutStubContext = stubContext;
+    succeeded = TRUE;
   } __finally {
-    if (fcbLocked) {
-      DokanFCBUnlock(fcb);
-    }
-    if (eventWriteContext != NULL) {
-      DokanFreeEventContext(eventWriteContext);
-    }
-    if (eventContext != NULL) {
-      if (RequestContext->Irp->Tail.Overlay
-              .DriverContext[DRIVER_CONTEXT_EVENT] == eventContext) {
-        RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] =
-            NULL;
+    if (!succeeded) {
+      if (stubContext != NULL) {
+        DokanFreeEventContext(stubContext);
       }
       DokanFreeEventContext(eventContext);
     }
   }
-
   return status;
+}
+
+// Checks oplocks and byte-range locks under Fcb->MainResource RO and registers
+// a non-paging write IRP. Always takes ownership of EventContext (and its
+// staged-write budget charge) and StubContext, including on error,
+// STATUS_PENDING, and exception unwind.
+static _IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ NTSTATUS
+    DokanSubmitNonPagingWrite(_In_ PREQUEST_CONTEXT RequestContext,
+                              _Inout_ PDokanFCB Fcb,
+                              _In_ const DOKAN_WRITE_PLAN *Plan,
+                              _In_ PEVENT_CONTEXT EventContext,
+                              _In_opt_ PEVENT_CONTEXT StubContext) {
+  ASSERT(!Plan->IsPagingIo);
+  const BOOLEAN isStaged = (BOOLEAN)(StubContext != NULL);
+  ASSERT(!Plan->UseOplockRetry || isStaged);
+  DOKAN_STAGED_WRITE_OPLOCK_CONTEXT owned = {EventContext, StubContext};
+  PEVENT_CONTEXT notifyContext = isStaged ? StubContext : EventContext;
+  PDokanDCB dcb = RequestContext->Dcb;
+  NTSTATUS status = STATUS_SUCCESS;
+  BOOLEAN fcbLocked = FALSE;
+  BOOLEAN removeLockHeld = FALSE;
+  BOOLEAN stagedOnIrp = FALSE;
+  UCHAR removeLockTag = 0;
+
+  __try {
+    if (isStaged && !Plan->UseOplockRetry) {
+      // MDL-less staged writes stay on DokanOplockComplete because
+      // Irp->UserBuffer cannot be re-read from NotificationThread's System
+      // process context; attach the staged payload before FsRtlCheckOplock.
+      RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] =
+          owned.Event;
+      stagedOnIrp = TRUE;
+    }
+
+    DokanFCBLockRO(Fcb);
+    fcbLocked = TRUE;
+
+    PVOID oplockContext = notifyContext;
+    POPLOCK_WAIT_COMPLETE_ROUTINE completionRoutine = DokanOplockComplete;
+    POPLOCK_FS_PREPOST_IRP postIrpRoutine = DokanPrePostIrp;
+    if (Plan->UseOplockRetry) {
+      // Pin Dcb->RemoveLock across the retry-based oplock re-check and any
+      // fallback local refund in __finally: once FsRtlCheckOplock returns
+      // STATUS_PENDING, a racing cancel, close, and unmount could otherwise
+      // delete Dcb right after DokanFCBUnlock runs.
+      if (!NT_SUCCESS(IoAcquireRemoveLock(&dcb->RemoveLock, &removeLockTag))) {
+        RequestContext->Irp->IoStatus.Information = 0;
+        status = STATUS_NO_SUCH_DEVICE;
+        __leave;
+      }
+      removeLockHeld = TRUE;
+      oplockContext = &owned;
+      completionRoutine = DokanRetryStagedWriteAfterOplockBreak;
+      postIrpRoutine = DokanPrePostStagedWriteIrp;
+    }
+
+    status =
+        DokanCheckWriteOplockAndLock(RequestContext, Fcb, oplockContext,
+                                     completionRoutine, postIrpRoutine, Plan);
+    if (status == STATUS_PENDING) {
+      if (!Plan->UseOplockRetry) {
+        // DokanOplockComplete now owns notifyContext and any staged
+        // DRIVER_CONTEXT_EVENT payload; clear ownership before logging so
+        // __finally never touches Irp or double-frees on unwind.
+        owned.Event = NULL;
+        owned.Stub = NULL;
+        stagedOnIrp = FALSE;
+      }
+      // When UseOplockRetry is TRUE, stagedOnIrp is FALSE and
+      // DokanPrePostStagedWriteIrp already detached, freed, and refunded
+      // owned.Stub/owned.Event before Irp was exposed to ACK or cancel;
+      // __finally leaves Irp untouched and frees either only if still non-NULL.
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "FsRtlCheckOplock returned STATUS_PENDING");
+      __leave;
+    }
+    if (status != STATUS_SUCCESS) {
+      RequestContext->Irp->IoStatus.Information = 0;
+      __leave;
+    }
+
+    ASSERT(owned.Event != NULL && (!isStaged || owned.Stub != NULL));
+    if (removeLockHeld) {
+      // Irp is still exclusively owned here (UseOplockRetry path); release
+      // before DokanRegisterPendingIrp acquires its own RemoveLock reference,
+      // then attach the staged payload for registration.
+      IoReleaseRemoveLock(&dcb->RemoveLock, &removeLockTag);
+      removeLockHeld = FALSE;
+      RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] =
+          owned.Event;
+    }
+
+    // DokanRegisterPendingIrp always takes ownership of notifyContext and any
+    // staged DRIVER_CONTEXT_EVENT payload, including on error returns.
+    owned.Event = NULL;
+    owned.Stub = NULL;
+    stagedOnIrp = FALSE;
+    status = DokanRegisterPendingIrp(RequestContext, notifyContext);
+  } __finally {
+    if (fcbLocked) {
+      DokanFCBUnlock(Fcb);
+    }
+    if (stagedOnIrp) {
+      RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] =
+          NULL;
+    }
+    if (owned.Stub != NULL) {
+      DokanFreeEventContext(owned.Stub);
+    }
+    if (owned.Event != NULL) {
+      DokanFreeEventContext(owned.Event);
+    }
+    if (removeLockHeld) {
+      IoReleaseRemoveLock(&dcb->RemoveLock, &removeLockTag);
+    }
+  }
+  return status;
+}
+
+NTSTATUS
+DokanDispatchWrite(__in PREQUEST_CONTEXT RequestContext) {
+  DOKAN_WRITE_PLAN plan = {0};
+
+  // Clear any stale caller-left value so teardown and completion paths never
+  // treat it as a staged large-write EVENT_CONTEXT on inline or early-failing
+  // IRP_MJ_WRITE requests.
+  RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] = NULL;
+  PFILE_OBJECT fileObject = RequestContext->IrpSp->FileObject;
+  plan.WriteLength = RequestContext->IrpSp->Parameters.Write.Length;
+  DOKAN_LOG_FINE_IRP(
+      RequestContext,
+      "FileObject=%p MdlAddress=%p UserBuffer=%p Length=%lu ByteOffset=%I64u",
+      fileObject, RequestContext->Irp->MdlAddress,
+      RequestContext->Irp->UserBuffer, plan.WriteLength,
+      RequestContext->IrpSp->Parameters.Write.ByteOffset.QuadPart);
+  plan.IsPagingIo = BooleanFlagOn(RequestContext->Irp->Flags, IRP_PAGING_IO);
+
+  // Validate the offset on zero-length writes and complete immediately without
+  // forwarding to user mode.
+  if (plan.WriteLength == 0) {
+    return DokanValidateZeroLengthIoOffset(
+        fileObject, RequestContext->IrpSp->Parameters.Write.ByteOffset,
+        /*IsWrite=*/TRUE, plan.IsPagingIo);
+  }
+
+  if (fileObject == NULL || !RequestContext->Vcb ||
+      !DokanCheckCCB(RequestContext, fileObject->FsContext2)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  PDokanCCB ccb = fileObject->FsContext2;
+  PDokanFCB fcb = ccb->Fcb;
+  ASSERT(fcb != NULL);
+  if (fcb == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  OplockDebugRecordMajorFunction(fcb, IRP_MJ_WRITE);
+  if (DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  plan.IsNonCached = BooleanFlagOn(RequestContext->Irp->Flags, IRP_NOCACHE);
+  plan.IsSynchronousIo = BooleanFlagOn(fileObject->Flags, FO_SYNCHRONOUS_IO);
+
+  // Resolve and validate the byte range before checking the buffer or flushing
+  // the section; on NTFS, invalid/overflowing write ranges fail with
+  // STATUS_INVALID_PARAMETER ahead of buffer checks, and paging writes to EOF
+  // complete as a zero-byte no-op without touching the caller buffer.
+  const DOKAN_CORE_IO_RANGE_STATUS rangeStatus = DokanResolveIrpIoRange(
+      fileObject, RequestContext->IrpSp->Parameters.Write.ByteOffset,
+      plan.WriteLength, /*IsWrite=*/TRUE, plan.IsPagingIo, &plan.ByteOffset);
+  if (rangeStatus == DokanCoreIoRangePagingWriteToEof) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "WriteToEoF & isPagingIo");
+    RequestContext->Irp->IoStatus.Information = 0;
+    return STATUS_SUCCESS;
+  }
+  if (rangeStatus == DokanCoreIoRangeWriteToEof) {
+    plan.WriteToEof = TRUE;
+  } else if (rangeStatus != DokanCoreIoRangeOk) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  NTSTATUS status = DokanValidateWriteBuffer(
+      RequestContext->Irp, plan.WriteLength, &plan.FromUserBuffer);
+  if (!NT_SUCCESS(status)) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    return status;
+  }
+
+  status = DokanPlanWriteEventLength(RequestContext, &plan);
+  if (!NT_SUCCESS(status)) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    return status;
+  }
+
+  if (plan.UseOplockRetry) {
+    status = DokanPrecheckStagedWriteOplock(RequestContext, fcb);
+    if (status != STATUS_SUCCESS) {
+      return status;
+    }
+  }
+
+  status = DokanFlushWriteSection(RequestContext, fileObject, fcb, &plan);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
+  PEVENT_CONTEXT eventContext = NULL;
+  PEVENT_CONTEXT stubContext = NULL;
+  status = DokanBuildWriteEventContexts(RequestContext, ccb, &plan,
+                                        &eventContext, &stubContext);
+  if (!NT_SUCCESS(status)) {
+    RequestContext->Irp->IoStatus.Information = 0;
+    return status;
+  }
+
+  if (plan.IsPagingIo) {
+    if (stubContext != NULL) {
+      RequestContext->Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] =
+          eventContext;
+      return DokanRegisterPendingIrp(RequestContext, stubContext);
+    }
+    return DokanRegisterPendingIrp(RequestContext, eventContext);
+  }
+
+  return DokanSubmitNonPagingWrite(RequestContext, fcb, &plan, eventContext,
+                                   stubContext);
 }
 
 // Monotonically advances cached FCB FileSize (and, when HAS_SIZES is set,
