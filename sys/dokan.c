@@ -529,19 +529,17 @@ Return Value:
 
   RtlZeroMemory(&FastIoDispatch, sizeof(FAST_IO_DISPATCH));
 
+  // Dokan is an uncached FSD (it never calls CcInitializeCacheMap, so
+  // FileObject->PrivateCacheMap is always NULL). Leave the Cache Manager
+  // FastIoRead, FastIoWrite, MdlRead, MdlReadComplete, PrepareMdlWrite, and
+  // MdlWriteComplete slots NULL so callers fall back to the IRP path instead of
+  // invoking FsRtl* helpers that expect an initialized cache map.
   FastIoDispatch.SizeOfFastIoDispatch = sizeof(FAST_IO_DISPATCH);
   FastIoDispatch.FastIoCheckIfPossible = DokanFastIoCheckIfPossible;
-  // FastIoDispatch.FastIoRead = DokanFastIoRead;
-  FastIoDispatch.FastIoRead = FsRtlCopyRead;
-  FastIoDispatch.FastIoWrite = FsRtlCopyWrite;
   FastIoDispatch.AcquireFileForNtCreateSection = DokanAcquireForCreateSection;
   FastIoDispatch.ReleaseFileForNtCreateSection = DokanReleaseForCreateSection;
   FastIoDispatch.AcquireForCcFlush = DokanAcquireForCcFlush;
   FastIoDispatch.ReleaseForCcFlush = DokanReleaseForCcFlush;
-  FastIoDispatch.MdlRead = FsRtlMdlReadDev;
-  FastIoDispatch.MdlReadComplete = FsRtlMdlReadCompleteDev;
-  FastIoDispatch.PrepareMdlWrite = FsRtlPrepareMdlWriteDev;
-  FastIoDispatch.MdlWriteComplete = FsRtlMdlWriteCompleteDev;
 
   DriverObject->FastIoDispatch = &FastIoDispatch;
 

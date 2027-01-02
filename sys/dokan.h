@@ -2570,6 +2570,66 @@ VOID DokanStopCheckThread(__in PDokanDCB Dcb);
 // Whether the Ccb is part of the given mount Dcb.
 BOOLEAN IsCcbAndDcbSameMount(__in PREQUEST_CONTEXT RequestContext, __in PDokanCCB Ccb, __in PDokanDCB Dcb);
 
+// Returns TRUE iff FileObject is a non-stream FILE_OBJECT with FsContext2 ==
+// NULL whose FsContext matches one of Vcb's two header tags assigned by
+// successful VCB IRP_MJ_CREATE exits without a CCB: SetFileObjectForVCB
+// (&Vcb->VolumeFileHeader) or DokanHandlePreStartCreate
+// (&Vcb->PreStartFileHeader). Does not dereference Vcb->Dcb.
+_IRQL_requires_max_(DISPATCH_LEVEL) _Must_inspect_result_
+    static __inline BOOLEAN
+    DokanIsOwnedVcbHeaderFileObject(_In_ const DokanVCB *Vcb,
+                                    _In_opt_ const FILE_OBJECT *FileObject) {
+  return (BOOLEAN)(FileObject != NULL &&
+                   !FlagOn(FileObject->Flags, FO_STREAM_FILE) &&
+                   FileObject->FsContext2 == NULL &&
+                   (FileObject->FsContext == &Vcb->VolumeFileHeader ||
+                    FileObject->FsContext == &Vcb->PreStartFileHeader));
+}
+
+// Returns TRUE and populates OutCcb/OutFcb iff FileObject is a non-stream
+// FILE_OBJECT carrying a DokanCCB belonging to RequestContext->Vcb and
+// RequestContext->Dcb with FsContext == &Fcb->AdvancedFCBHeader. Does not
+// reject unmount-pending VCBs so IRP_MJ_CLEANUP, IRP_MJ_CLOSE, and oplock break
+// acknowledgements can still handle same-mount objects. Validates
+// Fcb->Vcb == Vcb before calling IsCcbAndDcbSameMount so foreign or cross-mount
+// objects never dereference RequestContext->Dcb (a valid same-VCB CCB holds
+// Vcb->OpenFileCount >= 1, keeping Vcb->Dcb alive).
+_IRQL_requires_max_(APC_LEVEL) _Success_(return != FALSE) _Must_inspect_result_
+    static __inline BOOLEAN DokanTryGetOwnedFileObjectCcb(
+        _In_ PREQUEST_CONTEXT RequestContext,
+        _In_opt_ const FILE_OBJECT *FileObject,
+        _Outptr_result_nullonfailure_ PDokanCCB *OutCcb,
+        _Outptr_result_nullonfailure_ PDokanFCB *OutFcb) {
+  _Static_assert(FIELD_OFFSET(DokanCCB, Identifier) == 0,
+                 "DokanCCB must begin with FSD_IDENTIFIER");
+  _Static_assert(FIELD_OFFSET(DokanFCB, Identifier) == 0,
+                 "DokanFCB must begin with FSD_IDENTIFIER");
+  *OutCcb = NULL;
+  *OutFcb = NULL;
+  if (FileObject == NULL || RequestContext->Vcb == NULL ||
+      RequestContext->Dcb == NULL ||
+      FlagOn(FileObject->Flags, FO_STREAM_FILE) ||
+      FileObject->FsContext == NULL || FileObject->FsContext2 == NULL) {
+    return FALSE;
+  }
+  PDokanCCB ccb = (PDokanCCB)FileObject->FsContext2;
+  if (GetIdentifierType(ccb) != CCB) {
+    return FALSE;
+  }
+  PDokanFCB fcb = ccb->Fcb;
+  if (fcb == NULL || GetIdentifierType(fcb) != FCB ||
+      fcb->Vcb != RequestContext->Vcb ||
+      FileObject->FsContext != &fcb->AdvancedFCBHeader) {
+    return FALSE;
+  }
+  if (!IsCcbAndDcbSameMount(RequestContext, ccb, RequestContext->Dcb)) {
+    return FALSE;
+  }
+  *OutCcb = ccb;
+  *OutFcb = fcb;
+  return TRUE;
+}
+
 BOOLEAN
 DokanCheckCCB(__in PREQUEST_CONTEXT RequestContext, __in_opt PDokanCCB Ccb);
 

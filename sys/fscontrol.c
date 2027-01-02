@@ -137,7 +137,7 @@ NTSTATUS DokanOplockRequest(__in PREQUEST_CONTEXT RequestContext) {
   PDokanDCB dcb;
   PDokanVCB vcb;
   PDokanFCB fcb = NULL;
-  PDokanCCB ccb;
+  PDokanCCB ccb = NULL;
   PFILE_OBJECT fileObject;
   ULONG oplockCount = 0;
 
@@ -157,30 +157,17 @@ NTSTATUS DokanOplockRequest(__in PREQUEST_CONTEXT RequestContext) {
 
   fileObject = RequestContext->IrpSp->FileObject;
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
-
-  ccb = fileObject->FsContext2;
-  if (ccb == NULL || ccb->Identifier.Type != CCB) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "Invalid CCB or wrong type");
+  if (fileObject == NULL || RequestContext->Vcb == NULL ||
+      RequestContext->Dcb == NULL ||
+      !DokanTryGetOwnedFileObjectCcb(RequestContext, fileObject, &ccb, &fcb)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Invalid FileObject or CCB");
+    RequestContext->Irp->IoStatus.Information = 0;
     return STATUS_INVALID_PARAMETER;
   }
-
-  fcb = ccb->Fcb;
-  if (fcb == NULL || fcb->Identifier.Type != FCB) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "Invalid FCB or wrong type");
-    return STATUS_INVALID_PARAMETER;
-  }
+  vcb = RequestContext->Vcb;
+  dcb = RequestContext->Dcb;
   OplockDebugRecordMajorFunction(fcb, IRP_MJ_FILE_SYSTEM_CONTROL);
-  vcb = fcb->Vcb;
-  if (vcb == NULL || vcb->Identifier.Type != VCB) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "Invalid Vcb or wrong type");
-    return STATUS_INVALID_PARAMETER;
-  }
   DOKAN_INIT_LOGGER(logger, vcb->DeviceObject->DriverObject, 0);
-
-  dcb = vcb->Dcb;
-  if (dcb == NULL || dcb->Identifier.Type != DCB) {
-    return STATUS_INVALID_PARAMETER;
-  }
 
   //
   //  Get the input & output buffer lengths and pointers.
@@ -763,7 +750,8 @@ static NTSTATUS DokanActivateKeepalive(__in PREQUEST_CONTEXT RequestContext) {
   PFILE_OBJECT fileObject = RequestContext->IrpSp->FileObject;
   PDokanDCB dcb = RequestContext->Dcb;
   PDokanVCB vcb = RequestContext->Vcb;
-  if (fileObject == NULL || fileObject->FsContext2 != NULL) {
+  if (fileObject == NULL || FlagOn(fileObject->Flags, FO_STREAM_FILE) ||
+      fileObject->FsContext2 != NULL) {
     return DokanLogError(
         &logger, STATUS_INVALID_DEVICE_REQUEST,
         L"Received FSCTL_ACTIVATE_KEEPALIVE on an invalid FileObject.");
@@ -877,9 +865,20 @@ DokanDiskUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
                        fsControlCode);
     return STATUS_INVALID_DEVICE_REQUEST;
   }
-  if (DokanIsNetworkFileSystem(requestContext.Dcb->VolumeDeviceType) &&
-      (RequestContext->IrpSp->FileObject == NULL ||
-       RequestContext->IrpSp->FileObject->FsContext2 != NULL)) {
+  PFILE_OBJECT fileObject = RequestContext->IrpSp->FileObject;
+  // Reject NULL, FO_STREAM_FILE, and FsContext2 != NULL objects unconditionally
+  // before touching Dcb: stream file objects and FsContext2 != NULL objects
+  // bypass DokanCleanupDiskFileObject on IRP_MJ_CLEANUP (which retires
+  // keepalive and cancels parked pull IRPs). When forwarded from a VCB
+  // (network redirector), also require one of this VCB's header tags
+  // (VolumeFileHeader or PreStartFileHeader, rather than IsVolumeOpen alone)
+  // before requestContext.Vcb is overwritten below so unowned objects without a
+  // Vcb->OpenFileCount reference cannot touch Dcb, arm keepalive, or park pull
+  // IRPs.
+  if (fileObject == NULL || FlagOn(fileObject->Flags, FO_STREAM_FILE) ||
+      fileObject->FsContext2 != NULL ||
+      (RequestContext->Vcb != NULL &&
+       !DokanIsOwnedVcbHeaderFileObject(RequestContext->Vcb, fileObject))) {
     return STATUS_INVALID_DEVICE_REQUEST;
   }
   PDokanDCB dcb = requestContext.Dcb;
@@ -1749,11 +1748,30 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
 }
 
 VOID DokanInitVpb(__in PVPB Vpb, __in PDEVICE_OBJECT VolumeDevice) {
+  // VPB.VolumeLabel is a counted UTF-16 buffer (not NUL-terminated) of
+  // MAXIMUM_VOLUME_LABEL_LENGTH bytes (32 WCHARs). Binding VOLUME_LABEL to a
+  // WCHAR array rejects pointer and narrow-literal overrides at compile time,
+  // and RtlCopyMemory preserves a full 32-WCHAR label without overwriting the
+  // 32nd code unit with NUL.
+  static const WCHAR kVolumeLabel[] = VOLUME_LABEL;
+  // Compare against MAXIMUM_VOLUME_LABEL_LENGTH + sizeof(WCHAR) instead of
+  // subtracting sizeof(WCHAR) so an empty L"" override does not fold to
+  // 0 <= MAXIMUM_VOLUME_LABEL_LENGTH and trigger MSVC/WDK C4296.
+  _Static_assert(
+      sizeof(VOLUME_LABEL) >= sizeof(WCHAR) &&
+          (sizeof(VOLUME_LABEL) % sizeof(WCHAR)) == 0 &&
+          sizeof(VOLUME_LABEL) <= MAXIMUM_VOLUME_LABEL_LENGTH + sizeof(WCHAR),
+      "VOLUME_LABEL exceeds VPB.VolumeLabel");
+  _Static_assert(
+      sizeof(kVolumeLabel) == sizeof(VOLUME_LABEL) &&
+          MAXIMUM_VOLUME_LABEL_LENGTH <= RTL_FIELD_SIZE(VPB, VolumeLabel),
+      "VOLUME_LABEL must fit VPB.VolumeLabel");
   if (Vpb != NULL) {
+    const USHORT labelBytes = (USHORT)(sizeof(kVolumeLabel) - sizeof(WCHAR));
     Vpb->DeviceObject = VolumeDevice;
-    Vpb->VolumeLabelLength = (USHORT)wcslen(VOLUME_LABEL) * sizeof(WCHAR);
-    RtlStringCchCopyW(Vpb->VolumeLabel,
-                      sizeof(Vpb->VolumeLabel) / sizeof(WCHAR), VOLUME_LABEL);
+    RtlZeroMemory(Vpb->VolumeLabel, sizeof(Vpb->VolumeLabel));
+    Vpb->VolumeLabelLength = labelBytes;
+    RtlCopyMemory(Vpb->VolumeLabel, kVolumeLabel, labelBytes);
     Vpb->SerialNumber = 0x19831116;
   }
 }

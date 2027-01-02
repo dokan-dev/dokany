@@ -38,6 +38,9 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "dokan/dokanc.h"
 
+#include <winsock2.h>
+#include <mswsock.h>
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -2532,6 +2535,385 @@ TEST(HarnessSmokeTest, MountPointListArenaContractAndMultiMountWalk) {
   EXPECT_TRUE(net_mount.Unmount(timeout_ms, &error)) << error;
   EXPECT_TRUE(dir_mount.Unmount(timeout_ms, &error)) << error;
   EXPECT_TRUE(disk_mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Dynamically resolved Winsock exports so dokan_driver_test keeps its static
+// PE import table within the base-OS allowlist (no ws2_32.dll/mswsock.dll).
+struct WinsockApi {
+  UniqueModule module;
+  bool started = false;
+  decltype(&::WSAStartup) startup = nullptr;
+  decltype(&::WSACleanup) cleanup = nullptr;
+  decltype(&::WSASocketW) socket_w = nullptr;
+  decltype(&::closesocket) close_socket = nullptr;
+  decltype(&::bind) bind_fn = nullptr;
+  decltype(&::listen) listen_fn = nullptr;
+  decltype(&::getsockname) get_sock_name = nullptr;
+  decltype(&::connect) connect_fn = nullptr;
+  decltype(&::accept) accept_fn = nullptr;
+  decltype(&::recv) recv_fn = nullptr;
+  decltype(&::setsockopt) set_sock_opt = nullptr;
+  decltype(&::WSAIoctl) ioctl_fn = nullptr;
+  decltype(&::WSAGetLastError) get_last_error = nullptr;
+  decltype(&::WSAGetOverlappedResult) get_overlapped_result = nullptr;
+
+  WinsockApi() = default;
+  WinsockApi(const WinsockApi &) = delete;
+  WinsockApi &operator=(const WinsockApi &) = delete;
+  ~WinsockApi() {
+    if (started && cleanup != nullptr) {
+      static_cast<void>(cleanup());
+    }
+  }
+
+  bool Init(std::string *error_out) {
+    module.reset(
+        ::LoadLibraryExW(L"ws2_32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+    if (module == nullptr) {
+      *error_out = "LoadLibraryExW(ws2_32.dll) failed: " +
+                   fstest::core::FormatWin32Error(::GetLastError());
+      return false;
+    }
+    HMODULE raw = module.get();
+    if (!ResolveExport(raw, "WSAStartup", &startup) ||
+        !ResolveExport(raw, "WSACleanup", &cleanup) ||
+        !ResolveExport(raw, "WSASocketW", &socket_w) ||
+        !ResolveExport(raw, "closesocket", &close_socket) ||
+        !ResolveExport(raw, "bind", &bind_fn) ||
+        !ResolveExport(raw, "listen", &listen_fn) ||
+        !ResolveExport(raw, "getsockname", &get_sock_name) ||
+        !ResolveExport(raw, "connect", &connect_fn) ||
+        !ResolveExport(raw, "accept", &accept_fn) ||
+        !ResolveExport(raw, "recv", &recv_fn) ||
+        !ResolveExport(raw, "setsockopt", &set_sock_opt) ||
+        !ResolveExport(raw, "WSAIoctl", &ioctl_fn) ||
+        !ResolveExport(raw, "WSAGetLastError", &get_last_error) ||
+        !ResolveExport(raw, "WSAGetOverlappedResult", &get_overlapped_result)) {
+      *error_out = "Failed to resolve required ws2_32.dll exports";
+      return false;
+    }
+    WSADATA wsa_data{};
+    const int rc = startup(MAKEWORD(2, 2), &wsa_data);
+    if (rc != 0) {
+      *error_out = "WSAStartup failed: " + std::to_string(rc);
+      return false;
+    }
+    started = true;
+    return true;
+  }
+};
+
+class ScopedSocket {
+ public:
+  explicit ScopedSocket(const WinsockApi *api,
+                        SOCKET sock = INVALID_SOCKET) noexcept
+      : api_(api), sock_(sock) {}
+  ScopedSocket(const ScopedSocket &) = delete;
+  ScopedSocket &operator=(const ScopedSocket &) = delete;
+  ~ScopedSocket() { reset(); }
+
+  SOCKET get() const noexcept { return sock_; }
+  bool valid() const noexcept { return sock_ != INVALID_SOCKET; }
+  SOCKET release() noexcept {
+    const SOCKET out = sock_;
+    sock_ = INVALID_SOCKET;
+    return out;
+  }
+  void reset(SOCKET sock = INVALID_SOCKET) noexcept {
+    if (sock_ != INVALID_SOCKET && api_ != nullptr) {
+      static_cast<void>(api_->close_socket(sock_));
+    }
+    sock_ = sock;
+  }
+
+ private:
+  const WinsockApi *api_ = nullptr;
+  SOCKET sock_ = INVALID_SOCKET;
+};
+
+bool CreateLoopbackTcpPair(const WinsockApi &api, DWORD timeout_ms,
+                           ScopedSocket *client_out, ScopedSocket *server_out,
+                           LPFN_TRANSMITFILE *transmit_file_out,
+                           std::string *error_out) {
+  constexpr DWORD kSockFlags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT;
+  ScopedSocket listener(&api, api.socket_w(AF_INET, SOCK_STREAM, IPPROTO_TCP,
+                                           nullptr, 0, kSockFlags));
+  if (!listener.valid()) {
+    *error_out =
+        "listener WSASocketW failed: " + std::to_string(api.get_last_error());
+    return false;
+  }
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.S_un.S_un_b.s_b1 = 127;
+  addr.sin_addr.S_un.S_un_b.s_b2 = 0;
+  addr.sin_addr.S_un.S_un_b.s_b3 = 0;
+  addr.sin_addr.S_un.S_un_b.s_b4 = 1;
+  addr.sin_port = 0;
+  int addr_len = static_cast<int>(sizeof(addr));
+  if (api.bind_fn(listener.get(), reinterpret_cast<const sockaddr *>(&addr),
+                  addr_len) == SOCKET_ERROR ||
+      api.listen_fn(listener.get(), 1) == SOCKET_ERROR ||
+      api.get_sock_name(listener.get(), reinterpret_cast<sockaddr *>(&addr),
+                        &addr_len) == SOCKET_ERROR) {
+    *error_out = "loopback bind/listen/getsockname failed: " +
+                 std::to_string(api.get_last_error());
+    return false;
+  }
+
+  ScopedSocket client(&api, api.socket_w(AF_INET, SOCK_STREAM, IPPROTO_TCP,
+                                         nullptr, 0, kSockFlags));
+  if (!client.valid()) {
+    *error_out =
+        "client WSASocketW failed: " + std::to_string(api.get_last_error());
+    return false;
+  }
+  if (api.connect_fn(client.get(), reinterpret_cast<const sockaddr *>(&addr),
+                     addr_len) == SOCKET_ERROR) {
+    *error_out =
+        "loopback connect failed: " + std::to_string(api.get_last_error());
+    return false;
+  }
+  ScopedSocket server(&api, api.accept_fn(listener.get(), nullptr, nullptr));
+  if (!server.valid()) {
+    *error_out =
+        "loopback accept failed: " + std::to_string(api.get_last_error());
+    return false;
+  }
+  const DWORD rcv_timeout = timeout_ms;
+  const int rcv_buf = 256 * 1024;
+  if (api.set_sock_opt(server.get(), SOL_SOCKET, SO_RCVTIMEO,
+                       reinterpret_cast<const char *>(&rcv_timeout),
+                       static_cast<int>(sizeof(rcv_timeout))) == SOCKET_ERROR) {
+    *error_out = "setsockopt(SO_RCVTIMEO) failed: " +
+                 std::to_string(api.get_last_error());
+    return false;
+  }
+  static_cast<void>(api.set_sock_opt(server.get(), SOL_SOCKET, SO_RCVBUF,
+                                     reinterpret_cast<const char *>(&rcv_buf),
+                                     static_cast<int>(sizeof(rcv_buf))));
+
+  GUID tf_guid = WSAID_TRANSMITFILE;
+  LPFN_TRANSMITFILE tf_fn = nullptr;
+  DWORD bytes = 0;
+  if (api.ioctl_fn(client.get(), SIO_GET_EXTENSION_FUNCTION_POINTER, &tf_guid,
+                   static_cast<DWORD>(sizeof(tf_guid)), &tf_fn,
+                   static_cast<DWORD>(sizeof(tf_fn)), &bytes, nullptr,
+                   nullptr) == SOCKET_ERROR ||
+      tf_fn == nullptr) {
+    *error_out = "WSAIoctl(WSAID_TRANSMITFILE) failed: " +
+                 std::to_string(api.get_last_error());
+    return false;
+  }
+
+  client_out->reset(client.release());
+  server_out->reset(server.release());
+  *transmit_file_out = tf_fn;
+  return true;
+}
+
+struct TransmitFileOutcome {
+  bool invoked = false;
+  bool succeeded = false;
+  bool timed_out = false;
+  bool abandoned = false;
+  DWORD bytes_transferred = 0;
+  int error = 0;
+};
+
+struct PendingTransmitContext {
+  OVERLAPPED ov{};
+  fstest::core::UniqueHandle event;
+};
+
+TransmitFileOutcome RunTransmitFileBounded(const WinsockApi &api,
+                                           LPFN_TRANSMITFILE transmit_file,
+                                           SOCKET client, HANDLE file_handle,
+                                           DWORD bytes_to_write,
+                                           DWORD timeout_ms) {
+  TransmitFileOutcome out;
+  // Heap-allocate OVERLAPPED so an uncancellable timed-out request can leak the
+  // record instead of writing into a returned stack frame.
+  auto ctx = std::make_unique<PendingTransmitContext>();
+  ctx->event.reset(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                                  /*bInitialState=*/FALSE, nullptr));
+  if (!ctx->event.valid()) {
+    const DWORD err = ::GetLastError();
+    out.error = static_cast<int>(err);
+    ADD_FAILURE() << "CreateEventW failed: "
+                  << fstest::core::FormatWin32Error(err);
+    return out;
+  }
+  ctx->ov.hEvent = ctx->event.get();
+
+  out.invoked = true;
+  const BOOL ok = transmit_file(client, file_handle, bytes_to_write,
+                                /*nNumberOfBytesPerSend=*/0, &ctx->ov,
+                                /*lpTransmitBuffers=*/nullptr, /*dwFlags=*/0);
+  if (ok == FALSE) {
+    const int start_err = api.get_last_error();
+    static_assert(WSA_IO_PENDING == static_cast<int>(ERROR_IO_PENDING));
+    if (start_err != WSA_IO_PENDING) {
+      out.error = start_err;
+      return out;
+    }
+    const DWORD wait_rc = ::WaitForSingleObject(ctx->event.get(), timeout_ms);
+    if (wait_rc != WAIT_OBJECT_0) {
+      out.timed_out = true;
+      static_cast<void>(
+          ::CancelIoEx(reinterpret_cast<HANDLE>(client), &ctx->ov));
+      if (::WaitForSingleObject(ctx->event.get(), kCancelDrainTimeoutMs) !=
+          WAIT_OBJECT_0) {
+        out.abandoned = true;
+        MarkHarnessLeaked();
+        RecordFatalTeardownFailure();
+        std::fprintf(stderr,
+                     "[smoke_test] TransmitFile did not drain within %lu ms; "
+                     "abandoning async state to avoid touching freed "
+                     "OVERLAPPED storage on late completion.\n",
+                     kCancelDrainTimeoutMs);
+        ADD_FAILURE() << "TransmitFile did not drain within "
+                      << kCancelDrainTimeoutMs
+                      << " ms; abandoning async state.";
+        static_cast<void>(ctx.release());
+      }
+      return out;
+    }
+  }
+
+  DWORD transferred = 0;
+  DWORD flags = 0;
+  if (api.get_overlapped_result(client, &ctx->ov, &transferred,
+                                /*fWait=*/FALSE, &flags) == FALSE) {
+    out.error = api.get_last_error();
+    return out;
+  }
+  out.succeeded = true;
+  out.bytes_transferred = transferred;
+  return out;
+}
+
+bool RecvExact(const WinsockApi &api, SOCKET server, size_t expected_bytes,
+               std::vector<uint8_t> *out, int *error_out) {
+  out->assign(expected_bytes, 0u);
+  size_t received = 0;
+  while (received < expected_bytes) {
+    const int want = static_cast<int>(expected_bytes - received);
+    const int got = api.recv_fn(
+        server, reinterpret_cast<char *>(out->data() + received), want, 0);
+    if (got <= 0) {
+      *error_out = (got == 0) ? 0 : api.get_last_error();
+      return false;
+    }
+    received += static_cast<size_t>(got);
+  }
+  return true;
+}
+
+// Verifies afd.sys TransmitFile continues to operate cleanly via the IRP path
+// with the Cache Manager FastIoDispatch MDL/copy slots left NULL on a mounted
+// Dokan file, and fails cleanly on bare volume and global control-device
+// handles.
+TEST(HarnessSmokeTest, TransmitFileOnMountedFileAndControlHandles) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  std::string error;
+
+  WinsockApi wsa;
+  ASSERT_TRUE(wsa.Init(&error)) << error;
+
+  constexpr size_t kPayloadSize = 4096u;
+  std::vector<uint8_t> payload(kPayloadSize);
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<uint8_t>((i * 31u + 7u) & 0xFFu);
+  }
+
+  auto fs = ControllableFs::Create(L"TransmitFileVol");
+  fs->SeedFile(L"\\transmit.bin", payload);
+  ScopedMount mount;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  constexpr DWORD kShare =
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  {
+    SCOPED_TRACE("mounted_file");
+    ScopedSocket client(&wsa);
+    ScopedSocket server(&wsa);
+    LPFN_TRANSMITFILE transmit_file = nullptr;
+    ASSERT_TRUE(CreateLoopbackTcpPair(wsa, timeout_ms, &client, &server,
+                                      &transmit_file, &error))
+        << error;
+    fstest::core::UniqueHandle file_h(::CreateFileW(
+        mount.Path(L"transmit.bin").c_str(), GENERIC_READ, kShare, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr));
+    ASSERT_TRUE(file_h.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+
+    const TransmitFileOutcome res =
+        RunTransmitFileBounded(wsa, transmit_file, client.get(), file_h.get(),
+                               static_cast<DWORD>(payload.size()), timeout_ms);
+    EXPECT_TRUE(res.invoked);
+    EXPECT_FALSE(res.timed_out);
+    EXPECT_FALSE(res.abandoned);
+    EXPECT_TRUE(res.succeeded) << "TransmitFile error=" << res.error;
+    if (res.succeeded) {
+      EXPECT_EQ(res.bytes_transferred, static_cast<DWORD>(payload.size()));
+      if (res.bytes_transferred == static_cast<DWORD>(payload.size())) {
+        std::vector<uint8_t> observed;
+        int recv_err = 0;
+        EXPECT_TRUE(
+            RecvExact(wsa, server.get(), payload.size(), &observed, &recv_err))
+            << "recv error=" << recv_err;
+        EXPECT_EQ(observed, payload);
+      }
+    }
+  }
+
+  {
+    SCOPED_TRACE("bare_volume");
+    ScopedSocket client(&wsa);
+    ScopedSocket server(&wsa);
+    LPFN_TRANSMITFILE transmit_file = nullptr;
+    ASSERT_TRUE(CreateLoopbackTcpPair(wsa, timeout_ms, &client, &server,
+                                      &transmit_file, &error))
+        << error;
+    fstest::core::UniqueHandle vol_h(
+        ::CreateFileW(mount.VolumeDevicePath().c_str(), GENERIC_READ, kShare,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(vol_h.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+
+    const TransmitFileOutcome res = RunTransmitFileBounded(
+        wsa, transmit_file, client.get(), vol_h.get(), 512u, timeout_ms);
+    EXPECT_TRUE(res.invoked);
+    EXPECT_FALSE(res.timed_out);
+    EXPECT_FALSE(res.abandoned);
+    EXPECT_FALSE(res.succeeded);
+    EXPECT_NE(res.error, 0);
+  }
+
+  {
+    SCOPED_TRACE("global_cdo");
+    ScopedSocket client(&wsa);
+    ScopedSocket server(&wsa);
+    LPFN_TRANSMITFILE transmit_file = nullptr;
+    ASSERT_TRUE(CreateLoopbackTcpPair(wsa, timeout_ms, &client, &server,
+                                      &transmit_file, &error))
+        << error;
+    auto cdo = OpenGlobalControlDevice(GENERIC_READ);
+    ASSERT_TRUE(cdo.ok()) << fstest::core::FormatWin32Error(cdo.error);
+
+    const TransmitFileOutcome res = RunTransmitFileBounded(
+        wsa, transmit_file, client.get(), cdo.value->get(), 64u, timeout_ms);
+    EXPECT_TRUE(res.invoked);
+    EXPECT_FALSE(res.timed_out);
+    EXPECT_FALSE(res.abandoned);
+    EXPECT_FALSE(res.succeeded);
+    EXPECT_NE(res.error, 0);
+  }
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
 }  // namespace
