@@ -655,6 +655,7 @@ VOID DokanDeleteDcb(__in_opt PDokanDCB Dcb) {
   // token handles at PASSIVE_LEVEL in DokanEventRelease so ZwClose never runs
   // if DokanDeleteVcb executes during IRP_MJ_CLOSE at APC_LEVEL.
   ASSERT(IsListEmpty(&Dcb->OrphanedPosixRenames));
+  ASSERT(ReadAcquire64(&Dcb->StagedWriteBytes) == 0);
   DokanReleaseAuthContext(&Dcb->AuthContext);
   ExDeleteResourceLite(&Dcb->Resource);
 

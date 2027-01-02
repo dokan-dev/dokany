@@ -9997,8 +9997,8 @@ void RunOplockParkedStagedWriteCancelAndResume(
         return false;
       });
 
-  // 1. Cancel a staged write while parked in DokanCheckOplock so
-  // DokanOplockComplete frees both the header event and DRIVER_CONTEXT_EVENT.
+  // 1. Cancel a staged write while parked in the pre-stage DokanCheckOplock so
+  // DokanRetryIrpAfterOplockBreak completes it without staging pool.
   {
     AsyncRequestGuard cancel_wr{peer.get(),
                                 std::make_unique<AsyncRequest>(kFileSize, 0)};
@@ -10026,7 +10026,8 @@ void RunOplockParkedStagedWriteCancelAndResume(
   }
 
   // 2. Park a second staged write on the same break, then close holder so
-  // DokanOplockComplete resumes it and transfers the staged payload intact.
+  // DokanRetryIrpAfterOplockBreak re-dispatches it via PendingRetryIrp and
+  // transfers the staged payload intact.
   AsyncRequestGuard resume_wr{peer.get(),
                               std::make_unique<AsyncRequest>(kFileSize, 0)};
   ASSERT_TRUE(resume_wr.req->valid());
@@ -10150,12 +10151,12 @@ void RunStagedWriteFailureAndGatedCancel(
   EXPECT_EQ(gate->SafetyTimeoutCount(), 0);
 }
 
-// Exercises staged (> EVENT_CONTEXT_MAX_SIZE) write DRIVER_CONTEXT_EVENT
-// ownership across oplock-parked cancel, oplock-parked resume,
-// post-FSCTL_EVENT_WRITE backend error completions, and gated callback cancel
-// followed by unmount. Any leaked DOKA pool allocation surfaces via Driver
-// Verifier Pool Tracking (0x8) on FSCTL_UNLOAD (UnloadSuite and post-suite
-// dokanctl.exe /s).
+// Exercises staged (> EVENT_CONTEXT_MAX_SIZE) MDL-backed writes across
+// pre-stage oplock-parked cancel and retry (DokanRetryIrpAfterOplockBreak),
+// plus DRIVER_CONTEXT_EVENT ownership across post-FSCTL_EVENT_WRITE backend
+// error completions and gated callback cancel followed by unmount. Any leaked
+// DOKA pool allocation surfaces via Driver Verifier Pool Tracking (0x8) on
+// FSCTL_UNLOAD (UnloadSuite and post-suite dokanctl.exe /s).
 TEST(PagingAndFcbLockSuite, LargeStagedWriteCancelAndFailureNoLeak) {
   static_assert(kFileSize > EVENT_CONTEXT_MAX_SIZE);
   constexpr uint8_t kCommittedSeed = 0x6Bu;
@@ -10190,6 +10191,151 @@ TEST(PagingAndFcbLockSuite, LargeStagedWriteCancelAndFailureNoLeak) {
   EXPECT_EQ(stored, expected);
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies that when an MDL-backed staged write retries on NotificationThread
+// after an explicit R|W oplock break ACK, DokanFlushAndPurgeFcbRange flushes
+// dirty mapped-section pages via inline PullIrpCsq without deadlocking on
+// PendingRetryIrp (in both multi-threaded and single-threaded daemon modes).
+TEST(PagingAndFcbLockSuite, StagedWriteOplockRetryFlushesDirtyMappedSection) {
+  static_assert(kFileSize > EVENT_CONTEXT_MAX_SIZE);
+  constexpr DWORD kOplockRw =
+      OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE;
+  constexpr uint8_t kSeedFill = 0x22u;
+  constexpr uint8_t kDirtyFill = 0x55u;
+  constexpr uint8_t kWriteSeed = 0x6Bu;
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD neg_ms = GetTestConfig().negative_wait_ms;
+  const DWORD wait_ms = (std::max)(timeout_ms, DWORD{20000});
+  const DWORD self_pid = ::GetCurrentProcessId();
+  const std::wstring node_path = L"\\oplock_mmap_retry.bin";
+  const std::wstring norm_key = ControllableFs::NormalizeKey(node_path);
+
+  for (bool single_thread : {false, true}) {
+    SCOPED_TRACE(single_thread ? "single_thread" : "multi_thread");
+    auto fs = ControllableFs::Create();
+    fs->SeedFile(node_path, std::vector<uint8_t>(kFileSize, kSeedFill));
+
+    MountConfig cfg;
+    cfg.single_thread = single_thread;
+    cfg.timeout_ms =
+        (std::min)(ClampGateSafetyTimeoutMs(wait_ms), DWORD{300000u});
+    ScopedMount mount;
+    std::string error;
+    ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+    const std::wstring file_path = mount.Path(L"oplock_mmap_retry.bin");
+    fstest::core::UniqueHandle holder(::CreateFileW(
+        file_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+    ASSERT_TRUE(holder.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+
+    // Request the R|W oplock before creating the writable section because
+    // FSCTL_REQUEST_OPLOCK denies exclusive oplocks (ERROR_OPLOCK_NOT_GRANTED)
+    // while a user-writable section exists, matching
+    // SlowPagingIoUnderOplocksAndDirectoryWatcher.
+    AsyncRequestGuard rw_guard;
+    ASSERT_TRUE(StartPendingOplockRequest(holder.get(), kOplockRw, &rw_guard));
+
+    fstest::core::UniqueHandle sec(::CreateFileMappingW(
+        holder.get(), nullptr, PAGE_READWRITE, 0u, kFileSize, nullptr));
+    ASSERT_TRUE(sec.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    fstest::core::UniqueViewOfFile view(::MapViewOfFile(
+        sec.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0u, 0u, kFileSize));
+    ASSERT_TRUE(view.valid())
+        << fstest::core::FormatWin32Error(::GetLastError());
+    ASSERT_EQ(static_cast<const uint8_t *>(view.get())[0], kSeedFill);
+    EXPECT_EQ(::WaitForSingleObject(rw_guard.req->event.get(), 0),
+              WAIT_TIMEOUT);
+
+    const std::wstring nt_path = fstest::core::VerbatimToNtPath(file_path);
+    auto peer_res = OpenNtObject(
+        nt_path, FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES,
+        kShareAll,
+        FILE_NON_DIRECTORY_FILE | FILE_NO_INTERMEDIATE_BUFFERING |
+            fstest::nt::kFileCompleteIfOplocked);
+    ASSERT_TRUE(peer_res.ok()) << fstest::core::FormatNtStatus(peer_res.status);
+    fstest::core::UniqueHandle peer = std::move(*peer_res.value);
+
+    DWORD break_err = ERROR_SUCCESS;
+    DWORD break_bytes = 0u;
+    ASSERT_TRUE(WaitOverlappedError(holder.get(), rw_guard.req.get(), wait_ms,
+                                    &break_err, &break_bytes));
+    ASSERT_EQ(break_err, ERROR_SUCCESS)
+        << fstest::core::FormatWin32Error(break_err);
+    ASSERT_GE(break_bytes, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
+    REQUEST_OPLOCK_OUTPUT_BUFFER break_out{};
+    std::memcpy(&break_out, rw_guard.req->buf.ptr, sizeof(break_out));
+    ASSERT_NE(break_out.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED, 0u);
+
+    struct RetryFlushObserver {
+      std::atomic<int> paging_writes_total{0};
+      std::atomic<int> paging_writes_before_op{0};
+      std::atomic<int> non_paging_ops{0};
+    };
+    auto obs = std::make_shared<RetryFlushObserver>();
+    ScopedClearHooks clear_hooks{fs};
+    fs->SetHook(FsOp::kWrite, [obs, norm_key, self_pid](const OpContext &ctx,
+                                                        NTSTATUS *) {
+      if (ctx.normalized_path != norm_key || ctx.file_info == nullptr) {
+        return false;
+      }
+      if (ctx.file_info->PagingIo != FALSE) {
+        obs->paging_writes_total.fetch_add(1, std::memory_order_acq_rel);
+      } else if (ctx.file_info->ProcessId == self_pid) {
+        obs->paging_writes_before_op.store(
+            obs->paging_writes_total.load(std::memory_order_acquire),
+            std::memory_order_release);
+        obs->non_paging_ops.fetch_add(1, std::memory_order_acq_rel);
+      }
+      return false;
+    });
+
+    AsyncRequestGuard wr{peer.get(),
+                         std::make_unique<AsyncRequest>(kFileSize, 0)};
+    ASSERT_TRUE(wr.req->valid());
+    FillRwPatternBytes(wr.req->buf.ptr, kFileSize, kWriteSeed);
+    DWORD immediate = 0u;
+    ASSERT_FALSE(::WriteFile(peer.get(), wr.req->buf.ptr, kFileSize, &immediate,
+                             &wr.req->ov));
+    ASSERT_EQ(::GetLastError(), static_cast<DWORD>(ERROR_IO_PENDING));
+    wr.req->pending = true;
+
+    EXPECT_EQ(::WaitForSingleObject(wr.req->event.get(), neg_ms), WAIT_TIMEOUT);
+    EXPECT_EQ(obs->non_paging_ops.load(std::memory_order_acquire), 0);
+
+    // Dirty page 0 and unmap immediately before ACKing (keeping holder open so
+    // IRP_MJ_CLEANUP does not flush it first) so NotificationThread's retried
+    // DokanDispatchWrite triggers the paging write.
+    std::memset(view.get(), kDirtyFill, kBlockSize);
+    view.reset();
+    sec.reset();
+
+    const FsctlOutcome ack = AckRawOplockToNone(holder.get(), wait_ms);
+    ASSERT_TRUE(ack.ok()) << fstest::core::FormatNtStatus(ack.status);
+
+    DWORD wr_err = ERROR_SUCCESS;
+    DWORD wr_bytes = 0u;
+    ASSERT_TRUE(WaitOverlappedError(peer.get(), wr.req.get(), wait_ms, &wr_err,
+                                    &wr_bytes));
+    EXPECT_EQ(wr_err, ERROR_SUCCESS) << fstest::core::FormatWin32Error(wr_err);
+    EXPECT_EQ(wr_bytes, kFileSize);
+    EXPECT_EQ(obs->non_paging_ops.load(std::memory_order_acquire), 1);
+    EXPECT_GE(obs->paging_writes_before_op.load(std::memory_order_acquire), 1);
+
+    std::vector<uint8_t> expected(kFileSize, 0u);
+    FillRwPatternBytes(expected.data(), kFileSize, kWriteSeed);
+    std::vector<uint8_t> stored;
+    ASSERT_TRUE(fs->ReadNodeBytes(node_path, &stored));
+    EXPECT_EQ(stored, expected);
+
+    peer.reset();
+    holder.reset();
+    ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  }
 }
 
 constexpr ULONG_PTR kIosbInfoPoison = ULONG_PTR{0xBEEFu};

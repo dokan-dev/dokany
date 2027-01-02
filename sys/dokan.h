@@ -347,6 +347,12 @@ typedef struct _DOKAN_GLOBAL {
   // possible another process conflict with it but that the best we can do.
   ERESOURCE MountManagerLock;
 
+  // Total NonPagedPoolNx bytes currently reserved for staged large-write
+  // DRIVER_EVENT_CONTEXT allocations across all mounts. Updated via
+  // InterlockedCompareExchange64 / InterlockedExchangeAdd64 at
+  // <= DISPATCH_LEVEL; must be 0 in DokanUnload.
+  volatile LONG64 StagedWriteBytes;
+
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
   // Guards SessionMountPointList and SessionMountPointCount. Leaf passive/APC
   // lock ordered after DokanGlobal->Resource, MountPointListLock, and
@@ -461,6 +467,11 @@ typedef struct _DokanDiskControlBlock {
   // retained until their late user-mode reply arrives, ExpireTickCount passes,
   // or DokanEventRelease drains them. Guarded by PendingIrp.ListLock.
   LIST_ENTRY OrphanedPosixRenames;
+  // Total NonPagedPoolNx bytes currently reserved for staged large-write
+  // DRIVER_EVENT_CONTEXT allocations on this mount. Updated via
+  // InterlockedCompareExchange64 / InterlockedExchangeAdd64 at
+  // <= DISPATCH_LEVEL; must be 0 in DokanDeleteDcb.
+  volatile LONG64 StagedWriteBytes;
   // Pending IRPs waiting to be dispatched to userland
   IRP_LIST NotifyEvent;
   // Exact count of DOKAN_IRP_LOG_MESSAGE entries currently queued in
@@ -1762,6 +1773,14 @@ typedef struct _DRIVER_EVENT_CONTEXT {
   // only by DokanOplockComplete; callers that pass the event context to
   // DokanCheckOplock must set DOKAN_MDL_ALLOCATED before allocation.
   ULONG RequestFlags;
+  // Non-zero only on staged large-write payloads (never queued on NotifyEvent).
+  // Records the exact NonPagedPoolNx allocation byte count reserved against
+  // ChargedStagedWriteDcb and its DOKAN_GLOBAL; refunded once by
+  // DokanFreeEventContext after freeing this block. Callers must keep
+  // ChargedStagedWriteDcb alive until DokanFreeEventContext returns (via the
+  // uncompleted IRP's FileObject or Dcb->RemoveLock).
+  SIZE_T ChargedStagedWriteBytes;
+  PDokanDCB ChargedStagedWriteDcb;
   EVENT_CONTEXT EventContext;
 } DRIVER_EVENT_CONTEXT, *PDRIVER_EVENT_CONTEXT;
 
@@ -1915,8 +1934,9 @@ DRIVER_CANCEL DokanCreateIrpCancelRoutine;
 VOID DokanOplockComplete(IN PVOID Context, IN PIRP Irp);
 
 // Non-paged oplock-break completion routine for non-Create IRPs (such as
-// IRP_MJ_LOCK_CONTROL and FileEndOfFileInformation / FileAllocationInformation)
-// that must be re-dispatched via Dcb->PendingRetryIrp instead of acquiring
+// IRP_MJ_LOCK_CONTROL, MDL-backed staged IRP_MJ_WRITE, and
+// FileEndOfFileInformation / FileAllocationInformation) that must be
+// re-dispatched via Dcb->PendingRetryIrp instead of acquiring
 // Fcb->MainResource or calling Cc/Mm inline on the ACK or cleanup thread.
 // Context must be the target PDEVICE_OBJECT; Irp must not carry staged
 // DRIVER_CONTEXT_EVENT state or a DOKAN_PENDING_TRUNCATE_COUNTED reservation.
@@ -2053,6 +2073,15 @@ DokanEventWrite(__in PREQUEST_CONTEXT RequestContext);
 
 NTSTATUS DokanGetVolumeMetrics(__in PREQUEST_CONTEXT RequestContext);
 
+// Computes the 8-byte-aligned EVENT_CONTEXT.Length and total
+// DRIVER_EVENT_CONTEXT NonPagedPoolNx allocation size for EventContextLength.
+// Returns FALSE if EventContextLength is below sizeof(EVENT_CONTEXT) or would
+// overflow ULONG when aligned and combined with DRIVER_EVENT_CONTEXT overhead.
+_IRQL_requires_max_(DISPATCH_LEVEL) _Must_inspect_result_ BOOLEAN
+    DokanCalcEventContextAllocLength(_In_ ULONG EventContextLength,
+                                     _Out_ PULONG OutAlignedEventLength,
+                                     _Out_ PULONG OutDriverContextLength);
+
 PEVENT_CONTEXT
 AllocateEventContextRaw(__in ULONG EventContextLength);
 
@@ -2060,7 +2089,65 @@ PEVENT_CONTEXT
 AllocateEventContext(__in PREQUEST_CONTEXT RequestContext,
                      __in ULONG EventContextLength, __in_opt PDokanCCB Ccb);
 
-VOID DokanFreeEventContext(__in PEVENT_CONTEXT EventContext);
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID
+    DokanFreeEventContext(__in PEVENT_CONTEXT EventContext);
+
+// NonPagedPoolNx budget for staged large-write DRIVER_EVENT_CONTEXT allocations
+// (EventContext.Length > EVENT_CONTEXT_MAX_SIZE), measured in exact
+// 8-byte-aligned allocation bytes passed to DokanAllocZero.
+// DOKAN_STAGED_WRITE_PAGING_RESERVE_BYTES is reserved inside both the per-DCB
+// and global caps for IRP_PAGING_IO so non-paging writes stop at
+// (cap - reserve) while total staged bytes never exceed either cap. Single
+// non-paging writes whose staged allocation exceeds
+// DOKAN_MAX_STAGED_WRITE_IRP_BYTES fail with STATUS_INSUFFICIENT_RESOURCES.
+#ifndef DOKAN_MAX_STAGED_WRITE_IRP_BYTES
+#define DOKAN_MAX_STAGED_WRITE_IRP_BYTES (64u * 1024u * 1024u)
+#endif
+#ifndef DOKAN_MAX_STAGED_WRITE_DCB_BYTES
+#define DOKAN_MAX_STAGED_WRITE_DCB_BYTES (256u * 1024u * 1024u)
+#endif
+#ifndef DOKAN_MAX_STAGED_WRITE_GLOBAL_BYTES
+#define DOKAN_MAX_STAGED_WRITE_GLOBAL_BYTES (512u * 1024u * 1024u)
+#endif
+#ifndef DOKAN_STAGED_WRITE_PAGING_RESERVE_BYTES
+#define DOKAN_STAGED_WRITE_PAGING_RESERVE_BYTES (64u * 1024u * 1024u)
+#endif
+
+_Static_assert(
+    (ULONGLONG)(DOKAN_MAX_STAGED_WRITE_IRP_BYTES) >=
+        (ULONGLONG)EVENT_CONTEXT_MAX_SIZE + 8ULL +
+            (ULONGLONG)(sizeof(DRIVER_EVENT_CONTEXT) - sizeof(EVENT_CONTEXT)),
+    "DOKAN_MAX_STAGED_WRITE_IRP_BYTES must fit at least one staged write");
+_Static_assert(
+    (ULONGLONG)(DOKAN_STAGED_WRITE_PAGING_RESERVE_BYTES) <
+        (ULONGLONG)(DOKAN_MAX_STAGED_WRITE_DCB_BYTES),
+    "DOKAN_STAGED_WRITE_PAGING_RESERVE_BYTES must be below per-DCB cap");
+_Static_assert(
+    (ULONGLONG)(DOKAN_MAX_STAGED_WRITE_IRP_BYTES) <=
+        (ULONGLONG)(DOKAN_MAX_STAGED_WRITE_DCB_BYTES) -
+            (ULONGLONG)(DOKAN_STAGED_WRITE_PAGING_RESERVE_BYTES),
+    "DOKAN_MAX_STAGED_WRITE_IRP_BYTES must fit in non-paging per-DCB cap");
+_Static_assert((ULONGLONG)(DOKAN_MAX_STAGED_WRITE_DCB_BYTES) <=
+                   (ULONGLONG)(DOKAN_MAX_STAGED_WRITE_GLOBAL_BYTES),
+               "DOKAN_MAX_STAGED_WRITE_DCB_BYTES must not exceed global cap");
+_Static_assert((ULONGLONG)(DOKAN_MAX_STAGED_WRITE_GLOBAL_BYTES) <=
+                   (ULONGLONG)MAXLONGLONG,
+               "DOKAN_MAX_STAGED_WRITE_GLOBAL_BYTES must fit in signed LONG64");
+
+// Reserves Bytes in order against Dcb->StagedWriteBytes and then
+// Dcb->Global->StagedWriteBytes using separate atomic CAS loops (also checking
+// the per-IRP cap when IsPagingIo is FALSE). Returns FALSE with no net
+// outstanding charge on failure, rolling back the per-DCB charge if the global
+// reservation fails (concurrent writers on the same DCB may briefly observe
+// the tentative per-DCB charge before rollback).
+_IRQL_requires_max_(DISPATCH_LEVEL) _Must_inspect_result_ BOOLEAN
+    DokanReserveStagedWriteBytes(_Inout_opt_ PDokanDCB Dcb, _In_ SIZE_T Bytes,
+                                 _In_ BOOLEAN IsPagingIo);
+
+// Refunds Bytes previously reserved via DokanReserveStagedWriteBytes from
+// Dcb->Global->StagedWriteBytes and Dcb->StagedWriteBytes.
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID
+    DokanReleaseStagedWriteBytes(_Inout_opt_ PDokanDCB Dcb, _In_ SIZE_T Bytes);
 
 #define DOKAN_MAX_ACTIVE_POSIX_RENAMES 512L
 #define DOKAN_MAX_ACTIVE_POSIX_RENAME_BYTES (4u * 1024u * 1024u)
@@ -2119,8 +2206,10 @@ typedef struct _DOKAN_PENDING_RENAME {
 } DOKAN_PENDING_RENAME, *PDOKAN_PENDING_RENAME;
 
 // Frees any stashed large-write EVENT_CONTEXT stored in
-// Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] on an IRP_MJ_WRITE IRP.
-VOID DokanFreePendingWriteEventContext(__in PIRP Irp);
+// Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] on an IRP_MJ_WRITE IRP
+// and refunds its staged-write budget reservation via DokanFreeEventContext.
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID
+    DokanFreePendingWriteEventContext(__in PIRP Irp);
 
 // Releases PendingRename's active POSIX rename fence (if any) before freeing
 // Buffer, frees any transferred WorkItem, frees PendingRename, and releases any

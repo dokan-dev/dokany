@@ -70,22 +70,38 @@ VOID SetCommonEventContext(__in PREQUEST_CONTEXT RequestContext,
   EventContext->ProcessId = RequestContext->ProcessId;
 }
 
-PEVENT_CONTEXT
-AllocateEventContextRaw(__in ULONG EventContextLength) {
+_IRQL_requires_max_(DISPATCH_LEVEL) _Must_inspect_result_ BOOLEAN
+    DokanCalcEventContextAllocLength(_In_ ULONG EventContextLength,
+                                     _Out_ PULONG OutAlignedEventLength,
+                                     _Out_ PULONG OutDriverContextLength) {
   uint32_t alignedLength = 0u;
-  ULONG driverContextLength;
-  PDRIVER_EVENT_CONTEXT driverEventContext;
-  PEVENT_CONTEXT eventContext;
-
+  *OutAlignedEventLength = 0;
+  *OutDriverContextLength = 0;
   if (!DokanCoreAlignEventContextLength(
           EventContextLength, (uint32_t)sizeof(EVENT_CONTEXT),
           (uint32_t)sizeof(DRIVER_EVENT_CONTEXT), &alignedLength)) {
+    return FALSE;
+  }
+  *OutAlignedEventLength = (ULONG)alignedLength;
+  *OutDriverContextLength = (ULONG)alignedLength -
+                            (ULONG)sizeof(EVENT_CONTEXT) +
+                            (ULONG)sizeof(DRIVER_EVENT_CONTEXT);
+  return TRUE;
+}
+
+PEVENT_CONTEXT
+AllocateEventContextRaw(__in ULONG EventContextLength) {
+  ULONG alignedLength = 0;
+  ULONG driverContextLength = 0;
+  PDRIVER_EVENT_CONTEXT driverEventContext;
+  PEVENT_CONTEXT eventContext;
+
+  if (!DokanCalcEventContextAllocLength(EventContextLength, &alignedLength,
+                                        &driverContextLength)) {
     DOKAN_LOG("Invalid EventContextLength requested.");
     return NULL;
   }
 
-  driverContextLength = (ULONG)alignedLength - sizeof(EVENT_CONTEXT) +
-                        sizeof(DRIVER_EVENT_CONTEXT);
   driverEventContext = DokanAllocZero(driverContextLength);
   if (driverEventContext == NULL) {
     return NULL;
@@ -94,7 +110,7 @@ AllocateEventContextRaw(__in ULONG EventContextLength) {
   InitializeListHead(&driverEventContext->ListEntry);
 
   eventContext = &driverEventContext->EventContext;
-  eventContext->Length = (ULONG)alignedLength;
+  eventContext->Length = alignedLength;
   eventContext->HeaderSize = (USHORT)sizeof(EVENT_CONTEXT);
   eventContext->Reserved0 = 0;
   eventContext->EventFlags = 0;
@@ -114,10 +130,18 @@ AllocateEventContext(__in PREQUEST_CONTEXT RequestContext,
   return eventContext;
 }
 
-VOID DokanFreeEventContext(__in PEVENT_CONTEXT EventContext) {
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID
+    DokanFreeEventContext(__in PEVENT_CONTEXT EventContext) {
   PDRIVER_EVENT_CONTEXT driverEventContext =
       CONTAINING_RECORD(EventContext, DRIVER_EVENT_CONTEXT, EventContext);
+  const SIZE_T chargedBytes = driverEventContext->ChargedStagedWriteBytes;
+  PDokanDCB chargedDcb = driverEventContext->ChargedStagedWriteDcb;
+  // Return the pool block before refunding the budget so a concurrent writer
+  // cannot reserve and allocate a replacement before these bytes are freed.
   DokanFree(driverEventContext);
+  if (chargedBytes != 0) {
+    DokanReleaseStagedWriteBytes(chargedDcb, chargedBytes);
+  }
 }
 
 typedef enum _DOKAN_PULL_PEEK_MODE {
@@ -520,6 +544,10 @@ VOID DokanEventNotification(__inout PDokanDCB Dcb,
   InitializeListHead(&driverEventContext->ListEntry);
   ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
   ASSERT(EventContext->Length <= EVENT_CONTEXT_MAX_SIZE);
+  // NotifyEvent consumers call DokanFree directly on DRIVER_EVENT_CONTEXT;
+  // staged large-write payloads must never be queued here.
+  ASSERT(driverEventContext->ChargedStagedWriteBytes == 0);
+  ASSERT(driverEventContext->ChargedStagedWriteDcb == NULL);
 
   LIST_ENTRY deliveredList;
   LIST_ENTRY undersizedList;

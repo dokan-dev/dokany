@@ -5009,8 +5009,11 @@ TEST(CancelSuite, ResumedWriteAfterOplockBreakHonorsExclusiveByteRangeLock) {
       << error;
   ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
 
-  // Exercise both inline and staged large-write (> EVENT_CONTEXT_MAX_SIZE with
-  // header) paths so DokanCompleteFailedOplockIrp frees DRIVER_CONTEXT_EVENT.
+  // Exercise both inline writes (resumed via DokanOplockComplete and checked by
+  // DokanCheckResumedOplockIoLock) and MDL-backed staged large writes
+  // (> EVENT_CONTEXT_MAX_SIZE with header, parked before staging, re-dispatched
+  // via DokanRetryIrpAfterOplockBreak, and checked in DokanSubmitNonPagingWrite
+  // where the local staged payload and budget charge are freed on conflict).
   ASSERT_NO_FATAL_FAILURE(RunResumedWriteAckConflictCase(
       fs, mount, L"oplock_write_lock_inline.bin",
       L"\\OPLOCK_WRITE_LOCK_INLINE.BIN", kBlockSize, 0x61u, neg_ms, wait_ms));

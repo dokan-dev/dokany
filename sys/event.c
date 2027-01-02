@@ -175,7 +175,94 @@ PIRP_ENTRY DokanAllocateCreateCancelEntry(__in PDEVICE_OBJECT DeviceObject) {
   return irpEntry;
 }
 
-VOID DokanFreePendingWriteEventContext(__in PIRP Irp) {
+static _IRQL_requires_max_(DISPATCH_LEVEL) _Must_inspect_result_ BOOLEAN
+    DokanTryReserveBudget64(_Inout_ volatile LONG64 *Counter, _In_ LONG64 Bytes,
+                            _In_ LONG64 Limit) {
+  ASSERT(Bytes > 0);
+  ASSERT(Limit >= 0);
+  if (Bytes <= 0 || Bytes > Limit) {
+    return FALSE;
+  }
+  LONG64 current = ReadAcquire64(Counter);
+  for (;;) {
+    ASSERT(current >= 0);
+    // Subtracting Bytes from Limit avoids signed overflow even when paging I/O
+    // has already pushed current above a non-paging caller's lower Limit.
+    if (current < 0 || current > Limit - Bytes) {
+      return FALSE;
+    }
+    const LONG64 observed =
+        InterlockedCompareExchange64(Counter, current + Bytes, current);
+    if (observed == current) {
+      return TRUE;
+    }
+    current = observed;
+  }
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) _Must_inspect_result_ BOOLEAN
+    DokanReserveStagedWriteBytes(_Inout_opt_ PDokanDCB Dcb, _In_ SIZE_T Bytes,
+                                 _In_ BOOLEAN IsPagingIo) {
+  ASSERT(Dcb != NULL && Dcb->Global != NULL);
+  if (Dcb == NULL || Dcb->Global == NULL || Bytes == 0 ||
+      (ULONGLONG)Bytes > (ULONGLONG)MAXLONGLONG) {
+    return FALSE;
+  }
+  if (!IsPagingIo &&
+      (ULONGLONG)Bytes > (ULONGLONG)(DOKAN_MAX_STAGED_WRITE_IRP_BYTES)) {
+    return FALSE;
+  }
+
+  const LONG64 reserve =
+      IsPagingIo ? 0 : (LONG64)(DOKAN_STAGED_WRITE_PAGING_RESERVE_BYTES);
+  const LONG64 dcbLimit = (LONG64)(DOKAN_MAX_STAGED_WRITE_DCB_BYTES)-reserve;
+  const LONG64 globalLimit =
+      (LONG64)(DOKAN_MAX_STAGED_WRITE_GLOBAL_BYTES)-reserve;
+  const LONG64 charge = (LONG64)Bytes;
+
+  // Reserve per-DCB before global so a saturated mount does not contend on the
+  // shared global counter.
+  if (!DokanTryReserveBudget64(&Dcb->StagedWriteBytes, charge, dcbLimit)) {
+    return FALSE;
+  }
+  if (!DokanTryReserveBudget64(&Dcb->Global->StagedWriteBytes, charge,
+                               globalLimit)) {
+    const LONG64 prevDcb =
+        InterlockedExchangeAdd64(&Dcb->StagedWriteBytes, -charge);
+    ASSERT(prevDcb >= charge);
+    UNREFERENCED_PARAMETER(prevDcb);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID
+    DokanReleaseStagedWriteBytes(_Inout_opt_ PDokanDCB Dcb, _In_ SIZE_T Bytes) {
+  if (Bytes == 0) {
+    return;
+  }
+  ASSERT(Dcb != NULL && Dcb->Global != NULL);
+  ASSERT((ULONGLONG)Bytes <= (ULONGLONG)MAXLONGLONG);
+  if (Dcb == NULL || (ULONGLONG)Bytes > (ULONGLONG)MAXLONGLONG) {
+    return;
+  }
+  const LONG64 charge = (LONG64)Bytes;
+  // Release in reverse (global then per-DCB) order so a writer observing newly
+  // freed per-DCB headroom also observes the corresponding global refund.
+  if (Dcb->Global != NULL) {
+    const LONG64 prevGlobal =
+        InterlockedExchangeAdd64(&Dcb->Global->StagedWriteBytes, -charge);
+    ASSERT(prevGlobal >= charge);
+    UNREFERENCED_PARAMETER(prevGlobal);
+  }
+  const LONG64 prevDcb =
+      InterlockedExchangeAdd64(&Dcb->StagedWriteBytes, -charge);
+  ASSERT(prevDcb >= charge);
+  UNREFERENCED_PARAMETER(prevDcb);
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID
+    DokanFreePendingWriteEventContext(__in PIRP Irp) {
   if (Irp == NULL) {
     return;
   }
@@ -183,11 +270,11 @@ VOID DokanFreePendingWriteEventContext(__in PIRP Irp) {
   if (irpSp == NULL || irpSp->MajorFunction != IRP_MJ_WRITE) {
     return;
   }
-  PVOID writeEventContext =
-      Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT];
+  PEVENT_CONTEXT writeEventContext =
+      (PEVENT_CONTEXT)Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT];
   if (writeEventContext != NULL) {
-    DokanFreeEventContext(writeEventContext);
     Irp->Tail.Overlay.DriverContext[DRIVER_CONTEXT_EVENT] = NULL;
+    DokanFreeEventContext(writeEventContext);
   }
 }
 
@@ -988,12 +1075,11 @@ DokanRegisterPendingIrp(__in PREQUEST_CONTEXT RequestContext,
   UCHAR removeLockTag = 0;
   BOOLEAN removeLockHeld = FALSE;
 
-  // We check if we will have the space to sent the event before registering it
-  // to the pending IRPs. Write is an exception as it has a special workflow for
-  // large buffer that will request userland to allocate a specific buffer size
-  // that match it.
-  if (RequestContext->IrpSp->MajorFunction != IRP_MJ_WRITE &&
-      EventContext->Length > EVENT_CONTEXT_MAX_SIZE) {
+  // Verify the inline notification frame fits in a pull buffer before
+  // registering the IRP as pending. Large IRP_MJ_WRITE requests pass their
+  // fixed-size sizeof(EVENT_CONTEXT) stub here and stage the full payload in
+  // DRIVER_CONTEXT_EVENT for FSCTL_EVENT_WRITE.
+  if (EventContext->Length > EVENT_CONTEXT_MAX_SIZE) {
     InterlockedIncrement64((LONG64*)&RequestContext->Vcb->VolumeMetrics
                                .LargeIRPRegistrationCanceled);
     status = DokanLogError(&logger, STATUS_INVALID_PARAMETER,
@@ -4615,6 +4701,9 @@ DokanEventWrite(__in PREQUEST_CONTEXT RequestContext) {
                     detachedEventContext->Length);
       info = detachedEventContext->Length;
     }
+    // Also refunds the staged-write budget; DokanDiskUserFsRequest holds
+    // Dcb->RemoveLock across DokanEventWrite so Dcb and Dcb->Global stay alive
+    // even if writeIrp already completed and closed after unlocking.
     DokanFreeEventContext(detachedEventContext);
   }
 
