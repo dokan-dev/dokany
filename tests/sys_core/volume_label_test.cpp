@@ -319,13 +319,20 @@ TEST(VolumeLabelTest, ValidateQueryVolumeReplyFixedClasses) {
   constexpr std::array<uint32_t, 2> kFixedSizes = {24u, 32u};
   for (const uint32_t min_size : kFixedSizes) {
     SCOPED_TRACE(min_size);
-    const std::array<VolReplyCase, 11> cases = {{
-        // Exact and larger-than-minimum success replies within caller buffer.
+    const std::array<VolReplyCase, 15> cases = {{
+        // Exact-size success replies within exact or larger caller buffers.
         {true, false, min_size, min_size, false, 0u, DokanCoreVolReplyOk},
         {true, false, min_size + 16u, min_size, false, 0u, DokanCoreVolReplyOk},
+        {true, false, 128u, min_size, false, 0u, DokanCoreVolReplyOk},
+        // Short or oversized success replies are rejected, even when
+        // written_len fits inside caller_buffer_len.
+        {true, false, min_size + 1u, min_size + 1u, false, 0u,
+         DokanCoreVolReplyInvalid},
+        {true, false, min_size + 16u, min_size + 1u, false, 0u,
+         DokanCoreVolReplyInvalid},
         {true, false, min_size + 16u, min_size + 4u, false, 0u,
-         DokanCoreVolReplyOk},
-        // Short or oversized success replies are rejected.
+         DokanCoreVolReplyInvalid},
+        {true, false, 128u, 128u, false, 0u, DokanCoreVolReplyInvalid},
         {true, false, min_size, 0u, false, 0u, DokanCoreVolReplyInvalid},
         {true, false, min_size, min_size - 1u, false, 0u,
          DokanCoreVolReplyInvalid},

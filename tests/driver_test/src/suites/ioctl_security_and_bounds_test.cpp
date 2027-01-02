@@ -927,6 +927,8 @@ void RunSandboxedTokenMatrix(
       /*self_open_allowed=*/false));
 }
 
+constexpr char kStandardLocalUserLabel[] = "standard_local_user";
+
 void RunUnauthorizedTokenMatrix(
     const std::function<void(const char *label, HANDLE token)> &run_helper,
     const std::function<void(const char *label, HANDLE token, bool is_primary,
@@ -953,7 +955,7 @@ void RunUnauthorizedTokenMatrix(
                                            &user_token, &error))
         << error;
     ASSERT_NO_FATAL_FAILURE(run_impersonated(
-        "standard_local_user", user_token.get(), /*is_primary=*/true,
+        kStandardLocalUserLabel, user_token.get(), /*is_primary=*/true,
         /*self_open_allowed=*/true));
   } else {
     ::testing::Test::RecordProperty("unprivileged_user_tested", "0");
@@ -2251,6 +2253,360 @@ TEST(IoctlSecurityAndBoundsSuite, ConcurrentVolumeLabelSetAndQueryBounds) {
   dir_h.reset();
 
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Forward declarations for token helpers defined later in this file.
+bool SetTokenIntegritySid(HANDLE token, const wchar_t *sid_str,
+                          std::string *error_out);
+bool CreateFilteredAdminTokenWithIl(const wchar_t *il_sid_str,
+                                    fstest::core::UniqueHandle *token_out,
+                                    std::string *error_out);
+
+bool VerifySetVolumeLabelDeniedOnHandle(HANDLE vol_handle,
+                                        std::string *detail_out) {
+  const wchar_t sample[] = L"ABCD";
+  const std::wstring overlong(kMaxVolumeLabelBytes / sizeof(wchar_t) + 1u,
+                              L'X');
+  // Check a valid label plus odd-length and overlong payloads (with total input
+  // length >= sizeof(FILE_FS_LABEL_INFORMATION) and VolumeLabelLength within
+  // the input buffer so Windows forwards the IRP to dokan3.sys) to confirm
+  // authorization runs before driver payload validation and allocation.
+  // Payloads with VolumeLabelLength extending past the input buffer are omitted
+  // here because Windows 11 26H2 rejects them with STATUS_INVALID_PARAMETER
+  // before DokanDispatchSetVolumeInformation runs.
+  return CheckSetLabelStatus("valid_label",
+                             SetVolumeLabelString(vol_handle, L"DENIED_LBL"),
+                             STATUS_ACCESS_DENIED, detail_out) &&
+         CheckSetLabelStatus(
+             "odd_length",
+             SetVolumeLabelRaw(vol_handle, 3u, sample, sizeof(sample), 16u),
+             STATUS_ACCESS_DENIED, detail_out) &&
+         CheckSetLabelStatus("overlong_label",
+                             SetVolumeLabelString(vol_handle, overlong),
+                             STATUS_ACCESS_DENIED, detail_out);
+}
+
+bool VerifySetVolumeLabelDeniedSelfOpen(std::wstring_view vol_nt_path,
+                                        std::string *detail_out) {
+  auto vol = OpenNtObject(vol_nt_path,
+                          FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                          kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+  if (!vol.ok()) {
+    *detail_out = "OpenNtObject(volume, FILE_WRITE_DATA) failed: " +
+                  fstest::core::FormatNtStatus(vol.status);
+    return false;
+  }
+  return VerifySetVolumeLabelDeniedOnHandle(vol.value->get(), detail_out);
+}
+
+int RunRestrictedSetVolumeLabelHelper(const std::vector<std::wstring> &args) {
+  std::wstring vol_nt_path;
+  if (!GetHelperArgValue(args, L"volume-device", &vol_nt_path)) {
+    return 10;
+  }
+  if (fstest::core::Ntdll().NtSetVolumeInformationFile == nullptr) {
+    return 11;
+  }
+  std::string detail;
+  if (!VerifySetVolumeLabelDeniedSelfOpen(vol_nt_path, &detail)) {
+    std::fprintf(stderr, "[restricted-set-volume-label] %s\n", detail.c_str());
+    return 20;
+  }
+  return 0;
+}
+
+const ScopedHelperRegistration kRegisterRestrictedSetVolumeLabel(
+    L"restricted-set-volume-label", &RunRestrictedSetVolumeLabelHelper);
+
+void RunSetVolumeLabelImpersonatedExpectDenied(
+    const char *label, HANDLE primary_or_imp_token, bool is_primary,
+    bool check_self_open,
+    const std::shared_ptr<fstest::core::UniqueHandle> &preopen_vol,
+    const std::wstring &vol_nt_path, DWORD timeout_ms) {
+  // Always test the pre-opened FILE_WRITE_DATA volume handle so token classes
+  // whose self-open is blocked by mandatory integrity control or the Object
+  // Manager still reach DokanDispatchSetVolumeInformation.
+  RunImpersonatedCheck(
+      label, primary_or_imp_token, is_primary, timeout_ms,
+      [preopen_vol, vol_nt_path, check_self_open](std::string *detail_out) {
+        std::string pre_detail;
+        if (!VerifySetVolumeLabelDeniedOnHandle(preopen_vol->get(),
+                                                &pre_detail)) {
+          *detail_out = "pre-opened: " + pre_detail;
+          return false;
+        }
+        if (check_self_open) {
+          std::string self_detail;
+          if (!VerifySetVolumeLabelDeniedSelfOpen(vol_nt_path, &self_detail)) {
+            *detail_out = "self-open: " + self_detail;
+            return false;
+          }
+        }
+        return true;
+      });
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     VolumeLabelSetRejectsUnauthorizedCallersAndDismount) {
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtSetVolumeInformationFile, nullptr);
+  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"LabelAuthVol");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+  const std::wstring vol_nt = KernelDeviceToNtPath(kernel_device);
+
+  auto opened_vol =
+      OpenNtObject(vol_nt, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(opened_vol.ok())
+      << fstest::core::FormatNtStatus(opened_vol.status);
+  auto preopen_vol = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*opened_vol.value));
+
+  const std::wstring root_p = mount.Path(L"");
+  fstest::core::UniqueHandle dir_h(::CreateFileW(
+      root_p.c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  ASSERT_TRUE(dir_h.valid())
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  AssertVolumeLabelEquals(dir_h.get(), L"LabelAuthVol");
+  ASSERT_EQ(SetVolumeLabelString(preopen_vol->get(), L"ADMIN_INIT"),
+            STATUS_SUCCESS);
+  AssertVolumeLabelEquals(dir_h.get(), L"ADMIN_INIT");
+
+  ASSERT_NO_FATAL_FAILURE(RunUnauthorizedTokenMatrix(
+      [&](const char *label, HANDLE token) {
+        RunHelperExpectSuccess(label, L"restricted-set-volume-label",
+                               {L"--volume-device=" + vol_nt}, token,
+                               timeout_ms,
+                               "FileFsLabelInformation was not denied cleanly");
+      },
+      [&](const char *label, HANDLE token, bool is_primary,
+          bool /*self_open_allowed*/) {
+        // self_open_allowed reflects attribute-only (FILE_READ_ATTRIBUTES)
+        // opens, whereas VerifySetVolumeLabelDeniedSelfOpen requests
+        // FILE_WRITE_DATA (blocked for Low-IL/sandboxed tokens by
+        // S:(ML;;NW;;;ME) and token restrictions).
+        const bool check_self_open =
+            std::string_view(label) == kStandardLocalUserLabel;
+        RunSetVolumeLabelImpersonatedExpectDenied(label, token, is_primary,
+                                                  check_self_open, preopen_vol,
+                                                  vol_nt, timeout_ms);
+      }));
+
+  AssertVolumeLabelEquals(dir_h.get(), L"ADMIN_INIT");
+  ASSERT_EQ(SetVolumeLabelString(preopen_vol->get(), L"ADMIN_AFTER"),
+            STATUS_SUCCESS);
+  AssertVolumeLabelEquals(dir_h.get(), L"ADMIN_AFTER");
+
+  // Keep the volume handle open across unmount and verify a subsequent
+  // FileFsLabelInformation request is rejected with STATUS_NO_SUCH_DEVICE.
+  // After unmount completes, DokanDispatchMajorFunction intercepts the IRP
+  // before DokanDispatchSetVolumeInformation; the IsUnmountPendingVcb checks in
+  // sys/volume.c cover concurrent dismount races after dispatch entry.
+  dir_h.reset();
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  const NTSTATUS dismount_st =
+      SetVolumeLabelString(preopen_vol->get(), L"AFTER_DISMOUNT");
+  EXPECT_EQ(dismount_st, STATUS_NO_SUCH_DEVICE)
+      << fstest::core::FormatNtStatus(dismount_st);
+  preopen_vol.reset();
+}
+
+struct ScopedImpersonatedUnmount {
+  ScopedMount *mount = nullptr;
+  HANDLE user_imp = nullptr;
+  DWORD timeout_ms = 0;
+  bool armed = true;
+
+  ~ScopedImpersonatedUnmount() {
+    if (!armed || mount == nullptr || !mount->is_mounted()) {
+      return;
+    }
+    std::string ignored;
+    ScopedThreadImpersonation imp;
+    if (imp.Impersonate(user_imp, &ignored) &&
+        mount->Unmount(timeout_ms, &ignored)) {
+      return;
+    }
+    imp.Revert();
+    static_cast<void>(mount->Unmount(timeout_ms, &ignored));
+  }
+};
+
+void RunNonPrivilegedOwnerVolumeLabelCheck(const char *case_label,
+                                           HANDLE owner_primary,
+                                           HANDLE other_user_primary,
+                                           const char *other_user_label,
+                                           DWORD timeout_ms) {
+  SCOPED_TRACE(case_label);
+  std::string error;
+  fstest::core::UniqueHandle owner_imp;
+  ASSERT_NE(::DuplicateTokenEx(owner_primary, TOKEN_IMPERSONATE | TOKEN_QUERY,
+                               nullptr, SecurityImpersonation,
+                               TokenImpersonation, owner_imp.put()),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+
+  fstest::core::UniqueHandle owner_low;
+  ASSERT_NE(::DuplicateTokenEx(owner_primary,
+                               TOKEN_IMPERSONATE | TOKEN_QUERY |
+                                   TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT,
+                               nullptr, SecurityImpersonation, TokenPrimary,
+                               owner_low.put()),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  ASSERT_TRUE(SetTokenIntegritySid(owner_low.get(), L"S-1-16-4096", &error))
+      << error;
+
+  auto fs = ControllableFs::Create(L"OwnerInitVol");
+  ScopedMount mount;
+  ScopedImpersonatedUnmount unmount_guard{&mount, owner_imp.get(), timeout_ms};
+
+  MountConfig mcfg;
+  mcfg.extra_options = DOKAN_OPTION_CURRENT_SESSION;
+  {
+    ScopedThreadImpersonation imp;
+    ASSERT_TRUE(imp.Impersonate(owner_imp.get(), &error)) << error;
+    ASSERT_TRUE(mount.Mount(fs, mcfg, &error)) << error;
+    ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+  }
+
+  std::wstring dev_name;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &dev_name, &error))
+      << error;
+  const std::wstring vol_nt = KernelDeviceToNtPath(dev_name);
+
+  auto opened_vol =
+      OpenNtObject(vol_nt, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(opened_vol.ok())
+      << fstest::core::FormatNtStatus(opened_vol.status);
+  auto preopen_vol = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*opened_vol.value));
+
+  auto opened_dir =
+      OpenNtObject(vol_nt + L"\\", FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll,
+                   FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(opened_dir.ok())
+      << fstest::core::FormatNtStatus(opened_dir.status);
+  fstest::core::UniqueHandle dir_h = std::move(*opened_dir.value);
+
+  // Non-privileged mount owner succeeds on a self-opened volume handle.
+  ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+      "mount_owner_set_label", owner_primary, /*is_primary=*/true, timeout_ms,
+      [vol_nt](std::string *detail_out) {
+        auto vol = OpenNtObject(
+            vol_nt, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            kShareAll, FILE_SYNCHRONOUS_IO_NONALERT);
+        if (!vol.ok()) {
+          *detail_out = "owner OpenNtObject failed: " +
+                        fstest::core::FormatNtStatus(vol.status);
+          return false;
+        }
+        return CheckSetLabelStatus(
+            "owner_set_label",
+            SetVolumeLabelString(vol.value->get(), L"OWNER_LBL"),
+            STATUS_SUCCESS, detail_out);
+      }));
+  AssertVolumeLabelEquals(dir_h.get(), L"OWNER_LBL");
+
+  // Low-IL duplicate of the owner token and all sandboxed token classes are
+  // denied on the pre-opened volume handle.
+  ASSERT_NO_FATAL_FAILURE(RunSetVolumeLabelImpersonatedExpectDenied(
+      "owner_low_il", owner_low.get(), /*is_primary=*/true,
+      /*check_self_open=*/false, preopen_vol, vol_nt, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(
+      RunSandboxedTokenMatrix([&](const char *label, HANDLE token,
+                                  bool is_primary, bool /*self_open_allowed*/) {
+        // self_open_allowed assumes FILE_READ_ATTRIBUTES rather than
+        // FILE_WRITE_DATA; use preopen_vol to reach
+        // DokanDispatchSetVolumeInformation.
+        RunSetVolumeLabelImpersonatedExpectDenied(
+            label, token, is_primary, /*check_self_open=*/false, preopen_vol,
+            vol_nt, timeout_ms);
+      }));
+
+  // A distinct non-privileged user is denied on both pre-opened and
+  // self-opened volume handles.
+  if (other_user_primary != nullptr) {
+    ASSERT_NO_FATAL_FAILURE(RunSetVolumeLabelImpersonatedExpectDenied(
+        other_user_label, other_user_primary, /*is_primary=*/true,
+        /*check_self_open=*/true, preopen_vol, vol_nt, timeout_ms));
+  }
+  AssertVolumeLabelEquals(dir_h.get(), L"OWNER_LBL");
+
+  // Elevated administrator remains authorized to update the label.
+  ASSERT_EQ(SetVolumeLabelString(preopen_vol->get(), L"ADMIN_OVR"),
+            STATUS_SUCCESS);
+  AssertVolumeLabelEquals(dir_h.get(), L"ADMIN_OVR");
+
+  preopen_vol.reset();
+  dir_h.reset();
+  {
+    ScopedThreadImpersonation imp;
+    ASSERT_TRUE(imp.Impersonate(owner_imp.get(), &error)) << error;
+    const bool ok = mount.Unmount(timeout_ms, &error);
+    if (ok) {
+      unmount_guard.armed = false;
+    }
+    ASSERT_TRUE(ok) << error;
+  }
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     VolumeLabelSetAllowsNonPrivilegedMountOwnerAndAdmin) {
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtSetVolumeInformationFile, nullptr);
+  ASSERT_NE(ntdll.NtQueryVolumeInformationFile, nullptr);
+
+  const TestConfig &cfg = GetTestConfig();
+  const DWORD timeout_ms = cfg.timeout_ms;
+  std::string error;
+
+  fstest::core::UniqueHandle filtered_admin;
+  ASSERT_TRUE(
+      CreateFilteredAdminTokenWithIl(L"S-1-16-8192", &filtered_admin, &error))
+      << error;
+
+  if (cfg.unprivileged_user.empty()) {
+    ::testing::Test::RecordProperty("unprivileged_user_tested", "0");
+    std::fprintf(
+        stderr,
+        "[driver_test] NOTE: --unprivileged-user not configured; "
+        "cross-user standard_local_user volume-label check skipped.\n");
+    ASSERT_NO_FATAL_FAILURE(RunNonPrivilegedOwnerVolumeLabelCheck(
+        "filtered_admin_owner", filtered_admin.get(), nullptr, "", timeout_ms));
+    return;
+  }
+
+  ::testing::Test::RecordProperty("unprivileged_user_tested", "1");
+  std::wstring password;
+  ScopedWstringScrub wipe{&password};
+  ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password))
+      << "--unprivileged-user was set without a populated "
+         "--unprivileged-password-env variable";
+  fstest::core::UniqueHandle std_user;
+  ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
+                                         &std_user, &error))
+      << error;
+
+  ASSERT_NO_FATAL_FAILURE(RunNonPrivilegedOwnerVolumeLabelCheck(
+      "filtered_admin_owner", filtered_admin.get(), std_user.get(),
+      kStandardLocalUserLabel, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunNonPrivilegedOwnerVolumeLabelCheck(
+      "standard_user_owner", std_user.get(), filtered_admin.get(),
+      "filtered_admin_other_user", timeout_ms));
 }
 
 TEST(IoctlSecurityAndBoundsSuite,
@@ -5666,27 +6022,6 @@ TEST(IoctlSecurityAndBoundsSuite,
     start_guard.Disarm();
   }
 }
-
-struct ScopedImpersonatedUnmount {
-  ScopedMount *mount = nullptr;
-  HANDLE user_imp = nullptr;
-  DWORD timeout_ms = 0;
-  bool armed = true;
-
-  ~ScopedImpersonatedUnmount() {
-    if (!armed || mount == nullptr || !mount->is_mounted()) {
-      return;
-    }
-    std::string ignored;
-    ScopedThreadImpersonation imp;
-    if (imp.Impersonate(user_imp, &ignored) &&
-        mount->Unmount(timeout_ms, &ignored)) {
-      return;
-    }
-    imp.Revert();
-    static_cast<void>(mount->Unmount(timeout_ms, &ignored));
-  }
-};
 
 TEST(IoctlSecurityAndBoundsSuite, RequestorTokenStandardLocalUserMountOwner) {
   const TestConfig &cfg = GetTestConfig();
