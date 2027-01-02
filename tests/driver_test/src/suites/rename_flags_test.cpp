@@ -48,6 +48,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <ios>
 #include <memory>
 #include <mutex>
@@ -3633,6 +3634,94 @@ TEST(RenameFlagsSuite, PosixReplacePreDispatchRejectionsSkipMoveFile) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+enum class PosixRhBreakAction : uint8_t { kCancel, kAckToNone, kClose };
+
+void AckOplockToNone(HANDLE holder, DWORD wait_ms) {
+  REQUEST_OPLOCK_INPUT_BUFFER ack{};
+  ack.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+  ack.StructureLength = sizeof(ack);
+  ack.RequestedOplockLevel = 0;
+  ack.Flags = REQUEST_OPLOCK_INPUT_FLAG_ACK;
+  REQUEST_OPLOCK_OUTPUT_BUFFER ack_out{};
+  const FsctlOutcome ack_res = SendFsctlBounded(
+      holder, FSCTL_REQUEST_OPLOCK, &ack, static_cast<ULONG>(sizeof(ack)),
+      &ack_out, static_cast<ULONG>(sizeof(ack_out)), wait_ms);
+  ASSERT_TRUE(ack_res.succeeded_strict())
+      << fstest::core::FormatNtStatus(ack_res.status);
+}
+
+void RunPosixReplaceRhBreakCase(
+    const std::wstring &src_path, const std::wstring &rename_dest,
+    const std::wstring &holder_path, DWORD wait_ms,
+    const std::atomic<int> &move_calls, PosixRhBreakAction action,
+    const std::function<void(HANDLE, HANDLE)> &after_cancel = {}) {
+  constexpr DWORD kRh = OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE;
+  fstest::core::UniqueHandle holder(::CreateFileW(
+      holder_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(holder.valid());
+  AsyncRequestGuard op_guard;
+  ASSERT_TRUE(StartPendingOplockRequest(holder.get(), kRh, &op_guard));
+
+  auto src_h = std::make_shared<fstest::core::UniqueHandle>(
+      ::CreateFileW(src_path.c_str(), GENERIC_READ | DELETE, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(src_h->valid());
+  auto ren_st = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
+  ScopedWorker worker(wait_ms);
+  OplockHolderCloseGuard close_guard{&op_guard, &holder};
+  ASSERT_TRUE(worker.Start([src_h, rename_dest, ren_st] {
+    const auto res = fstest::core::SetRenameInfoEx(src_h->get(), rename_dest,
+                                                   nullptr, kPosixReplaceFlags);
+    ren_st->store(res.status, std::memory_order_release);
+  }));
+
+  DWORD brk_err = ERROR_SUCCESS;
+  DWORD brk_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(holder.get(), op_guard.req.get(), wait_ms,
+                                  &brk_err, &brk_bytes));
+  ASSERT_EQ(brk_err, static_cast<DWORD>(ERROR_SUCCESS));
+  ASSERT_GE(brk_bytes, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
+  REQUEST_OPLOCK_OUTPUT_BUFFER out{};
+  std::memcpy(&out, op_guard.req->buf.ptr, sizeof(out));
+  EXPECT_EQ(out.OriginalOplockLevel, kRh);
+  EXPECT_EQ(out.NewOplockLevel, static_cast<DWORD>(OPLOCK_LEVEL_CACHE_READ));
+  EXPECT_NE(out.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED, 0u);
+  EXPECT_EQ(move_calls.load(std::memory_order_acquire), 0);
+
+  if (action == PosixRhBreakAction::kCancel) {
+    std::string cancel_err;
+    ASSERT_TRUE(CancelRenameWorkerUntilDone(
+        src_h->get(), worker.native_handle(), wait_ms, &cancel_err))
+        << cancel_err;
+    ASSERT_TRUE(cancel_err.empty()) << cancel_err;
+    if (worker.joinable()) {
+      ASSERT_TRUE(worker.Join(wait_ms));
+    }
+    EXPECT_EQ(ren_st->load(std::memory_order_acquire), STATUS_CANCELLED);
+    // ACK the RH -> R break to None while keeping holder open so opening a
+    // second handle for write cannot block on the unacknowledged break.
+    ASSERT_NO_FATAL_FAILURE(AckOplockToNone(holder.get(), wait_ms));
+    EXPECT_EQ(move_calls.load(std::memory_order_acquire), 0);
+    if (after_cancel) {
+      ASSERT_NO_FATAL_FAILURE(after_cancel(src_h->get(), holder.get()));
+    }
+    close_guard.Release();
+  } else if (action == PosixRhBreakAction::kAckToNone) {
+    ASSERT_NO_FATAL_FAILURE(AckOplockToNone(holder.get(), wait_ms));
+    ASSERT_TRUE(worker.Join(wait_ms));
+    EXPECT_EQ(ren_st->load(std::memory_order_acquire),
+              STATUS_SHARING_VIOLATION);
+    EXPECT_EQ(move_calls.load(std::memory_order_acquire), 0);
+    close_guard.Release();
+  } else {
+    close_guard.Release();
+    ASSERT_TRUE(worker.Join(wait_ms));
+    EXPECT_EQ(ren_st->load(std::memory_order_acquire), STATUS_SUCCESS);
+    EXPECT_EQ(move_calls.load(std::memory_order_acquire), 1);
+  }
+}
+
 // Verifies POSIX replace breaks a target RH oplock to R before checking
 // FILE_SHARE_DELETE (ACK without closing -> STATUS_SHARING_VIOLATION, close ->
 // STATUS_SUCCESS, cancel while parked preserves both FCBs), and does not break
@@ -3661,108 +3750,33 @@ TEST(RenameFlagsSuite, PosixReplaceBreaksTargetHandleOplockBeforeShareCheck) {
   const std::wstring src_path = mount.Path(L"src.bin");
   const std::wstring tgt_path = mount.Path(L"tgt.bin");
   const std::wstring nt_tgt = fstest::core::VerbatimToNtPath(tgt_path);
-  constexpr DWORD kRh = OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE;
   constexpr DWORD kRw = OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE;
 
-  enum class BreakAction : uint8_t { kCancel, kAckToNone, kClose };
-  auto run_rh_case = [&](BreakAction action) {
-    fstest::core::UniqueHandle holder(::CreateFileW(
-        tgt_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
-    ASSERT_TRUE(holder.valid());
-    AsyncRequestGuard op_guard;
-    ASSERT_TRUE(StartPendingOplockRequest(holder.get(), kRh, &op_guard));
-
-    auto src_h = std::make_shared<fstest::core::UniqueHandle>(
-        ::CreateFileW(src_path.c_str(), GENERIC_READ | DELETE, kShareAll,
-                      nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
-    ASSERT_TRUE(src_h->valid());
-    auto ren_st = std::make_shared<std::atomic<NTSTATUS>>(STATUS_PENDING);
-    {
-      ScopedWorker worker(wait_ms);
-      OplockHolderCloseGuard close_guard{&op_guard, &holder};
-      ASSERT_TRUE(worker.Start([src_h, nt_tgt, ren_st] {
-        const auto res = fstest::core::SetRenameInfoEx(
-            src_h->get(), nt_tgt, nullptr, kPosixReplaceFlags);
-        ren_st->store(res.status, std::memory_order_release);
-      }));
-
-      DWORD brk_err = ERROR_SUCCESS;
-      DWORD brk_bytes = 0;
-      ASSERT_TRUE(WaitOverlappedError(holder.get(), op_guard.req.get(), wait_ms,
-                                      &brk_err, &brk_bytes));
-      ASSERT_EQ(brk_err, static_cast<DWORD>(ERROR_SUCCESS));
-      ASSERT_GE(brk_bytes, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
-      REQUEST_OPLOCK_OUTPUT_BUFFER out{};
-      std::memcpy(&out, op_guard.req->buf.ptr, sizeof(out));
-      EXPECT_EQ(out.OriginalOplockLevel, kRh);
-      EXPECT_EQ(out.NewOplockLevel,
-                static_cast<DWORD>(OPLOCK_LEVEL_CACHE_READ));
-      EXPECT_NE(out.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED, 0u);
-      EXPECT_EQ(move_calls->load(std::memory_order_acquire), 0);
-
-      auto ack_to_none = [&] {
-        REQUEST_OPLOCK_INPUT_BUFFER ack{};
-        ack.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
-        ack.StructureLength = sizeof(ack);
-        ack.RequestedOplockLevel = 0;
-        ack.Flags = REQUEST_OPLOCK_INPUT_FLAG_ACK;
-        REQUEST_OPLOCK_OUTPUT_BUFFER ack_out{};
-        const FsctlOutcome ack_res =
-            SendFsctlBounded(holder.get(), FSCTL_REQUEST_OPLOCK, &ack,
-                             static_cast<ULONG>(sizeof(ack)), &ack_out,
-                             static_cast<ULONG>(sizeof(ack_out)), wait_ms);
-        ASSERT_TRUE(ack_res.succeeded_strict())
-            << fstest::core::FormatNtStatus(ack_res.status);
-      };
-
-      if (action == BreakAction::kCancel) {
-        std::string cancel_err;
-        ASSERT_TRUE(CancelRenameWorkerUntilDone(
-            src_h->get(), worker.native_handle(), wait_ms, &cancel_err))
-            << cancel_err;
-        ASSERT_TRUE(cancel_err.empty()) << cancel_err;
-        if (worker.joinable()) {
-          ASSERT_TRUE(worker.Join(wait_ms));
-        }
-        EXPECT_EQ(ren_st->load(std::memory_order_acquire), STATUS_CANCELLED);
-        // ACK the RH -> R break to None while keeping holder open so opening
-        // tgt2 for write cannot block on the unacknowledged break.
-        ASSERT_NO_FATAL_FAILURE(ack_to_none());
-        // Neither source nor target was marked RenameOutcomeUnknown.
-        fstest::core::UniqueHandle tgt2(
-            ::CreateFileW(tgt_path.c_str(), GENERIC_READ | GENERIC_WRITE,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-        ASSERT_TRUE(tgt2.valid());
-        ASSERT_NO_FATAL_FAILURE(ExpectHandlesShareDataSection(
-            holder.get(), tgt2.get(), 0x22u, 0x23u));
-        fstest::core::UniqueHandle src2(::CreateFileW(
-            src_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr,
-            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-        ASSERT_TRUE(src2.valid());
-        ASSERT_NO_FATAL_FAILURE(ExpectHandlesShareDataSection(
-            src_h->get(), src2.get(), 0x11u, 0x12u));
-        close_guard.Release();
-      } else if (action == BreakAction::kAckToNone) {
-        ASSERT_NO_FATAL_FAILURE(ack_to_none());
-        ASSERT_TRUE(worker.Join(wait_ms));
-        EXPECT_EQ(ren_st->load(std::memory_order_acquire),
-                  STATUS_SHARING_VIOLATION);
-        EXPECT_EQ(move_calls->load(std::memory_order_acquire), 0);
-        close_guard.Release();
-      } else {
-        close_guard.Release();
-        ASSERT_TRUE(worker.Join(wait_ms));
-        EXPECT_EQ(ren_st->load(std::memory_order_acquire), STATUS_SUCCESS);
-        EXPECT_EQ(move_calls->load(std::memory_order_acquire), 1);
-      }
-    }
+  const auto verify_sections = [&](HANDLE src_h, HANDLE holder) {
+    // Neither source nor target was marked RenameOutcomeUnknown.
+    fstest::core::UniqueHandle tgt2(
+        ::CreateFileW(tgt_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(tgt2.valid());
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectHandlesShareDataSection(holder, tgt2.get(), 0x22u, 0x23u));
+    fstest::core::UniqueHandle src2(
+        ::CreateFileW(src_path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll,
+                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(src2.valid());
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectHandlesShareDataSection(src_h, src2.get(), 0x11u, 0x12u));
   };
-
-  ASSERT_NO_FATAL_FAILURE(run_rh_case(BreakAction::kCancel));
-  ASSERT_NO_FATAL_FAILURE(run_rh_case(BreakAction::kAckToNone));
-  ASSERT_NO_FATAL_FAILURE(run_rh_case(BreakAction::kClose));
+  ASSERT_NO_FATAL_FAILURE(RunPosixReplaceRhBreakCase(
+      src_path, nt_tgt, tgt_path, wait_ms, *move_calls,
+      PosixRhBreakAction::kCancel, verify_sections));
+  ASSERT_NO_FATAL_FAILURE(
+      RunPosixReplaceRhBreakCase(src_path, nt_tgt, tgt_path, wait_ms,
+                                 *move_calls, PosixRhBreakAction::kAckToNone));
+  ASSERT_NO_FATAL_FAILURE(
+      RunPosixReplaceRhBreakCase(src_path, nt_tgt, tgt_path, wait_ms,
+                                 *move_calls, PosixRhBreakAction::kClose));
 
   // RW (no H) on a target with FILE_SHARE_DELETE is not broken by POSIX rename.
   {
@@ -3787,6 +3801,85 @@ TEST(RenameFlagsSuite, PosixReplaceBreaksTargetHandleOplockBeforeShareCheck) {
     op_guard.CancelAndDrain();
   }
 
+  fs->ClearHooks();
+  ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
+}
+
+// Verifies simple POSIX replace over an open target with more than 16 open
+// alternate streams (spilling DokanCheckPosixRenameTargetOnce's inline FCB
+// array to the heap), breaking an RH oplock on the last stream across cancel,
+// ACK-to-none, and close while keeping a data section open on the first stream.
+TEST(RenameFlagsSuite, PosixReplaceBreaksHandleOplockWithManyAlternateStreams) {
+  constexpr size_t kStreamCount = 20;
+  const auto stream_rel = [](size_t idx) {
+    return std::wstring(idx < 10u ? L"tgt.bin:s0" : L"tgt.bin:s") +
+           std::to_wstring(idx);
+  };
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  const DWORD wait_ms = (std::max)(timeout_ms, DWORD{20000u});
+  auto fs = ControllableFs::Create(L"RenPosixAdsOpVol");
+  fs->SeedFile(L"\\src.bin", std::vector<uint8_t>(16u, 0x11u));
+  fs->SeedFile(L"\\tgt.bin", std::vector<uint8_t>(16u, 0x22u));
+  for (size_t i = 0; i < kStreamCount; ++i) {
+    const size_t len = (i == 0u) ? kSectionPageSize : 16u;
+    fs->SeedFile(L"\\" + stream_rel(i),
+                 std::vector<uint8_t>(len, static_cast<uint8_t>(0x30u + i)));
+  }
+  auto move_calls = std::make_shared<std::atomic<int>>(0);
+  fs->SetHook(FsOp::kMoveFile, [move_calls](const OpContext &, NTSTATUS *) {
+    move_calls->fetch_add(1, std::memory_order_acq_rel);
+    return false;
+  });
+
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(
+      fs, MakePosixLongRenameIrpTimeoutConfig(wait_ms, DOKAN_OPTION_ALT_STREAM),
+      &error))
+      << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  const std::wstring src_path = mount.Path(L"src.bin");
+  const std::wstring tgt_path = mount.Path(L"tgt.bin");
+  const std::wstring last_ads_path = mount.Path(stream_rel(kStreamCount - 1u));
+
+  fstest::core::UniqueHandle base_h(
+      ::CreateFileW(tgt_path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  ASSERT_TRUE(base_h.valid());
+
+  std::vector<fstest::core::UniqueHandle> ads_handles;
+  ads_handles.reserve(kStreamCount - 1u);
+  for (size_t i = 0; i + 1u < kStreamCount; ++i) {
+    const std::wstring path = mount.Path(stream_rel(i));
+    fstest::core::UniqueHandle h(
+        ::CreateFileW(path.c_str(), GENERIC_READ, kShareAll, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    ASSERT_TRUE(h.valid()) << "stream index=" << i;
+    ads_handles.push_back(std::move(h));
+  }
+  fstest::core::UniqueHandle first_ads_section(::CreateFileMappingW(
+      ads_handles[0].get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+  ASSERT_TRUE(first_ads_section.valid());
+
+  // Use a simple (leaf-only) rename so DokanCheckPosixTargetAdsSections also
+  // runs the simple-rename data-section flush path on the section-backed
+  // stream.
+  const std::wstring simple_dest = L"tgt.bin";
+  ASSERT_NO_FATAL_FAILURE(
+      RunPosixReplaceRhBreakCase(src_path, simple_dest, last_ads_path, wait_ms,
+                                 *move_calls, PosixRhBreakAction::kCancel));
+  ASSERT_NO_FATAL_FAILURE(
+      RunPosixReplaceRhBreakCase(src_path, simple_dest, last_ads_path, wait_ms,
+                                 *move_calls, PosixRhBreakAction::kAckToNone));
+  ASSERT_NO_FATAL_FAILURE(
+      RunPosixReplaceRhBreakCase(src_path, simple_dest, last_ads_path, wait_ms,
+                                 *move_calls, PosixRhBreakAction::kClose));
+
+  first_ads_section.reset();
+  ads_handles.clear();
+  base_h.reset();
   fs->ClearHooks();
   ASSERT_TRUE(mount.Unmount(wait_ms, &error)) << error;
 }

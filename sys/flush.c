@@ -28,7 +28,7 @@ DokanDispatchFlush(__in PREQUEST_CONTEXT RequestContext) {
   NTSTATUS status = STATUS_INVALID_PARAMETER;
   PDokanFCB fcb = NULL;
   PDokanCCB ccb;
-  PEVENT_CONTEXT eventContext;
+  PEVENT_CONTEXT eventContext = NULL;
   ULONG eventLength;
   BOOLEAN fcbLocked = FALSE;
 
@@ -100,20 +100,33 @@ DokanDispatchFlush(__in PREQUEST_CONTEXT RequestContext) {
     //  if FsRtlCheckOplock returns STATUS_PENDING the IRP has been posted
     //  to service an oplock break and we need to leave now.
     //
+    if (status == STATUS_PENDING) {
+      eventContext = NULL;
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "FsRtlCheckOplock returned STATUS_PENDING");
+      __leave;
+    }
     if (status != STATUS_SUCCESS) {
-      if (status == STATUS_PENDING) {
-        DOKAN_LOG_FINE_IRP(RequestContext, "FsRtlCheckOplock returned STATUS_PENDING");
-      } else {
-        DokanFreeEventContext(eventContext);
-      }
       __leave;
     }
 
-    // register this IRP to waiting IRP list and make it pending status
-    status = DokanRegisterPendingIrp(RequestContext, eventContext);
+    // DokanRegisterPendingIrp takes ownership of eventContext, including on
+    // error returns.
+    PEVENT_CONTEXT notifyContext = eventContext;
+    eventContext = NULL;
+    status = DokanRegisterPendingIrp(RequestContext, notifyContext);
 
   } __finally {
-    if (fcbLocked) DokanFCBUnlock(fcb);
+    if (fcbLocked) {
+      DokanFCBUnlock(fcb);
+    }
+    if (eventContext != NULL) {
+      DokanFreeEventContext(eventContext);
+    }
+    if (status != STATUS_PENDING &&
+        (AbnormalTermination() || !NT_SUCCESS(status))) {
+      RequestContext->Irp->IoStatus.Information = 0;
+    }
   }
 
   return status;

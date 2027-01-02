@@ -696,6 +696,35 @@ VOID DokanRetryCreateAfterOplockBreak(__in PVOID Context, __in PIRP Irp) {
   }
 }
 
+// Calls DokanCheckOplock for IRP_MJ_CREATE with a pre-allocated cancel entry so
+// DokanRetryCreateAfterOplockBreak can retry or fail the IRP without
+// failure-time allocations. Frees the cancel entry on every non-STATUS_PENDING
+// return and on exception unwind. Caller must hold DokanFCBLockRW(Fcb)
+// exclusively.
+static NTSTATUS DokanCheckCreateOplockWithCancelEntry(
+    __in const REQUEST_CONTEXT *RequestContext, __in PDokanFCB Fcb) {
+  PIRP_ENTRY cancelEntry =
+      DokanAllocateCreateCancelEntry(RequestContext->DeviceObject);
+  if (cancelEntry == NULL) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  NTSTATUS oplockStatus = STATUS_UNSUCCESSFUL;
+  __try {
+    oplockStatus =
+        DokanCheckOplock(Fcb, RequestContext->Irp, cancelEntry,
+                         DokanRetryCreateAfterOplockBreak, DokanPrePostIrp);
+    if (oplockStatus == STATUS_PENDING) {
+      cancelEntry = NULL;
+    }
+  } __finally {
+    if (cancelEntry != NULL) {
+      DokanFreeIrpEntry(cancelEntry);
+    }
+  }
+  return oplockStatus;
+}
+
 // Evaluates oplock breaks against open and in-flight admitted creates and, when
 // FILE_OPEN_REQUIRING_OPLOCK is set and no break is in progress, reserves the
 // atomic oplock. Preserves FsRtlCheckOplock errors (such as
@@ -710,15 +739,7 @@ static NTSTATUS DokanEvaluateCreateOplockState(
       (ULONG)Fcb->UncleanCount + (ULONG)Fcb->PendingCreateCount;
 
   if (activeOrPendingCreates != 0) {
-    PIRP_ENTRY cancelEntry =
-        DokanAllocateCreateCancelEntry(RequestContext->DeviceObject);
-    if (cancelEntry == NULL) {
-      return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    oplockStatus = FsRtlCheckOplock(
-        DokanGetFcbOplock(Fcb), RequestContext->Irp, cancelEntry,
-        DokanRetryCreateAfterOplockBreak, DokanPrePostIrp);
+    oplockStatus = DokanCheckCreateOplockWithCancelEntry(RequestContext, Fcb);
     if (oplockStatus == STATUS_PENDING) {
       DOKAN_LOG_FINE_IRP(
           RequestContext,
@@ -727,7 +748,6 @@ static NTSTATUS DokanEvaluateCreateOplockState(
           Fcb, Fcb->OpenCount, Fcb->UncleanCount, Fcb->PendingCreateCount);
       return STATUS_PENDING;
     }
-    DokanFreeIrpEntry(cancelEntry);
     if (oplockStatus != STATUS_SUCCESS &&
         oplockStatus != STATUS_OPLOCK_BREAK_IN_PROGRESS) {
       DOKAN_LOG_FINE_IRP(RequestContext, "FsRtlCheckOplock returned 0x%x %s",
@@ -836,28 +856,37 @@ static NTSTATUS DokanBreakHandleOplockForSharingViolation(
     return STATUS_INSUFFICIENT_RESOURCES;
   }
 
-  NTSTATUS breakStatus;
-  if (g_FsRtlOplockBreakH2 != NULL) {
-    ACCESS_MASK grantedAccess =
-        DokanGetEffectiveCreateAccess(RequestContext->IrpSp, EventContext);
-    if (FlagOn(grantedAccess, MAXIMUM_ALLOWED)) {
-      // dokan3.sys does not run SeAccessCheck in kernel, so expand
-      // MAXIMUM_ALLOWED to all share-checked rights to avoid skipping a
-      // conflicting handle oplock (matching DokanCheckShareAccess).
-      grantedAccess = (grantedAccess & ~(ACCESS_MASK)MAXIMUM_ALLOWED) |
-                      FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA |
-                      FILE_EXECUTE | DELETE;
+  NTSTATUS breakStatus = STATUS_UNSUCCESSFUL;
+  __try {
+    if (g_FsRtlOplockBreakH2 != NULL) {
+      ACCESS_MASK grantedAccess =
+          DokanGetEffectiveCreateAccess(RequestContext->IrpSp, EventContext);
+      if (FlagOn(grantedAccess, MAXIMUM_ALLOWED)) {
+        // dokan3.sys does not run SeAccessCheck in kernel, so expand
+        // MAXIMUM_ALLOWED to all share-checked rights to avoid skipping a
+        // conflicting handle oplock (matching DokanCheckShareAccess).
+        grantedAccess = (grantedAccess & ~(ACCESS_MASK)MAXIMUM_ALLOWED) |
+                        FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA |
+                        FILE_EXECUTE | DELETE;
+      }
+      USHORT shareAccess = RequestContext->IrpSp->Parameters.Create.ShareAccess;
+      breakStatus =
+          g_FsRtlOplockBreakH2(DokanGetFcbOplock(Fcb), RequestContext->Irp,
+                               OPLOCK_FLAG_BREAKING_FOR_SHARING_VIOLATION,
+                               cancelEntry, DokanRetryCreateAfterOplockBreak,
+                               DokanPrePostIrp, &grantedAccess, &shareAccess);
+    } else {
+      breakStatus = FsRtlOplockBreakH(
+          DokanGetFcbOplock(Fcb), RequestContext->Irp, 0u, cancelEntry,
+          DokanRetryCreateAfterOplockBreak, DokanPrePostIrp);
     }
-    USHORT shareAccess = RequestContext->IrpSp->Parameters.Create.ShareAccess;
-    breakStatus =
-        g_FsRtlOplockBreakH2(DokanGetFcbOplock(Fcb), RequestContext->Irp,
-                             OPLOCK_FLAG_BREAKING_FOR_SHARING_VIOLATION,
-                             cancelEntry, DokanRetryCreateAfterOplockBreak,
-                             DokanPrePostIrp, &grantedAccess, &shareAccess);
-  } else {
-    breakStatus = FsRtlOplockBreakH(
-        DokanGetFcbOplock(Fcb), RequestContext->Irp, 0u, cancelEntry,
-        DokanRetryCreateAfterOplockBreak, DokanPrePostIrp);
+    if (breakStatus == STATUS_PENDING) {
+      cancelEntry = NULL;
+    }
+  } __finally {
+    if (cancelEntry != NULL) {
+      DokanFreeIrpEntry(cancelEntry);
+    }
   }
   if (breakStatus == STATUS_PENDING) {
     DOKAN_LOG_FINE_IRP(RequestContext,
@@ -865,7 +894,6 @@ static NTSTATUS DokanBreakHandleOplockForSharingViolation(
     return STATUS_PENDING;
   }
 
-  DokanFreeIrpEntry(cancelEntry);
   if (breakStatus != STATUS_SUCCESS) {
     DOKAN_LOG_FINE_IRP(RequestContext, "FsRtlOplockBreakH returned 0x%x %s",
                        breakStatus, DokanGetNTSTATUSStr(breakStatus));
@@ -1861,14 +1889,19 @@ Return Value:
     // batched query in DokanCompleteIrp) cannot roll back newer cached sizes.
     RequestContext->QuerySizeEpoch = DokanReadFcbSizeEpoch(fcb);
 
-    // register this IRP to waiting IPR list
-    status = DokanRegisterPendingIrp(RequestContext, eventContext);
-
+    // DokanRegisterPendingIrp takes ownership of eventContext, including on
+    // error returns; mark it consumed before calling so an unwind cannot
+    // double-free it.
     eventContextConsumed = TRUE;
+    status = DokanRegisterPendingIrp(RequestContext, eventContext);
   } __finally {
-    // Getting here by __leave isn't always a failure,
-    // so we shouldn't necessarily clean up only because
-    // AbnormalTermination() returns true
+    // __leave exits the __try block normally (AbnormalTermination() is FALSE).
+    // With no return/goto exits inside __try, AbnormalTermination() is non-zero
+    // only on an exception unwind, which can happen while status is still an
+    // NT_SUCCESS value. Do not release Vcb->OpenFileCount here;
+    // DokanDispatchRequest releases it after catching the exception.
+    const BOOLEAN failed =
+        (BOOLEAN)(AbnormalTermination() || !NT_SUCCESS(status));
 
     //
     //  If we're not getting out with success, and if the caller wanted
@@ -1877,7 +1910,7 @@ Return Value:
     //
     //  Also unwind any share access that was added to the fcb
 
-    if (!NT_SUCCESS(status)) {
+    if (failed) {
       if (ccb != NULL) {
         ASSERT(!ccb->PendingOverwriteCounted || fcbLocked);
         DokanReleasePendingOverwriteIfCounted(ccb);
@@ -1907,13 +1940,13 @@ Return Value:
       DokanFreeEventContext(eventContext);
     }
 
-    if (!NT_SUCCESS(status)) {
+    if (failed) {
       if (RequestContext->IsRetryCreate && ccb == NULL && fileObject != NULL &&
           fileObject->FsContext2 != NULL &&
           GetIdentifierType(fileObject->FsContext2) == CCB) {
         EVENT_INFORMATION eventInfo;
         RtlZeroMemory(&eventInfo, sizeof(eventInfo));
-        eventInfo.Status = status;
+        eventInfo.Status = NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
         DokanCompleteCreate(RequestContext, &eventInfo);
         status = RequestContext->Irp->IoStatus.Status;
       } else {
