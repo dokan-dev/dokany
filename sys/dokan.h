@@ -1403,9 +1403,12 @@ typedef struct _DokanContextControlBlock {
 
   // Locking: Written once under DokanFCBLockRW(Fcb) in
   // DokanAllocateQueryDirectoryEvent, read under DokanFCBLock{RO,RW}(Fcb), and
-  // freed in DokanFreeCCB during IRP_MJ_CLOSE.
+  // freed (returning any charged PagedPool quota and releasing the process
+  // reference) via DokanFreeSearchPattern in DokanFreeCCB during IRP_MJ_CLOSE.
   PWCHAR SearchPattern;
+  PEPROCESS SearchPatternQuotaProcess;
   ULONG SearchPatternLength;
+  ULONG SearchPatternQuotaBytes;
 
   // Locking: Use atomic flag operations - DokanCCBFlags*
   ULONG Flags;
@@ -2318,6 +2321,13 @@ VOID DokanCompleteDirectoryControl(__in PREQUEST_CONTEXT RequestContext,
 _IRQL_requires_max_(DISPATCH_LEVEL) VOID
     DokanRewindDirectoryCursorOnCanceledRestart(
         _In_ const IO_STACK_LOCATION *IrpSp);
+
+// Releases a Ccb->SearchPattern buffer allocated from PagedPool and returns any
+// PagedPool quota charged against the referenced QuotaProcess.
+_IRQL_requires_max_(APC_LEVEL) VOID
+    DokanFreeSearchPattern(_In_opt_ PWCHAR Pattern,
+                           _In_opt_ PEPROCESS QuotaProcess,
+                           _In_ ULONG QuotaBytes);
 
 VOID DokanCompleteRead(__in PREQUEST_CONTEXT RequestContext,
                        __in PEVENT_INFORMATION EventInfo);

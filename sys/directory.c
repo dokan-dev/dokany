@@ -33,6 +33,18 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 C_ASSERT(EVENT_CONTEXT_MAX_SIZE - sizeof(EVENT_CONTEXT) <= MAXUSHORT);
 C_ASSERT((sizeof(EVENT_CONTEXT) % sizeof(WCHAR)) == 0);
 
+typedef struct _DOKAN_DIR_ENTRY_LAYOUT {
+  uint32_t NameLengthOffset;
+  uint32_t NameOffset;
+  uint32_t EntryAlignment;
+  uint32_t ShortNameLengthOffset;  // 0 when the class has no ShortName field.
+  uint32_t ShortNameOffset;        // 0 when the class has no ShortName field.
+  uint32_t ShortNameMaxBytes;
+} DOKAN_DIR_ENTRY_LAYOUT;
+
+static BOOLEAN DokanGetDirEntryLayout(__in FILE_INFORMATION_CLASS InfoClass,
+                                      __out DOKAN_DIR_ENTRY_LAYOUT *Layout);
+
 NTSTATUS
 DokanQueryDirectory(__in PREQUEST_CONTEXT RequestContext);
 
@@ -81,6 +93,162 @@ static BOOLEAN DokanValidateQueryDirectoryPattern(
   return TRUE;
 }
 
+_IRQL_requires_max_(APC_LEVEL) VOID
+    DokanFreeSearchPattern(_In_opt_ PWCHAR Pattern,
+                           _In_opt_ PEPROCESS QuotaProcess,
+                           _In_ ULONG QuotaBytes) {
+  if (Pattern != NULL) {
+    DokanFree(Pattern);
+  }
+  if (QuotaProcess != NULL) {
+    if (QuotaBytes > 0) {
+      PsReturnPoolQuota(QuotaProcess, PagedPool, QuotaBytes);
+    }
+    // Defer final EPROCESS deletion to a system worker thread:
+    // DokanDispatchClose (sys/close.c) retains Fcb->MainResource exclusively
+    // across DokanFreeCCB, so synchronous deletion of an exited process (for
+    // example via a duplicated handle) could re-enter IRP_MJ_CLOSE and invert
+    // the Vcb->Resource -> Fcb->MainResource lock order.
+    ObDereferenceObjectDeferDelete(QuotaProcess);
+  }
+}
+
+// Charges PagedPool quota to the requesting process for a non-KernelMode
+// SearchPattern allocation, returning a referenced PEPROCESS and exact byte
+// count (or NULL / 0 for KernelMode and PsInitialSystemProcess).
+static _IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ BOOLEAN
+    DokanChargeSearchPatternQuota(
+        __in PREQUEST_CONTEXT RequestContext, __in ULONG Size,
+        _Outptr_result_maybenull_ PEPROCESS *QuotaProcessOut,
+        _Out_ PULONG QuotaBytesOut) {
+  PIRP irp = RequestContext->Irp;
+  *QuotaProcessOut = NULL;
+  *QuotaBytesOut = 0;
+
+  NT_ASSERT(Size > 0 && Size <= EVENT_CONTEXT_MAX_SIZE);
+  if (irp->RequestorMode == KernelMode) {
+    return TRUE;
+  }
+
+  PEPROCESS process = IoGetRequestorProcess(irp);
+  if (process == NULL) {
+    process = PsGetCurrentProcess();
+  }
+  if (process == PsInitialSystemProcess) {
+    return TRUE;
+  }
+
+  const ULONG charge =
+      (Size >= PAGE_SIZE) ? (ULONG)ROUND_TO_PAGES((SIZE_T)Size) : Size;
+  // process remains referenced by the active IRP's thread or the current thread
+  // throughout dispatch; take the retained reference only after charging
+  // succeeds so neither the handler nor an unhandled exception can leak it.
+  __try {
+    PsChargePoolQuota(process, PagedPool, charge);
+  } __except (FsRtlIsNtstatusExpected((NTSTATUS)GetExceptionCode())
+                  ? EXCEPTION_EXECUTE_HANDLER
+                  : EXCEPTION_CONTINUE_SEARCH) {
+    const NTSTATUS ex = (NTSTATUS)GetExceptionCode();
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "PsChargePoolQuota failed for SearchPattern (%lu B): "
+                       "0x%08lX",
+                       charge, (ULONG)ex);
+    return FALSE;
+  }
+
+  ObReferenceObject(process);
+  *QuotaProcessOut = process;
+  *QuotaBytesOut = charge;
+  return TRUE;
+}
+
+// Allocates a zeroed Ccb->SearchPattern buffer from PagedPool, explicitly
+// charging PagedPool quota via PsChargePoolQuota for non-KernelMode requests.
+// ExAllocatePoolQuotaZero is not used because ExAllocatePoolWithQuotaTag does
+// not charge process quota for allocations of PAGE_SIZE or greater, whereas
+// SearchPattern can reach EVENT_CONTEXT_MAX_SIZE - sizeof(EVENT_CONTEXT) +
+// sizeof(WCHAR) (32642 B) when forwarded past NtQueryDirectoryFile. All
+// readers and DokanFreeCCB execute at <= APC_LEVEL.
+// POOL_ZERO_DOWN_LEVEL_SUPPORT plus ExInitializeDriverRuntime in DriverEntry
+// covers pre-2004 OSes (Server 2016+).
+static _IRQL_requires_max_(APC_LEVEL) _Must_inspect_result_ _Ret_maybenull_
+    _Post_writable_byte_size_(Size)
+PWCHAR
+DokanAllocateSearchPattern(__in PREQUEST_CONTEXT RequestContext,
+                           __in ULONG Size,
+                           _Outptr_result_maybenull_ PEPROCESS *QuotaProcessOut,
+                           _Out_ PULONG QuotaBytesOut) {
+  PEPROCESS quotaProcess = NULL;
+  ULONG quotaBytes = 0;
+
+  *QuotaProcessOut = NULL;
+  *QuotaBytesOut = 0;
+
+  if (!DokanChargeSearchPatternQuota(RequestContext, Size, &quotaProcess,
+                                     &quotaBytes)) {
+    return NULL;
+  }
+  PWCHAR buffer = (PWCHAR)ExAllocatePoolZero(PagedPool, Size, TAG);
+  if (buffer == NULL) {
+    DokanFreeSearchPattern(NULL, quotaProcess, quotaBytes);
+    return NULL;
+  }
+  *QuotaProcessOut = quotaProcess;
+  *QuotaBytesOut = quotaBytes;
+  return buffer;
+}
+
+// Validates the requested directory FILE_INFORMATION_CLASS, minimum fixed
+// header length, and output buffer (caller-supplied single-span MDL or
+// non-NULL UserBuffer) before pinning pages or latching Ccb->SearchPattern.
+static _Must_inspect_result_ NTSTATUS DokanPrepareQueryDirectoryBuffer(
+    __inout PREQUEST_CONTEXT RequestContext,
+    __in FILE_INFORMATION_CLASS InfoClass, __in ULONG BufferLength) {
+  DOKAN_DIR_ENTRY_LAYOUT layout = {0};
+
+  // Match DispatchDirectoryInformation (dokan/directory.c), which returns
+  // STATUS_INVALID_PARAMETER for unsupported directory information classes.
+  if (!DokanGetDirEntryLayout(InfoClass, &layout)) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Unsupported QueryDirectory FileInformationClass=%d",
+                       (int)InfoClass);
+    return STATUS_INVALID_PARAMETER;
+  }
+  // Every layout returned by DokanGetDirEntryLayout has NameOffset >= 12, so
+  // this also rejects BufferLength == 0.
+  if (BufferLength < layout.NameOffset) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "QueryDirectory buffer too small (Length=%lu, MinHeader=%u)",
+        BufferLength, layout.NameOffset);
+    return STATUS_INFO_LENGTH_MISMATCH;
+  }
+  // Caller-supplied MDLs remain caller-owned (leave DOKAN_MDL_ALLOCATED clear);
+  // check for NULL first because DokanHasSingleMdlSpan dereferences Mdl->Next.
+  if (RequestContext->Irp->MdlAddress != NULL) {
+    if (!DokanHasSingleMdlSpan(RequestContext->Irp->MdlAddress, BufferLength)) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "QueryDirectory output MDL invalid for length %lu",
+                         BufferLength);
+      return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+  }
+  if (RequestContext->Irp->UserBuffer == NULL) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "QueryDirectory UserBuffer is NULL for length %lu",
+                       BufferLength);
+    return STATUS_INVALID_PARAMETER;
+  }
+  // Build an MDL for UserBuffer so the pull thread can safely write results in
+  // another process context.
+  NTSTATUS status = DokanAllocateMdl(RequestContext, BufferLength);
+  if (NT_SUCCESS(status)) {
+    RequestContext->Flags |= DOKAN_MDL_ALLOCATED;
+  }
+  return status;
+}
+
 // Synchronizes initial search-pattern latching on Ccb and allocates/populates
 // the outbound EVENT_CONTEXT while holding Fcb->MainResource (shared on the
 // common post-initial path, exclusive only once to publish the initial
@@ -92,6 +260,8 @@ static NTSTATUS DokanAllocateQueryDirectoryEvent(
   NTSTATUS status = STATUS_SUCCESS;
   BOOLEAN needsInit = FALSE;
   PWCHAR newPattern = NULL;
+  PEPROCESS newQuotaProcess = NULL;
+  ULONG newQuotaBytes = 0;
 
   *EventContextOut = NULL;
   *InitialQueryOut = FALSE;
@@ -112,8 +282,10 @@ static NTSTATUS DokanAllocateQueryDirectoryEvent(
     BOOLEAN latchMatchAll = FALSE;
 
     if (latching && QueryFileName != NULL && QueryFileName->Length > 0) {
-      newPattern =
-          DokanAllocZero((SIZE_T)QueryFileName->Length + sizeof(WCHAR));
+      const ULONG allocSize =
+          (ULONG)QueryFileName->Length + (ULONG)sizeof(WCHAR);
+      newPattern = DokanAllocateSearchPattern(RequestContext, allocSize,
+                                              &newQuotaProcess, &newQuotaBytes);
       if (newPattern == NULL) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         __leave;
@@ -134,8 +306,12 @@ static NTSTATUS DokanAllocateQueryDirectoryEvent(
 
     if (newPattern != NULL) {
       Ccb->SearchPatternLength = patternLen;
+      Ccb->SearchPatternQuotaProcess = newQuotaProcess;
+      Ccb->SearchPatternQuotaBytes = newQuotaBytes;
       Ccb->SearchPattern = newPattern;
       newPattern = NULL;
+      newQuotaProcess = NULL;
+      newQuotaBytes = 0;
     } else if (latchMatchAll) {
       DokanCCBFlagsSetBit(Ccb, DOKAN_DIR_MATCH_ALL);
     }
@@ -151,10 +327,10 @@ static NTSTATUS DokanAllocateQueryDirectoryEvent(
     *InitialQueryOut = latching;
     *EventContextOut = eventContext;
   } __finally {
-    if (newPattern != NULL) {
-      DokanFree(newPattern);
-    }
     DokanFCBUnlock(Fcb);
+    if (newPattern != NULL) {
+      DokanFreeSearchPattern(newPattern, newQuotaProcess, newQuotaBytes);
+    }
   }
 
   return status;
@@ -171,6 +347,7 @@ DokanQueryDirectory(__in PREQUEST_CONTEXT RequestContext) {
   ULONG index;
   BOOLEAN initialQuery = FALSE;
 
+  RequestContext->Irp->IoStatus.Information = 0;
   fileObject = RequestContext->IrpSp->FileObject;
 
   if (fileObject == NULL || !RequestContext->Vcb) {
@@ -222,16 +399,12 @@ DokanQueryDirectory(__in PREQUEST_CONTEXT RequestContext) {
 
   OplockDebugRecordMajorFunction(fcb, IRP_MJ_DIRECTORY_CONTROL);
 
-  // Build an MDL for UserBuffer so the pull thread can safely write results in
-  // another process context.
-  if (RequestContext->Irp->MdlAddress == NULL) {
-    status = DokanAllocateMdl(
-        RequestContext,
-        RequestContext->IrpSp->Parameters.QueryDirectory.Length);
-    if (!NT_SUCCESS(status)) {
-      return status;
-    }
-    RequestContext->Flags |= DOKAN_MDL_ALLOCATED;
+  status = DokanPrepareQueryDirectoryBuffer(
+      RequestContext,
+      RequestContext->IrpSp->Parameters.QueryDirectory.FileInformationClass,
+      RequestContext->IrpSp->Parameters.QueryDirectory.Length);
+  if (!NT_SUCCESS(status)) {
+    return status;
   }
 
   status = DokanAllocateQueryDirectoryEvent(
@@ -378,12 +551,21 @@ DokanNotifyChangeDirectory(__in PREQUEST_CONTEXT RequestContext) {
            RTL_FIELD_SIZE(type, NextEntryOffset) == sizeof(uint32_t) && \
            RTL_FIELD_SIZE(type, FileNameLength) == sizeof(uint32_t) &&  \
            _Alignof(type) == (expected_align))
-#define DOKAN_ASSERT_DIR_BOTH_LAYOUT(type)                             \
-  C_ASSERT(FIELD_OFFSET(type, ShortNameLength) > 0 &&                  \
-           FIELD_OFFSET(type, ShortNameLength) <                       \
-               FIELD_OFFSET(type, FileName) &&                         \
-           RTL_FIELD_SIZE(type, ShortNameLength) == sizeof(uint8_t) && \
-           RTL_FIELD_SIZE(type, ShortName) == 12u * sizeof(WCHAR))
+#define DOKAN_ASSERT_DIR_BOTH_LAYOUT(type)                            \
+  _Static_assert(                                                     \
+      FIELD_OFFSET(type, ShortNameLength) > 0 &&                      \
+          FIELD_OFFSET(type, ShortNameLength) <                       \
+              FIELD_OFFSET(type, FileName) &&                         \
+          RTL_FIELD_SIZE(type, ShortNameLength) == sizeof(uint8_t) && \
+          FIELD_OFFSET(type, ShortName) >                             \
+              FIELD_OFFSET(type, ShortNameLength) &&                  \
+          RTL_FIELD_SIZE(type, ShortName) == 12u * sizeof(WCHAR) &&   \
+          (size_t)FIELD_OFFSET(type, FileName) >=                     \
+              RTL_FIELD_SIZE(type, ShortName) &&                      \
+          (size_t)FIELD_OFFSET(type, ShortName) <=                    \
+              (size_t)FIELD_OFFSET(type, FileName) -                  \
+                  RTL_FIELD_SIZE(type, ShortName),                    \
+      #type " ShortName layout invariant violated")
 
 DOKAN_ASSERT_DIR_ENTRY_LAYOUT(FILE_DIRECTORY_INFORMATION, sizeof(ULONGLONG));
 DOKAN_ASSERT_DIR_ENTRY_LAYOUT(FILE_FULL_DIR_INFORMATION, sizeof(ULONGLONG));
@@ -401,14 +583,6 @@ DOKAN_ASSERT_DIR_BOTH_LAYOUT(FILE_ID_EXTD_BOTH_DIR_INFORMATION);
 #undef DOKAN_ASSERT_DIR_BOTH_LAYOUT
 #undef DOKAN_ASSERT_DIR_ENTRY_LAYOUT
 
-typedef struct _DOKAN_DIR_ENTRY_LAYOUT {
-  uint32_t NameLengthOffset;
-  uint32_t NameOffset;
-  uint32_t EntryAlignment;
-  uint32_t ShortNameLengthOffset;  // 0 when the class has no ShortName field.
-  uint32_t ShortNameMaxBytes;
-} DOKAN_DIR_ENTRY_LAYOUT;
-
 // Maps each supported directory FILE_INFORMATION_CLASS to its WDK entry layout.
 // Per WDK <ntifs.h>, FILE_NAMES_INFORMATION requires LONG (4-byte) alignment
 // (which also accepts 8-byte QuadAlign output from dokan3.dll, matching
@@ -419,12 +593,16 @@ static BOOLEAN DokanGetDirEntryLayout(__in FILE_INFORMATION_CLASS InfoClass,
 #define DOKAN_DIR_LAYOUT(type)                                           \
   (DOKAN_DIR_ENTRY_LAYOUT){(uint32_t)FIELD_OFFSET(type, FileNameLength), \
                            (uint32_t)FIELD_OFFSET(type, FileName),       \
-                           (uint32_t)_Alignof(type), 0u, 0u}
+                           (uint32_t)_Alignof(type),                     \
+                           0u,                                           \
+                           0u,                                           \
+                           0u}
 #define DOKAN_DIR_BOTH_LAYOUT(type)                                       \
   (DOKAN_DIR_ENTRY_LAYOUT) {                                              \
     (uint32_t)FIELD_OFFSET(type, FileNameLength),                         \
         (uint32_t)FIELD_OFFSET(type, FileName), (uint32_t)_Alignof(type), \
         (uint32_t)FIELD_OFFSET(type, ShortNameLength),                    \
+        (uint32_t)FIELD_OFFSET(type, ShortName),                          \
         (uint32_t)RTL_FIELD_SIZE(type, ShortName)                         \
   }
 
@@ -462,9 +640,9 @@ static BOOLEAN DokanGetDirEntryLayout(__in FILE_INFORMATION_CLASS InfoClass,
 #undef DOKAN_DIR_LAYOUT
 }
 
-// Validates ShortNameLength on *Both* directory classes after
-// DokanCoreValidateDirEntryChain has verified every entry header and
-// NextEntryOffset lies in [0, BufBytes) and terminates at 0.
+// Validates ShortNameLength and ShortName UTF-16LE code units on *Both*
+// directory classes after DokanCoreValidateDirEntryChain has verified every
+// entry header and NextEntryOffset lies in [0, BufBytes) and terminates at 0.
 static BOOLEAN DokanValidateDirEntryShortNames(
     __in_bcount(BufBytes) const uint8_t *Buf, __in uint32_t BufBytes,
     __in const DOKAN_DIR_ENTRY_LAYOUT *Layout) {
@@ -473,13 +651,20 @@ static BOOLEAN DokanValidateDirEntryShortNames(
     return TRUE;
   }
   while (BufBytes - pos >= Layout->NameOffset) {
+    const uint8_t *entry = Buf + pos;
     // Read unsigned so negative CCHAR values (0x80..0xFF) fail the upper bound.
-    const uint8_t shortNameLen = Buf[pos + Layout->ShortNameLengthOffset];
+    const UCHAR shortNameLen = entry[Layout->ShortNameLengthOffset];
     uint32_t nextOffset = 0u;
     if (shortNameLen > Layout->ShortNameMaxBytes || (shortNameLen & 1u) != 0u) {
       return FALSE;
     }
-    RtlCopyMemory(&nextOffset, Buf + pos, sizeof(nextOffset));
+    if (shortNameLen > 0u &&
+        !DokanCoreValidateEntryNameUtf16LE(entry + Layout->ShortNameOffset,
+                                           (uint32_t)shortNameLen,
+                                           /*allow_colon=*/false)) {
+      return FALSE;
+    }
+    RtlCopyMemory(&nextOffset, entry, sizeof(nextOffset));
     if (nextOffset == 0u) {
       return TRUE;
     }
@@ -492,21 +677,24 @@ static BOOLEAN DokanValidateDirEntryShortNames(
 }
 
 // Validates an untrusted METHOD_BUFFERED directory reply payload (already
-// bounded against EventInfo->Length by DokanCoreValidateReplyPayload)
-// before copying it into the caller's output buffer. Rejects zero-length
-// NT_SUCCESS / STATUS_BUFFER_OVERFLOW replies as a Dokan wire rule matching
+// bounded against EventInfo->Length by DokanCoreValidateReplyPayload) before
+// mapping or copying into the caller's output buffer. Rejects zero-length
+// STATUS_SUCCESS / STATUS_BUFFER_OVERFLOW replies as a Dokan wire rule matching
 // MatchFiles (dokan/directory.c), which always emits at least one entry on
 // STATUS_SUCCESS and at least the fixed header on STATUS_BUFFER_OVERFLOW (and
 // STATUS_NO_SUCH_FILE / STATUS_NO_MORE_FILES when empty, rather than the WDK
 // NtQueryDirectoryFile subsequent-call STATUS_SUCCESS / Information == 0
 // signal), so callers never observe success/overflow over an uninitialized
-// output buffer.
+// output buffer. Also enforces the 3.0.0 entry-name code-unit contract and
+// single-entry replies for SL_RETURN_SINGLE_ENTRY.
 static BOOLEAN DokanValidateDirectoryReply(
     __in PREQUEST_CONTEXT RequestContext,
     __in const EVENT_INFORMATION *EventInfo,
     __in_bcount(EventInfo->BufferLength) const uint8_t *Payload) {
   const FILE_INFORMATION_CLASS infoClass =
       RequestContext->IrpSp->Parameters.QueryDirectory.FileInformationClass;
+  const ULONG callerBufferLen =
+      RequestContext->IrpSp->Parameters.QueryDirectory.Length;
   DOKAN_DIR_ENTRY_LAYOUT layout = {0};
 
   if (!DokanGetDirEntryLayout(infoClass, &layout)) {
@@ -519,7 +707,8 @@ static BOOLEAN DokanValidateDirectoryReply(
   if (!DokanCoreValidateDirEntryChain(
           Payload, EventInfo->BufferLength, layout.NameLengthOffset,
           layout.NameOffset, layout.EntryAlignment,
-          EventInfo->Status == STATUS_BUFFER_OVERFLOW) ||
+          EventInfo->Status == STATUS_BUFFER_OVERFLOW,
+          /*allow_colon=*/false) ||
       !DokanValidateDirEntryShortNames(Payload, EventInfo->BufferLength,
                                        &layout)) {
     DOKAN_LOG_FINE_IRP(
@@ -528,6 +717,43 @@ static BOOLEAN DokanValidateDirectoryReply(
         "len=%lu)",
         (int)infoClass, EventInfo->Status, EventInfo->BufferLength);
     return FALSE;
+  }
+  // Defensive (and SAL-visible for __in_bcount(EventInfo->BufferLength)):
+  // DokanCoreValidateDirEntryChain already ensures BufferLength >= NameOffset.
+  if (EventInfo->Status == STATUS_SUCCESS &&
+      BooleanFlagOn(RequestContext->IrpSp->Flags, SL_RETURN_SINGLE_ENTRY) &&
+      EventInfo->BufferLength >= sizeof(ULONG)) {
+    ULONG firstNext = 0;
+    RtlCopyMemory(&firstNext, Payload, sizeof(firstNext));
+    if (firstNext != 0) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "Rejecting multi-entry STATUS_SUCCESS reply for "
+                         "SL_RETURN_SINGLE_ENTRY (NextEntryOffset=%lu)",
+                         firstNext);
+      return FALSE;
+    }
+  }
+  // Reject a truncated STATUS_BUFFER_OVERFLOW reply ending in an odd partial
+  // UTF-16LE code unit when it stops short of the caller buffer; otherwise the
+  // trailing RtlZeroMemory in DokanCompleteDirectoryControl would pair that
+  // unchecked low byte with 0x00 inside [0, callerBufferLen). Both NTFS
+  // ([MS-FSA] 2.1.5.6.3, exact-fit) and dokan3.dll (even-masked) satisfy this.
+  if (EventInfo->Status == STATUS_BUFFER_OVERFLOW &&
+      EventInfo->BufferLength < callerBufferLen &&
+      EventInfo->BufferLength >= layout.NameOffset &&
+      layout.NameLengthOffset + sizeof(ULONG) <= EventInfo->BufferLength) {
+    const ULONG avail = EventInfo->BufferLength - layout.NameOffset;
+    ULONG fileNameLen = 0;
+    RtlCopyMemory(&fileNameLen, Payload + layout.NameLengthOffset,
+                  sizeof(fileNameLen));
+    if ((avail & 1u) != 0u && fileNameLen > avail) {
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "Rejecting short odd-tail truncated STATUS_BUFFER_OVERFLOW reply "
+          "(len=%lu, callerLen=%lu, fileNameLen=%lu)",
+          EventInfo->BufferLength, callerBufferLen, fileNameLen);
+      return FALSE;
+    }
   }
   return TRUE;
 }
@@ -560,58 +786,43 @@ _IRQL_requires_max_(DISPATCH_LEVEL) VOID
                                    (PDokanCCB)fileObject->FsContext2);
 }
 
+static VOID DokanCompleteDirectoryWithoutOutput(
+    __inout PREQUEST_CONTEXT RequestContext, __inout_opt PDokanCCB Ccb,
+    __in NTSTATUS Status) {
+  DokanRewindCursorOnFailedRestart(RequestContext->IrpSp->Flags, Ccb);
+  RequestContext->Irp->IoStatus.Information = 0;
+  RequestContext->Irp->IoStatus.Status = Status;
+  DokanFreeAllocatedMdl(RequestContext);
+}
+
 VOID DokanCompleteDirectoryControl(__in PREQUEST_CONTEXT RequestContext,
                                    __in PEVENT_INFORMATION EventInfo) {
-  ULONG bufferLen = 0;
+  const ULONG bufferLen =
+      RequestContext->IrpSp->Parameters.QueryDirectory.Length;
+  PDokanCCB ccb = (RequestContext->IrpSp->FileObject != NULL)
+                      ? RequestContext->IrpSp->FileObject->FsContext2
+                      : NULL;
+  NTSTATUS status = EventInfo->Status;
   PVOID buffer = NULL;
-  PDokanCCB ccb = NULL;
-  BOOLEAN isSuccessOrOverflow = FALSE;
 
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p",
                      RequestContext->IrpSp->FileObject);
 
-  bufferLen = RequestContext->IrpSp->Parameters.QueryDirectory.Length;
-  ccb = (RequestContext->IrpSp->FileObject != NULL)
-            ? RequestContext->IrpSp->FileObject->FsContext2
-            : NULL;
-
   if (EventInfo->Operation.Directory.Reserved0 != 0) {
-    DokanRewindCursorOnFailedRestart(RequestContext->IrpSp->Flags, ccb);
-    RequestContext->Irp->IoStatus.Information = 0;
-    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
-    DokanFreeAllocatedMdl(RequestContext);
+    DokanCompleteDirectoryWithoutOutput(RequestContext, ccb,
+                                        STATUS_INVALID_PARAMETER);
     return;
   }
 
-  buffer = GetOutputBuffer(RequestContext->Irp);
-  if (bufferLen == 0 || buffer == NULL || bufferLen < EventInfo->BufferLength) {
-    DokanRewindCursorOnFailedRestart(RequestContext->IrpSp->Flags, ccb);
-    RequestContext->Irp->IoStatus.Information = 0;
-    RequestContext->Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
-    DokanFreeAllocatedMdl(RequestContext);
-    return;
-  }
-
-  isSuccessOrOverflow = (BOOLEAN)(NT_SUCCESS(EventInfo->Status) ||
-                                  EventInfo->Status == STATUS_BUFFER_OVERFLOW);
-
-  if (isSuccessOrOverflow) {
-    // Address the variable-length tail via FIELD_OFFSET rather than the fixed
-    // 8-byte EventInfo->Buffer array member.
-    const uint8_t *payload =
-        (const uint8_t *)EventInfo + FIELD_OFFSET(EVENT_INFORMATION, Buffer);
-    if (!DokanValidateDirectoryReply(RequestContext, EventInfo, payload)) {
-      DokanRewindCursorOnFailedRestart(RequestContext->IrpSp->Flags, ccb);
-      RequestContext->Irp->IoStatus.Information = 0;
-      RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
-      DokanFreeAllocatedMdl(RequestContext);
-      return;
-    }
-    RtlCopyMemory(buffer, payload, EventInfo->BufferLength);
-    if (EventInfo->BufferLength < bufferLen) {
-      RtlZeroMemory((PUCHAR)buffer + EventInfo->BufferLength,
-                    bufferLen - EventInfo->BufferLength);
-    }
+  // Only STATUS_SUCCESS and STATUS_BUFFER_OVERFLOW carry directory output;
+  // normalize any non-zero NT_SUCCESS reply (including informational statuses)
+  // to STATUS_INVALID_PARAMETER before checking buffer length or mapping MDLs.
+  if (NT_SUCCESS(status) && status != STATUS_SUCCESS) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejecting non-zero NT_SUCCESS directory reply status 0x%08lX",
+        (ULONG)status);
+    status = STATUS_INVALID_PARAMETER;
   }
 
   DOKAN_LOG_FINE_IRP(RequestContext, "EventInfo->Directory.Index = %lu",
@@ -621,19 +832,50 @@ VOID DokanCompleteDirectoryControl(__in PREQUEST_CONTEXT RequestContext,
   DOKAN_LOG_FINE_IRP(RequestContext, "EventInfo->Status = %x(%lu)",
                      EventInfo->Status, EventInfo->Status);
 
-  if (ccb != NULL) {
-    // Runs on the pull thread: never acquire Fcb->MainResource here.
-    if (isSuccessOrOverflow) {
-      InterlockedExchange64((LONG64 volatile *)&ccb->Context,
-                            (LONG64)EventInfo->Operation.Directory.Index);
-    } else {
-      DokanRewindCursorOnFailedRestart(RequestContext->IrpSp->Flags, ccb);
-    }
+  const BOOLEAN isSuccessOrOverflow =
+      (BOOLEAN)(status == STATUS_SUCCESS || status == STATUS_BUFFER_OVERFLOW);
+  if (!isSuccessOrOverflow) {
+    DokanCompleteDirectoryWithoutOutput(RequestContext, ccb, status);
+    return;
   }
 
-  RequestContext->Irp->IoStatus.Information =
-      isSuccessOrOverflow ? EventInfo->BufferLength : 0;
-  RequestContext->Irp->IoStatus.Status = EventInfo->Status;
+  if (bufferLen == 0 || bufferLen < EventInfo->BufferLength) {
+    DokanCompleteDirectoryWithoutOutput(RequestContext, ccb,
+                                        STATUS_INSUFFICIENT_RESOURCES);
+    return;
+  }
+
+  // Address the variable-length tail via FIELD_OFFSET rather than the fixed
+  // 8-byte EventInfo->Buffer array member.
+  const uint8_t *payload =
+      (const uint8_t *)EventInfo + FIELD_OFFSET(EVENT_INFORMATION, Buffer);
+  if (!DokanValidateDirectoryReply(RequestContext, EventInfo, payload)) {
+    DokanCompleteDirectoryWithoutOutput(RequestContext, ccb,
+                                        STATUS_INVALID_PARAMETER);
+    return;
+  }
+
+  buffer = GetOutputBuffer(RequestContext->Irp);
+  if (buffer == NULL) {
+    DokanCompleteDirectoryWithoutOutput(RequestContext, ccb,
+                                        STATUS_INSUFFICIENT_RESOURCES);
+    return;
+  }
+
+  RtlCopyMemory(buffer, payload, EventInfo->BufferLength);
+  if (EventInfo->BufferLength < bufferLen) {
+    RtlZeroMemory((PUCHAR)buffer + EventInfo->BufferLength,
+                  bufferLen - EventInfo->BufferLength);
+  }
+
+  if (ccb != NULL) {
+    // Runs on the pull thread: never acquire Fcb->MainResource here.
+    InterlockedExchange64((LONG64 volatile *)&ccb->Context,
+                          (LONG64)EventInfo->Operation.Directory.Index);
+  }
+
+  RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
+  RequestContext->Irp->IoStatus.Status = status;
 
   DokanFreeAllocatedMdl(RequestContext);
 }

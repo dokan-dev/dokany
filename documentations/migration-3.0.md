@@ -790,7 +790,12 @@ arms no longer carry inline `FileName`/`DirectoryName` payloads (#1060), and
 - **Directory-entry 3.0.0 caller contract:** `IRP_MJ_DIRECTORY_CONTROL` reply
   `FileName` and `ShortName` values must not contain `U+0000`, backslash
   (`U+005C`), `'/'`, or `':'` (`"."` and `".."` remain valid whole `FileName`
-  entries).
+  entries). `dokan3.sys` rejects replies violating this rule, non-zero
+  `NT_SUCCESS` directory replies, multi-entry `STATUS_SUCCESS` replies when
+  `SL_RETURN_SINGLE_ENTRY` is set, and truncated `STATUS_BUFFER_OVERFLOW`
+  replies ending in an odd partial code unit shorter than the caller buffer
+  with `STATUS_INVALID_PARAMETER`, `Information == 0`, and no cursor advance
+  (rewinding `SL_RESTART_SCAN` without `SL_INDEX_SPECIFIED`).
 - **Control FSCTLs and extension boundary:** `FSCTL_SET_DEBUG_MODE` (`0x801`)
   rejects bits outside `DOKAN_DEBUG_VALID_MASK` (`0x7u`).
   `FSCTL_ACTIVATE_KEEPALIVE` (`0x80F`) and `FSCTL_NOTIFY_PATH` (`0x813`,

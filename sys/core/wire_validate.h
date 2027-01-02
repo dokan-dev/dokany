@@ -246,6 +246,16 @@ bool DokanCoreValidateQueryPathRequest(uint32_t buffer_len,
 bool DokanCoreValidateCountedUtf16LE(const uint8_t *bytes, uint32_t length,
                                      bool allow_empty);
 
+// Validates a counted UTF-16LE directory-entry (or stream) name byte slice
+// (`bytes`, `byte_len` bytes) without assuming 2-byte alignment. Reads zero
+// bytes and returns true when `byte_len == 0` (callers requiring non-empty
+// names must enforce `byte_len > 0` separately). Returns false if
+// `byte_len > 0 && bytes == NULL` or if `byte_len` is odd (never silently
+// masks an odd trailing byte). Rejects `U+0000`, `U+005C` (`\`), `U+002F`
+// (`/`), and, when `!allow_colon`, `U+003A` (`:`). Keeps `.` and `..` valid.
+bool DokanCoreValidateEntryNameUtf16LE(const uint8_t *bytes, uint32_t byte_len,
+                                       bool allow_colon);
+
 // Rounds an outbound EVENT_CONTEXT byte length up to an 8-byte boundary while
 // checking `raw_length >= min_header_size`, 32-bit round-up overflow, and
 // `aligned <= UINT32_MAX - max_driver_overhead`. Zeroes `*out_aligned_length`
@@ -316,9 +326,10 @@ bool DokanCorePlanCreateEvent(uint32_t base_event_size,
 //   (overlapping `NextEntryOffset`), `name_offset < 8`, or
 //   `name_length_offset > name_offset - 4` (without 32-bit overflow).
 // - Requires every entry's `FileNameLength` to be non-zero, even, and
-//   `<= 65534` (`UINT16_MAX - 1`, the maximum even `UNICODE_STRING.Length`).
-//   Validates structural framing and byte lengths only; does not inspect
-//   `FileName` code units for embedded NULs or path separators.
+//   `<= 65534` (`UINT16_MAX - 1`, the maximum even `UNICODE_STRING.Length`),
+//   and validates each entry's UTF-16LE name bytes via
+//   `DokanCoreValidateEntryNameUtf16LE(..., allow_colon)` (rejecting `U+0000`,
+//   `\`, `/`, and, when `!allow_colon`, `:`, while keeping `.` and `..` valid).
 // - For non-final entries (`NextEntryOffset != 0`), rejects when
 //   `allow_truncated_single_entry` is true, and requires
 //   `NextEntryOffset >= name_offset`, alignment to `entry_alignment`,
@@ -330,12 +341,14 @@ bool DokanCorePlanCreateEvent(uint32_t base_event_size,
 //   `allow_truncated_single_entry` is true (single-entry
 //   `STATUS_BUFFER_OVERFLOW` reply), which permits a larger `FileNameLength`
 //   and either an even or odd available name tail (matching [MS-FSA] 2.1.5.6.3
-//   / NTFS).
+//   / NTFS), validating all complete UTF-16LE code units in the truncated
+//   prefix (`(remaining - name_offset) & ~1u` bytes).
 bool DokanCoreValidateDirEntryChain(const uint8_t *buf, uint32_t buf_bytes,
                                     uint32_t name_length_offset,
                                     uint32_t name_offset,
                                     uint32_t entry_alignment,
-                                    bool allow_truncated_single_entry);
+                                    bool allow_truncated_single_entry,
+                                    bool allow_colon);
 
 #ifdef __cplusplus
 }
