@@ -77,6 +77,36 @@ function Invoke-DefenderConfiguration {
     }
 }
 
+function Invoke-StorPortConfiguration {
+    $storPortKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\StorPort'
+    # storport.sys reads TelemetryDeviceHealthEnabled only at boot in
+    # DllInitialize. When enabled on Server 2019+ and Windows 11, it sends
+    # SATA READ LOG EXT (0x2F, log 0x04) about 11 minutes after boot; QEMU
+    # 10.2.1 AHCI aborts 0x2F and leaves ERR_STAT set for the next NCQ
+    # command, triggering a port reset and Disk 153 (#1695). Remove once CI
+    # uses a QEMU build that clears ERR_STAT on NCQ issue or leaves AHCI.
+    if (-not (Test-Path -LiteralPath $storPortKey -ErrorAction Stop)) {
+        New-Item -Path $storPortKey -ErrorAction Stop | Out-Null
+    }
+    Set-ItemProperty -LiteralPath $storPortKey -Name 'TelemetryDeviceHealthEnabled' -Type DWord -Value 0 -ErrorAction Stop
+    $props = Get-ItemProperty -LiteralPath $storPortKey -ErrorAction Stop
+    if ($null -eq $props) {
+        throw "StorPort readback returned no properties at $storPortKey"
+    }
+    $prop = $props.PSObject.Properties['TelemetryDeviceHealthEnabled']
+    if ($null -eq $prop -or $prop.Value -isnot [int] -or $prop.Value -ne 0) {
+        $actual = if ($null -eq $prop) {
+            '<missing>'
+        } elseif ($null -eq $prop.Value) {
+            '<null>'
+        } else {
+            "$($prop.Value) ($($prop.Value.GetType().Name))"
+        }
+        throw "StorPort\TelemetryDeviceHealthEnabled readback mismatch: expected 0 (Int32), got $actual"
+    }
+    Write-ProvisionLog "Configured StorPort: TelemetryDeviceHealthEnabled=$($prop.Value)"
+}
+
 try {
     . (Join-Path -Path $PSScriptRoot -ChildPath 'verifier_helpers.ps1')
 
@@ -89,11 +119,13 @@ try {
         Write-ProvisionLog "fltmgr.sys version=$fvNum FileVersion='$($fv.FileVersion)'"
     }
 
-    # 1. Disable Windows Update & Defender real-time overhead for deterministic CI
-    Write-ProvisionLog 'Disabling Windows Update and adding Defender exclusions...'
+    # 1. Disable Windows Update, Defender real-time overhead, and StorPort
+    #    device-health telemetry for deterministic CI.
+    Write-ProvisionLog 'Disabling Windows Update, adding Defender exclusions, and disabling StorPort device-health telemetry...'
     Stop-Service wuauserv -Force -ErrorAction SilentlyContinue
     Set-Service wuauserv -StartupType Disabled -ErrorAction SilentlyContinue
     Invoke-DefenderConfiguration
+    Invoke-StorPortConfiguration
 
     # Copy seed files to local writable temp dir before using them
     $localSeed = 'C:\Windows\Temp\seed'

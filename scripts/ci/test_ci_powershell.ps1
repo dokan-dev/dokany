@@ -843,6 +843,8 @@ foreach ($fn in @(
     'Test-IsNgenTaskEvent',
     'Get-GuestSummaryEvents',
     'Format-GuestSummaryCount',
+    'Format-GuestEventTimestampList',
+    'Get-GuestProviderEventSummary',
     'Write-GuestBackgroundActivitySummary'
 )) {
     Invoke-Expression (Import-AstFunction -FilePath 'scripts/ci/vm/run_guest_tests.ps1' -FunctionName $fn)
@@ -1322,9 +1324,11 @@ if ($initCallCount -ne 2 -or
     throw "run_guest_tests.ps1 runtime-init wiring check failed (calls=$initCallCount)."
 }
 
-# Write-GuestBackgroundActivitySummary: case-insensitive disk 153, NGEN 100/102, XML fallback, and error handling
+# Write-GuestBackgroundActivitySummary: case-insensitive disk 153 (+ UTC timestamps), storahci 129, NGEN 100/102, XML fallback, and error handling
 $sumNow = [DateTime]::new(2026, 12, 28, 18, 0, 0, [DateTimeKind]::Utc)
 $sumBoot = $sumNow.AddMinutes(-15)
+$diskTs1 = [DateTime]::new(2026, 12, 28, 17, 56, 1, [DateTimeKind]::Utc)
+$diskTs2 = [DateTime]::new(2026, 12, 28, 17, 56, 2, [DateTimeKind]::Utc)
 $ngenXmlEv = [pscustomobject]@{ Id = 102; Message = '' }
 $ngenXmlEv | Add-Member -MemberType ScriptMethod -Name ToXml -Value {
     '<Event><EventData><Data Name="TaskName">\Microsoft\Windows\.NET Framework\.NET Framework NGEN v4.0.30319</Data></EventData></Event>'
@@ -1339,11 +1343,21 @@ $sumArgs = @{
             throw "Unexpected summary XPath: $XPath"
         }
         if ($LogName -eq 'System') {
-            return @(
-                [pscustomobject]@{ Id = 153; ProviderName = 'disk' },
-                [pscustomobject]@{ Id = 153; ProviderName = 'Disk' },
-                [pscustomobject]@{ Id = 153; ProviderName = 'OtherProvider' }
-            )
+            if ($XPath -like '*EventID=153 *') {
+                return @(
+                    [pscustomobject]@{ Id = 153; ProviderName = 'disk'; TimeCreated = $diskTs2 },
+                    [pscustomobject]@{ Id = 153; ProviderName = 'Disk'; TimeCreated = $diskTs1.ToLocalTime() },
+                    [pscustomobject]@{ Id = 153; ProviderName = 'OtherProvider'; TimeCreated = $sumNow }
+                )
+            }
+            if ($XPath -like '*EventID=129 *') {
+                return @(
+                    [pscustomobject]@{ Id = 129; ProviderName = 'storahci' },
+                    [pscustomobject]@{ Id = 129; ProviderName = 'StorAhci' },
+                    [pscustomobject]@{ Id = 129; ProviderName = 'OtherProvider' }
+                )
+            }
+            throw "Unexpected System XPath: $XPath"
         }
         return @(
             [pscustomobject]@{ Id = 100; Message = 'Task Scheduler started "\Microsoft\Windows\.NET Framework\.NET Framework NGEN v4.0.30319 64"' },
@@ -1355,7 +1369,8 @@ $sumArgs = @{
     WriteLine   = { param([string]$Line) $sumLines.Add($Line) }
 }
 Write-GuestBackgroundActivitySummary @sumArgs
-if ($sumLines.Count -ne 1 -or $sumLines[0] -ne '=== Guest background activity summary: Disk153=2, NgenStarts=1, NgenEnds=1, SinceUtc=2026-12-28T17:45:00.0000000Z ===') {
+$expectedSum = '=== Guest background activity summary: Disk153=2, Disk153Utc=[2026-12-28T17:56:01.0000000Z,2026-12-28T17:56:02.0000000Z], Storahci129=2, NgenStarts=1, NgenEnds=1, SinceUtc=2026-12-28T17:45:00.0000000Z ==='
+if ($sumLines.Count -ne 1 -or $sumLines[0] -ne $expectedSum) {
     throw "Write-GuestBackgroundActivitySummary mismatch: $($sumLines -join ' | ')"
 }
 $sumLines.Clear()
@@ -1378,8 +1393,25 @@ $sumErrArgs = @{
     WriteLine   = { param([string]$Line) $sumLines.Add($Line) }
 }
 Write-GuestBackgroundActivitySummary @sumErrArgs
-if ($sumLines.Count -ne 1 -or $sumLines[0] -ne '=== Guest background activity summary: Disk153=0, NgenStarts=err, NgenEnds=err, SinceUtc=2026-12-28T17:00:00.0000000Z ===') {
+if ($sumLines.Count -ne 1 -or $sumLines[0] -ne '=== Guest background activity summary: Disk153=0, Storahci129=0, NgenStarts=err, NgenEnds=err, SinceUtc=2026-12-28T17:00:00.0000000Z ===') {
     throw "Write-GuestBackgroundActivitySummary fallback/error mismatch: $($sumLines -join ' | ')"
+}
+$sumLines.Clear()
+$sumPartialErrArgs = @{
+    NowUtc      = $sumNow
+    GetBootTime = { return $sumBoot }
+    QueryEvents = {
+        param([string]$LogName, [string]$XPath, [int]$Limit)
+        if ($LogName -eq 'System' -and $XPath -like '*EventID=153 *') {
+            throw [System.InvalidOperationException]::new('system 153 failed')
+        }
+        return @()
+    }
+    WriteLine   = { param([string]$Line) $sumLines.Add($Line) }
+}
+Write-GuestBackgroundActivitySummary @sumPartialErrArgs
+if ($sumLines.Count -ne 1 -or $sumLines[0] -ne '=== Guest background activity summary: Disk153=err, Storahci129=0, NgenStarts=0, NgenEnds=0, SinceUtc=2026-12-28T17:45:00.0000000Z ===') {
+    throw "Write-GuestBackgroundActivitySummary partial-error mismatch: $($sumLines -join ' | ')"
 }
 $sumLines.Clear()
 $sumTruncArgs = @{
@@ -1388,14 +1420,52 @@ $sumTruncArgs = @{
     GetBootTime = { return $sumNow.AddMinutes(-90) }
     QueryEvents = {
         param([string]$LogName, [string]$XPath, [int]$Limit)
-        if ($LogName -eq 'System') { return @([pscustomobject]@{ Id = 153; ProviderName = 'disk' }) }
+        if ($LogName -eq 'System') {
+            if ($XPath -like '*EventID=153 *') { return @([pscustomobject]@{ Id = 153; ProviderName = 'disk' }) }
+            return @()
+        }
         return @([pscustomobject]@{ Id = 100; Message = 'NGEN v4' })
     }
     WriteLine   = { param([string]$Line) $sumLines.Add($Line) }
 }
 Write-GuestBackgroundActivitySummary @sumTruncArgs
-if ($sumLines.Count -ne 1 -or $sumLines[0] -ne '=== Guest background activity summary: Disk153=1+, NgenStarts=1+, NgenEnds=0+, SinceUtc=2026-12-28T16:30:00.0000000Z ===') {
+if ($sumLines.Count -ne 1 -or $sumLines[0] -ne '=== Guest background activity summary: Disk153=1+, Disk153Utc=[<n/a>,...], Storahci129=0, NgenStarts=1+, NgenEnds=0+, SinceUtc=2026-12-28T16:30:00.0000000Z ===') {
     throw "Write-GuestBackgroundActivitySummary truncation mismatch: $($sumLines -join ' | ')"
+}
+$sumLines.Clear()
+$sumOtherTruncArgs = @{
+    NowUtc      = $sumNow
+    MaxEvents   = 1
+    GetBootTime = { return $sumBoot }
+    QueryEvents = {
+        param([string]$LogName, [string]$XPath, [int]$Limit)
+        if ($LogName -eq 'System' -and $XPath -like '*EventID=153 *') {
+            return @([pscustomobject]@{ Id = 153; ProviderName = 'OtherProvider'; TimeCreated = $diskTs1 })
+        }
+        if ($LogName -eq 'System' -and $XPath -like '*EventID=129 *') {
+            throw [System.InvalidOperationException]::new('system 129 failed')
+        }
+        return @()
+    }
+    WriteLine   = { param([string]$Line) $sumLines.Add($Line) }
+}
+Write-GuestBackgroundActivitySummary @sumOtherTruncArgs
+if ($sumLines.Count -ne 1 -or $sumLines[0] -ne '=== Guest background activity summary: Disk153=0+, Storahci129=err, NgenStarts=0, NgenEnds=0, SinceUtc=2026-12-28T17:45:00.0000000Z ===') {
+    throw "Write-GuestBackgroundActivitySummary other-provider truncation mismatch: $($sumLines -join ' | ')"
+}
+if ((Format-GuestEventTimestampList -Events @() -Truncated $true) -ne '') {
+    throw 'Format-GuestEventTimestampList must return empty string for zero events.'
+}
+$manyDiskEvents = @(11..0 | ForEach-Object { [pscustomobject]@{ TimeCreated = $diskTs1.AddSeconds($_) } })
+$manyFormatted = Format-GuestEventTimestampList -Events $manyDiskEvents
+$manyParts = @($manyFormatted -split ',')
+if ($manyParts.Count -ne 11 -or $manyParts[0] -ne '2026-12-28T17:56:01.0000000Z' -or
+    $manyParts[9] -ne '2026-12-28T17:56:10.0000000Z' -or $manyParts[10] -ne '...') {
+    throw "Format-GuestEventTimestampList cap mismatch: $manyFormatted"
+}
+$nullTsFormatted = Format-GuestEventTimestampList -Events @([pscustomobject]@{ TimeCreated = $null }, [pscustomobject]@{ TimeCreated = $diskTs1 })
+if ($nullTsFormatted -ne '2026-12-28T17:56:01.0000000Z,<n/a>') {
+    throw "Format-GuestEventTimestampList null TimeCreated mismatch: $nullTsFormatted"
 }
 
 # ExitFile written while child hangs on teardown -> grace timeout leaves ChildExited=$false so caller stops task
@@ -2250,6 +2320,44 @@ if ($diagText -notmatch "Write-DiagEvents -LogName 'System'[^\r\n]*-Levels @\(1,
     $diagText -notmatch "Write-DiagEvents -LogName 'System'[^\r\n]*-Levels @\(1, 2, 3\) -IncludeProvider 'Dokan3'") {
     throw 'collect_guest_diagnostics.ps1 must query System non-Dokan3 and Dokan3 separately.'
 }
+$diagCmdTexts = @($diagAst.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.CommandAst]
+}, $true) | ForEach-Object { $_.Extent.Text })
+foreach ($expectedDiagCmd in @(
+    "Write-DiagEvents -LogName 'Microsoft-Windows-Storage-Storport/Operational' -Levels @(1, 2, 3) -Limit `$MaxEvents @diagBounds",
+    "Write-DiagEvents -LogName 'Microsoft-Windows-Storage-Storport/Health' -Limit `$MaxEvents @diagBounds",
+    "Write-DiagEvents -LogName 'Microsoft-Windows-Storage-ClassPnP/Operational' -Levels @(1, 2, 3) -Limit `$MaxEvents @diagBounds"
+)) {
+    if ($diagCmdTexts -cnotcontains $expectedDiagCmd) {
+        throw "collect_guest_diagnostics.ps1 missing exact storage channel call: $expectedDiagCmd"
+    }
+}
+$legacyStorPortStrings = @($diagAst.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+    $n.Value -ieq 'Microsoft-Windows-StorPort/Operational'
+}, $true))
+if ($legacyStorPortStrings.Count -gt 0) {
+    throw 'collect_guest_diagnostics.ps1 must not query the Analytic Microsoft-Windows-StorPort/Operational channel.'
+}
+$expectedStorPortRegCmd = "Write-RegistryValuesSummary -Label 'StorPort' -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\StorPort' -Names @('TelemetryDeviceHealthEnabled')"
+if ($diagCmdTexts -cnotcontains $expectedStorPortRegCmd) {
+    throw 'collect_guest_diagnostics.ps1 must log StorPort\TelemetryDeviceHealthEnabled.'
+}
+$storDeniedArgs = @{
+    LogName     = 'Microsoft-Windows-Storage-Storport/Operational'
+    Levels      = @(1, 2, 3)
+    Limit       = 40
+    StartUtc    = $wClamped.StartUtc
+    EndUtc      = $wClamped.EndUtc
+    GetLogInfo  = { param($N) return $null }
+    QueryEvents = { param($N, $X, $M) throw [System.UnauthorizedAccessException]::new('denied') }
+}
+$storDeniedOut = @(Write-DiagEvents @storDeniedArgs) -join "`n"
+if ($storDeniedOut -notmatch '\[event query error\] denied') {
+    throw "Write-DiagEvents null-LogInfo error mismatch: $storDeniedOut"
+}
 
 # Write-DiagEvents -MessagePattern & separate Level 4 Dokan3 warning/failure scan
 $dokanInfoAssign = $diagAst.Find({
@@ -2455,6 +2563,133 @@ if ($p4688ZeroCapOut.Count -ne 1 -or $p4688ZeroCapOut[0] -ne '(no ifstest.exe 46
 }
 
 Write-Output 'run_guest_tests.ps1 trampoline, Driver Verifier unload gate & collect_guest_diagnostics.ps1 unit tests passed.'
+
+# provision_guest.ps1 Invoke-StorPortConfiguration unit tests
+$provPath = 'scripts/ci/vm/provisioning/provision_guest.ps1'
+$provAst = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $provPath).Path, [ref]$null, [ref]$null)
+$storPortCalls = @($provAst.FindAll({
+    param($n)
+    $n -is [System.Management.Automation.Language.CommandAst] -and
+    $n.GetCommandName() -eq 'Invoke-StorPortConfiguration'
+}, $true))
+if ($storPortCalls.Count -ne 1) {
+    throw "provision_guest.ps1 must call Invoke-StorPortConfiguration once (found $($storPortCalls.Count))."
+}
+& {
+    $logFile = Join-Path -Path $workDir -ChildPath 'storport-provisioning.log'
+    $checked = New-Object 'System.Collections.Generic.List[object]'
+    $created = New-Object 'System.Collections.Generic.List[object]'
+    $writes = New-Object 'System.Collections.Generic.List[object]'
+    $reads = New-Object 'System.Collections.Generic.List[object]'
+    $store = @{}
+    $keyExists = $false
+    $failWrite = $false
+    $overrideRead = $null
+    $returnNullRead = $false
+
+    function Test-Path {
+        [CmdletBinding()]
+        [OutputType([bool])]
+        param([string]$LiteralPath)
+        $ea = if ($PSBoundParameters.ContainsKey('ErrorAction')) { "$($PSBoundParameters['ErrorAction'])" } else { '' }
+        $checked.Add([pscustomobject]@{ Path = $LiteralPath; ErrorAction = $ea })
+        return $keyExists
+    }
+    function New-Item {
+        [CmdletBinding(SupportsShouldProcess = $true)]
+        param([string]$Path, [switch]$Force)
+        if ($PSCmdlet.ShouldProcess($Path, 'Create registry key')) {
+            $ea = if ($PSBoundParameters.ContainsKey('ErrorAction')) { "$($PSBoundParameters['ErrorAction'])" } else { '' }
+            $created.Add([pscustomobject]@{ Path = $Path; Force = [bool]$Force; ErrorAction = $ea })
+        }
+    }
+    function Set-ItemProperty {
+        [CmdletBinding(SupportsShouldProcess = $true)]
+        param([string]$LiteralPath, [string]$Name, [string]$Type, $Value)
+        if ($PSCmdlet.ShouldProcess($LiteralPath, "Set $Name")) {
+            if ($failWrite) { throw 'access denied' }
+            $ea = if ($PSBoundParameters.ContainsKey('ErrorAction')) { "$($PSBoundParameters['ErrorAction'])" } else { '' }
+            $writes.Add([pscustomobject]@{
+                Path        = $LiteralPath
+                Name        = $Name
+                Type        = $Type
+                Value       = $Value
+                ErrorAction = $ea
+            })
+            $store[$Name] = $Value
+        }
+    }
+    function Get-ItemProperty {
+        [CmdletBinding()]
+        [OutputType([pscustomobject])]
+        param([string]$LiteralPath)
+        $ea = if ($PSBoundParameters.ContainsKey('ErrorAction')) { "$($PSBoundParameters['ErrorAction'])" } else { '' }
+        $reads.Add([pscustomobject]@{ Path = $LiteralPath; ErrorAction = $ea })
+        if ($returnNullRead) { return $null }
+        if ($null -ne $overrideRead) { return $overrideRead }
+        return [pscustomobject]$store
+    }
+
+    Invoke-Expression (Import-AstFunction -FilePath $provPath -FunctionName 'Write-ProvisionLog')
+    Invoke-Expression (Import-AstFunction -FilePath $provPath -FunctionName 'Invoke-StorPortConfiguration')
+
+    $expectedKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\StorPort'
+    $out = @(Invoke-StorPortConfiguration)
+    if ($checked.Count -ne 1 -or $checked[0].Path -ne $expectedKey -or $checked[0].ErrorAction -ne 'Stop') {
+        throw "Invoke-StorPortConfiguration Test-Path mismatch: $($checked | ConvertTo-Json -Compress)"
+    }
+    if ($created.Count -ne 1 -or $created[0].Path -ne $expectedKey -or $created[0].Force -or $created[0].ErrorAction -ne 'Stop') {
+        throw "Invoke-StorPortConfiguration missing-key create mismatch: $($created | ConvertTo-Json -Compress)"
+    }
+    if ($writes.Count -ne 1 -or $writes[0].Path -ne $expectedKey -or $writes[0].Name -ne 'TelemetryDeviceHealthEnabled' -or
+        $writes[0].Type -ne 'DWord' -or $writes[0].Value -isnot [int] -or $writes[0].Value -ne 0 -or $writes[0].ErrorAction -ne 'Stop') {
+        throw "Invoke-StorPortConfiguration write mismatch: $($writes | ConvertTo-Json -Compress)"
+    }
+    if ($reads.Count -ne 1 -or $reads[0].Path -ne $expectedKey -or $reads[0].ErrorAction -ne 'Stop') {
+        throw "Invoke-StorPortConfiguration read mismatch: $($reads | ConvertTo-Json -Compress)"
+    }
+    $expectedMsg = 'Configured StorPort: TelemetryDeviceHealthEnabled=0'
+    $logText = Get-Content -LiteralPath $logFile -Raw
+    if ($out.Count -ne 1 -or -not $out[0].EndsWith($expectedMsg, [System.StringComparison]::Ordinal) -or -not $logText.Contains($expectedMsg)) {
+        throw "Invoke-StorPortConfiguration log mismatch: out=$($out -join ' | ') file=$logText"
+    }
+
+    # Existing key must not be recreated via New-Item (and -Force is omitted so values are never wiped).
+    $created.Clear()
+    $writes.Clear()
+    $keyExists = $true
+    $store['ExistingValue'] = 42
+    [void](Invoke-StorPortConfiguration)
+    if ($created.Count -ne 0 -or $writes.Count -ne 1 -or $store['ExistingValue'] -ne 42) {
+        throw "Invoke-StorPortConfiguration existing-key mismatch: created=$($created.Count) writes=$($writes.Count)"
+    }
+
+    foreach ($badRead in @(
+        @{ Name = 'wrong-value'; Obj = [pscustomobject]@{ TelemetryDeviceHealthEnabled = 1 }; Null = $false; Match = 'readback mismatch' },
+        @{ Name = 'wrong-type'; Obj = [pscustomobject]@{ TelemetryDeviceHealthEnabled = '0' }; Null = $false; Match = 'readback mismatch.*\(String\)' },
+        @{ Name = 'null-value'; Obj = [pscustomobject]@{ TelemetryDeviceHealthEnabled = $null }; Null = $false; Match = 'readback mismatch.*<null>' },
+        @{ Name = 'missing-prop'; Obj = [pscustomobject]@{ ExistingValue = 42 }; Null = $false; Match = 'readback mismatch.*<missing>' },
+        @{ Name = 'null-props'; Obj = $null; Null = $true; Match = 'returned no properties' }
+    )) {
+        $overrideRead = $badRead.Obj
+        $returnNullRead = $badRead.Null
+        $err = $null
+        try { [void](Invoke-StorPortConfiguration) } catch { $err = $_.Exception.Message }
+        if ($null -eq $err -or $err -notmatch $badRead.Match) {
+            throw "Invoke-StorPortConfiguration ($($badRead.Name)) expected /$($badRead.Match)/, got '$err'"
+        }
+    }
+
+    $overrideRead = $null
+    $returnNullRead = $false
+    $failWrite = $true
+    $writeErr = $null
+    try { [void](Invoke-StorPortConfiguration) } catch { $writeErr = $_.Exception.Message }
+    if ($writeErr -ne 'access denied') {
+        throw "Invoke-StorPortConfiguration must propagate write errors, got '$writeErr'"
+    }
+}
+Write-Output 'provision_guest.ps1 Invoke-StorPortConfiguration unit tests passed.'
 
 # server2016.provision.ps1 unit tests
 $s2016ProvPath = 'scripts/ci/vm/os/server2016.provision.ps1'
