@@ -544,9 +544,16 @@ and `Unmounted` change only to `const DOKAN_FILE_INFO *`).
     overflow) are latched for the dispatch. Dropping `FindStreamContext` from
     `FindStreams` intentionally breaks compilation of stale `BOOL`-polarity
     callers.
-  - **3.0.0 directory-entry name contract:** `DOKAN_FIND_DATA.FileName` (and
-    `ShortName` on the wire) must not contain `U+0000`, backslash (`U+005C`),
-    `'/'`, or `':'`; `"."` and `".."` remain valid whole `FileName` entries.
+  - **3.0.0 directory-entry and stream name contract:**
+    `DOKAN_FIND_DATA.FileName` (and `ShortName` on the wire) must not contain
+    `U+0000`, backslash (`U+005C`), `'/'`, or `':'`; `"."` and `".."` remain
+    valid whole `FileName` entries. `DOKAN_STREAM_DATA.StreamName` must not
+    contain backslash (`U+005C`) or `'/'`, and wire
+    `FILE_STREAM_INFORMATION.StreamName` must also not contain `U+0000` (`':'`
+    remains valid). Reported `EndOfFile` and `StreamSize` values must be
+    non-negative (otherwise `dokan3.sys` rejects size-bearing
+    `IRP_MJ_QUERY_INFORMATION` replies with `STATUS_INVALID_PARAMETER`;
+    `DOKAN_ALLOCATION_SIZE_ZERO` remains mapped to `0` by `dokan3.dll`).
 - **`GetVolumeInformation`, `LockFile`, and `UnlockFile` (#1738, #1353):**
   - `DOKAN_VOLUME_INFORMATION` carries a 64-bit `VolumeSerialNumber` (full 64
     bits in `FILE_ID_INFORMATION`, low 32 bits in
@@ -565,8 +572,11 @@ and `Unmounted` change only to `const DOKAN_FILE_INFO *`).
 - **Reserved `STATUS_PENDING`:** Returning `STATUS_PENDING` or any other
   non-zero `NT_SUCCESS` value fails with `STATUS_INVALID_PARAMETER` on
   `ZwCreateFile`, `WriteFile`, `SetAllocationSize`, `GetVolumeInformation`,
-  `LockFile`, and `UnlockFile` (#1386). `FindFiles` and `FindFilesWithPattern`
-  may return `STATUS_MORE_ENTRIES` for chunked enumeration (new in 3.0, #1389).
+  `LockFile`, and `UnlockFile` (#1386), as well as on
+  `IRP_MJ_QUERY_INFORMATION` dispatches of `GetFileInformation` and
+  `FindStreams` (except `dokan3.dll` maps `FindStreams` `STATUS_PENDING` to
+  `STATUS_INTERNAL_ERROR`). `FindFiles` and `FindFilesWithPattern` may return
+  `STATUS_MORE_ENTRIES` for chunked enumeration (new in 3.0, #1389).
 
 ## 7. FFI Binding Notes
 
@@ -796,6 +806,37 @@ arms no longer carry inline `FileName`/`DirectoryName` payloads (#1060), and
   replies ending in an odd partial code unit shorter than the caller buffer
   with `STATUS_INVALID_PARAMETER`, `Information == 0`, and no cursor advance
   (rewinding `SL_RESTART_SCAN` without `SL_INDEX_SPECIFIED`).
+- **Query-information 3.0.0 caller contract:** `dokan3.sys` enforces the
+  `IRP_MJ_QUERY_INFORMATION` allowlist at both dispatch and completion,
+  forwarding only the 10 fixed-size classes (`FileBasicInformation` 40 B,
+  `FileStandardInformation` 24 B, `FileInternalInformation` 8 B,
+  `FileEaInformation` 4 B, `FileNetworkOpenInformation` 56 B,
+  `FileAttributeTagInformation` 8 B, `FileStandardLinkInformation` 12 B,
+  `FileIdInformation` 24 B, `FileStatInformation` 72 B,
+  `FileStatLxInformation` 96 B), `FileAllInformation` (minimum 100 B header),
+  and `FileStreamInformation` (minimum 24 B header, when
+  `DOKAN_EVENT_ALTERNATIVE_STREAM_ON` is set). `FileNameInformation`,
+  `FileNormalizedNameInformation`, `FilePositionInformation`, and (when
+  `DOKAN_ENABLE_NETWORK_FS` is enabled) `FileNetworkPhysicalNameInformation`
+  remain handled by `dokan3.sys` without IPC. Unsupported classes fail before
+  IPC with `STATUS_NOT_IMPLEMENTED` for `FileAlternateNameInformation` and
+  `FileCompressionInformation` and `STATUS_INVALID_PARAMETER` otherwise. At
+  completion, non-zero `NT_SUCCESS` replies fail with
+  `STATUS_INVALID_PARAMETER`, and non-output `NT_WARNING` / `NT_ERROR` replies
+  preserve their status with `Information == 0` (only `STATUS_SUCCESS` and
+  `FileStreamInformation` `STATUS_BUFFER_OVERFLOW` copy reply bytes;
+  `FileAllInformation` may still return `STATUS_BUFFER_OVERFLOW` when the
+  kernel appends `FileName`). Fixed-size `STATUS_SUCCESS` replies must have
+  exact `BufferLength` (replies exceeding `QueryFile.Length` fail with
+  `STATUS_INSUFFICIENT_RESOURCES`, and other mismatches fail with
+  `STATUS_INVALID_PARAMETER`), `AllocationSize` and `EndOfFile` must be
+  non-negative across `FileAllInformation`, `FileStandardInformation`,
+  `FileNetworkOpenInformation`, `FileStatInformation`, and
+  `FileStatLxInformation`, and non-empty `FileStreamInformation` replies must
+  be 8-byte-aligned, non-truncated chains with non-negative `StreamSize` and
+  `StreamAllocationSize` and `StreamName` free of `U+0000`, backslash
+  (`U+005C`), and `'/'` (`':'` allowed; `BufferLength == 0` remains valid on
+  `STATUS_SUCCESS` and `STATUS_BUFFER_OVERFLOW`).
 - **Control FSCTLs and extension boundary:** `FSCTL_SET_DEBUG_MODE` (`0x801`)
   rejects bits outside `DOKAN_DEBUG_VALID_MASK` (`0x7u`).
   `FSCTL_ACTIVATE_KEEPALIVE` (`0x80F`) and `FSCTL_NOTIFY_PATH` (`0x813`,

@@ -27,6 +27,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "util/str.h"
 #include "core/fileinfo_rules.h"
 #include "core/path_rules.h"
+#include "core/wire_validate.h"
 
 NTSTATUS FillNameInformation(__in PREQUEST_CONTEXT RequestContext,
                              __in PDokanFCB Fcb,
@@ -49,19 +50,165 @@ NTSTATUS FillNameInformation(__in PREQUEST_CONTEXT RequestContext,
   return STATUS_SUCCESS;
 }
 
-static ULONG DokanGetMinQueryReplyLength(
+// Compile-time layout invariants for the 10 fixed-size forwarded
+// IRP_MJ_QUERY_INFORMATION classes and FILE_STREAM_INFORMATION (matching
+// dokan/fileinfo.c and WDK <ntifs.h>).
+_Static_assert(sizeof(FILE_BASIC_INFORMATION) == 40u,
+               "FILE_BASIC_INFORMATION size mismatch");
+_Static_assert(sizeof(FILE_STANDARD_INFORMATION) == 24u,
+               "FILE_STANDARD_INFORMATION size mismatch");
+_Static_assert(sizeof(FILE_INTERNAL_INFORMATION) == 8u,
+               "FILE_INTERNAL_INFORMATION size mismatch");
+_Static_assert(sizeof(FILE_EA_INFORMATION) == 4u,
+               "FILE_EA_INFORMATION size mismatch");
+_Static_assert(sizeof(FILE_NETWORK_OPEN_INFORMATION) == 56u,
+               "FILE_NETWORK_OPEN_INFORMATION size mismatch");
+_Static_assert(sizeof(FILE_ATTRIBUTE_TAG_INFORMATION) == 8u,
+               "FILE_ATTRIBUTE_TAG_INFORMATION size mismatch");
+_Static_assert(sizeof(FILE_STANDARD_LINK_INFORMATION) == 12u,
+               "FILE_STANDARD_LINK_INFORMATION size mismatch");
+_Static_assert(sizeof(FILE_ID_INFORMATION) == 24u,
+               "FILE_ID_INFORMATION size mismatch");
+_Static_assert(sizeof(FILE_STAT_INFORMATION) == 72u,
+               "FILE_STAT_INFORMATION size mismatch");
+_Static_assert(sizeof(FILE_STAT_LX_INFORMATION) == 96u,
+               "FILE_STAT_LX_INFORMATION size mismatch");
+_Static_assert(FIELD_OFFSET(FILE_STAT_INFORMATION, AllocationSize) == 40 &&
+                   RTL_FIELD_SIZE(FILE_STAT_INFORMATION, AllocationSize) ==
+                       sizeof(LARGE_INTEGER) &&
+                   FIELD_OFFSET(FILE_STAT_INFORMATION, EndOfFile) == 48 &&
+                   RTL_FIELD_SIZE(FILE_STAT_INFORMATION, EndOfFile) ==
+                       sizeof(LARGE_INTEGER) &&
+                   FIELD_OFFSET(FILE_STAT_LX_INFORMATION, AllocationSize) ==
+                       40 &&
+                   RTL_FIELD_SIZE(FILE_STAT_LX_INFORMATION, AllocationSize) ==
+                       sizeof(LARGE_INTEGER) &&
+                   FIELD_OFFSET(FILE_STAT_LX_INFORMATION, EndOfFile) == 48 &&
+                   RTL_FIELD_SIZE(FILE_STAT_LX_INFORMATION, EndOfFile) ==
+                       sizeof(LARGE_INTEGER),
+               "FILE_STAT*_INFORMATION size-field layout mismatch");
+_Static_assert(
+    FIELD_OFFSET(FILE_STREAM_INFORMATION, NextEntryOffset) == 0 &&
+        RTL_FIELD_SIZE(FILE_STREAM_INFORMATION, NextEntryOffset) ==
+            sizeof(uint32_t) &&
+        FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamNameLength) == 4 &&
+        RTL_FIELD_SIZE(FILE_STREAM_INFORMATION, StreamNameLength) ==
+            sizeof(uint32_t) &&
+        FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamSize) == 8 &&
+        RTL_FIELD_SIZE(FILE_STREAM_INFORMATION, StreamSize) ==
+            sizeof(LARGE_INTEGER) &&
+        FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamAllocationSize) == 16 &&
+        RTL_FIELD_SIZE(FILE_STREAM_INFORMATION, StreamAllocationSize) ==
+            sizeof(LARGE_INTEGER) &&
+        FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamName) == 24 &&
+        _Alignof(FILE_STREAM_INFORMATION) == sizeof(ULONGLONG),
+    "FILE_STREAM_INFORMATION layout mismatch");
+
+// Returns TRUE only for query classes whose completion calls
+// DokanPublishQueryFileSizes, so non-publishing fixed-size classes do not
+// snapshot Fcb->SizeEpoch.
+static BOOLEAN DokanIsSizePublishingQueryClass(
+    __in FILE_INFORMATION_CLASS InfoClass) {
+  return (BOOLEAN)(InfoClass == FileAllInformation ||
+                   InfoClass == FileStandardInformation ||
+                   InfoClass == FileNetworkOpenInformation);
+}
+
+// Returns the exact reply byte length for each supported fixed-size forwarded
+// IRP_MJ_QUERY_INFORMATION class, or 0 for variable-length, kernel-handled, or
+// unsupported classes. Keep in sync with DokanIsLockFreeQueryInfoIrp
+// (sys/event.c) and DokanEndDispatchGetFileInformation (dokan/fileinfo.c).
+static ULONG DokanGetExactFixedQueryReplyLength(
     __in FILE_INFORMATION_CLASS InfoClass) {
   switch (InfoClass) {
-    case FileAllInformation:
-      return (ULONG)FIELD_OFFSET(FILE_ALL_INFORMATION,
-                                 NameInformation.FileName);
+    case FileBasicInformation:
+      return (ULONG)sizeof(FILE_BASIC_INFORMATION);
     case FileStandardInformation:
       return (ULONG)sizeof(FILE_STANDARD_INFORMATION);
+    case FileInternalInformation:
+      return (ULONG)sizeof(FILE_INTERNAL_INFORMATION);
+    case FileEaInformation:
+      return (ULONG)sizeof(FILE_EA_INFORMATION);
     case FileNetworkOpenInformation:
       return (ULONG)sizeof(FILE_NETWORK_OPEN_INFORMATION);
+    case FileAttributeTagInformation:
+      return (ULONG)sizeof(FILE_ATTRIBUTE_TAG_INFORMATION);
+    case FileStandardLinkInformation:
+      return (ULONG)sizeof(FILE_STANDARD_LINK_INFORMATION);
+    case FileIdInformation:
+      return (ULONG)sizeof(FILE_ID_INFORMATION);
+    case FileStatInformation:
+      return (ULONG)sizeof(FILE_STAT_INFORMATION);
+    case FileStatLxInformation:
+      return (ULONG)sizeof(FILE_STAT_LX_INFORMATION);
     default:
-      return 0;
+      return 0u;
   }
+}
+
+// Matches DokanEndDispatchGetFileInformation (dokan/fileinfo.c) for classes
+// outside the supported IRP_MJ_QUERY_INFORMATION allowlist.
+static NTSTATUS DokanGetUnsupportedQueryInfoStatus(
+    __in FILE_INFORMATION_CLASS InfoClass) {
+  if (InfoClass == FileAlternateNameInformation ||
+      InfoClass == FileCompressionInformation) {
+    return STATUS_NOT_IMPLEMENTED;
+  }
+  return STATUS_INVALID_PARAMETER;
+}
+
+// Validates the allowlist and caller output buffer for IRP_MJ_QUERY_INFORMATION
+// classes not handled directly in the kernel. Returns STATUS_SUCCESS only when
+// the IRP may be forwarded to user mode.
+static NTSTATUS DokanValidateForwardedQueryDispatch(
+    __in PREQUEST_CONTEXT RequestContext,
+    __in FILE_INFORMATION_CLASS InfoClass) {
+  const PVOID systemBuffer = RequestContext->Irp->AssociatedIrp.SystemBuffer;
+  const ULONG bufferLen = RequestContext->IrpSp->Parameters.QueryFile.Length;
+
+  if (InfoClass == FileAllInformation) {
+    // Validate the fixed header directly instead of calling
+    // PrepareOutputHelper, which would zero-fill SystemBuffer and wipe the
+    // I/O-manager-prefilled AccessInformation, ModeInformation, and
+    // AlignmentInformation sub-structures.
+    if (bufferLen <
+        (ULONG)FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName)) {
+      return STATUS_BUFFER_TOO_SMALL;
+    }
+    return (systemBuffer != NULL) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+  }
+
+  if (InfoClass == FileStreamInformation) {
+    if (RequestContext->Dcb == NULL || !RequestContext->Dcb->UseAltStream) {
+      DOKAN_LOG_FINE_IRP(RequestContext, "Alternate stream disabled");
+      return STATUS_INVALID_PARAMETER;
+    }
+    // Match DispatchQueryInformation (dokan/fileinfo.c) for sub-header
+    // kernel-mode IRPs; user-mode NtQueryInformationFile enforces
+    // sizeof(FILE_STREAM_INFORMATION) before reaching the FSD.
+    if (bufferLen < (ULONG)FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamName)) {
+      return STATUS_BUFFER_TOO_SMALL;
+    }
+    return (systemBuffer != NULL) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+  }
+
+  const ULONG exactLen = DokanGetExactFixedQueryReplyLength(InfoClass);
+  if (exactLen == 0u) {
+    const NTSTATUS rejectStatus = DokanGetUnsupportedQueryInfoStatus(InfoClass);
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Unsupported FileInfoClass=%s (0x%lx, status=0x%08lx)",
+                       DokanGetFileInformationClassStr(InfoClass),
+                       (ULONG)InfoClass, (ULONG)rejectStatus);
+    return rejectStatus;
+  }
+
+  if (bufferLen < exactLen) {
+    return STATUS_INFO_LENGTH_MISMATCH;
+  }
+  if (systemBuffer == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -78,6 +225,7 @@ DokanDispatchQueryInformation(__in PREQUEST_CONTEXT RequestContext) {
   // PAGED_CODE();
 
   __try {
+    RequestContext->Irp->IoStatus.Information = 0;
     fileObject = RequestContext->IrpSp->FileObject;
     infoClass =
         RequestContext->IrpSp->Parameters.QueryFile.FileInformationClass;
@@ -96,82 +244,70 @@ DokanDispatchQueryInformation(__in PREQUEST_CONTEXT RequestContext) {
 
     fcb = ccb->Fcb;
     ASSERT(fcb != NULL);
+    if (fcb == NULL) {
+      status = STATUS_INVALID_PARAMETER;
+      __leave;
+    }
 
     OplockDebugRecordMajorFunction(fcb, IRP_MJ_QUERY_INFORMATION);
     switch (infoClass) {
-    case FileAllInformation: {
-      // Validate the fixed header directly instead of calling
-      // PrepareOutputHelper, which would zero-fill SystemBuffer and wipe the
-      // I/O-manager-prefilled AccessInformation, ModeInformation, and
-      // AlignmentInformation sub-structures.
-      if (RequestContext->Irp->AssociatedIrp.SystemBuffer == NULL ||
-          RequestContext->IrpSp->Parameters.QueryFile.Length <
-              (ULONG)FIELD_OFFSET(FILE_ALL_INFORMATION,
-                                  NameInformation.FileName)) {
-        RequestContext->Irp->IoStatus.Information = 0;
-        status = STATUS_BUFFER_TOO_SMALL;
-        __leave;
-      }
-    } break;
-    case FileNormalizedNameInformation:
-    case FileNameInformation: {
-      PFILE_NAME_INFORMATION nameInfo;
-      if (!PrepareOutputHelper(RequestContext->Irp, &nameInfo,
-                               FIELD_OFFSET(FILE_NAME_INFORMATION, FileName),
-                               /*SetInformationOnFailure=*/FALSE)) {
-        status = STATUS_BUFFER_TOO_SMALL;
-        __leave;
-      }
+      case FileNormalizedNameInformation:
+      case FileNameInformation: {
+        PFILE_NAME_INFORMATION nameInfo;
+        if (!PrepareOutputHelper(RequestContext->Irp, &nameInfo,
+                                 FIELD_OFFSET(FILE_NAME_INFORMATION, FileName),
+                                 /*SetInformationOnFailure=*/FALSE)) {
+          status = STATUS_BUFFER_TOO_SMALL;
+          __leave;
+        }
 
-      if (!fcbLocked) {
-        DokanFCBLockRO(fcb);
-        fcbLocked = TRUE;
-      }
-      status = FillNameInformation(RequestContext, fcb, nameInfo);
-      __leave;
-    } break;
-    case FilePositionInformation: {
-      PFILE_POSITION_INFORMATION posInfo;
-      if (!PREPARE_OUTPUT(RequestContext->Irp, posInfo,
-                          /*SetInformationOnFailure=*/FALSE)) {
-        status = STATUS_INFO_LENGTH_MISMATCH;
+        if (!fcbLocked) {
+          DokanFCBLockRO(fcb);
+          fcbLocked = TRUE;
+        }
+        status = FillNameInformation(RequestContext, fcb, nameInfo);
         __leave;
-      }
+      } break;
+      case FilePositionInformation: {
+        PFILE_POSITION_INFORMATION posInfo;
+        if (!PREPARE_OUTPUT(RequestContext->Irp, posInfo,
+                            /*SetInformationOnFailure=*/FALSE)) {
+          status = STATUS_INFO_LENGTH_MISMATCH;
+          __leave;
+        }
 
-      if (fileObject->CurrentByteOffset.QuadPart < 0) {
-        status = STATUS_INVALID_PARAMETER;
-        __leave;
-      }
+        if (fileObject->CurrentByteOffset.QuadPart < 0) {
+          RequestContext->Irp->IoStatus.Information = 0;
+          status = STATUS_INVALID_PARAMETER;
+          __leave;
+        }
 
-      // set the current file offset
-      posInfo->CurrentByteOffset = fileObject->CurrentByteOffset;
-      status = STATUS_SUCCESS;
-      __leave;
-    } break;
-    case FileStreamInformation:
-      if (!RequestContext->Dcb->UseAltStream) {
-        DOKAN_LOG_FINE_IRP(RequestContext, "Alternate stream disabled");
-        status = STATUS_INVALID_PARAMETER;
+        // set the current file offset
+        posInfo->CurrentByteOffset = fileObject->CurrentByteOffset;
+        status = STATUS_SUCCESS;
         __leave;
-      }
-      break;
-    case FileNetworkPhysicalNameInformation: {
+      } break;
+      case FileNetworkPhysicalNameInformation: {
 #if DOKAN_ENABLE_NETWORK_FS
-      if (!fcbLocked) {
-        DokanFCBLockRO(fcb);
-        fcbLocked = TRUE;
-      }
-      status = DokanQueryNetworkPhysicalName(RequestContext, fcb);
+        if (!fcbLocked) {
+          DokanFCBLockRO(fcb);
+          fcbLocked = TRUE;
+        }
+        status = DokanQueryNetworkPhysicalName(RequestContext, fcb);
 #else
-      status = STATUS_INVALID_PARAMETER;
+        status = STATUS_INVALID_PARAMETER;
 #endif  // DOKAN_ENABLE_NETWORK_FS
-      __leave;
-    }
-    default:
-      DOKAN_LOG_FINE_IRP(RequestContext, "Unsupported FileInfoClass %x", infoClass);
+        __leave;
+      }
+      default:
+        status = DokanValidateForwardedQueryDispatch(RequestContext, infoClass);
+        if (!NT_SUCCESS(status)) {
+          __leave;
+        }
+        break;
     }
 
-    // If the request is not handled by the switch case we send it to userland.
+    // Forward allowlisted non-kernel query classes to user mode.
     eventLength = sizeof(EVENT_CONTEXT);
     eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
 
@@ -190,7 +326,7 @@ DokanDispatchQueryInformation(__in PREQUEST_CONTEXT RequestContext) {
     // Snapshot SizeEpoch before queuing to user mode so a delayed reply for a
     // size-publishing class cannot overwrite newer writes, truncations, or
     // overwrite creates at completion.
-    if (DokanGetMinQueryReplyLength(infoClass) > 0) {
+    if (DokanIsSizePublishingQueryClass(infoClass)) {
       RequestContext->QuerySizeEpoch = DokanReadFcbSizeEpoch(fcb);
     }
 
@@ -257,6 +393,175 @@ static VOID DokanPublishQueryFileSizes(__in PREQUEST_CONTEXT RequestContext,
   }
 }
 
+static BOOLEAN DokanIsForwardedQueryClass(
+    __in const REQUEST_CONTEXT *RequestContext,
+    __in FILE_INFORMATION_CLASS InfoClass, __in ULONG ExactFixedLen) {
+  if (ExactFixedLen > 0u || InfoClass == FileAllInformation) {
+    return TRUE;
+  }
+  return (BOOLEAN)(InfoClass == FileStreamInformation &&
+                   RequestContext->Dcb != NULL &&
+                   RequestContext->Dcb->UseAltStream != 0);
+}
+
+static BOOLEAN DokanGetQuerySizeOffsets(__in FILE_INFORMATION_CLASS InfoClass,
+                                        __out PULONG AllocationSizeOffset,
+                                        __out PULONG EndOfFileOffset) {
+  switch (InfoClass) {
+    case FileAllInformation:
+      *AllocationSizeOffset = (ULONG)FIELD_OFFSET(
+          FILE_ALL_INFORMATION, StandardInformation.AllocationSize);
+      *EndOfFileOffset = (ULONG)FIELD_OFFSET(FILE_ALL_INFORMATION,
+                                             StandardInformation.EndOfFile);
+      return TRUE;
+    case FileStandardInformation:
+      *AllocationSizeOffset =
+          (ULONG)FIELD_OFFSET(FILE_STANDARD_INFORMATION, AllocationSize);
+      *EndOfFileOffset =
+          (ULONG)FIELD_OFFSET(FILE_STANDARD_INFORMATION, EndOfFile);
+      return TRUE;
+    case FileNetworkOpenInformation:
+      *AllocationSizeOffset =
+          (ULONG)FIELD_OFFSET(FILE_NETWORK_OPEN_INFORMATION, AllocationSize);
+      *EndOfFileOffset =
+          (ULONG)FIELD_OFFSET(FILE_NETWORK_OPEN_INFORMATION, EndOfFile);
+      return TRUE;
+    case FileStatInformation:
+      *AllocationSizeOffset =
+          (ULONG)FIELD_OFFSET(FILE_STAT_INFORMATION, AllocationSize);
+      *EndOfFileOffset = (ULONG)FIELD_OFFSET(FILE_STAT_INFORMATION, EndOfFile);
+      return TRUE;
+    case FileStatLxInformation:
+      *AllocationSizeOffset =
+          (ULONG)FIELD_OFFSET(FILE_STAT_LX_INFORMATION, AllocationSize);
+      *EndOfFileOffset =
+          (ULONG)FIELD_OFFSET(FILE_STAT_LX_INFORMATION, EndOfFile);
+      return TRUE;
+    default:
+      *AllocationSizeOffset = 0u;
+      *EndOfFileOffset = 0u;
+      return FALSE;
+  }
+}
+
+// Rejects negative AllocationSize or EndOfFile in a query reply payload before
+// copying to SystemBuffer or updating AdvancedFCBHeader. Reads via
+// RtlCopyMemory to avoid unaligned 64-bit loads on ARM64.
+static BOOLEAN DokanValidateQueryReplySizes(
+    __in PREQUEST_CONTEXT RequestContext, __in FILE_INFORMATION_CLASS InfoClass,
+    _In_reads_bytes_(ReplyLength) const UCHAR *ReplyPayload,
+    __in ULONG ReplyLength) {
+  ULONG allocOffset = 0u;
+  ULONG eofOffset = 0u;
+  if (!DokanGetQuerySizeOffsets(InfoClass, &allocOffset, &eofOffset)) {
+    return TRUE;
+  }
+  if (ReplyLength < (ULONG)sizeof(LARGE_INTEGER) ||
+      allocOffset > ReplyLength - (ULONG)sizeof(LARGE_INTEGER) ||
+      eofOffset > ReplyLength - (ULONG)sizeof(LARGE_INTEGER)) {
+    return FALSE;
+  }
+  LARGE_INTEGER allocationSize = {0};
+  LARGE_INTEGER endOfFile = {0};
+  RtlCopyMemory(&allocationSize, ReplyPayload + allocOffset,
+                sizeof(allocationSize));
+  RtlCopyMemory(&endOfFile, ReplyPayload + eofOffset, sizeof(endOfFile));
+  if (allocationSize.QuadPart < 0 || endOfFile.QuadPart < 0) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Rejecting negative QueryInformation sizes InfoClass=%s "
+                       "AllocationSize=%lld EndOfFile=%lld",
+                       DokanGetFileInformationClassStr(InfoClass),
+                       allocationSize.QuadPart, endOfFile.QuadPart);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+// Validates a METHOD_BUFFERED FileStreamInformation reply payload (already
+// bounded against EventInfo->Length by DokanCoreValidateReplyPayload and
+// against QueryFile.Length by the caller). Strictly lock-free because
+// FileStreamInformation drains in LockFreeQueryList (sys/event.c).
+static BOOLEAN DokanValidateStreamInfoReply(
+    __in PREQUEST_CONTEXT RequestContext,
+    _In_reads_bytes_(ReplyLength) const UCHAR *ReplyPayload,
+    __in ULONG ReplyLength) {
+  // Zero-length replies are valid for both STATUS_SUCCESS (no streams, such as
+  // a plain directory) and STATUS_BUFFER_OVERFLOW (first entry does not fit,
+  // matching DokanEndDispatchFindStreams in dokan/fileinfo.c).
+  if (ReplyLength == 0u) {
+    return TRUE;
+  }
+
+  const uint32_t nameOffset =
+      (uint32_t)FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamName);
+  if (!DokanCoreValidateDirEntryChain(
+          (const uint8_t *)ReplyPayload, (uint32_t)ReplyLength,
+          (uint32_t)FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamNameLength),
+          nameOffset, (uint32_t)_Alignof(FILE_STREAM_INFORMATION),
+          /*allow_truncated_single_entry=*/false, /*allow_colon=*/true)) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejecting malformed FileStreamInformation chain ReplyLen=%lu",
+        ReplyLength);
+    return FALSE;
+  }
+
+  uint32_t pos = 0u;
+  while ((uint32_t)ReplyLength - pos >= nameOffset) {
+    const UCHAR *entry = ReplyPayload + pos;
+    uint32_t nextOffset = 0u;
+    LARGE_INTEGER streamSize = {0};
+    LARGE_INTEGER streamAllocSize = {0};
+    RtlCopyMemory(&nextOffset, entry, sizeof(nextOffset));
+    RtlCopyMemory(&streamSize,
+                  entry + FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamSize),
+                  sizeof(streamSize));
+    RtlCopyMemory(
+        &streamAllocSize,
+        entry + FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamAllocationSize),
+        sizeof(streamAllocSize));
+    if (streamSize.QuadPart < 0 || streamAllocSize.QuadPart < 0) {
+      DOKAN_LOG_FINE_IRP(
+          RequestContext,
+          "Rejecting negative FileStreamInformation size offset=%lu "
+          "StreamSize=%lld StreamAllocationSize=%lld",
+          (ULONG)pos, streamSize.QuadPart, streamAllocSize.QuadPart);
+      return FALSE;
+    }
+    if (nextOffset == 0u) {
+      return TRUE;
+    }
+    if (nextOffset < nameOffset || nextOffset > (uint32_t)ReplyLength - pos) {
+      return FALSE;
+    }
+    pos += nextOffset;
+  }
+  return FALSE;
+}
+
+static BOOLEAN DokanValidateQueryReplyPayload(
+    __in PREQUEST_CONTEXT RequestContext, __in FILE_INFORMATION_CLASS InfoClass,
+    __in ULONG ExactFixedLen,
+    _In_reads_bytes_(ReplyLength) const UCHAR *ReplyPayload,
+    __in ULONG ReplyLength) {
+  if (InfoClass == FileStreamInformation) {
+    return DokanValidateStreamInfoReply(RequestContext, ReplyPayload,
+                                        ReplyLength);
+  }
+  if (ReplyLength != ExactFixedLen) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Invalid fixed QueryInformation reply length InfoClass=%s "
+        "BufferLen=%lu ReplyLen=%lu ExpectedLen=%lu",
+        DokanGetFileInformationClassStr(InfoClass),
+        RequestContext->IrpSp->Parameters.QueryFile.Length, ReplyLength,
+        ExactFixedLen);
+    return FALSE;
+  }
+  return DokanValidateQueryReplySizes(RequestContext, InfoClass, ReplyPayload,
+                                      ReplyLength);
+}
+
 static VOID DokanCompleteFileAllInformation(
     __in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
     _In_reads_bytes_(ReplyLength) const UCHAR *ReplyPayload,
@@ -278,6 +583,17 @@ static VOID DokanCompleteFileAllInformation(
   const ULONG headerBytes =
       (ULONG)FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName);
   if (ReplyLength < headerBytes) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Short FileAllInformation reply BufferLen=%lu ReplyLen=%lu MinLen=%lu",
+        RequestContext->IrpSp->Parameters.QueryFile.Length, ReplyLength,
+        headerBytes);
+    RequestContext->Irp->IoStatus.Information = 0;
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    return;
+  }
+  if (!DokanValidateQueryReplySizes(RequestContext, FileAllInformation,
+                                    ReplyPayload, ReplyLength)) {
     RequestContext->Irp->IoStatus.Information = 0;
     RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
     return;
@@ -328,71 +644,96 @@ static VOID DokanCompleteFileAllInformation(
 // class begins calling DokanPublishQueryFileSizes.
 VOID DokanCompleteQueryInformation(__in PREQUEST_CONTEXT RequestContext,
                                    __in PEVENT_INFORMATION EventInfo) {
-  DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p",
-                     RequestContext->IrpSp->FileObject);
+  RequestContext->Irp->IoStatus.Information = 0;
 
-  PDokanCCB ccb = (PDokanCCB)RequestContext->IrpSp->FileObject->FsContext2;
+  PFILE_OBJECT fileObject = RequestContext->IrpSp->FileObject;
+  DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
+
+  PDokanCCB ccb =
+      (fileObject != NULL) ? (PDokanCCB)fileObject->FsContext2 : NULL;
   ASSERT(ccb != NULL);
   if (ccb == NULL || ccb->Fcb == NULL) {
-    RequestContext->Irp->IoStatus.Information = 0;
     RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
     return;
   }
 
   PDokanFCB fcb = ccb->Fcb;
-
   PVOID buffer = RequestContext->Irp->AssociatedIrp.SystemBuffer;
   const ULONG bufferLen = RequestContext->IrpSp->Parameters.QueryFile.Length;
   const FILE_INFORMATION_CLASS infoClass =
       RequestContext->IrpSp->Parameters.QueryFile.FileInformationClass;
+  const ULONG exactFixedLen = DokanGetExactFixedQueryReplyLength(infoClass);
+
+  // Defensive completion-side allowlist mirroring
+  // DokanValidateForwardedQueryDispatch.
+  if (!DokanIsForwardedQueryClass(RequestContext, infoClass, exactFixedLen)) {
+    const NTSTATUS rejectStatus = DokanGetUnsupportedQueryInfoStatus(infoClass);
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejecting QueryInformation reply for unsupported InfoClass=%s "
+        "(0x%lx) Status=0x%08lx",
+        DokanGetFileInformationClassStr(infoClass), (ULONG)infoClass,
+        (ULONG)rejectStatus);
+    RequestContext->Irp->IoStatus.Status = rejectStatus;
+    return;
+  }
+
+  // Inspect status before checking EventInfo->BufferLength against bufferLen so
+  // non-output NT_WARNING/NT_ERROR replies preserve their status with
+  // Information == 0 and non-zero NT_SUCCESS replies are rejected as
+  // STATUS_INVALID_PARAMETER.
+  const NTSTATUS status = EventInfo->Status;
+  if (NT_SUCCESS(status) && status != STATUS_SUCCESS) {
+    DOKAN_LOG_FINE_IRP(
+        RequestContext,
+        "Rejecting non-zero NT_SUCCESS QueryInformation reply InfoClass=%s "
+        "Status=0x%08lx",
+        DokanGetFileInformationClassStr(infoClass), (ULONG)status);
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+    return;
+  }
+
+  const BOOLEAN allowsOutput = (BOOLEAN)(status == STATUS_SUCCESS ||
+                                         (infoClass == FileStreamInformation &&
+                                          status == STATUS_BUFFER_OVERFLOW));
+  if (!allowsOutput) {
+    RequestContext->Irp->IoStatus.Status = status;
+    return;
+  }
 
   // Buffer is not specified or smaller than the returned payload.
-  if (bufferLen == 0 || buffer == NULL || bufferLen < EventInfo->BufferLength) {
-    RequestContext->Irp->IoStatus.Information = 0;
+  const ULONG replyLen = EventInfo->BufferLength;
+  if (bufferLen == 0u || buffer == NULL || bufferLen < replyLen) {
     RequestContext->Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
     return;
   }
 
-  if (NT_SUCCESS(EventInfo->Status)) {
-    const ULONG minReplyLen = DokanGetMinQueryReplyLength(infoClass);
-    if (bufferLen < minReplyLen || EventInfo->BufferLength < minReplyLen) {
-      DOKAN_LOG_FINE_IRP(
-          RequestContext,
-          "Short QueryInformation reply InfoClass=%s BufferLen=%lu "
-          "ReplyLen=%lu MinLen=%lu",
-          DokanGetFileInformationClassStr(infoClass), bufferLen,
-          EventInfo->BufferLength, minReplyLen);
-      RequestContext->Irp->IoStatus.Information = 0;
-      RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
-      return;
-    }
-  }
-
+  // Address the variable-length tail via FIELD_OFFSET rather than the fixed
+  // 8-byte EventInfo->Buffer array member. ValidateReplyBatch already verified
+  // EventInfo->BufferLength fits within EventInfo->Length.
   const UCHAR *replyPayload =
       (const UCHAR *)EventInfo + FIELD_OFFSET(EVENT_INFORMATION, Buffer);
 
   if (infoClass == FileAllInformation) {
-    if (!NT_SUCCESS(EventInfo->Status)) {
-      RequestContext->Irp->IoStatus.Information = 0;
-      RequestContext->Irp->IoStatus.Status = EventInfo->Status;
-      return;
-    }
-    DokanCompleteFileAllInformation(RequestContext, fcb, replyPayload,
-                                    EventInfo->BufferLength,
+    DokanCompleteFileAllInformation(RequestContext, fcb, replyPayload, replyLen,
                                     (PFILE_ALL_INFORMATION)buffer);
     return;
   }
 
-  RtlZeroMemory(buffer, bufferLen);
-  if (EventInfo->BufferLength > 0) {
-    RtlCopyMemory(buffer, replyPayload, EventInfo->BufferLength);
-  }
-  RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
-  RequestContext->Irp->IoStatus.Status = EventInfo->Status;
-
-  if (!NT_SUCCESS(EventInfo->Status)) {
+  if (!DokanValidateQueryReplyPayload(RequestContext, infoClass, exactFixedLen,
+                                      replyPayload, replyLen)) {
+    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
     return;
   }
+
+  if (replyLen > 0u) {
+    RtlCopyMemory(buffer, replyPayload, replyLen);
+    if (replyLen < bufferLen) {
+      RtlZeroMemory((PUCHAR)buffer + replyLen, bufferLen - replyLen);
+    }
+  }
+  RequestContext->Irp->IoStatus.Information = replyLen;
+  RequestContext->Irp->IoStatus.Status = status;
 
   if (infoClass == FileStandardInformation) {
     PFILE_STANDARD_INFORMATION standardInfo =

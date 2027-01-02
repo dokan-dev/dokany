@@ -1698,7 +1698,7 @@ static BOOLEAN DokanIsLockFreeQueryInfoIrp(
 static BOOLEAN DokanIsSizePublishingQueryReply(
     __in FILE_INFORMATION_CLASS InfoClass,
     __in const EVENT_INFORMATION *EventInfo) {
-  if (!NT_SUCCESS(EventInfo->Status) || EventInfo->Status == STATUS_PENDING) {
+  if (EventInfo->Status != STATUS_SUCCESS) {
     return FALSE;
   }
   return (BOOLEAN)(InfoClass == FileStandardInformation ||
@@ -2204,7 +2204,7 @@ static const DokanCCB *DokanGetIrpEntryCcb(__in const IRP_ENTRY *IrpEntry) {
 // (for example, [FileAll_A(4096), W_A(8192), Q_A(8192)] when cached FileSize is
 // 16384, or [FileAll_A(1024), W_A(2048), Q_A(2048)] on the initial 4096
 // placeholder). Caller has already verified non-NULL Irp, IrpSp, EventInfo, and
-// NT_SUCCESS(Status) && Status != STATUS_PENDING.
+// Status == STATUS_SUCCESS.
 static BOOLEAN DokanFileAllReplyMayBumpSizeEpoch(__in const IRP_ENTRY *IrpEntry,
                                                  __in const DokanFCB *Fcb) {
   const IRP *irp = IrpEntry->RequestContext.Irp;
@@ -2399,7 +2399,8 @@ static ULONG DokanClassifySizeEpochEffect(__in const IRP_ENTRY *IrpEntry,
                                                       Fcb, OverwriteState)
                        : DOKAN_SIZE_EFFECT_NONE;
     case IRP_MJ_QUERY_INFORMATION:
-      if (succeeded && DokanFileAllReplyMayBumpSizeEpoch(IrpEntry, Fcb)) {
+      if (status == STATUS_SUCCESS &&
+          DokanFileAllReplyMayBumpSizeEpoch(IrpEntry, Fcb)) {
         return DOKAN_SIZE_EFFECT_BARRIER;
       }
       return DOKAN_SIZE_EFFECT_NONE;

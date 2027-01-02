@@ -4349,7 +4349,8 @@ void AppendNetworkOpenInfoReplyFrame(std::vector<uint8_t> *out, ULONG64 serial,
 }
 
 void AppendFileAllSizeReplyFrame(std::vector<uint8_t> *out, ULONG64 serial,
-                                 LONGLONG end_of_file, bool pad_to_8) {
+                                 LONGLONG end_of_file, bool pad_to_8,
+                                 NTSTATUS status = STATUS_SUCCESS) {
   fstest::nt::FileAllInfo info{};
   info.basic_information.file_attributes = FILE_ATTRIBUTE_NORMAL;
   info.standard_information.allocation_size.QuadPart = end_of_file;
@@ -4358,7 +4359,7 @@ void AppendFileAllSizeReplyFrame(std::vector<uint8_t> *out, ULONG64 serial,
 
   EVENT_INFORMATION hdr{};
   hdr.SerialNumber = serial;
-  hdr.Status = STATUS_SUCCESS;
+  hdr.Status = status;
   hdr.BufferLength = static_cast<ULONG>(kBatchFileAllHeaderBytes);
   AppendReplyBatchFrame(out, hdr, &info,
                         static_cast<ULONG>(kBatchFileAllHeaderBytes), pad_to_8);
@@ -6450,6 +6451,94 @@ void RunBatchedFailedResizeBeforeCoveredWriteCase() {
       env.ReleaseAndExpectClean(wait_ms, /*require_primary_release=*/true));
 }
 
+void RunBatchedNonZeroSuccessFileAllBeforeStdInfoCase() {
+  SCOPED_TRACE("NonZeroSuccessFileAllThenStdInfoThenWrite");
+  const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  constexpr wchar_t kLeaf[] = L"batch_fileall_nz.bin";
+  constexpr LONGLONG kRejectedFileAllSize = kBatchInitialFileSize / 2;
+  ReplyBatchMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(
+      env.Start(DOKAN_EVENT_ALLOW_IPC_BATCHING, kLeaf, wait_ms));
+
+  BatchTargetHandles handles;
+  ASSERT_NO_FATAL_FAILURE(OpenBatchTargetHandles(
+      env, kLeaf, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      &handles));
+  ASSERT_NO_FATAL_FAILURE(SeedAndSeekBatchWriteTarget(handles));
+
+  std::shared_ptr<fstest::core::UniqueHandle> peer_h;
+  ASSERT_NO_FATAL_FAILURE(OpenAndSeedPeerFile(env, &peer_h));
+
+  fstest::core::UniqueHandle root_dir;
+  AsyncRequestGuard notify_guard;
+  ASSERT_NO_FATAL_FAILURE(
+      OpenAndArmRootSizeNotify(env, &root_dir, &notify_guard));
+
+  {
+    ScopedWorker qa_worker(wait_ms);
+    ScopedWorker q2_worker(wait_ms);
+    ScopedWorker write_worker(wait_ms);
+    ScopedWorker batch_worker(wait_ms);
+    HeldBatchRepliesGuard guard(env.st, env.reply_disk, wait_ms);
+
+    std::shared_ptr<SizeQueryResult> qa_res;
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldSizeQuery(
+        env, handles.query_h, fstest::nt::FileInfoClass::FileAllInformation,
+        wait_ms, &qa_worker, &guard, &qa_res));
+    std::shared_ptr<SizeQueryResult> q2_res;
+    ASSERT_NO_FATAL_FAILURE(
+        StartAndHoldThirdStdInfo(env, handles.map_h, kBatchMapCtx, wait_ms,
+                                 &q2_worker, &guard, &q2_res));
+    std::shared_ptr<BatchWriteResult> write_res;
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldExtendingWrite(
+        env, handles.op_h, wait_ms, &write_worker, &guard, &write_res));
+    ASSERT_LT(guard.query2_ev->serial, guard.query3_ev->serial);
+    ASSERT_LT(guard.query3_ev->serial, guard.first_ev->serial);
+
+    // [FileAll_A(STATUS_OBJECT_NAME_EXISTS, 2048), FileStandard_A(16384),
+    // W_A(end=8192)] with cached FileSize at 4096: the rejected non-zero
+    // NT_SUCCESS FileAll_A must not act as a SizeEpoch barrier for the promoted
+    // FileStandard_A, so FileStandard_A publishes 16384 and W_A stays in-place
+    // without emitting FILE_NOTIFY_CHANGE_SIZE.
+    std::vector<uint8_t> batch;
+    AppendFileAllSizeReplyFrame(&batch, guard.query2_ev->serial,
+                                kRejectedFileAllSize, /*pad_to_8=*/true,
+                                STATUS_OBJECT_NAME_EXISTS);
+    AppendStdInfoReplyFrame(&batch, guard.query3_ev->serial,
+                            kBatchLargeFileSize, /*pad_to_8=*/true);
+    AppendExtendingWriteReplyFrame(&batch, *guard.first_ev, /*pad_to_8=*/false);
+    ASSERT_NO_FATAL_FAILURE(SubmitReplyBatchOnWorker(
+        env.batch_disk, std::move(batch), wait_ms, &batch_worker, &guard));
+
+    ASSERT_TRUE(qa_worker.Join(wait_ms));
+    ASSERT_TRUE(q2_worker.Join(wait_ms));
+    ASSERT_TRUE(write_worker.Join(wait_ms));
+
+    const NTSTATUS qa_status = qa_res->status.load(std::memory_order_acquire);
+    EXPECT_EQ(qa_status, STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(qa_status);
+    EXPECT_EQ(qa_res->end_of_file.load(std::memory_order_acquire), -1);
+    ExpectSizeQueryResult(*q2_res, kBatchLargeFileSize);
+    EXPECT_TRUE(write_res->ok.load(std::memory_order_acquire))
+        << fstest::core::FormatWin32Error(
+               write_res->err.load(std::memory_order_acquire));
+    EXPECT_EQ(write_res->bytes.load(std::memory_order_acquire),
+              kBatchWriteLength);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(ExpectBatchWriteFinalPosition(handles.op_h->get()));
+  ASSERT_NO_FATAL_FAILURE(ExpectNoSizeNotifyThenPositiveGrowth(
+      env, root_dir.get(), &notify_guard, peer_h->get(), handles.op_h->get(),
+      kLeaf, wait_ms));
+
+  notify_guard.CancelAndDrain();
+  root_dir.reset();
+  peer_h.reset();
+  handles.Reset();
+  ASSERT_NO_FATAL_FAILURE(
+      env.ReleaseAndExpectClean(wait_ms, /*require_primary_release=*/true));
+}
+
 TEST(DokanEventResultSuite,
      BatchedReplyPreservesEarlierQueryBeforeInPlaceWrite) {
   ASSERT_NO_FATAL_FAILURE(RunBatchedEarlierQueryBeforeInPlaceWriteCase(
@@ -6458,6 +6547,7 @@ TEST(DokanEventResultSuite,
   ASSERT_NO_FATAL_FAILURE(RunBatchedEarlierQueryBeforeInPlaceWriteCase(
       "FileAllInformation", fstest::nt::FileInfoClass::FileAllInformation));
   ASSERT_NO_FATAL_FAILURE(RunBatchedFailedResizeBeforeCoveredWriteCase());
+  ASSERT_NO_FATAL_FAILURE(RunBatchedNonZeroSuccessFileAllBeforeStdInfoCase());
 }
 
 struct NonBarrierWriteCase {
