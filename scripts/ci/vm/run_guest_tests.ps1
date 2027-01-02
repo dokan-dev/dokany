@@ -1033,6 +1033,53 @@ function Format-GuestSummaryCount {
     return "$Count"
 }
 
+function Format-GuestEventTimestampList {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Events,
+        [int]$MaxTimestamps = 10,
+        [bool]$Truncated = $false
+    )
+    $times = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($ev in $Events) {
+        $prop = $ev.PSObject.Properties['TimeCreated']
+        if ($null -ne $prop -and $null -ne $prop.Value) {
+            $times.Add(([DateTime]$prop.Value).ToUniversalTime().ToString('o'))
+        } else {
+            $times.Add('<n/a>')
+        }
+    }
+    if ($times.Count -eq 0) { return '' }
+    # Ordinal sort is locale-independent and puts '<n/a>' after timestamps.
+    $times.Sort([System.StringComparer]::Ordinal)
+    $shown = @($times | Select-Object -First $MaxTimestamps)
+    if ($times.Count -gt $MaxTimestamps -or $Truncated) {
+        $shown += '...'
+    }
+    return ($shown -join ',')
+}
+
+function Get-GuestProviderEventSummary {
+    param(
+        [Parameter(Mandatory = $true)][int]$EventId,
+        [Parameter(Mandatory = $true)][string]$ProviderName,
+        [Parameter(Mandatory = $true)][string]$TimeClause,
+        [Parameter(Mandatory = $true)][int]$Limit,
+        [Parameter(Mandatory = $true)][scriptblock]$QueryEvents
+    )
+    # Filter provider name case-insensitively in PowerShell: Windows emits 'disk'
+    # on Windows 11 and 'Disk' on Server 2019, and Event Log XPath is case-sensitive.
+    $res = Get-GuestSummaryEvents -LogName 'System' -XPath "*[System[EventID=$EventId and $TimeClause]]" -Limit $Limit -QueryEvents $QueryEvents
+    if (-not $res.Ok) {
+        return @{ CountText = 'err'; Events = @(); Truncated = $false }
+    }
+    $matched = @($res.Events | Where-Object { $_.ProviderName -ieq $ProviderName })
+    return @{
+        CountText = Format-GuestSummaryCount -Count $matched.Count -Truncated $res.Truncated
+        Events    = $matched
+        Truncated = $res.Truncated
+    }
+}
+
 function Write-GuestBackgroundActivitySummary {
     param(
         [DateTime]$NowUtc = [DateTime]::UtcNow,
@@ -1062,15 +1109,10 @@ function Write-GuestBackgroundActivitySummary {
     $endStr = $endUtc.ToString('o')
     $timeClause = "TimeCreated[@SystemTime>='$startStr' and @SystemTime<='$endStr']"
 
-    # Filter provider name case-insensitively in PowerShell: Windows emits 'disk'
-    # on Windows 11 and 'Disk' on Server 2019, and Event Log XPath is case-sensitive.
-    $diskRes = Get-GuestSummaryEvents -LogName 'System' -XPath "*[System[EventID=153 and $timeClause]]" -Limit $MaxEvents -QueryEvents $QueryEvents
-    $disk153 = if ($diskRes.Ok) {
-        $diskCount = @($diskRes.Events | Where-Object { $_.ProviderName -ieq 'disk' }).Count
-        Format-GuestSummaryCount -Count $diskCount -Truncated $diskRes.Truncated
-    } else {
-        'err'
-    }
+    $disk = Get-GuestProviderEventSummary -EventId 153 -ProviderName 'disk' -TimeClause $timeClause -Limit $MaxEvents -QueryEvents $QueryEvents
+    $diskUtc = Format-GuestEventTimestampList -Events $disk.Events -Truncated $disk.Truncated
+    $diskUtcNote = if ([string]::IsNullOrEmpty($diskUtc)) { '' } else { ", Disk153Utc=[$diskUtc]" }
+    $ahci = Get-GuestProviderEventSummary -EventId 129 -ProviderName 'storahci' -TimeClause $timeClause -Limit $MaxEvents -QueryEvents $QueryEvents
 
     $schedRes = Get-GuestSummaryEvents -LogName 'Microsoft-Windows-TaskScheduler/Operational' -XPath "*[System[(EventID=100 or EventID=102) and $timeClause]]" -Limit $MaxEvents -QueryEvents $QueryEvents
     $ngenStarts = 'err'
@@ -1081,7 +1123,7 @@ function Write-GuestBackgroundActivitySummary {
         $ngenEnds = Format-GuestSummaryCount -Count (@($ngenEvents | Where-Object { $_.Id -eq 102 }).Count) -Truncated $schedRes.Truncated
     }
 
-    & $WriteLine "=== Guest background activity summary: Disk153=$disk153, NgenStarts=$ngenStarts, NgenEnds=$ngenEnds, SinceUtc=$startStr ==="
+    & $WriteLine "=== Guest background activity summary: Disk153=$($disk.CountText)$diskUtcNote, Storahci129=$($ahci.CountText), NgenStarts=$ngenStarts, NgenEnds=$ngenEnds, SinceUtc=$startStr ==="
 }
 
 function Assert-NoBugCheck {

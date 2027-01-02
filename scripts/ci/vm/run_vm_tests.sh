@@ -518,10 +518,11 @@ run_guest_with_watchdog() {
 DUMP_COLLECTED=false
 MINIDUMP_COLLECTED=false
 # Failure-only guest diagnostics (System non-Dokan3/Dokan3, Application, TaskScheduler lifecycle,
-# WMI, and redacted ifstest.exe 4688 events, live test/maintenance processes, minifilters/services,
-# and trampoline files/task state). Runs collect_guest_diagnostics.ps1 staged into C:\ci\ so it
-# never slows passing runs or interferes with MEMORY.DMP collection. Passes the initial test boot
-# timestamp via -SinceBootUtc when valid so post-crash/NMI/reset/reboot runs keep failing-boot logs.
+# WMI, Storport/ClassPnP, and redacted ifstest.exe 4688 events, live test/maintenance processes,
+# minifilters/services, and trampoline files/task state). Runs collect_guest_diagnostics.ps1
+# staged into C:\ci\ so it never slows passing runs or interferes with MEMORY.DMP collection.
+# Passes the initial test boot timestamp via -SinceBootUtc when valid so
+# post-crash/NMI/reset/reboot runs keep failing-boot logs.
 collect_failure_diagnostics() {
   local test_rc="$1" dump_rc="$2" scenario_tag="${3:-}" since_boot="${4:-}"
   local diag_file="$RESULTS_DIR/guest_diagnostics${scenario_tag:+-$scenario_tag}.txt"

@@ -8,7 +8,8 @@
     file/task state, live test and maintenance processes, key service states and loaded
     minifilters, recent Windows Event Log entries (splitting System into non-Dokan3 and Dokan3
     plus filtered Level 4 Dokan3 warnings/failures,
-    filtering TaskScheduler/Operational to lifecycle IDs, and bounding the window to
+    filtering TaskScheduler/Operational to lifecycle IDs, collecting Storport and ClassPnP
+    Operational/Health channels, and bounding the window to
     [max(now - LookbackMinutes, SinceBootUtc), now + 5m] when -SinceBootUtc is supplied), and
     ifstest.exe Security 4688 process-creation events with /U passwords redacted, without failing
     the caller if any individual subsystem (such as WMI or a log channel) is unhealthy.
@@ -674,6 +675,7 @@ Write-DiagSection -Title 'System Info' -Body {
         Write-Output "SinceBootUtc: $sinceLabel"
     }
     Write-Output "EventWindowUtc: $($diagWindow.StartUtc.ToString('o')) .. $($diagWindow.EndUtc.ToString('o'))"
+    Write-RegistryValuesSummary -Label 'StorPort' -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\StorPort' -Names @('TelemetryDeviceHealthEnabled')
 }
 
 Write-DiagSection -Title 'Trampoline State' -Body {
@@ -778,6 +780,11 @@ Write-DiagEvents -LogName 'Application' -Levels @(1, 2, 3) -Limit $MaxEvents @di
 $taskLifecycleIds = @(100, 101, 102, 103, 111, 114, 200, 201, 202, 203, 322, 329, 330)
 Write-DiagEvents -LogName 'Microsoft-Windows-TaskScheduler/Operational' -EventIds $taskLifecycleIds -Limit ([Math]::Max(150, $MaxEvents + 10)) @diagBounds
 Write-DiagEvents -LogName 'Microsoft-Windows-WMI-Activity/Operational' -Levels @(1, 2, 3) -Limit $MaxEvents @diagBounds
+# Skip Microsoft-Windows-StorPort/Operational (disabled Analytic channel). Keep
+# Level 4 on Storport/Health so telemetry events (510/511) stay visible if sent.
+Write-DiagEvents -LogName 'Microsoft-Windows-Storage-Storport/Operational' -Levels @(1, 2, 3) -Limit $MaxEvents @diagBounds
+Write-DiagEvents -LogName 'Microsoft-Windows-Storage-Storport/Health' -Limit $MaxEvents @diagBounds
+Write-DiagEvents -LogName 'Microsoft-Windows-Storage-ClassPnP/Operational' -Levels @(1, 2, 3) -Limit $MaxEvents @diagBounds
 Write-DiagSection -Title 'IFSTest Process Creation (4688)' -Body {
     Write-IfsTestProcessCreationEvents -StartUtc $diagWindow.StartUtc -EndUtc $diagWindow.EndUtc
 }

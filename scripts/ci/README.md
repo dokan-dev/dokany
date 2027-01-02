@@ -174,8 +174,11 @@ Session 0 (where IFSTest multi-process security tests using `CreateProcessWithLo
 best-effort, sets `MaintenanceDisabled=1`, disables/stops `UsoSvc`, `DiagTrack`,
 and `.NET Framework` `*NGEN*` scheduled tasks (keeping `WSearch` enabled on
 Windows 11 for desktop indexer coverage), and logs an end-of-shard
-`Guest background activity summary` line (`Disk153`, `NgenStarts`, `NgenEnds`,
-`SinceUtc`; `+` marks counts capped at `MaxEvents`, `err` marks a query error,
+`Guest background activity summary` line (`Disk153`, optional `Disk153Utc`
+listing up to 10 sorted UTC timestamps when non-zero, `Storahci129`,
+`NgenStarts`, `NgenEnds`, `SinceUtc`; `+` marks counts capped at `MaxEvents`,
+`...` marks `Disk153Utc` capped past 10 or from a query truncated to the newest
+`MaxEvents`, `<n/a>` marks a missing `TimeCreated`, `err` marks a query error,
 and Windows Server `Ngen*` counts start only after `TaskScheduler/Operational`
 is enabled).
 [`scripts/run_ifstest.ps1`](../run_ifstest.ps1) and [`scripts/ifstest_baseline.ps1`](../ifstest_baseline.ps1)
@@ -200,8 +203,10 @@ Windows PatchGuard `0x109`/`0x115`, and enables `hv_vpindex,hv_tlbflush` on all
 hosts for paravirtualized TLB shootdowns to speed up Driver Verifier runs and
 reduce `0xE1` IPI exposure), and
 (on test failures) `guest_diagnostics.txt` (host kernel/QEMU/`kvm_amd` context,
-recent `System` split into non-`Dokan3` and `Dokan3`, `Application`,
-`TaskScheduler` lifecycle, `WMI-Activity`, and `/U`-redacted `ifstest.exe`
+`StorPort\TelemetryDeviceHealthEnabled`, recent `System` split into
+non-`Dokan3` and `Dokan3`, `Application`, `TaskScheduler` lifecycle,
+`WMI-Activity`, `Storage-Storport` (`Operational` and `Health`),
+`Storage-ClassPnP/Operational`, and `/U`-redacted `ifstest.exe`
 Security `4688` events bounded from the initial test boot via `-SinceBootUtc`
 when available, live test and maintenance processes, key services and
 `fltmc filters`, and trampoline state) are uploaded as `vm-logs-<os>-<shard>`.
@@ -298,7 +303,11 @@ memory dumps and NMI dumps enabled, console
 real-time scanning off where permitted (logging `IsTamperProtected`,
 `RealTimeProtectionEnabled`, and `ExclusionPath`; on Windows 11 26H2, Tamper
 Protection keeps real-time protection on while the six test and mount path
-exclusions apply), Win32-OpenSSH (key-only for
+exclusions apply), `StorPort\TelemetryDeviceHealthEnabled=0` (read only at boot
+by `storport.sys`, preventing the `boot+11m` SATA `READ LOG EXT` `0x2F` probe,
+which QEMU 10.2.1 AHCI aborts while leaving `ERR_STAT` set so the next NCQ
+command triggers a port reset and `Disk` 153; see `#1695`), Win32-OpenSSH
+(key-only for
 `Administrator`) with a per-image key, the `dokan_ifstest` user with password
 expiration disabled (`net accounts /maxpwage:unlimited` so cached images
 outlive Windows' 42-day password limit), HLK IFSTest
