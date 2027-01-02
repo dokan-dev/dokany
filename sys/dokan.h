@@ -2304,6 +2304,24 @@ VOID DokanRegisterGlobalFileSystems(__inout PDOKAN_GLOBAL DokanGlobal);
 VOID DokanTeardownGlobalDevices(__in PDOKAN_GLOBAL DokanGlobal,
                                 __in BOOLEAN DeferResourceDelete);
 
+// Creates a non-exclusive named device object via IoCreateDeviceSecure with
+// DefaultSddlString and immediately applies explicit LOCAL SYSTEM owner and
+// group (O:SY, G:SY) and a Medium integrity NO_WRITE_UP mandatory label
+// (S:(ML;;NW;;;ME)) while DO_DEVICE_INITIALIZING is still set, leaving the DACL
+// from DefaultSddlString unchanged. Outside an unimpersonated System thread,
+// the owner/group/label update runs synchronously via RunAsSystem (the worker
+// acquires no Dokan locks); callers must not hold locks that a system
+// thread-creation callback could contend on. On failure, deletes any newly
+// created device object and sets *DeviceObject to NULL. Call at PASSIVE_LEVEL
+// with special kernel APCs enabled.
+_IRQL_requires_(PASSIVE_LEVEL) _Must_inspect_result_ NTSTATUS
+    DokanCreateSecureDevice(
+        _In_ PDRIVER_OBJECT DriverObject, _In_ ULONG DeviceExtensionSize,
+        _In_ PUNICODE_STRING DeviceName, _In_ DEVICE_TYPE DeviceType,
+        _In_ ULONG DeviceCharacteristics,
+        _In_ PCUNICODE_STRING DefaultSddlString,
+        _Outptr_result_nullonfailure_ PDEVICE_OBJECT *DeviceObject);
+
 NTSTATUS
 DokanSetVolumeSecurity(__in PDEVICE_OBJECT DeviceObject,
                        __in PSECURITY_DESCRIPTOR SecurityDescriptor);
@@ -2698,6 +2716,10 @@ VOID DokanRemoveSessionMountPoints(
 VOID DokanDrainSessionMountPoints(__in PDOKAN_GLOBAL DokanGlobal);
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 
+// The WDK wdmsec SDDL subset accepted by IoCreateDeviceSecure supports only a
+// DACL (D:P(...)), not O:, G:, or S:. Create named devices through
+// DokanCreateSecureDevice so O:SY, G:SY, and S:(ML;;NW;;;ME) are applied while
+// DO_DEVICE_INITIALIZING is still set.
 static UNICODE_STRING sddl = RTL_CONSTANT_STRING(
     L"D:P(A;;GA;;;SY)(A;;GRGWGX;;;BA)(A;;GRGWGX;;;WD)(A;;GRGX;;;RC)");
 

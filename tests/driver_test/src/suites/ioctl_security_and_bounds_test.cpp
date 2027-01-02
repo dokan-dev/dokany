@@ -15554,11 +15554,6 @@ constexpr std::array<const wchar_t *, 4> kGlobalControlOpenTargets = {
     L"\\??\\Dokan_" DOKAN_MAJOR_API_VERSION,
 };
 
-constexpr std::array<const wchar_t *, 2> kGlobalFsControlOpenTargets = {
-    L"\\Device\\DokanFs" DOKAN_MAJOR_API_VERSION,
-    L"\\Device\\DokanCdFs" DOKAN_MAJOR_API_VERSION,
-};
-
 struct AccessRightCase {
   ACCESS_MASK mask;
   const char *name;
@@ -15576,11 +15571,11 @@ struct NamedPrimaryToken {
   fstest::core::UniqueHandle token;
 };
 
-// Creates a Medium-IL primary token restricted solely to Everyone (S-1-1-0)
-// with DISABLE_MAX_PRIVILEGE (retaining only SeChangeNotifyPrivilege), so
-// default-SDDL (WD = GRGWGX) checks remain non-vacuous even if the test runner
-// executes as NT AUTHORITY\SYSTEM.
-bool CreateWorldOnlyRestrictedToken(fstest::core::UniqueHandle *token_out,
+// Creates a Medium-IL primary token restricted solely to a single well-known
+// SID with DISABLE_MAX_PRIVILEGE (retaining only SeChangeNotifyPrivilege).
+bool CreateSingleSidRestrictedToken(WELL_KNOWN_SID_TYPE sid_type,
+                                    const char *label,
+                                    fstest::core::UniqueHandle *token_out,
                                     std::string *error_out) {
   fstest::core::UniqueHandle base;
   if (::OpenProcessToken(::GetCurrentProcess(),
@@ -15591,19 +15586,19 @@ bool CreateWorldOnlyRestrictedToken(fstest::core::UniqueHandle *token_out,
                  fstest::core::FormatWin32Error(::GetLastError());
     return false;
   }
-  std::vector<uint8_t> world_sid;
-  if (!MakeWellKnownSidBytes(WinWorldSid, &world_sid)) {
-    *error_out = "CreateWellKnownSid(World) failed";
+  std::vector<uint8_t> restrict_sid;
+  if (!MakeWellKnownSidBytes(sid_type, &restrict_sid)) {
+    *error_out = std::string("CreateWellKnownSid(") + label + ") failed";
     return false;
   }
-  SID_AND_ATTRIBUTES restrict_sids[1] = {{world_sid.data(), 0}};
+  SID_AND_ATTRIBUTES restrict_sids[1] = {{restrict_sid.data(), 0}};
   HANDLE raw = nullptr;
   if (::CreateRestrictedToken(base.get(), DISABLE_MAX_PRIVILEGE,
                               /*DisableSidCount=*/0, nullptr,
                               /*DeletePrivilegeCount=*/0, nullptr,
                               /*RestrictedSidCount=*/1, restrict_sids,
                               &raw) == FALSE) {
-    *error_out = "CreateRestrictedToken(world-only) failed: " +
+    *error_out = std::string("CreateRestrictedToken(") + label + ") failed: " +
                  fstest::core::FormatWin32Error(::GetLastError());
     return false;
   }
@@ -15613,6 +15608,15 @@ bool CreateWorldOnlyRestrictedToken(fstest::core::UniqueHandle *token_out,
   }
   *token_out = std::move(restricted);
   return true;
+}
+
+// Creates a Medium-IL primary token restricted solely to Everyone (S-1-1-0)
+// so default-SDDL (WD = GRGWGX) checks remain non-vacuous even if the test
+// runner executes as NT AUTHORITY\SYSTEM.
+bool CreateWorldOnlyRestrictedToken(fstest::core::UniqueHandle *token_out,
+                                    std::string *error_out) {
+  return CreateSingleSidRestrictedToken(WinWorldSid, "world-only", token_out,
+                                        error_out);
 }
 
 void AppendConfiguredUnprivilegedUserToken(
@@ -15869,27 +15873,19 @@ TEST(IoctlSecurityAndBoundsSuite,
         }));
   }
 
-  // Because sys/dokan.h's sddl specifies no S: mandatory label, Windows assigns
-  // S:AI(ML;;NW;;;LW) to FILE_DEVICE_UNKNOWN (\Device\Dokan_3 and \??\Dokan_3)
-  // while leaving FILE_DEVICE_*_FILE_SYSTEM (\Device\DokanFs3 and
-  // \Device\DokanCdFs3) with no explicit label (implicit Medium-IL
-  // no-write-up). Verify Low-IL GENERIC_WRITE is denied on both FS CDOs and
-  // Untrusted-IL GENERIC_WRITE is denied on all four global targets across
-  // bare, trailing-name, and relative opens via FILE_DEVICE_SECURE_OPEN.
+  // DokanApplyDefaultDeviceOwnerAndLabel sets an explicit S:(ML;;NW;;;ME)
+  // mandatory label on all three global control devices. Verify both Low-IL and
+  // Untrusted-IL callers retain FILE_READ_ATTRIBUTES access while GENERIC_WRITE
+  // is denied on all four global targets across bare, trailing-name, and
+  // relative opens via FILE_DEVICE_SECURE_OPEN.
   std::string error;
   fstest::core::UniqueHandle low_il;
   ASSERT_TRUE(CreateLowIntegrityToken(&low_il, &error)) << error;
   ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
       "low_il_global_cdo", low_il.get(), /*is_primary=*/true, timeout_ms,
       [](std::string *detail_out) {
-        for (const wchar_t *target : kGlobalControlOpenTargets) {
-          if (!CheckGlobalCdoReadAttrsOnly(target, "low-IL", nullptr,
-                                           detail_out)) {
-            return false;
-          }
-        }
-        return CheckGlobalCdoWriteUpDenied(kGlobalFsControlOpenTargets,
-                                           "low-IL", detail_out);
+        return CheckGlobalCdoWriteUpDenied(kGlobalControlOpenTargets, "low-IL",
+                                           detail_out);
       }));
 
   fstest::core::UniqueHandle untrusted_il;
@@ -15920,6 +15916,668 @@ TEST(IoctlSecurityAndBoundsSuite,
         }
         return true;
       }));
+}
+
+struct ExpectedAllowedAce {
+  std::vector<uint8_t> sid;
+  ACCESS_MASK mask = 0;
+};
+
+struct DeviceSdExpectations {
+  std::vector<uint8_t> sys_sid;
+  std::vector<uint8_t> medium_sid;
+  std::vector<ExpectedAllowedAce> default_dacl;
+  std::vector<ExpectedAllowedAce> custom_dacl;
+};
+
+std::string FormatSdSummary(SECURITY_DESCRIPTOR_CONTROL control,
+                            const std::string &sddl_utf8) {
+  char ctrl_hex[16] = {};
+  std::snprintf(ctrl_hex, sizeof(ctrl_hex), "0x%04x",
+                static_cast<unsigned>(control));
+  return std::string("control=") + ctrl_hex + " sddl=" + sddl_utf8;
+}
+
+bool SidMatchesBytes(PSID sid, const std::vector<uint8_t> &expected) {
+  if (sid == nullptr || expected.empty() || ::IsValidSid(sid) == FALSE) {
+    return false;
+  }
+  const DWORD len = ::GetLengthSid(sid);
+  if (len != expected.size()) {
+    return false;
+  }
+  const auto *raw = static_cast<const uint8_t *>(sid);
+  return SidBytesEqual(std::vector<uint8_t>(raw, raw + len), expected);
+}
+
+bool CheckSingleAllowedAce(PACL dacl, size_t index,
+                           const ExpectedAllowedAce &expected,
+                           const std::string &sd_summary,
+                           std::string *detail_out) {
+  PVOID ace_raw = nullptr;
+  if (::GetAce(dacl, static_cast<DWORD>(index), &ace_raw) == FALSE ||
+      ace_raw == nullptr) {
+    *detail_out = "GetAce(" + std::to_string(index) + ") failed; " + sd_summary;
+    return false;
+  }
+  const auto *ace = static_cast<const ACCESS_ALLOWED_ACE *>(ace_raw);
+  constexpr size_t kSidOffset = offsetof(ACCESS_ALLOWED_ACE, SidStart);
+  if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE ||
+      ace->Header.AceFlags != 0u ||
+      ace->Header.AceSize != kSidOffset + expected.sid.size() ||
+      ace->Mask != expected.mask) {
+    const std::string mask_str = (ace->Header.AceSize >= kSidOffset)
+                                     ? std::to_string(ace->Mask)
+                                     : "<truncated>";
+    *detail_out =
+        "unexpected DACL ACE[" + std::to_string(index) +
+        "] type=" + std::to_string(ace->Header.AceType) +
+        " flags=" + std::to_string(ace->Header.AceFlags) +
+        " size=" + std::to_string(ace->Header.AceSize) + " mask=" + mask_str +
+        " (expected mask=" + std::to_string(expected.mask) + "); " + sd_summary;
+    return false;
+  }
+  auto *ace_sid = static_cast<uint8_t *>(ace_raw) + kSidOffset;
+  if (!SidMatchesBytes(ace_sid, expected.sid)) {
+    *detail_out =
+        "unexpected DACL ACE[" + std::to_string(index) + "] SID; " + sd_summary;
+    return false;
+  }
+  return true;
+}
+
+bool CheckExpectedDacl(PSECURITY_DESCRIPTOR sd,
+                       std::span<const ExpectedAllowedAce> expected_aces,
+                       const std::string &sd_summary, std::string *detail_out) {
+  BOOL dacl_present = FALSE;
+  BOOL dacl_defaulted = FALSE;
+  PACL dacl = nullptr;
+  if (::GetSecurityDescriptorDacl(sd, &dacl_present, &dacl, &dacl_defaulted) ==
+          FALSE ||
+      dacl_present == FALSE || dacl == nullptr || dacl_defaulted != FALSE ||
+      dacl->AceCount != expected_aces.size()) {
+    const std::string count_str =
+        (dacl != nullptr) ? std::to_string(dacl->AceCount) : "<null>";
+    *detail_out = "unexpected DACL present=" + std::to_string(dacl_present) +
+                  " defaulted=" + std::to_string(dacl_defaulted) +
+                  " ace_count=" + count_str + " (expected " +
+                  std::to_string(expected_aces.size()) + "); " + sd_summary;
+    return false;
+  }
+  for (size_t i = 0; i < expected_aces.size(); ++i) {
+    if (!CheckSingleAllowedAce(dacl, i, expected_aces[i], sd_summary,
+                               detail_out)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool CheckMediumMandatoryLabelSacl(PSECURITY_DESCRIPTOR sd,
+                                   const std::vector<uint8_t> &medium_sid,
+                                   const std::string &sd_summary,
+                                   std::string *detail_out) {
+  BOOL sacl_present = FALSE;
+  BOOL sacl_defaulted = FALSE;
+  PACL sacl = nullptr;
+  if (::GetSecurityDescriptorSacl(sd, &sacl_present, &sacl, &sacl_defaulted) ==
+          FALSE ||
+      sacl_present == FALSE || sacl == nullptr) {
+    *detail_out = "missing mandatory-label SACL; " + sd_summary;
+    return false;
+  }
+  if (sacl_defaulted != FALSE || sacl->AceCount != 1u) {
+    *detail_out =
+        "unexpected SACL defaulted=" + std::to_string(sacl_defaulted) +
+        " ace_count=" + std::to_string(sacl->AceCount) + "; " + sd_summary;
+    return false;
+  }
+  PVOID ace_raw = nullptr;
+  if (::GetAce(sacl, 0u, &ace_raw) == FALSE || ace_raw == nullptr) {
+    *detail_out = "GetAce(0) failed; " + sd_summary;
+    return false;
+  }
+  const auto *ace = static_cast<const SYSTEM_MANDATORY_LABEL_ACE *>(ace_raw);
+  constexpr size_t kSidOffset = offsetof(SYSTEM_MANDATORY_LABEL_ACE, SidStart);
+  if (ace->Header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE ||
+      ace->Header.AceFlags != 0u ||
+      ace->Header.AceSize != kSidOffset + medium_sid.size() ||
+      ace->Mask != SYSTEM_MANDATORY_LABEL_NO_WRITE_UP) {
+    const std::string mask_str = (ace->Header.AceSize >= kSidOffset)
+                                     ? std::to_string(ace->Mask)
+                                     : "<truncated>";
+    *detail_out = "unexpected mandatory label ACE type=" +
+                  std::to_string(ace->Header.AceType) +
+                  " flags=" + std::to_string(ace->Header.AceFlags) +
+                  " size=" + std::to_string(ace->Header.AceSize) +
+                  " mask=" + mask_str + "; " + sd_summary;
+    return false;
+  }
+  auto *ace_sid = static_cast<uint8_t *>(ace_raw) + kSidOffset;
+  if (!SidMatchesBytes(ace_sid, medium_sid)) {
+    *detail_out = "mandatory label SID is not S-1-16-8192; " + sd_summary;
+    return false;
+  }
+  return true;
+}
+
+bool CheckDeviceOwnerGroupAndMediumLabel(
+    const std::wstring &device_nt,
+    std::span<const ExpectedAllowedAce> expected_dacl,
+    const DeviceSdExpectations &exp, std::string *detail_out) {
+  constexpr SECURITY_INFORMATION kQueryInfo =
+      OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+      DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+  static_assert(kQueryInfo == 0x17u);
+
+  const auto &ntdll = fstest::core::Ntdll();
+  if (ntdll.NtQuerySecurityObject == nullptr) {
+    *detail_out = "NtQuerySecurityObject unavailable";
+    return false;
+  }
+  auto dev = OpenNtObject(device_nt, READ_CONTROL | SYNCHRONIZE, kShareAll,
+                          FILE_SYNCHRONOUS_IO_NONALERT);
+  if (!dev.ok()) {
+    *detail_out = "OpenNtObject(READ_CONTROL) failed: " +
+                  fstest::core::FormatNtStatus(dev.status);
+    return false;
+  }
+
+  ULONG needed = 0;
+  NTSTATUS st = ntdll.NtQuerySecurityObject(dev.value->get(), kQueryInfo,
+                                            nullptr, 0, &needed);
+  if (st != STATUS_BUFFER_TOO_SMALL || needed == 0u) {
+    *detail_out = "NtQuerySecurityObject(size) returned " +
+                  fstest::core::FormatNtStatus(st) +
+                  " needed=" + std::to_string(needed);
+    return false;
+  }
+  std::vector<uint8_t> sd_buf(needed, 0u);
+  st = ntdll.NtQuerySecurityObject(dev.value->get(), kQueryInfo, sd_buf.data(),
+                                   needed, &needed);
+  if (st != STATUS_SUCCESS) {
+    *detail_out = "NtQuerySecurityObject(0x17) failed: " +
+                  fstest::core::FormatNtStatus(st);
+    return false;
+  }
+
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  if (::GetSecurityDescriptorControl(sd_buf.data(), &control, &revision) ==
+      FALSE) {
+    *detail_out = "GetSecurityDescriptorControl failed: " +
+                  fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  const auto sddl_res =
+      fstest::core::SecurityDescriptorToSddl(sd_buf.data(), kQueryInfo);
+  const std::string sddl_utf8 =
+      sddl_res.ok()
+          ? fstest::core::WideToUtf8(*sddl_res.value)
+          : ("<err:" + fstest::core::FormatWin32Error(sddl_res.error) + ">");
+  const std::string sd_summary = FormatSdSummary(control, sddl_utf8);
+
+  if ((control & SE_DACL_PROTECTED) == 0u ||
+      (control & (SE_SACL_AUTO_INHERITED | SE_SACL_PROTECTED)) != 0u) {
+    *detail_out = "unexpected SD control flags; " + sd_summary;
+    return false;
+  }
+
+  PSID owner = nullptr;
+  BOOL owner_defaulted = FALSE;
+  if (::GetSecurityDescriptorOwner(sd_buf.data(), &owner, &owner_defaulted) ==
+          FALSE ||
+      owner_defaulted != FALSE || !SidMatchesBytes(owner, exp.sys_sid)) {
+    *detail_out = "owner is not explicit S-1-5-18; " + sd_summary;
+    return false;
+  }
+  PSID group = nullptr;
+  BOOL group_defaulted = FALSE;
+  if (::GetSecurityDescriptorGroup(sd_buf.data(), &group, &group_defaulted) ==
+          FALSE ||
+      group_defaulted != FALSE || !SidMatchesBytes(group, exp.sys_sid)) {
+    *detail_out = "group is not explicit S-1-5-18; " + sd_summary;
+    return false;
+  }
+  return CheckExpectedDacl(sd_buf.data(), expected_dacl, sd_summary,
+                           detail_out) &&
+         CheckMediumMandatoryLabelSacl(sd_buf.data(), exp.medium_sid,
+                                       sd_summary, detail_out);
+}
+
+bool CheckBareReadAndEmptyRelativeWriteDenied(const std::wstring &device_nt,
+                                              const std::string &prefix,
+                                              bool check_write_data,
+                                              std::string *detail_out) {
+  auto bare = fstest::core::NtCreateFilePath(
+      device_nt, GENERIC_READ, /*file_attributes=*/0u, kShareAll,
+      fstest::nt::kFileOpen, /*create_options=*/0u);
+  if (!bare.ok()) {
+    *detail_out = prefix + " GENERIC_READ returned " +
+                  fstest::core::FormatNtStatus(bare.status) +
+                  ", expected STATUS_SUCCESS";
+    return false;
+  }
+  if (check_write_data &&
+      !CheckNtCreateStatus(L"", bare.value->get(), FILE_WRITE_DATA,
+                           fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                           prefix + " relative-empty FILE_WRITE_DATA",
+                           detail_out)) {
+    return false;
+  }
+  return CheckNtCreateStatus(L"", bare.value->get(), WRITE_DAC,
+                             fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                             prefix + " relative-empty WRITE_DAC",
+                             detail_out) &&
+         CheckNtCreateStatus(L"", bare.value->get(), WRITE_OWNER,
+                             fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                             prefix + " relative-empty WRITE_OWNER",
+                             detail_out);
+}
+
+bool CheckCustomSdTrailingPaths(std::span<const std::wstring> file_nts,
+                                const char *caller_tag, bool check_write_dac,
+                                std::string *detail_out) {
+  // Custom-SD mounts set FILE_DEVICE_SECURE_OPEN, so the device DACL and
+  // S:(ML;;NW;;;ME) also govern trailing file-path opens (including MUP/UNC).
+  for (const std::wstring &file_nt : file_nts) {
+    const std::string prefix =
+        fstest::core::WideToUtf8(file_nt) + " " + caller_tag;
+    if (!CheckNtCreateStatus(file_nt, nullptr, FILE_READ_DATA | SYNCHRONIZE,
+                             fstest::nt::kFileOpen, STATUS_SUCCESS,
+                             prefix + " trailing read", detail_out) ||
+        !CheckNtCreateStatus(file_nt, nullptr, FILE_WRITE_DATA | SYNCHRONIZE,
+                             fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                             prefix + " trailing FILE_WRITE_DATA",
+                             detail_out)) {
+      return false;
+    }
+    if (check_write_dac &&
+        !CheckNtCreateStatus(file_nt, nullptr, WRITE_DAC, fstest::nt::kFileOpen,
+                             STATUS_ACCESS_DENIED,
+                             prefix + " trailing WRITE_DAC", detail_out)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void VerifyDeviceLowIlAndRcAccess(
+    const std::wstring &device_nt,
+    std::span<const std::wstring> custom_sd_file_nts, HANDLE low_il,
+    HANDLE rc_only, DWORD timeout_ms) {
+  const std::string dev_utf8 = fstest::core::WideToUtf8(device_nt);
+  const std::vector<std::wstring> trailing_files(custom_sd_file_nts.begin(),
+                                                 custom_sd_file_nts.end());
+  ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+      "low_il_device_access", low_il, /*is_primary=*/true, timeout_ms,
+      [device_nt, dev_utf8, trailing_files](std::string *detail_out) {
+        return CheckNtCreateStatus(
+                   device_nt, nullptr, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   fstest::nt::kFileOpen, STATUS_SUCCESS,
+                   dev_utf8 + " low-IL read-attrs", detail_out) &&
+               CheckNtCreateStatus(
+                   device_nt, nullptr, READ_CONTROL | SYNCHRONIZE,
+                   fstest::nt::kFileOpen, STATUS_SUCCESS,
+                   dev_utf8 + " low-IL READ_CONTROL", detail_out) &&
+               CheckBareReadAndEmptyRelativeWriteDenied(
+                   device_nt, dev_utf8 + " low-IL", /*check_write_data=*/true,
+                   detail_out) &&
+               CheckNtCreateStatus(device_nt, nullptr, FILE_WRITE_DATA,
+                                   fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                                   dev_utf8 + " low-IL FILE_WRITE_DATA",
+                                   detail_out) &&
+               CheckNtCreateStatus(device_nt, nullptr, GENERIC_WRITE,
+                                   fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                                   dev_utf8 + " low-IL GENERIC_WRITE",
+                                   detail_out) &&
+               CheckNtCreateStatus(device_nt, nullptr, WRITE_DAC,
+                                   fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                                   dev_utf8 + " low-IL WRITE_DAC",
+                                   detail_out) &&
+               CheckNtCreateStatus(device_nt, nullptr, WRITE_OWNER,
+                                   fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                                   dev_utf8 + " low-IL WRITE_OWNER",
+                                   detail_out) &&
+               CheckCustomSdTrailingPaths(trailing_files, "low-IL",
+                                          /*check_write_dac=*/true, detail_out);
+      }));
+
+  ASSERT_NO_FATAL_FAILURE(RunImpersonatedCheck(
+      "rc_only_device_access", rc_only, /*is_primary=*/true, timeout_ms,
+      [device_nt, dev_utf8, trailing_files](std::string *detail_out) {
+        return CheckNtCreateStatus(device_nt, nullptr,
+                                   FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                   fstest::nt::kFileOpen, STATUS_SUCCESS,
+                                   dev_utf8 + " RC read-attrs", detail_out) &&
+               CheckBareReadAndEmptyRelativeWriteDenied(
+                   device_nt, dev_utf8 + " RC", /*check_write_data=*/true,
+                   detail_out) &&
+               CheckNtCreateStatus(device_nt, nullptr, FILE_WRITE_DATA,
+                                   fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                                   dev_utf8 + " RC FILE_WRITE_DATA",
+                                   detail_out) &&
+               CheckNtCreateStatus(device_nt, nullptr, WRITE_DAC,
+                                   fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                                   dev_utf8 + " RC WRITE_DAC", detail_out) &&
+               CheckNtCreateStatus(device_nt, nullptr, WRITE_OWNER,
+                                   fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                                   dev_utf8 + " RC WRITE_OWNER", detail_out) &&
+               CheckCustomSdTrailingPaths(trailing_files, "RC",
+                                          /*check_write_dac=*/false,
+                                          detail_out);
+      }));
+}
+
+// Gives RunImpersonatedCheck enough join headroom for up to two sequential
+// timeout_ms-bounded FSCTLs (plus cancel drain) or an unexpected-mount
+// WaitForFileSystemClosed so the outer join does not preempt *detail_out or
+// skip the caller's elevated fallback release.
+DWORD ImpersonatedStartJoinTimeoutMs(DWORD timeout_ms) noexcept {
+  const uint64_t total =
+      static_cast<uint64_t>(ClampGateSafetyTimeoutMs(timeout_ms)) +
+      static_cast<uint64_t>(kCancelDrainTimeoutMs) * 2u;
+  return (total < static_cast<uint64_t>(INFINITE)) ? static_cast<DWORD>(total)
+                                                   : (INFINITE - 1u);
+}
+
+// Builds unsandboxed non-privileged primary tokens that pass
+// DokanCaptureStartAuthContext (no restricting SIDs, not AppContainer, Medium
+// IL) while failing DokanIsCallerPrivileged, so FSCTL_EVENT_START tests reach
+// the flag-specific checks rather than being masked by the sandbox gate.
+// Unlike BuildNonPrivilegedCallerTokens (which tests SDDL SY ACEs),
+// filtered_admin_medium_il is kept even under LocalSystem because
+// DokanIsCallerPrivileged checks SeTokenIsAdmin and SeLoadDriverPrivilege,
+// both disabled by CreateFilteredAdminTokenWithIl.
+void BuildUnsandboxedNonPrivilegedCallerTokens(
+    std::vector<NamedPrimaryToken> *tokens_out) {
+  tokens_out->clear();
+  std::string error;
+
+  fstest::core::UniqueHandle filtered;
+  ASSERT_TRUE(CreateFilteredAdminTokenWithIl(L"S-1-16-8192", &filtered, &error))
+      << error;
+  tokens_out->push_back({"filtered_admin_medium_il", std::move(filtered)});
+
+  ASSERT_NO_FATAL_FAILURE(AppendConfiguredUnprivilegedUserToken(tokens_out));
+}
+
+bool CheckSessionMountDeviceSd(const EVENT_DRIVER_INFO &info, bool is_network,
+                               bool expect_creator_write_denied,
+                               const DeviceSdExpectations &exp,
+                               std::string *detail_out) {
+  const std::wstring dev_name =
+      ExtractFixedWideStr(info.DeviceName, std::size(info.DeviceName));
+  const std::wstring dev_nt = KernelDeviceToNtPath(dev_name);
+  const std::string dev_utf8 = fstest::core::WideToUtf8(dev_nt);
+  const wchar_t *expected_substr = is_network ? L"DokanRedirector" : L"Volume{";
+  if (dev_nt.find(expected_substr) == std::wstring::npos) {
+    *detail_out = "unexpected device name: " + dev_utf8;
+    return false;
+  }
+  if (!CheckDeviceOwnerGroupAndMediumLabel(dev_nt, exp.default_dacl, exp,
+                                           detail_out)) {
+    return false;
+  }
+  if (!expect_creator_write_denied) {
+    return true;
+  }
+  // Check both bare opens and empty-name relative reopens before the first
+  // IOCTL_EVENT_WAIT so the pre-start create path is covered as well.
+  return CheckNtCreateStatus(dev_nt, nullptr, WRITE_DAC, fstest::nt::kFileOpen,
+                             STATUS_ACCESS_DENIED,
+                             dev_utf8 + " creator WRITE_DAC", detail_out) &&
+         CheckNtCreateStatus(dev_nt, nullptr, WRITE_OWNER,
+                             fstest::nt::kFileOpen, STATUS_ACCESS_DENIED,
+                             dev_utf8 + " creator WRITE_OWNER", detail_out) &&
+         CheckBareReadAndEmptyRelativeWriteDenied(dev_nt, dev_utf8 + " creator",
+                                                  /*check_write_data=*/false,
+                                                  detail_out);
+}
+
+void VerifyNonPrivilegedSessionMountOwnerAndLabel(
+    const char *caller_label, HANDLE caller_token, bool is_network,
+    bool expect_creator_write_denied, const DeviceSdExpectations &exp,
+    DWORD timeout_ms) {
+  const std::string case_label =
+      std::string(caller_label) + (is_network ? "_net" : "_disk");
+  SCOPED_TRACE(case_label);
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring mp = slot.mount_point();
+  auto started_info = std::make_shared<EVENT_DRIVER_INFO>();
+  auto mounted_flag = std::make_shared<std::atomic<bool>>(false);
+
+  RunImpersonatedCheck(
+      case_label.c_str(), caller_token, /*is_primary=*/true,
+      ImpersonatedStartJoinTimeoutMs(timeout_ms),
+      [is_network, expect_creator_write_denied, mp, exp, started_info,
+       mounted_flag, timeout_ms](std::string *detail_out) {
+        auto global =
+            OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+        if (!global.ok()) {
+          *detail_out = "OpenGlobalControlDevice failed: " +
+                        fstest::core::FormatWin32Error(global.error);
+          return false;
+        }
+        RawEventStartParams params;
+        params.device_type =
+            is_network ? DOKAN_NETWORK_FILE_SYSTEM : DOKAN_DISK_FILE_SYSTEM;
+        params.flags = DOKAN_EVENT_CURRENT_SESSION;
+        params.mount_point = mp;
+        const std::vector<uint8_t> start_buf = PackEventStart(params);
+        EVENT_DRIVER_INFO info{};
+        const FsctlOutcome start_out = SendFsctlBounded(
+            global.value->get(), FSCTL_EVENT_START, start_buf.data(),
+            static_cast<ULONG>(start_buf.size()), &info, sizeof(info),
+            timeout_ms);
+        if (!start_out.ok() || info.Status != DOKAN_MOUNTED) {
+          *detail_out = "FSCTL_EVENT_START failed: status=" +
+                        fstest::core::FormatNtStatus(start_out.status) +
+                        " driver_status=" + std::to_string(info.Status);
+          return false;
+        }
+        *started_info = info;
+        mounted_flag->store(true, std::memory_order_release);
+
+        bool ok = CheckSessionMountDeviceSd(
+            info, is_network, expect_creator_write_denied, exp, detail_out);
+        const FsctlOutcome rel_out =
+            ReleaseMountByNameRaw(global.value->get(), mp, timeout_ms);
+        if (rel_out.timed_out || !rel_out.ok()) {
+          *detail_out += (detail_out->empty() ? "" : "; ");
+          *detail_out += "FSCTL_EVENT_RELEASE failed: " +
+                         fstest::core::FormatNtStatus(rel_out.status);
+          ok = false;
+        }
+        return ok;
+      });
+
+  if (WaitUntilMountAbsent(mp, timeout_ms)) {
+    slot_guard.Disarm();
+  } else if (mounted_flag->load(std::memory_order_acquire)) {
+    CleanupUnexpectedStartMount(mp, *started_info, timeout_ms);
+    if (WaitUntilMountAbsent(mp, timeout_ms)) {
+      slot_guard.Disarm();
+    }
+  }
+  EXPECT_FALSE(slot_guard.is_armed());
+}
+
+struct DeviceSdMountCase {
+  const char *label;
+  bool is_network;
+  bool use_custom_sd;
+};
+
+void VerifyMountedDeviceOwnerAndLabel(const DeviceSdMountCase &mc,
+                                      std::span<const uint8_t> custom_sd_bytes,
+                                      const DeviceSdExpectations &exp,
+                                      HANDLE low_il, HANDLE rc_only,
+                                      DWORD timeout_ms) {
+  SCOPED_TRACE(mc.label);
+  auto fs = ControllableFs::Create(L"DevSdVol");
+  fs->SeedFile(L"\\sd_probe.txt", {'o', 'k'});
+  MountConfig cfg;
+  cfg.kind = MountKind::kDriveLetter;
+  if (mc.is_network) {
+    cfg.extra_options = DOKAN_OPTION_NETWORK;
+    cfg.unc_name = MakeUniqueUncName(mc.use_custom_sd ? L"devsd_c" : L"devsd");
+  }
+  if (mc.use_custom_sd) {
+    cfg.volume_security_descriptor.assign(custom_sd_bytes.begin(),
+                                          custom_sd_bytes.end());
+  }
+  std::string error;
+  ScopedMount mount;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+  const wchar_t *expected_substr =
+      mc.is_network ? L"DokanRedirector" : L"Volume{";
+  ASSERT_NE(kernel_device.find(expected_substr), std::wstring::npos);
+  const std::wstring dev_nt = KernelDeviceToNtPath(kernel_device);
+
+  std::string detail;
+  const auto &expected_dacl =
+      mc.use_custom_sd ? exp.custom_dacl : exp.default_dacl;
+  EXPECT_TRUE(
+      CheckDeviceOwnerGroupAndMediumLabel(dev_nt, expected_dacl, exp, &detail))
+      << detail;
+
+  std::vector<std::wstring> custom_file_nts;
+  if (mc.use_custom_sd) {
+    custom_file_nts.push_back(dev_nt + L"\\sd_probe.txt");
+    if (mc.is_network) {
+      custom_file_nts.push_back(L"\\??\\UNC" + cfg.unc_name +
+                                L"\\sd_probe.txt");
+    }
+  }
+  VerifyDeviceLowIlAndRcAccess(dev_nt, custom_file_nts, low_il, rc_only,
+                               timeout_ms);
+
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+  EXPECT_TRUE(WaitUntilMountAbsent(mount.mount_point(), timeout_ms));
+}
+
+// Verifies all five named IoCreateDeviceSecure device objects carry explicit
+// O:SY, G:SY, and S:(ML;;NW;;;ME), preserve their expected DACL and RC/Low-IL
+// read-only opens, and deny Low-IL write-up (including WRITE_DAC, bare
+// FILE_WRITE_DATA, and empty-name relative reopens).
+TEST(IoctlSecurityAndBoundsSuite,
+     NamedDevicesHaveSystemOwnerAndMediumMandatoryLabel) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  DeviceSdExpectations exp;
+  std::vector<uint8_t> ba_sid;
+  std::vector<uint8_t> wd_sid;
+  std::vector<uint8_t> rc_sid;
+  ASSERT_TRUE(MakeWellKnownSidBytes(WinLocalSystemSid, &exp.sys_sid));
+  ASSERT_TRUE(MakeWellKnownSidBytes(WinMediumLabelSid, &exp.medium_sid));
+  ASSERT_TRUE(MakeWellKnownSidBytes(WinBuiltinAdministratorsSid, &ba_sid));
+  ASSERT_TRUE(MakeWellKnownSidBytes(WinWorldSid, &wd_sid));
+  ASSERT_TRUE(MakeWellKnownSidBytes(WinRestrictedCodeSid, &rc_sid));
+
+  constexpr ACCESS_MASK kGrGwGx =
+      FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE;
+  constexpr ACCESS_MASK kGrGx = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+  exp.default_dacl = {
+      {exp.sys_sid, FILE_ALL_ACCESS},
+      {ba_sid, kGrGwGx},
+      {wd_sid, kGrGwGx},
+      {rc_sid, kGrGx},
+  };
+  exp.custom_dacl = {
+      {exp.sys_sid, FILE_ALL_ACCESS},
+      {wd_sid, FILE_ALL_ACCESS},
+      {rc_sid, kGrGx},
+  };
+
+  std::string error;
+  fstest::core::UniqueHandle low_il;
+  ASSERT_TRUE(CreateLowIntegrityToken(&low_il, &error)) << error;
+  fstest::core::UniqueHandle rc_only;
+  ASSERT_TRUE(CreateSingleSidRestrictedToken(WinRestrictedCodeSid, "rc-only",
+                                             &rc_only, &error))
+      << error;
+
+  struct GlobalTarget {
+    const char *label;
+    const wchar_t *path;
+  };
+  constexpr std::array<GlobalTarget, 3> kGlobalDevices = {{
+      {"global_cdo", L"\\Device\\Dokan_" DOKAN_MAJOR_API_VERSION},
+      {"global_fs_disk", L"\\Device\\DokanFs" DOKAN_MAJOR_API_VERSION},
+      {"global_fs_cd", L"\\Device\\DokanCdFs" DOKAN_MAJOR_API_VERSION},
+  }};
+  for (const GlobalTarget &target : kGlobalDevices) {
+    SCOPED_TRACE(target.label);
+    const std::wstring dev_nt(target.path);
+    std::string detail;
+    EXPECT_TRUE(CheckDeviceOwnerGroupAndMediumLabel(dev_nt, exp.default_dacl,
+                                                    exp, &detail))
+        << detail;
+    VerifyDeviceLowIlAndRcAccess(dev_nt, /*custom_sd_file_nts=*/{},
+                                 low_il.get(), rc_only.get(), timeout_ms);
+  }
+
+  // Include non-SYSTEM O:/G: and a Low-IL SACL in the custom SD to confirm
+  // DokanSetVolumeSecurity applies only the 3-ACE DACL and preserves O:SY,
+  // G:SY, and S:(ML;;NW;;;ME). Granting WD GA keeps Low-IL WRITE_DAC and
+  // FILE_WRITE_DATA denials strictly governed by the mandatory label.
+  auto custom_sd = fstest::core::SddlToSecurityDescriptor(
+      L"O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;WD)(A;;GRGX;;;RC)S:(ML;;NW;;;LW)");
+  ASSERT_TRUE(custom_sd.ok())
+      << fstest::core::FormatWin32Error(custom_sd.error);
+  const DWORD custom_sd_len =
+      ::GetSecurityDescriptorLength(custom_sd.value->get());
+  ASSERT_GT(custom_sd_len, 0u);
+  const std::span<const uint8_t> custom_sd_bytes(
+      static_cast<const uint8_t *>(custom_sd.value->get()), custom_sd_len);
+
+  constexpr std::array<DeviceSdMountCase, 4> kMountCases = {{
+      {"disk_default_sd", false, false},
+      {"disk_custom_sd", false, true},
+      {"network_default_sd", true, false},
+      {"network_custom_sd", true, true},
+  }};
+  for (const DeviceSdMountCase &mc : kMountCases) {
+    ASSERT_NO_FATAL_FAILURE(VerifyMountedDeviceOwnerAndLabel(
+        mc, custom_sd_bytes, exp, low_il.get(), rc_only.get(), timeout_ms));
+  }
+
+  // Confirm per-session mounts initiated by non-privileged callers (without
+  // SeRestorePrivilege) also receive O:SY, G:SY, and S:(ML;;NW;;;ME). Under
+  // LocalSystem, filtered_admin_medium_il still carries TokenUser S-1-5-18 and
+  // matches (A;;GA;;;SY), so skip creator WRITE_DAC/WRITE_OWNER denial only
+  // when the creator token user equals S-1-5-18.
+  std::vector<NamedPrimaryToken> creators;
+  ASSERT_NO_FATAL_FAILURE(BuildUnsandboxedNonPrivilegedCallerTokens(&creators));
+  ASSERT_FALSE(creators.empty());
+  ::testing::Test::RecordProperty(
+      "unprivileged_user_tested",
+      GetTestConfig().unprivileged_user.empty() ? "0" : "1");
+  bool saw_non_system_creator = false;
+  for (const NamedPrimaryToken &creator : creators) {
+    std::vector<uint8_t> creator_sid;
+    ASSERT_TRUE(QueryTokenUserSidBytes(creator.token.get(), &creator_sid))
+        << creator.label;
+    const bool expect_creator_write_denied =
+        !SidBytesEqual(creator_sid, exp.sys_sid);
+    saw_non_system_creator =
+        saw_non_system_creator || expect_creator_write_denied;
+    for (const bool is_network : {false, true}) {
+      ASSERT_NO_FATAL_FAILURE(VerifyNonPrivilegedSessionMountOwnerAndLabel(
+          creator.label, creator.token.get(), is_network,
+          expect_creator_write_denied, exp, timeout_ms));
+    }
+  }
+  ::testing::Test::RecordProperty("non_system_creator_tested",
+                                  saw_non_system_creator ? "1" : "0");
 }
 
 bool CheckDiskDeviceOpensForNonPrivilegedCaller(const std::wstring &device_nt,
@@ -16301,18 +16959,6 @@ bool ContainsDeviceName(const std::vector<std::wstring> &device_names,
                      });
 }
 
-// Gives RunImpersonatedCheck enough join headroom for up to two sequential
-// timeout_ms-bounded FSCTLs (plus cancel drain) or an unexpected-mount
-// WaitForFileSystemClosed so the outer join does not preempt *detail_out or
-// skip the caller's elevated fallback release.
-DWORD ImpersonatedStartJoinTimeoutMs(DWORD timeout_ms) noexcept {
-  const uint64_t total =
-      static_cast<uint64_t>(ClampGateSafetyTimeoutMs(timeout_ms)) +
-      static_cast<uint64_t>(kCancelDrainTimeoutMs) * 2u;
-  return (total < static_cast<uint64_t>(INFINITE)) ? static_cast<DWORD>(total)
-                                                   : (INFINITE - 1u);
-}
-
 const MountEntrySnapshot *FindMountEntryByDevice(
     const std::vector<MountEntrySnapshot> &entries,
     const std::wstring &device_nt_path) {
@@ -16349,27 +16995,6 @@ void ReleaseDeviceByNtPath(const std::wstring &device_nt_path,
     static_cast<void>(SendFsctlBounded(disk.value->get(), FSCTL_EVENT_RELEASE,
                                        nullptr, 0, nullptr, 0, timeout_ms));
   }
-}
-
-// Builds unsandboxed non-privileged primary tokens that pass
-// DokanCaptureStartAuthContext (no restricting SIDs, not AppContainer, Medium
-// IL) while failing DokanIsCallerPrivileged, so FSCTL_EVENT_START tests reach
-// the flag-specific checks rather than being masked by the sandbox gate.
-// Unlike BuildNonPrivilegedCallerTokens (which tests SDDL SY ACEs),
-// filtered_admin_medium_il is kept even under LocalSystem because
-// DokanIsCallerPrivileged checks SeTokenIsAdmin and SeLoadDriverPrivilege,
-// both disabled by CreateFilteredAdminTokenWithIl.
-void BuildUnsandboxedNonPrivilegedCallerTokens(
-    std::vector<NamedPrimaryToken> *tokens_out) {
-  tokens_out->clear();
-  std::string error;
-
-  fstest::core::UniqueHandle filtered;
-  ASSERT_TRUE(CreateFilteredAdminTokenWithIl(L"S-1-16-8192", &filtered, &error))
-      << error;
-  tokens_out->push_back({"filtered_admin_medium_il", std::move(filtered)});
-
-  ASSERT_NO_FATAL_FAILURE(AppendConfiguredUnprivilegedUserToken(tokens_out));
 }
 
 bool CheckRawEventStartRejected(HANDLE global_handle,
