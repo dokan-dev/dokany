@@ -69,6 +69,92 @@ struct EnvStringsDeleter {
   }
 };
 
+class ScopedHandleListAttr {
+ public:
+  ScopedHandleListAttr() = default;
+  ~ScopedHandleListAttr() {
+    if (initialized_) {
+      ::DeleteProcThreadAttributeList(get());
+    }
+  }
+
+  ScopedHandleListAttr(const ScopedHandleListAttr &) = delete;
+  ScopedHandleListAttr &operator=(const ScopedHandleListAttr &) = delete;
+
+  bool Init(const std::vector<HANDLE> &handles, std::string *error_out) {
+    handles_ = handles;
+    SIZE_T size = 0;
+    if (::InitializeProcThreadAttributeList(nullptr, 1, 0, &size) == FALSE &&
+        ::GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+      *error_out = "InitializeProcThreadAttributeList(size) failed: " +
+                   fstest::core::FormatWin32Error(::GetLastError());
+      return false;
+    }
+    if (size == 0) {
+      *error_out = "InitializeProcThreadAttributeList returned size 0";
+      return false;
+    }
+    storage_.assign(size, 0u);
+    if (::InitializeProcThreadAttributeList(get(), 1, 0, &size) == FALSE) {
+      *error_out = "InitializeProcThreadAttributeList failed: " +
+                   fstest::core::FormatWin32Error(::GetLastError());
+      return false;
+    }
+    initialized_ = true;
+    if (::UpdateProcThreadAttribute(
+            get(), 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles_.data(),
+            handles_.size() * sizeof(HANDLE), nullptr, nullptr) == FALSE) {
+      *error_out = "UpdateProcThreadAttribute(HANDLE_LIST) failed: " +
+                   fstest::core::FormatWin32Error(::GetLastError());
+      return false;
+    }
+    return true;
+  }
+
+  LPPROC_THREAD_ATTRIBUTE_LIST get() noexcept {
+    return storage_.empty() ? nullptr
+                            : reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(
+                                  storage_.data());
+  }
+
+ private:
+  std::vector<HANDLE> handles_;
+  std::vector<uint8_t> storage_;
+  bool initialized_ = false;
+};
+
+bool AssignInitialThreadToken(HANDLE thread, HANDLE impersonation_token,
+                              std::string *error_out) {
+  HANDLE thread_handle = thread;
+  if (::SetThreadToken(&thread_handle, impersonation_token) == FALSE) {
+    *error_out = "SetThreadToken failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  HANDLE applied_raw = nullptr;
+  if (::OpenThreadToken(thread, TOKEN_QUERY, /*OpenAsSelf=*/TRUE,
+                        &applied_raw) == FALSE) {
+    *error_out = "OpenThreadToken(initial) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle applied(applied_raw);
+  SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
+  DWORD returned = 0;
+  if (::GetTokenInformation(applied.get(), TokenImpersonationLevel, &level,
+                            sizeof(level), &returned) == FALSE) {
+    *error_out = "GetTokenInformation(TokenImpersonationLevel) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  if (level < SecurityImpersonation) {
+    *error_out = "SetThreadToken downgraded initial thread token to level " +
+                 std::to_string(static_cast<DWORD>(level));
+    return false;
+  }
+  return true;
+}
+
 // Copies the current Unicode environment block while omitting `excluded_name`
 // (case-insensitive ordinal match), avoiding USERENV.dll imports.
 bool BuildFilteredEnvironmentBlock(std::wstring_view excluded_name,
@@ -174,7 +260,9 @@ ChildHelperProcess::~ChildHelperProcess() { Close(); }
 
 bool ChildHelperProcess::Launch(std::wstring_view mode,
                                 const std::vector<std::wstring> &args,
-                                std::string *error_out, HANDLE token) {
+                                std::string *error_out, HANDLE token,
+                                const std::vector<HANDLE> &inherit_handles,
+                                HANDLE initial_thread_token) {
   Close();
   const std::wstring exe = GetSelfExecutablePath();
   if (exe.empty()) {
@@ -207,18 +295,41 @@ bool ChildHelperProcess::Launch(std::wstring_view mode,
     env_ptr = filtered_env.data();
   }
 
-  STARTUPINFOW si{};
-  si.cb = sizeof(si);
+  STARTUPINFOEXW si_ex{};
+  si_ex.StartupInfo.cb = sizeof(STARTUPINFOW);
+  DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+  BOOL inherit = FALSE;
+  ScopedHandleListAttr handle_attr;
+  if (!inherit_handles.empty()) {
+    if (!handle_attr.Init(inherit_handles, error_out)) {
+      return false;
+    }
+    si_ex.StartupInfo.cb = sizeof(si_ex);
+    si_ex.lpAttributeList = handle_attr.get();
+    // Avoid propagating uninherited parent redirected std handle values into
+    // the child's process parameters when restricting handle inheritance.
+    si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si_ex.StartupInfo.hStdInput = nullptr;
+    si_ex.StartupInfo.hStdOutput = nullptr;
+    si_ex.StartupInfo.hStdError = nullptr;
+    flags |= EXTENDED_STARTUPINFO_PRESENT;
+    inherit = TRUE;
+  }
+  if (initial_thread_token != nullptr) {
+    // Skip console attachment during early loader startup for restricted
+    // primary tokens (such as WRITE_RESTRICTED with empty SidsToRestrict on
+    // Windows Server 2016/2019).
+    flags |= DETACHED_PROCESS;
+  }
   PROCESS_INFORMATION pi{};
-  const DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
   const BOOL ok =
       (token != nullptr)
           ? ::CreateProcessAsUserW(token, exe.c_str(), mutable_cmd.data(),
-                                   nullptr, nullptr, /*bInheritHandles=*/FALSE,
-                                   flags, env_ptr, nullptr, &si, &pi)
+                                   nullptr, nullptr, inherit, flags, env_ptr,
+                                   nullptr, &si_ex.StartupInfo, &pi)
           : ::CreateProcessW(exe.c_str(), mutable_cmd.data(), nullptr, nullptr,
-                             /*bInheritHandles=*/FALSE, flags, nullptr, nullptr,
-                             &si, &pi);
+                             inherit, flags, nullptr, nullptr,
+                             &si_ex.StartupInfo, &pi);
   if (ok == FALSE) {
     *error_out = "Failed to spawn helper process: " +
                  fstest::core::FormatWin32Error(::GetLastError());
@@ -232,6 +343,12 @@ bool ChildHelperProcess::Launch(std::wstring_view mode,
     ::TerminateProcess(proc.get(), 1);
     *error_out = "AssignProcessToJobObject failed: " +
                  fstest::core::FormatWin32Error(err);
+    return false;
+  }
+  if (initial_thread_token != nullptr &&
+      !AssignInitialThreadToken(thread.get(), initial_thread_token,
+                                error_out)) {
+    ::TerminateProcess(proc.get(), 1);
     return false;
   }
   if (::ResumeThread(thread.get()) == static_cast<DWORD>(-1)) {

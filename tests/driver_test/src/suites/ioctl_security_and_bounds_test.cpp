@@ -372,6 +372,72 @@ void AppendFsctlMismatch(std::string *failures, const char *name,
                ")";
 }
 
+bool VerifyDiskControlFsctlsDeniedForBuild(HANDLE disk, bool has_optional,
+                                           DWORD timeout_ms,
+                                           std::string *detail_out) {
+  std::string failures;
+  const std::vector<uint8_t> notify_buf =
+      BuildNotifyPathPayload(L"\\notify_probe.txt");
+  const NTSTATUS expected_opt =
+      has_optional ? STATUS_ACCESS_DENIED : STATUS_INVALID_DEVICE_REQUEST;
+
+  AppendFsctlMismatch(&failures, "FSCTL_EVENT_RELEASE",
+                      SendFsctlBounded(disk, FSCTL_EVENT_RELEASE, nullptr, 0,
+                                       nullptr, 0, timeout_ms));
+
+  // FSCTL_EVENT_PROCESS_N_PULL with 0-byte in/out exits before PullIrpCsq wait.
+  AppendFsctlMismatch(&failures, "FSCTL_EVENT_PROCESS_N_PULL",
+                      SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL,
+                                       nullptr, 0, nullptr, 0, timeout_ms));
+
+  // Use SerialNumber = 0xFFFFFFFF so none of these touch a live pending IRP.
+  EVENT_INFORMATION probe_in{};
+  probe_in.Length = static_cast<ULONG>(sizeof(probe_in));
+  probe_in.SerialNumber = 0xFFFFFFFFu;
+  AppendFsctlMismatch(&failures, "FSCTL_EVENT_WRITE",
+                      SendFsctlBounded(disk, FSCTL_EVENT_WRITE, &probe_in,
+                                       static_cast<ULONG>(sizeof(probe_in)),
+                                       nullptr, 0, timeout_ms));
+  AppendFsctlMismatch(&failures, "FSCTL_RESET_TIMEOUT",
+                      SendFsctlBounded(disk, FSCTL_RESET_TIMEOUT, &probe_in,
+                                       static_cast<ULONG>(sizeof(probe_in)),
+                                       nullptr, 0, timeout_ms),
+                      expected_opt);
+
+  EVENT_INFORMATION token_out{};
+  const FsctlOutcome tok_res =
+      SendFsctlBounded(disk, FSCTL_GET_ACCESS_TOKEN, &probe_in,
+                       static_cast<ULONG>(sizeof(probe_in)), &token_out,
+                       static_cast<ULONG>(sizeof(token_out)), timeout_ms);
+  const ULONG64 raw_token = token_out.Operation.AccessToken.Handle;
+  if (tok_res.ok() && raw_token != 0u && raw_token != ~ULONG64{0}) {
+    const HANDLE token_handle =
+        reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(raw_token));
+    if (token_handle != nullptr && token_handle != INVALID_HANDLE_VALUE) {
+      ::CloseHandle(token_handle);
+    }
+  }
+  AppendFsctlMismatch(&failures, "FSCTL_GET_ACCESS_TOKEN", tok_res,
+                      expected_opt);
+
+  AppendFsctlMismatch(&failures, "FSCTL_ACTIVATE_KEEPALIVE",
+                      SendFsctlBounded(disk, FSCTL_ACTIVATE_KEEPALIVE, nullptr,
+                                       0, nullptr, 0, timeout_ms));
+  VOLUME_METRICS metrics_out{};
+  AppendFsctlMismatch(
+      &failures, "FSCTL_GET_VOLUME_METRICS",
+      SendFsctlBounded(disk, FSCTL_GET_VOLUME_METRICS, nullptr, 0, &metrics_out,
+                       static_cast<ULONG>(sizeof(metrics_out)), timeout_ms));
+  AppendFsctlMismatch(
+      &failures, "FSCTL_NOTIFY_PATH",
+      SendFsctlBounded(disk, FSCTL_NOTIFY_PATH, notify_buf.data(),
+                       static_cast<ULONG>(notify_buf.size()), nullptr, 0,
+                       timeout_ms));
+
+  *detail_out = std::move(failures);
+  return detail_out->empty();
+}
+
 bool VerifyVolumeControlFsctlsDeniedOnHandles(HANDLE disk, HANDLE volume_file,
                                               DWORD timeout_ms,
                                               std::string *detail_out) {
@@ -380,59 +446,8 @@ bool VerifyVolumeControlFsctlsDeniedOnHandles(HANDLE disk, HANDLE volume_file,
       BuildNotifyPathPayload(L"\\notify_probe.txt");
 
   if (disk != nullptr && disk != INVALID_HANDLE_VALUE) {
-    const FsctlOutcome release_out = SendFsctlBounded(
-        disk, FSCTL_EVENT_RELEASE, nullptr, 0, nullptr, 0, timeout_ms);
-    AppendFsctlMismatch(&failures, "FSCTL_EVENT_RELEASE", release_out);
-
-    // FSCTL_EVENT_PROCESS_N_PULL with 0-byte in/out exits before PullIrpCsq
-    // wait.
-    const FsctlOutcome pull_out = SendFsctlBounded(
-        disk, FSCTL_EVENT_PROCESS_N_PULL, nullptr, 0, nullptr, 0, timeout_ms);
-    AppendFsctlMismatch(&failures, "FSCTL_EVENT_PROCESS_N_PULL", pull_out);
-
-    // Use SerialNumber = 0xFFFFFFFF so none of these touch a live pending IRP.
-    EVENT_INFORMATION probe_in{};
-    probe_in.Length = sizeof(probe_in);
-    probe_in.SerialNumber = 0xFFFFFFFFu;
-    const FsctlOutcome write_out = SendFsctlBounded(
-        disk, FSCTL_EVENT_WRITE, &probe_in,
-        static_cast<ULONG>(sizeof(probe_in)), nullptr, 0, timeout_ms);
-    AppendFsctlMismatch(&failures, "FSCTL_EVENT_WRITE", write_out);
-
-    const FsctlOutcome reset_out = SendFsctlBounded(
-        disk, FSCTL_RESET_TIMEOUT, &probe_in,
-        static_cast<ULONG>(sizeof(probe_in)), nullptr, 0, timeout_ms);
-    AppendFsctlMismatch(&failures, "FSCTL_RESET_TIMEOUT", reset_out);
-
-    EVENT_INFORMATION token_out{};
-    const FsctlOutcome tok_res =
-        SendFsctlBounded(disk, FSCTL_GET_ACCESS_TOKEN, &probe_in,
-                         static_cast<ULONG>(sizeof(probe_in)), &token_out,
-                         static_cast<ULONG>(sizeof(token_out)), timeout_ms);
-    const ULONG64 raw_token = token_out.Operation.AccessToken.Handle;
-    if (tok_res.ok() && raw_token != 0 && raw_token != ~ULONG64{0}) {
-      const HANDLE token_handle =
-          reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(raw_token));
-      if (token_handle != nullptr && token_handle != INVALID_HANDLE_VALUE) {
-        ::CloseHandle(token_handle);
-      }
-    }
-    AppendFsctlMismatch(&failures, "FSCTL_GET_ACCESS_TOKEN", tok_res);
-
-    const FsctlOutcome keepalive_out = SendFsctlBounded(
-        disk, FSCTL_ACTIVATE_KEEPALIVE, nullptr, 0, nullptr, 0, timeout_ms);
-    AppendFsctlMismatch(&failures, "FSCTL_ACTIVATE_KEEPALIVE", keepalive_out);
-
-    VOLUME_METRICS metrics_out{};
-    const FsctlOutcome metrics_res = SendFsctlBounded(
-        disk, FSCTL_GET_VOLUME_METRICS, nullptr, 0, &metrics_out,
-        static_cast<ULONG>(sizeof(metrics_out)), timeout_ms);
-    AppendFsctlMismatch(&failures, "FSCTL_GET_VOLUME_METRICS", metrics_res);
-
-    const FsctlOutcome disk_notify_out = SendFsctlBounded(
-        disk, FSCTL_NOTIFY_PATH, notify_buf.data(),
-        static_cast<ULONG>(notify_buf.size()), nullptr, 0, timeout_ms);
-    AppendFsctlMismatch(&failures, "FSCTL_NOTIFY_PATH", disk_notify_out);
+    static_cast<void>(VerifyDiskControlFsctlsDeniedForBuild(
+        disk, /*has_optional=*/true, timeout_ms, &failures));
   }
 
   // Keepalive and path notification are disk-control FSCTLs only and must not
@@ -796,6 +811,69 @@ void RunVolumeFsctlsImpersonatedExpectDenied(
       });
 }
 
+bool CreateRestrictedPrimaryToken(DWORD flags,
+                                  fstest::core::UniqueHandle *token_out,
+                                  std::string *error_out);
+bool WaitForRawMountGone(const std::wstring &mount_point, bool has_optional,
+                         DWORD timeout_ms);
+
+bool ProbeHasOptionalFsctls(HANDLE global, DWORD timeout_ms,
+                            bool *has_optional_out, std::string *error_out) {
+  *has_optional_out = false;
+  ULONG version = 0u;
+  const FsctlOutcome ver_out =
+      SendFsctlBounded(global, FSCTL_GET_VERSION, nullptr, 0, &version,
+                       static_cast<ULONG>(sizeof(version)), timeout_ms);
+  if (ver_out.timed_out) {
+    *error_out = "FSCTL_GET_VERSION timed out";
+    return false;
+  }
+  if (ver_out.status == STATUS_SUCCESS) {
+    if (ver_out.information != sizeof(version) ||
+        version != static_cast<ULONG>(DOKAN_DRIVER_VERSION)) {
+      *error_out = "FSCTL_GET_VERSION returned unexpected info/version";
+      return false;
+    }
+    *has_optional_out = true;
+    return true;
+  }
+  if (ver_out.status == STATUS_INVALID_DEVICE_REQUEST) {
+    return true;
+  }
+  *error_out = "FSCTL_GET_VERSION returned " +
+               fstest::core::FormatNtStatus(ver_out.status);
+  return false;
+}
+
+bool CreateWriteRestrictedToken(bool include_restricting_sids,
+                                fstest::core::UniqueHandle *token_out,
+                                std::string *error_out) {
+  if (include_restricting_sids) {
+    return CreateRestrictedPrimaryToken(static_cast<DWORD>(WRITE_RESTRICTED),
+                                        token_out, error_out);
+  }
+  fstest::core::UniqueHandle base;
+  if (::OpenProcessToken(::GetCurrentProcess(),
+                         TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY,
+                         base.put()) == FALSE) {
+    *error_out = "OpenProcessToken failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  HANDLE raw = nullptr;
+  if (::CreateRestrictedToken(base.get(), static_cast<DWORD>(WRITE_RESTRICTED),
+                              /*DisableSidCount=*/0, nullptr,
+                              /*DeletePrivilegeCount=*/0, nullptr,
+                              /*RestrictedSidCount=*/0, nullptr,
+                              &raw) == FALSE) {
+    *error_out = "CreateRestrictedToken(WRITE_RESTRICTED, empty) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  token_out->reset(raw);
+  return true;
+}
+
 void RunSandboxedTokenMatrix(
     const std::function<void(const char *label, HANDLE token, bool is_primary,
                              bool self_open_allowed)> &run_impersonated) {
@@ -806,6 +884,22 @@ void RunSandboxedTokenMatrix(
   ASSERT_NO_FATAL_FAILURE(run_impersonated(
       "restricted_token", true_restricted.get(), /*is_primary=*/true,
       /*self_open_allowed=*/true));
+
+  fstest::core::UniqueHandle write_restricted;
+  ASSERT_TRUE(CreateWriteRestrictedToken(/*include_restricting_sids=*/true,
+                                         &write_restricted, &error))
+      << error;
+  ASSERT_NO_FATAL_FAILURE(run_impersonated(
+      "write_restricted_token", write_restricted.get(), /*is_primary=*/true,
+      /*self_open_allowed=*/true));
+
+  fstest::core::UniqueHandle write_restricted_empty;
+  ASSERT_TRUE(CreateWriteRestrictedToken(/*include_restricting_sids=*/false,
+                                         &write_restricted_empty, &error))
+      << error;
+  ASSERT_NO_FATAL_FAILURE(run_impersonated(
+      "write_restricted_empty_token", write_restricted_empty.get(),
+      /*is_primary=*/true, /*self_open_allowed=*/true));
 
   fstest::core::UniqueHandle low_il;
   ASSERT_TRUE(CreateLowIntegrityToken(&low_il, &error)) << error;
@@ -4960,25 +5054,180 @@ TEST(IoctlSecurityAndBoundsSuite,
 struct SandboxedPrimaryProbeShared {
   ULONG64 disk_handle;
   ULONG64 admin_imp_handle;
+  ULONG64 global_handle;
+  DWORD probe_control_fsctls;
   DWORD observed_imp_level;
   NTSTATUS fsctl_status;
+  wchar_t present_mount_point[16];
+  wchar_t absent_mount_point[16];
+  wchar_t start_mount_point[16];
+  NTSTATUS start_status;
+  ULONG64 start_info_bytes;
+  DWORD start_buf_untouched;
+  LONG start_mounted;
+  wchar_t start_device_name[64];
+  NTSTATUS global_release_present_status;
+  NTSTATUS global_release_absent_status;
+  NTSTATUS disk_release_status;
+  NTSTATUS volume_metrics_status;
+  NTSTATUS process_pull_status;
+  NTSTATUS cleanup_status;
+  NTSTATUS set_debug_status;
+  NTSTATUS mountpoint_list_status;
   char error[160];
 };
 
-int RunSandboxedPrimaryTokenProbeHelper(const std::vector<std::wstring> &args) {
-  std::wstring go_name;
-  std::wstring shm_name;
-  if (!GetHelperArgValue(args, L"go-event", &go_name) ||
-      !GetHelperArgValue(args, L"shm-name", &shm_name)) {
-    return 10;
+int ProbeControlFsctlsInSandboxedChild(HANDLE global, HANDLE disk,
+                                       DWORD timeout_ms,
+                                       SandboxedPrimaryProbeShared *shared) {
+  const std::wstring present_mp = ExtractFixedWideStr(
+      shared->present_mount_point, std::size(shared->present_mount_point));
+  const std::wstring absent_mp = ExtractFixedWideStr(
+      shared->absent_mount_point, std::size(shared->absent_mount_point));
+  const std::wstring start_mp = ExtractFixedWideStr(
+      shared->start_mount_point, std::size(shared->start_mount_point));
+
+  RawEventStartParams params;
+  params.flags = DOKAN_EVENT_CURRENT_SESSION;
+  params.mount_point = start_mp;
+  const std::vector<uint8_t> start_buf = PackEventStart(params);
+  std::array<uint8_t, sizeof(EVENT_DRIVER_INFO)> start_out_buf{};
+  start_out_buf.fill(kRejectPoisonByte);
+  const FsctlOutcome start_res = SendFsctlBounded(
+      global, FSCTL_EVENT_START, start_buf.data(),
+      static_cast<ULONG>(start_buf.size()), start_out_buf.data(),
+      static_cast<ULONG>(start_out_buf.size()), timeout_ms);
+  if (start_res.timed_out) {
+    return 19;
   }
-  const DWORD timeout_ms = ParseHelperTimeoutMs(args, /*fallback_ms=*/15000);
-  fstest::core::UniqueHandle go_ev(
-      ::OpenEventW(SYNCHRONIZE, FALSE, go_name.c_str()));
-  fstest::core::UniqueHandle shm(::OpenFileMappingW(
-      FILE_MAP_READ | FILE_MAP_WRITE, FALSE, shm_name.c_str()));
-  if (!go_ev.valid() || !shm.valid()) {
-    return 11;
+  shared->start_status = start_res.status;
+  shared->start_info_bytes = static_cast<ULONG64>(start_res.information);
+  shared->start_buf_untouched =
+      AllBytesEqual(start_out_buf.data(), 0u, start_out_buf.size(),
+                    kRejectPoisonByte)
+          ? 1u
+          : 0u;
+  if (start_res.ok() && start_res.information >= sizeof(EVENT_DRIVER_INFO)) {
+    EVENT_DRIVER_INFO info{};
+    std::memcpy(&info, start_out_buf.data(), sizeof(info));
+    if (info.Status == DOKAN_MOUNTED) {
+      static_assert(sizeof(shared->start_device_name) ==
+                    sizeof(info.DeviceName));
+      std::memcpy(shared->start_device_name, info.DeviceName,
+                  sizeof(shared->start_device_name));
+      static_cast<void>(::InterlockedExchange(&shared->start_mounted, 1));
+    }
+  }
+
+  const FsctlOutcome rel_present =
+      ReleaseMountByNameRaw(global, present_mp, timeout_ms);
+  const FsctlOutcome rel_absent =
+      ReleaseMountByNameRaw(global, absent_mp, timeout_ms);
+  const FsctlOutcome rel_disk = SendFsctlBounded(
+      disk, FSCTL_EVENT_RELEASE, nullptr, 0, nullptr, 0, timeout_ms);
+  VOLUME_METRICS metrics{};
+  const FsctlOutcome metrics_res =
+      SendFsctlBounded(disk, FSCTL_GET_VOLUME_METRICS, nullptr, 0, &metrics,
+                       static_cast<ULONG>(sizeof(metrics)), timeout_ms);
+  const FsctlOutcome pull_res = SendFsctlBounded(
+      disk, FSCTL_EVENT_PROCESS_N_PULL, nullptr, 0, nullptr, 0, timeout_ms);
+  const FsctlOutcome cleanup_res = SendFsctlBounded(
+      global, FSCTL_MOUNTPOINT_CLEANUP, nullptr, 0, nullptr, 0, timeout_ms);
+  ULONG debug_mode = 0u;
+  const FsctlOutcome debug_res = SendFsctlBounded(
+      global, FSCTL_SET_DEBUG_MODE, &debug_mode,
+      static_cast<ULONG>(sizeof(debug_mode)), nullptr, 0, timeout_ms);
+  std::vector<uint8_t> list_buf(4096u, 0u);
+  const FsctlOutcome list_res = SendFsctlBounded(
+      global, FSCTL_EVENT_MOUNTPOINT_LIST, nullptr, 0, list_buf.data(),
+      static_cast<ULONG>(list_buf.size()), timeout_ms);
+  if (rel_present.timed_out || rel_absent.timed_out || rel_disk.timed_out ||
+      metrics_res.timed_out || pull_res.timed_out || cleanup_res.timed_out ||
+      debug_res.timed_out || list_res.timed_out) {
+    return 20;
+  }
+  shared->global_release_present_status = rel_present.status;
+  shared->global_release_absent_status = rel_absent.status;
+  shared->disk_release_status = rel_disk.status;
+  shared->volume_metrics_status = metrics_res.status;
+  shared->process_pull_status = pull_res.status;
+  shared->cleanup_status = cleanup_res.status;
+  shared->set_debug_status = debug_res.status;
+  shared->mountpoint_list_status = list_res.status;
+  return 0;
+}
+
+bool ParseInheritedHandleArg(const std::wstring &text,
+                             fstest::core::UniqueHandle *handle_out) {
+  if (text.empty()) {
+    return false;
+  }
+  constexpr uint64_t kMax =
+      static_cast<uint64_t>(std::numeric_limits<ULONG_PTR>::max());
+  uint64_t value = 0;
+  for (const wchar_t ch : text) {
+    if (ch < L'0' || ch > L'9') {
+      return false;
+    }
+    const uint64_t digit = static_cast<uint64_t>(ch - L'0');
+    if (value > (kMax - digit) / 10u) {
+      return false;
+    }
+    value = value * 10u + digit;
+  }
+  if (value == 0u) {
+    return false;
+  }
+  HANDLE raw = reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(value));
+  if (raw == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  handle_out->reset(raw);
+  return true;
+}
+
+int OpenSandboxedProbeSharedView(const std::vector<std::wstring> &args,
+                                 DWORD timeout_ms,
+                                 fstest::core::UniqueHandle *shm_out,
+                                 UniqueMappedView *view_out) {
+  fstest::core::UniqueHandle go_ev;
+  fstest::core::UniqueHandle shm;
+  std::wstring go_handle_str;
+  std::wstring shm_handle_str;
+  const bool has_go_handle =
+      GetHelperArgValue(args, L"go-handle", &go_handle_str);
+  const bool has_shm_handle =
+      GetHelperArgValue(args, L"shm-handle", &shm_handle_str);
+  if (has_go_handle || has_shm_handle) {
+    // Inherited unnamed handles avoid named-object DACL checks that deny a
+    // WRITE_RESTRICTED primary token with empty SidsToRestrict (including
+    // OpenEventW(SYNCHRONIZE) returning ERROR_ACCESS_DENIED).
+    if (!has_go_handle || !has_shm_handle ||
+        !ParseInheritedHandleArg(go_handle_str, &go_ev) ||
+        !ParseInheritedHandleArg(shm_handle_str, &shm)) {
+      return 10;
+    }
+  } else {
+    std::wstring go_name;
+    std::wstring shm_name;
+    if (!GetHelperArgValue(args, L"go-event", &go_name) ||
+        !GetHelperArgValue(args, L"shm-name", &shm_name)) {
+      return 10;
+    }
+    go_ev.reset(::OpenEventW(SYNCHRONIZE, FALSE, go_name.c_str()));
+    if (!go_ev.valid()) {
+      std::fprintf(stderr, "[sandboxed-primary-token-probe] OpenEventW=%lu\n",
+                   ::GetLastError());
+      return 11;
+    }
+    shm.reset(::OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE,
+                                 shm_name.c_str()));
+    if (!shm.valid()) {
+      std::fprintf(stderr,
+                   "[sandboxed-primary-token-probe] OpenFileMappingW=%lu\n",
+                   ::GetLastError());
+      return 21;
+    }
   }
   UniqueMappedView view(::MapViewOfFile(shm.get(),
                                         FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
@@ -4986,10 +5235,29 @@ int RunSandboxedPrimaryTokenProbeHelper(const std::vector<std::wstring> &args) {
   if (view == nullptr) {
     return 12;
   }
-  auto *shared = static_cast<SandboxedPrimaryProbeShared *>(view.get());
-  if (::WaitForSingleObject(go_ev.get(), timeout_ms) != WAIT_OBJECT_0) {
+  const DWORD wait_rc = ::WaitForSingleObject(go_ev.get(), timeout_ms);
+  if (wait_rc != WAIT_OBJECT_0) {
+    auto *shared = static_cast<SandboxedPrimaryProbeShared *>(view.get());
+    std::snprintf(shared->error, sizeof(shared->error),
+                  "WaitForSingleObject rc=%lu err=%lu", wait_rc,
+                  ::GetLastError());
     return 13;
   }
+  *shm_out = std::move(shm);
+  *view_out = std::move(view);
+  return 0;
+}
+
+int RunSandboxedPrimaryTokenProbeHelper(const std::vector<std::wstring> &args) {
+  const DWORD timeout_ms = ParseHelperTimeoutMs(args, /*fallback_ms=*/15000);
+  fstest::core::UniqueHandle shm;
+  UniqueMappedView view;
+  const int open_rc =
+      OpenSandboxedProbeSharedView(args, timeout_ms, &shm, &view);
+  if (open_rc != 0) {
+    return open_rc;
+  }
+  auto *shared = static_cast<SandboxedPrimaryProbeShared *>(view.get());
   fstest::core::UniqueHandle disk(
       reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(shared->disk_handle)));
   fstest::core::UniqueHandle admin_imp(reinterpret_cast<HANDLE>(
@@ -5001,18 +5269,32 @@ int RunSandboxedPrimaryTokenProbeHelper(const std::vector<std::wstring> &args) {
     std::snprintf(shared->error, sizeof(shared->error), "%s", err.c_str());
     return 14;
   }
+  fstest::core::UniqueHandle thread_tok;
+  HANDLE query_tok = nullptr;
   HANDLE thread_raw = nullptr;
   if (::OpenThreadToken(::GetCurrentThread(), TOKEN_QUERY,
-                        /*OpenAsSelf=*/TRUE, &thread_raw) == FALSE) {
-    std::snprintf(shared->error, sizeof(shared->error),
-                  "OpenThreadToken err=%lu", ::GetLastError());
-    return 15;
+                        /*OpenAsSelf=*/TRUE, &thread_raw) != FALSE) {
+    thread_tok.reset(thread_raw);
+    query_tok = thread_tok.get();
+  } else {
+    const DWORD open_err = ::GetLastError();
+    if (open_err != ERROR_ACCESS_DENIED) {
+      std::snprintf(shared->error, sizeof(shared->error),
+                    "OpenThreadToken err=%lu", open_err);
+      return 15;
+    }
+    // Fall back to the Win8+ current-thread-token pseudo-handle (not owned or
+    // closed) when a WRITE_RESTRICTED primary token with empty SidsToRestrict
+    // is denied OpenAsSelf=TRUE on the impersonation token.
+    query_tok = ::GetCurrentThreadToken();
   }
-  fstest::core::UniqueHandle thread_tok(thread_raw);
   SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
   DWORD returned = 0;
-  if (::GetTokenInformation(thread_tok.get(), TokenImpersonationLevel, &level,
+  if (::GetTokenInformation(query_tok, TokenImpersonationLevel, &level,
                             sizeof(level), &returned) == FALSE) {
+    std::snprintf(shared->error, sizeof(shared->error),
+                  "GetTokenInformation(TokenImpersonationLevel) err=%lu",
+                  ::GetLastError());
     return 16;
   }
   shared->observed_imp_level = static_cast<DWORD>(level);
@@ -5028,15 +5310,24 @@ int RunSandboxedPrimaryTokenProbeHelper(const std::vector<std::wstring> &args) {
     return 17;
   }
   shared->fsctl_status = res.status;
+  if (shared->probe_control_fsctls != 0u) {
+    if (shared->global_handle == 0u) {
+      return 18;
+    }
+    fstest::core::UniqueHandle global(reinterpret_cast<HANDLE>(
+        static_cast<ULONG_PTR>(shared->global_handle)));
+    return ProbeControlFsctlsInSandboxedChild(global.get(), disk.get(),
+                                              timeout_ms, shared);
+  }
   return 0;
 }
 
 const ScopedHelperRegistration kRegisterSandboxedPrimaryTokenProbe(
     L"sandboxed-primary-token-probe", &RunSandboxedPrimaryTokenProbeHelper);
 
-// Verifies DokanGetAccessToken rejects a process with a restricted primary
-// token even when its calling thread impersonates an unsandboxed admin token
-// (which passes DokanAuthorizeDiskControlCaller).
+// Verifies FSCTL_GET_ACCESS_TOKEN rejects a process with a restricted or
+// write-restricted primary token even when its calling thread impersonates an
+// unsandboxed admin token.
 TEST(IoctlSecurityAndBoundsSuite,
      RequestorTokenRejectsSandboxedPrimaryEvenWhenImpersonatingAdmin) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
@@ -5146,6 +5437,234 @@ TEST(IoctlSecurityAndBoundsSuite,
 
   disk.value->reset();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+void CopyShortMountPoint(const std::wstring &src, wchar_t *dst,
+                         size_t dst_chars) {
+  ASSERT_LT(src.size(), dst_chars);
+  std::memcpy(dst, src.data(), src.size() * sizeof(wchar_t));
+  dst[src.size()] = L'\0';
+}
+
+void RunSingleSandboxedPrimaryControlProbe(
+    HANDLE primary_token, SECURITY_ATTRIBUTES *sa, HANDLE global, HANDLE disk,
+    HANDLE admin_imp, const std::wstring &present_mp,
+    const std::wstring &absent_mp, const std::wstring &start_mp,
+    bool has_optional, DWORD timeout_ms) {
+  SECURITY_ATTRIBUTES inherit_sa = *sa;
+  inherit_sa.bInheritHandle = TRUE;
+  fstest::core::UniqueHandle go_ev(
+      ::CreateEventW(&inherit_sa, TRUE, FALSE, nullptr));
+  fstest::core::UniqueHandle shm(::CreateFileMappingW(
+      INVALID_HANDLE_VALUE, &inherit_sa, PAGE_READWRITE, 0,
+      static_cast<DWORD>(sizeof(SandboxedPrimaryProbeShared)), nullptr));
+  ASSERT_TRUE(go_ev.valid() && shm.valid());
+  UniqueMappedView view(::MapViewOfFile(shm.get(),
+                                        FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+                                        sizeof(SandboxedPrimaryProbeShared)));
+  ASSERT_NE(view, nullptr);
+  auto *shared = static_cast<SandboxedPrimaryProbeShared *>(view.get());
+  std::memset(shared, 0, sizeof(*shared));
+  shared->probe_control_fsctls = 1u;
+  ASSERT_NO_FATAL_FAILURE(
+      CopyShortMountPoint(present_mp, shared->present_mount_point,
+                          std::size(shared->present_mount_point)));
+  ASSERT_NO_FATAL_FAILURE(
+      CopyShortMountPoint(absent_mp, shared->absent_mount_point,
+                          std::size(shared->absent_mount_point)));
+  ASSERT_NO_FATAL_FAILURE(
+      CopyShortMountPoint(start_mp, shared->start_mount_point,
+                          std::size(shared->start_mount_point)));
+
+  const std::wstring go_arg = std::to_wstring(
+      static_cast<ULONG64>(reinterpret_cast<ULONG_PTR>(go_ev.get())));
+  const std::wstring shm_arg = std::to_wstring(
+      static_cast<ULONG64>(reinterpret_cast<ULONG_PTR>(shm.get())));
+  std::string error;
+  ChildHelperProcess child;
+  // Assign admin_imp to the suspended main thread before ResumeThread so early
+  // ntdll/kernelbase initialization succeeds under a WRITE_RESTRICTED primary
+  // token with empty SidsToRestrict on Windows Server 2016/2019 (otherwise the
+  // loader exits with STATUS_ACCESS_DENIED before wmain). The child's primary
+  // token remains `primary_token`.
+  ASSERT_TRUE(
+      child.Launch(L"sandboxed-primary-token-probe",
+                   {L"--go-handle=" + go_arg, L"--shm-handle=" + shm_arg,
+                    L"--timeout-ms=" + std::to_wstring(timeout_ms)},
+                   &error, primary_token, {go_ev.get(), shm.get()}, admin_imp))
+      << error;
+
+  HANDLE remote_disk = nullptr;
+  HANDLE remote_imp = nullptr;
+  HANDLE remote_global = nullptr;
+  const HANDLE self = ::GetCurrentProcess();
+  ASSERT_NE(::DuplicateHandle(self, disk, child.process_handle(), &remote_disk,
+                              0, FALSE, DUPLICATE_SAME_ACCESS),
+            FALSE);
+  ASSERT_NE(::DuplicateHandle(self, admin_imp, child.process_handle(),
+                              &remote_imp, 0, FALSE, DUPLICATE_SAME_ACCESS),
+            FALSE);
+  ASSERT_NE(::DuplicateHandle(self, global, child.process_handle(),
+                              &remote_global, 0, FALSE, DUPLICATE_SAME_ACCESS),
+            FALSE);
+  shared->disk_handle =
+      static_cast<ULONG64>(reinterpret_cast<ULONG_PTR>(remote_disk));
+  shared->admin_imp_handle =
+      static_cast<ULONG64>(reinterpret_cast<ULONG_PTR>(remote_imp));
+  shared->global_handle =
+      static_cast<ULONG64>(reinterpret_cast<ULONG_PTR>(remote_global));
+  ::SetEvent(go_ev.get());
+
+  DWORD exit_code = 1u;
+  const bool waited = child.Wait(timeout_ms + 5000u, &exit_code);
+  if (!waited) {
+    static_cast<void>(child.Terminate(1u, 5000u));
+  }
+  const LONG start_mounted =
+      ::InterlockedCompareExchange(&shared->start_mounted, 0, 0);
+  if (start_mounted != 0) {
+    EVENT_DRIVER_INFO unexpected{};
+    static_assert(sizeof(unexpected.DeviceName) ==
+                  sizeof(shared->start_device_name));
+    std::memcpy(unexpected.DeviceName, shared->start_device_name,
+                sizeof(unexpected.DeviceName));
+    CleanupUnexpectedStartMount(start_mp, unexpected, timeout_ms);
+    static_cast<void>(WaitForRawMountGone(start_mp, has_optional, timeout_ms));
+  }
+  ASSERT_TRUE(waited);
+  ASSERT_EQ(exit_code, 0u) << shared->error;
+  EXPECT_EQ(shared->observed_imp_level,
+            static_cast<DWORD>(SecurityImpersonation));
+  EXPECT_EQ(shared->start_status, STATUS_ACCESS_DENIED)
+      << fstest::core::FormatNtStatus(shared->start_status);
+  EXPECT_EQ(shared->start_info_bytes, 0u);
+  EXPECT_EQ(shared->start_buf_untouched, 1u);
+  EXPECT_EQ(start_mounted, 0);
+  EXPECT_EQ(shared->global_release_present_status, STATUS_ACCESS_DENIED)
+      << fstest::core::FormatNtStatus(shared->global_release_present_status);
+  EXPECT_EQ(shared->global_release_absent_status, STATUS_ACCESS_DENIED)
+      << fstest::core::FormatNtStatus(shared->global_release_absent_status);
+  EXPECT_EQ(shared->disk_release_status, STATUS_ACCESS_DENIED)
+      << fstest::core::FormatNtStatus(shared->disk_release_status);
+  EXPECT_EQ(shared->volume_metrics_status, STATUS_ACCESS_DENIED)
+      << fstest::core::FormatNtStatus(shared->volume_metrics_status);
+  EXPECT_EQ(shared->process_pull_status, STATUS_ACCESS_DENIED)
+      << fstest::core::FormatNtStatus(shared->process_pull_status);
+
+  const NTSTATUS expected_opt =
+      has_optional ? STATUS_ACCESS_DENIED : STATUS_INVALID_DEVICE_REQUEST;
+  EXPECT_EQ(shared->fsctl_status, expected_opt)
+      << fstest::core::FormatNtStatus(shared->fsctl_status);
+  EXPECT_EQ(shared->cleanup_status, expected_opt)
+      << fstest::core::FormatNtStatus(shared->cleanup_status);
+  EXPECT_EQ(shared->set_debug_status, expected_opt)
+      << fstest::core::FormatNtStatus(shared->set_debug_status);
+  EXPECT_EQ(shared->mountpoint_list_status, expected_opt)
+      << fstest::core::FormatNtStatus(shared->mountpoint_list_status);
+}
+
+// Verifies global and disk control FSCTLs reject a process with a restricted or
+// write-restricted primary token (including empty SidsToRestrict) even when the
+// calling thread impersonates an unsandboxed SecurityImpersonation admin token.
+TEST(IoctlSecurityAndBoundsSuite,
+     ControlFsctlsRejectSandboxedPrimaryImpersonatingAdmin) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  bool has_optional = false;
+  std::string error;
+  ASSERT_TRUE(ProbeHasOptionalFsctls(global.value->get(), timeout_ms,
+                                     &has_optional, &error))
+      << error;
+
+  MountSlot present_slot;
+  MountSlot absent_slot;
+  MountSlot start_slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&present_slot, &error)) << error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&absent_slot, &error)) << error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&start_slot, &error)) << error;
+  SlotAbandonGuard present_guard(&present_slot);
+  SlotAbandonGuard absent_guard(&absent_slot);
+  SlotAbandonGuard start_guard(&start_slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(present_slot.mount_point(),
+                            DOKAN_EVENT_CURRENT_SESSION,
+                            /*gc_interval_ms=*/0, timeout_ms, &error))
+      << error;
+  auto disk = OpenNtObject(KernelDeviceToNtPath(session.info().device_name),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+
+  constexpr const wchar_t *kIpcSddl =
+      L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;RC)";
+  fstest::core::Win32Result<fstest::core::UniqueLocalMem<void>> sd;
+  SECURITY_ATTRIBUTES sa{};
+  ASSERT_TRUE(BuildSharedIpcSecurityAttributes(kIpcSddl, &sd, &sa, &error))
+      << error;
+
+  fstest::core::UniqueHandle self_tok;
+  ASSERT_NE(::OpenProcessToken(::GetCurrentProcess(),
+                               TOKEN_DUPLICATE | TOKEN_QUERY, self_tok.put()),
+            FALSE);
+  fstest::core::UniqueHandle admin_imp;
+  ASSERT_NE(::DuplicateTokenEx(self_tok.get(), TOKEN_IMPERSONATE | TOKEN_QUERY,
+                               &sa, SecurityImpersonation, TokenImpersonation,
+                               admin_imp.put()),
+            FALSE);
+
+  struct PrimaryCase {
+    const char *label;
+    bool write_restricted;
+    bool include_sids;
+  };
+  constexpr std::array<PrimaryCase, 3> kCases = {{
+      {"restricted_primary", false, true},
+      {"write_restricted_primary", true, true},
+      {"write_restricted_empty_primary", true, false},
+  }};
+  for (const PrimaryCase &tc : kCases) {
+    SCOPED_TRACE(tc.label);
+    fstest::core::UniqueHandle primary;
+    if (tc.write_restricted) {
+      ASSERT_TRUE(CreateWriteRestrictedToken(tc.include_sids, &primary, &error))
+          << error;
+    } else {
+      ASSERT_TRUE(CreateRestrictedPrimaryToken(0u, &primary, &error)) << error;
+    }
+    if (tc.include_sids) {
+      ASSERT_NE(::IsTokenRestricted(primary.get()), FALSE);
+    } else {
+      ASSERT_EQ(::IsTokenRestricted(primary.get()), FALSE);
+    }
+    ASSERT_NO_FATAL_FAILURE(RunSingleSandboxedPrimaryControlProbe(
+        primary.get(), &sa, global.value->get(), disk.value->get(),
+        admin_imp.get(), present_slot.mount_point(), absent_slot.mount_point(),
+        start_slot.mount_point(), has_optional, timeout_ms));
+  }
+
+  VOLUME_METRICS metrics{};
+  const FsctlOutcome alive = SendFsctlBounded(
+      disk.value->get(), FSCTL_GET_VOLUME_METRICS, nullptr, 0, &metrics,
+      static_cast<ULONG>(sizeof(metrics)), timeout_ms);
+  EXPECT_FALSE(alive.timed_out);
+  EXPECT_EQ(alive.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(alive.status);
+
+  disk.value->reset();
+  EXPECT_TRUE(session.Release(timeout_ms));
+  if (WaitForRawMountGone(present_slot.mount_point(), has_optional,
+                          timeout_ms)) {
+    present_guard.Disarm();
+  }
+  if (WaitForRawMountGone(absent_slot.mount_point(), has_optional,
+                          timeout_ms)) {
+    absent_guard.Disarm();
+  }
+  if (WaitForRawMountGone(start_slot.mount_point(), has_optional, timeout_ms)) {
+    start_guard.Disarm();
+  }
 }
 
 struct ScopedImpersonatedUnmount {
@@ -7916,6 +8435,625 @@ TEST(IoctlSecurityAndBoundsSuite,
       check_raw_activate));
 }
 
+bool IsTokenAdminMember(HANDLE token, bool is_primary, bool *is_admin_out,
+                        std::string *error_out) {
+  *is_admin_out = false;
+  std::vector<uint8_t> admin_sid;
+  if (!MakeWellKnownSidBytes(WinBuiltinAdministratorsSid, &admin_sid)) {
+    *error_out = "CreateWellKnownSid(Administrators) failed";
+    return false;
+  }
+  fstest::core::UniqueHandle imp_dup;
+  HANDLE check_token = token;
+  if (is_primary) {
+    if (::DuplicateTokenEx(token, TOKEN_QUERY, nullptr, SecurityImpersonation,
+                           TokenImpersonation, imp_dup.put()) == FALSE) {
+      *error_out = "DuplicateTokenEx(CheckTokenMembership) failed: " +
+                   fstest::core::FormatWin32Error(::GetLastError());
+      return false;
+    }
+    check_token = imp_dup.get();
+  }
+  BOOL is_member = FALSE;
+  if (::CheckTokenMembership(check_token, admin_sid.data(), &is_member) ==
+      FALSE) {
+    *error_out = "CheckTokenMembership(Administrators) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  *is_admin_out = (is_member != FALSE);
+  return true;
+}
+
+bool CreateDenyOnlyUserToken(bool disable_admin,
+                             fstest::core::UniqueHandle *token_out,
+                             std::string *error_out) {
+  fstest::core::UniqueHandle base;
+  if (::OpenProcessToken(::GetCurrentProcess(),
+                         TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY |
+                             TOKEN_ADJUST_DEFAULT,
+                         base.put()) == FALSE) {
+    *error_out = "OpenProcessToken failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  std::vector<uint8_t> user_sid;
+  if (!QueryTokenUserSidBytes(base.get(), &user_sid)) {
+    *error_out = "QueryTokenUserSidBytes failed";
+    return false;
+  }
+  std::vector<uint8_t> admin_sid;
+  std::vector<SID_AND_ATTRIBUTES> deny_sids;
+  if (disable_admin) {
+    if (!MakeWellKnownSidBytes(WinBuiltinAdministratorsSid, &admin_sid)) {
+      *error_out = "CreateWellKnownSid(Administrators) failed";
+      return false;
+    }
+    deny_sids.push_back({admin_sid.data(), 0u});
+  }
+  deny_sids.push_back({user_sid.data(), 0u});
+
+  const DWORD flags =
+      disable_admin ? static_cast<DWORD>(DISABLE_MAX_PRIVILEGE) : 0u;
+  HANDLE raw = nullptr;
+  if (::CreateRestrictedToken(
+          base.get(), flags, static_cast<DWORD>(deny_sids.size()),
+          deny_sids.data(), /*DeletePrivilegeCount=*/0, nullptr,
+          /*RestrictedSidCount=*/0, nullptr, &raw) == FALSE) {
+    *error_out = "CreateRestrictedToken(deny-only user) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle tok(raw);
+  if (!SetTokenIntegritySid(tok.get(), L"S-1-16-8192", error_out)) {
+    return false;
+  }
+  std::vector<uint8_t> tu_buf;
+  if (!QueryTokenInfoBuffer(tok.get(), TokenUser,
+                            static_cast<DWORD>(sizeof(TOKEN_USER)),
+                            static_cast<DWORD>(sizeof(TOKEN_USER)), &tu_buf)) {
+    *error_out = "GetTokenInformation(TokenUser) failed";
+    return false;
+  }
+  const auto *tu = reinterpret_cast<const TOKEN_USER *>(tu_buf.data());
+  if ((tu->User.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0u) {
+    *error_out = "TokenUser lacks SE_GROUP_USE_FOR_DENY_ONLY";
+    return false;
+  }
+  DWORD il_rid = 0u;
+  if (::IsTokenRestricted(tok.get()) != FALSE ||
+      !QueryTokenIntegrityRid(tok.get(), &il_rid) ||
+      il_rid != SECURITY_MANDATORY_MEDIUM_RID) {
+    *error_out = "Deny-only user token has unexpected restriction or IL";
+    return false;
+  }
+  bool is_admin = false;
+  if (!IsTokenAdminMember(tok.get(), /*is_primary=*/true, &is_admin,
+                          error_out)) {
+    return false;
+  }
+  if (is_admin != !disable_admin) {
+    *error_out = "Deny-only user token has unexpected admin membership";
+    return false;
+  }
+  *token_out = std::move(tok);
+  return true;
+}
+
+bool CreateElevatedUserOwnerToken(fstest::core::UniqueHandle *token_out,
+                                  std::string *error_out) {
+  fstest::core::UniqueHandle tok;
+  if (!DuplicateCurrentProcessToken(TokenPrimary, SecurityImpersonation,
+                                    TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY |
+                                        TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+                                    &tok, error_out)) {
+    return false;
+  }
+  std::vector<uint8_t> user_sid;
+  if (!QueryTokenUserSidBytes(tok.get(), &user_sid)) {
+    *error_out = "QueryTokenUserSidBytes failed";
+    return false;
+  }
+  TOKEN_OWNER owner{};
+  owner.Owner = user_sid.data();
+  if (::SetTokenInformation(tok.get(), TokenOwner, &owner,
+                            static_cast<DWORD>(sizeof(owner))) == FALSE) {
+    *error_out = "SetTokenInformation(TokenOwner) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  std::vector<uint8_t> owner_sid;
+  bool is_admin = false;
+  if (!QueryTokenOwnerSidBytes(tok.get(), &owner_sid) ||
+      !SidBytesEqual(owner_sid, user_sid) ||
+      !IsTokenAdminMember(tok.get(), /*is_primary=*/true, &is_admin,
+                          error_out) ||
+      !is_admin) {
+    if (error_out->empty()) {
+      *error_out = "Elevated user-owner token verification failed";
+    }
+    return false;
+  }
+  *token_out = std::move(tok);
+  return true;
+}
+
+bool BuildUserIpcSddl(const std::vector<uint8_t> &user_sid,
+                      std::wstring *sddl_out, std::string *error_out) {
+  LPWSTR sid_str = nullptr;
+  if (::ConvertSidToStringSidW(const_cast<uint8_t *>(user_sid.data()),
+                               &sid_str) == FALSE) {
+    *error_out = "ConvertSidToStringSidW failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  *sddl_out =
+      std::wstring(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;") + sid_str + L")";
+  ::LocalFree(sid_str);
+  return true;
+}
+
+bool CreateNonAdminLoadDriverToken(fstest::core::UniqueHandle *token_out,
+                                   std::string *error_out) {
+  fstest::core::UniqueHandle base;
+  if (::OpenProcessToken(::GetCurrentProcess(),
+                         TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY |
+                             TOKEN_ADJUST_PRIVILEGES | TOKEN_ADJUST_DEFAULT,
+                         base.put()) == FALSE) {
+    *error_out = "OpenProcessToken failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  LUID load_luid{};
+  LUID notify_luid{};
+  if (::LookupPrivilegeValueW(nullptr, SE_LOAD_DRIVER_NAME, &load_luid) ==
+          FALSE ||
+      ::LookupPrivilegeValueW(nullptr, SE_CHANGE_NOTIFY_NAME, &notify_luid) ==
+          FALSE) {
+    *error_out = "LookupPrivilegeValueW failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  std::vector<LUID_AND_ATTRIBUTES> privs;
+  if (!QueryTokenPrivilegesList(base.get(), &privs)) {
+    *error_out = "QueryTokenPrivilegesList failed";
+    return false;
+  }
+  bool has_load_driver = false;
+  std::vector<LUID_AND_ATTRIBUTES> delete_privs;
+  for (const LUID_AND_ATTRIBUTES &entry : privs) {
+    if (LuidEqual(entry.Luid, load_luid)) {
+      has_load_driver = true;
+    } else if (!LuidEqual(entry.Luid, notify_luid)) {
+      delete_privs.push_back({entry.Luid, 0u});
+    }
+  }
+  if (!has_load_driver) {
+    *error_out = "Current process token lacks SeLoadDriverPrivilege";
+    return false;
+  }
+  std::vector<uint8_t> admin_sid;
+  std::vector<uint8_t> user_sid;
+  if (!MakeWellKnownSidBytes(WinBuiltinAdministratorsSid, &admin_sid) ||
+      !QueryTokenUserSidBytes(base.get(), &user_sid)) {
+    *error_out = "Failed to query admin or user SID";
+    return false;
+  }
+  SID_AND_ATTRIBUTES deny_sids[1] = {{admin_sid.data(), 0u}};
+  HANDLE raw = nullptr;
+  if (::CreateRestrictedToken(
+          base.get(), 0u, /*DisableSidCount=*/1, deny_sids,
+          static_cast<DWORD>(delete_privs.size()),
+          delete_privs.empty() ? nullptr : delete_privs.data(),
+          /*RestrictedSidCount=*/0, nullptr, &raw) == FALSE) {
+    *error_out = "CreateRestrictedToken(load-driver) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle tok(raw);
+  if (!SetTokenPrivilegeState(tok.get(), SE_LOAD_DRIVER_NAME, /*enable=*/true,
+                              error_out)) {
+    return false;
+  }
+  std::vector<uint8_t> owner_sid;
+  bool is_admin = true;
+  if (!QueryTokenOwnerSidBytes(tok.get(), &owner_sid) ||
+      !SidBytesEqual(owner_sid, user_sid) ||
+      !IsTokenAdminMember(tok.get(), /*is_primary=*/true, &is_admin,
+                          error_out) ||
+      is_admin) {
+    if (error_out->empty()) {
+      *error_out = "Non-admin SeLoadDriverPrivilege token check failed";
+    }
+    return false;
+  }
+  *token_out = std::move(tok);
+  return true;
+}
+
+bool ReleaseRawMountByDeviceName(std::wstring_view device_name,
+                                 DWORD timeout_ms) {
+  if (device_name.empty()) {
+    return false;
+  }
+  auto disk = OpenNtObject(KernelDeviceToNtPath(device_name),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  if (!disk.ok()) {
+    return false;
+  }
+  const FsctlOutcome out =
+      SendFsctlBounded(disk.value->get(), FSCTL_EVENT_RELEASE, nullptr, 0,
+                       nullptr, 0, timeout_ms);
+  return !out.timed_out && out.ok();
+}
+
+DWORD ImpersonatedStartJoinTimeoutMs(DWORD timeout_ms) noexcept;
+
+struct ScopedRawDeviceRelease {
+  std::wstring device_name;
+  DWORD timeout_ms = 0u;
+  bool armed = false;
+
+  ~ScopedRawDeviceRelease() { ReleaseNow(); }
+  void Arm(std::wstring name, DWORD timeout) {
+    device_name = std::move(name);
+    timeout_ms = timeout;
+    armed = true;
+  }
+  void ReleaseNow() {
+    if (armed) {
+      armed = false;
+      if (!device_name.empty()) {
+        static_cast<void>(ReleaseRawMountByDeviceName(device_name, timeout_ms));
+      }
+    }
+  }
+  void Disarm() noexcept { armed = false; }
+};
+
+bool StartRawMountInCurrentContext(HANDLE global,
+                                   const std::wstring &mount_point,
+                                   ULONG64 flags, bool has_optional,
+                                   DWORD timeout_ms,
+                                   EVENT_DRIVER_INFO *info_out,
+                                   std::string *detail_out) {
+  RawEventStartParams params;
+  params.flags = flags;
+  params.mount_point = mount_point;
+  const std::vector<uint8_t> start_buf = PackEventStart(params);
+  EVENT_DRIVER_INFO info{};
+  const FsctlOutcome out =
+      SendFsctlBounded(global, FSCTL_EVENT_START, start_buf.data(),
+                       static_cast<ULONG>(start_buf.size()), &info,
+                       static_cast<ULONG>(sizeof(info)), timeout_ms);
+  if (out.timed_out || !out.ok() || info.Status != DOKAN_MOUNTED) {
+    *detail_out = "FSCTL_EVENT_START failed: timed_out=" +
+                  std::to_string(out.timed_out ? 1 : 0) +
+                  " status=" + fstest::core::FormatNtStatus(out.status) +
+                  " driver_status=" + std::to_string(info.Status) +
+                  " detail=" + fstest::core::FormatNtStatus(info.DetailStatus);
+    return false;
+  }
+  const bool reports_optional =
+      (info.SupportedFeatures & DOKAN_FEATURE_OPTIONAL_FSCTLS) != 0u;
+  *info_out = info;
+  if (reports_optional != has_optional) {
+    *detail_out =
+        "SupportedFeatures mismatch for DOKAN_FEATURE_OPTIONAL_FSCTLS";
+    return false;
+  }
+  return true;
+}
+
+void StartRawMountAsToken(
+    const char *label,
+    const std::shared_ptr<fstest::core::UniqueHandle> &global,
+    HANDLE primary_token, const std::wstring &mount_point, ULONG64 flags,
+    bool has_optional, DWORD timeout_ms, EVENT_DRIVER_INFO *info_out) {
+  *info_out = EVENT_DRIVER_INFO{};
+  if (primary_token == nullptr) {
+    std::string detail;
+    const bool ok = StartRawMountInCurrentContext(
+        global->get(), mount_point, flags, has_optional, timeout_ms, info_out,
+        &detail);
+    if (!ok && info_out->Status == DOKAN_MOUNTED) {
+      static_cast<void>(ReleaseRawMountByDeviceName(
+          ExtractFixedWideStr(info_out->DeviceName,
+                              std::size(info_out->DeviceName)),
+          timeout_ms));
+    }
+    ASSERT_TRUE(ok) << label << ": " << detail;
+    return;
+  }
+  auto info_box = std::make_shared<EVENT_DRIVER_INFO>();
+  auto done_flag = std::make_shared<std::atomic<bool>>(false);
+  auto ok_flag = std::make_shared<std::atomic<bool>>(false);
+  RunImpersonatedCheck(label, primary_token, /*is_primary=*/true,
+                       ImpersonatedStartJoinTimeoutMs(timeout_ms),
+                       [global, mount_point, flags, has_optional, timeout_ms,
+                        info_box, done_flag, ok_flag](std::string *detail_out) {
+                         const bool ok = StartRawMountInCurrentContext(
+                             global->get(), mount_point, flags, has_optional,
+                             timeout_ms, info_box.get(), detail_out);
+                         ok_flag->store(ok, std::memory_order_release);
+                         done_flag->store(true, std::memory_order_release);
+                         return ok;
+                       });
+  ASSERT_TRUE(done_flag->load(std::memory_order_acquire)) << label;
+  *info_out = *info_box;
+  if (!ok_flag->load(std::memory_order_acquire) &&
+      info_out->Status == DOKAN_MOUNTED) {
+    static_cast<void>(ReleaseRawMountByDeviceName(
+        ExtractFixedWideStr(info_out->DeviceName,
+                            std::size(info_out->DeviceName)),
+        timeout_ms));
+  }
+  ASSERT_TRUE(ok_flag->load(std::memory_order_acquire)) << label;
+}
+
+void ReleaseRawMountAsToken(
+    const char *label, HANDLE primary_token,
+    const std::shared_ptr<fstest::core::UniqueHandle> &disk,
+    bool check_metrics_first, DWORD timeout_ms,
+    ScopedRawDeviceRelease *rel_guard) {
+  auto released = std::make_shared<std::atomic<bool>>(false);
+  RunImpersonatedCheck(
+      label, primary_token, /*is_primary=*/true,
+      ImpersonatedStartJoinTimeoutMs(timeout_ms),
+      [disk, check_metrics_first, timeout_ms,
+       released](std::string *detail_out) {
+        if (check_metrics_first) {
+          VOLUME_METRICS metrics{};
+          AppendFsctlMismatch(
+              detail_out, "FSCTL_GET_VOLUME_METRICS",
+              SendFsctlBounded(disk->get(), FSCTL_GET_VOLUME_METRICS, nullptr,
+                               0, &metrics, static_cast<ULONG>(sizeof(metrics)),
+                               timeout_ms),
+              STATUS_SUCCESS);
+        }
+        const FsctlOutcome rel =
+            SendFsctlBounded(disk->get(), FSCTL_EVENT_RELEASE, nullptr, 0,
+                             nullptr, 0, timeout_ms);
+        AppendFsctlMismatch(detail_out, "FSCTL_EVENT_RELEASE", rel,
+                            STATUS_SUCCESS);
+        if (!rel.timed_out && rel.ok()) {
+          released->store(true, std::memory_order_release);
+        }
+        return detail_out->empty();
+      });
+  if (released->load(std::memory_order_acquire)) {
+    rel_guard->Disarm();
+  } else {
+    rel_guard->ReleaseNow();
+  }
+}
+
+bool TryDeleteNtSymbolicLinkByPath(const std::wstring &nt_name) {
+  using NtOpenSymbolicLinkObjectFn =
+      NTSTATUS(NTAPI *)(PHANDLE, ACCESS_MASK, fstest::nt::ObjectAttributes *);
+  using NtMakeTemporaryObjectFn = NTSTATUS(NTAPI *)(HANDLE);
+  const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+  if (ntdll == nullptr) {
+    return false;
+  }
+  const FARPROC open_raw = ::GetProcAddress(ntdll, "NtOpenSymbolicLinkObject");
+  const FARPROC temp_raw = ::GetProcAddress(ntdll, "NtMakeTemporaryObject");
+  if (open_raw == nullptr || temp_raw == nullptr) {
+    return false;
+  }
+  NtOpenSymbolicLinkObjectFn open_fn = nullptr;
+  NtMakeTemporaryObjectFn temp_fn = nullptr;
+  static_assert(sizeof(open_fn) == sizeof(FARPROC));
+  static_assert(sizeof(temp_fn) == sizeof(FARPROC));
+  std::memcpy(&open_fn, &open_raw, sizeof(open_fn));
+  std::memcpy(&temp_fn, &temp_raw, sizeof(temp_fn));
+
+  std::wstring name_copy = nt_name;
+  fstest::nt::UnicodeString us =
+      fstest::nt::MakeUnicodeString(name_copy.data(), name_copy.size());
+  fstest::nt::ObjectAttributes oa{};
+  oa.object_name = &us;
+  oa.attributes = fstest::nt::kObjCaseInsensitive;
+  HANDLE raw = nullptr;
+  if (!fstest::nt::NtSuccess(open_fn(&raw, DELETE, &oa))) {
+    return false;
+  }
+  fstest::core::UniqueHandle handle(raw);
+  return fstest::nt::NtSuccess(temp_fn(handle.get()));
+}
+
+void RemoveSessionDosLinkBestEffort(const std::wstring &dos_name,
+                                    const std::wstring &target) {
+  ::DefineDosDeviceW(DDD_REMOVE_DEFINITION | DDD_RAW_TARGET_PATH |
+                         DDD_EXACT_MATCH_ON_REMOVE | DDD_NO_BROADCAST_SYSTEM,
+                     dos_name.c_str(), target.c_str());
+  if (CheckDosLinkTarget(dos_name, target) == DosTargetCheck::kMatches) {
+    static_cast<void>(TryDeleteNtSymbolicLinkByPath(L"\\??\\" + dos_name));
+  }
+}
+
+class ScopedSessionDosLink {
+ public:
+  ScopedSessionDosLink(std::wstring dos_name, std::wstring target)
+      : dos_name_(std::move(dos_name)), target_(std::move(target)) {}
+  ~ScopedSessionDosLink() {
+    if (armed_) {
+      RemoveSessionDosLinkBestEffort(dos_name_, target_);
+    }
+  }
+  ScopedSessionDosLink(const ScopedSessionDosLink &) = delete;
+  ScopedSessionDosLink &operator=(const ScopedSessionDosLink &) = delete;
+
+  bool Create(DWORD *error_out) {
+    if (::DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_NO_BROADCAST_SYSTEM,
+                           dos_name_.c_str(), target_.c_str()) == FALSE) {
+      *error_out = ::GetLastError();
+      return false;
+    }
+    armed_ = true;
+    return true;
+  }
+
+ private:
+  std::wstring dos_name_;
+  std::wstring target_;
+  bool armed_ = false;
+};
+
+bool TryFormatTokenDosLinkPath(HANDLE token, const std::wstring &dos_name,
+                               std::wstring *nt_path_out) {
+  LUID auth_id{};
+  if (!QueryTokenId(token, nullptr, &auth_id)) {
+    return false;
+  }
+  wchar_t buf[96]{};
+  const int written = std::swprintf(
+      buf, std::size(buf), L"\\Sessions\\0\\DosDevices\\%08lx-%08lx\\%ls",
+      static_cast<unsigned long>(auth_id.HighPart),
+      static_cast<unsigned long>(auth_id.LowPart), dos_name.c_str());
+  if (written <= 0) {
+    return false;
+  }
+  *nt_path_out = buf;
+  return true;
+}
+
+void RecordFailedSessionMountDeleteAsToken(
+    const char *label,
+    const std::shared_ptr<fstest::core::UniqueHandle> &global,
+    HANDLE primary_token, const MountSlot &slot, const std::wstring &dos_name,
+    DWORD timeout_ms, std::wstring *target_out) {
+  EVENT_DRIVER_INFO info{};
+  ASSERT_NO_FATAL_FAILURE(StartRawMountAsToken(
+      label, global, primary_token, slot.mount_point(),
+      DOKAN_EVENT_CURRENT_SESSION, /*has_optional=*/true, timeout_ms, &info));
+  const std::wstring dev_name =
+      ExtractFixedWideStr(info.DeviceName, std::size(info.DeviceName));
+  ScopedRawDeviceRelease rel_guard;
+  rel_guard.Arm(dev_name, timeout_ms);
+
+  DWORD query_err = ERROR_SUCCESS;
+  ASSERT_TRUE(QueryDosDeviceFirstTarget(dos_name, target_out, &query_err))
+      << fstest::core::FormatWin32Error(query_err);
+  ASSERT_FALSE(target_out->empty());
+
+  // Remove the symlink before unmount so the driver's verified symlink delete
+  // fails and records the session mount-point entry for cleanup.
+  RemoveSessionDosLinkBestEffort(dos_name, *target_out);
+  ASSERT_FALSE(QueryDosDeviceFirstTarget(dos_name, nullptr, &query_err))
+      << "Failed to remove session symlink before unmount";
+  EXPECT_EQ(query_err, static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+
+  ASSERT_TRUE(ReleaseRawMountByDeviceName(dev_name, timeout_ms));
+  rel_guard.Disarm();
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+}
+
+void ExpectMountpointCleanupStatus(
+    const char *label,
+    const std::shared_ptr<fstest::core::UniqueHandle> &global, HANDLE token,
+    bool is_primary, NTSTATUS expected_status, DWORD timeout_ms) {
+  RunImpersonatedCheck(
+      label, token, is_primary, timeout_ms,
+      [global, expected_status, timeout_ms](std::string *detail_out) {
+        const FsctlOutcome out =
+            SendFsctlBounded(global->get(), FSCTL_MOUNTPOINT_CLEANUP, nullptr,
+                             0, nullptr, 0, timeout_ms);
+        if (!out.timed_out && out.status == expected_status &&
+            out.information == 0u) {
+          return true;
+        }
+        *detail_out =
+            "FSCTL_MOUNTPOINT_CLEANUP returned status=" +
+            fstest::core::FormatNtStatus(out.status) +
+            " info=" + std::to_string(out.information) +
+            " expected=" + fstest::core::FormatNtStatus(expected_status);
+        return false;
+      });
+}
+
+void VerifyDistinctLogonCleanupIsolation(
+    const std::shared_ptr<fstest::core::UniqueHandle> &global,
+    const TestConfig &cfg, const std::wstring &password, HANDLE logon1,
+    DWORD timeout_ms) {
+  std::string error;
+  fstest::core::UniqueHandle logon2;
+  ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
+                                         &logon2, &error))
+      << error;
+  LUID auth1{};
+  LUID auth2{};
+  ASSERT_TRUE(QueryTokenId(logon1, nullptr, &auth1));
+  ASSERT_TRUE(QueryTokenId(logon2.get(), nullptr, &auth2));
+  ASSERT_FALSE(LuidEqual(auth1, auth2));
+
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring mp = slot.mount_point();
+  const std::wstring dos_name = std::wstring(1u, slot.drive_letter()) + L":";
+  std::wstring logon1_nt_link;
+  const bool has_nt_link =
+      TryFormatTokenDosLinkPath(logon1, dos_name, &logon1_nt_link);
+
+  EVENT_DRIVER_INFO info{};
+  ASSERT_NO_FATAL_FAILURE(StartRawMountAsToken(
+      "logon1_mount", global, logon1, mp, DOKAN_EVENT_CURRENT_SESSION,
+      /*has_optional=*/true, timeout_ms, &info));
+  const std::wstring dev_name =
+      ExtractFixedWideStr(info.DeviceName, std::size(info.DeviceName));
+
+  // Release from the elevated caller's DeviceMap so logon1's per-logon symlink
+  // remains behind and is recorded for FSCTL_MOUNTPOINT_CLEANUP.
+  EXPECT_TRUE(ReleaseRawMountByDeviceName(dev_name, timeout_ms));
+  const bool mount_absent = WaitUntilMountAbsent(mp, timeout_ms);
+  EXPECT_TRUE(mount_absent);
+
+  auto query_link_as_logon1 = [&](const char *label, bool expect_present) {
+    auto matched = std::make_shared<std::atomic<bool>>(false);
+    RunImpersonatedCheck(
+        label, logon1, /*is_primary=*/true, timeout_ms,
+        [dos_name, expect_present, matched](std::string *detail_out) {
+          DWORD qerr = ERROR_SUCCESS;
+          const bool present =
+              QueryDosDeviceFirstTarget(dos_name, nullptr, &qerr);
+          if (present == expect_present &&
+              (expect_present || qerr == ERROR_FILE_NOT_FOUND)) {
+            matched->store(true, std::memory_order_release);
+            return true;
+          }
+          *detail_out = "present=" + std::to_string(present ? 1 : 0) +
+                        " err=" + std::to_string(qerr);
+          return false;
+        });
+    return matched->load(std::memory_order_acquire);
+  };
+
+  EXPECT_TRUE(query_link_as_logon1("logon1_link_before", true));
+  ExpectMountpointCleanupStatus("logon2_cleanup", global, logon2.get(),
+                                /*is_primary=*/true, STATUS_SUCCESS,
+                                timeout_ms);
+  EXPECT_TRUE(query_link_as_logon1("logon1_link_after_logon2", true));
+  ExpectMountpointCleanupStatus("logon1_cleanup", global, logon1,
+                                /*is_primary=*/true, STATUS_SUCCESS,
+                                timeout_ms);
+  const bool removed = query_link_as_logon1("logon1_link_after_logon1", false);
+  if (!removed) {
+    if (has_nt_link) {
+      static_cast<void>(TryDeleteNtSymbolicLinkByPath(logon1_nt_link));
+    }
+    static_cast<void>(TryDeleteNtSymbolicLinkByPath(L"\\??\\" + dos_name));
+  }
+  if (mount_absent) {
+    slot_guard.Disarm();
+  }
+}
+
+// Verifies FSCTL_MOUNTPOINT_CLEANUP is self-scoped to the caller's session,
+// logon AuthenticationId, and owner SID (rejecting sandboxed,
+// sub-SecurityImpersonation, and deny-only TokenUser callers, and leaving
+// another owner's or logon's recorded stale symlink intact).
 TEST(IoctlSecurityAndBoundsSuite, MountpointCleanupRejectsUnauthorizedCallers) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
@@ -7923,32 +9061,93 @@ TEST(IoctlSecurityAndBoundsSuite, MountpointCleanupRejectsUnauthorizedCallers) {
   auto pre_global =
       std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
 
-  auto check_cleanup = [&](const char *label, HANDLE token, bool is_primary,
-                           bool) {
-    RunImpersonatedCheck(
-        label, token, is_primary, timeout_ms,
-        [pre_global, timeout_ms](std::string *detail_out) {
-          const FsctlOutcome out =
-              SendFsctlBounded(pre_global->get(), FSCTL_MOUNTPOINT_CLEANUP,
-                               nullptr, 0, nullptr, 0, timeout_ms);
-          if (!out.timed_out && out.status == STATUS_ACCESS_DENIED &&
-              out.information == 0u) {
-            return true;
-          }
-          *detail_out = "FSCTL_MOUNTPOINT_CLEANUP returned status=" +
-                        fstest::core::FormatNtStatus(out.status) +
-                        " info=" + std::to_string(out.information);
-          return false;
-        });
-  };
-  ASSERT_NO_FATAL_FAILURE(RunUnauthorizedTokenMatrix(
-      [&](const char *label, HANDLE token) {
-        check_cleanup(label, token, /*is_primary=*/true,
-                      /*self_open_allowed=*/true);
-      },
-      check_cleanup));
+  const FsctlOutcome initial =
+      SendFsctlBounded(pre_global->get(), FSCTL_MOUNTPOINT_CLEANUP, nullptr, 0,
+                       nullptr, 0, timeout_ms);
+  ASSERT_TRUE(initial.succeeded_strict())
+      << fstest::core::FormatNtStatus(initial.status);
+
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring dos_name = std::wstring(1u, slot.drive_letter()) + L":";
+
+  std::wstring target;
+  ASSERT_NO_FATAL_FAILURE(RecordFailedSessionMountDeleteAsToken(
+      "elevated_owner", pre_global, /*primary_token=*/nullptr, slot, dos_name,
+      timeout_ms, &target));
+
+  ScopedSessionDosLink stale(dos_name, target);
+  DWORD link_err = ERROR_SUCCESS;
+  ASSERT_TRUE(stale.Create(&link_err))
+      << fstest::core::FormatWin32Error(link_err);
+
+  ASSERT_NO_FATAL_FAILURE(RunSandboxedTokenMatrix([&](const char *label,
+                                                      HANDLE token,
+                                                      bool is_primary, bool) {
+    ExpectMountpointCleanupStatus(label, pre_global, token, is_primary,
+                                  STATUS_ACCESS_DENIED, timeout_ms);
+    EXPECT_EQ(CheckDosLinkTarget(dos_name, target), DosTargetCheck::kMatches)
+        << label;
+  }));
+
+  fstest::core::UniqueHandle deny_only_user;
+  ASSERT_TRUE(
+      CreateDenyOnlyUserToken(/*disable_admin=*/true, &deny_only_user, &error))
+      << error;
+  ExpectMountpointCleanupStatus("deny_only_user", pre_global,
+                                deny_only_user.get(), /*is_primary=*/true,
+                                STATUS_ACCESS_DENIED, timeout_ms);
+  EXPECT_EQ(CheckDosLinkTarget(dos_name, target), DosTargetCheck::kMatches);
+
+  fstest::core::UniqueHandle filtered_admin;
+  ASSERT_TRUE(CreateFilteredAdminToken(&filtered_admin, &error)) << error;
+  ExpectMountpointCleanupStatus("filtered_admin_token", pre_global,
+                                filtered_admin.get(), /*is_primary=*/true,
+                                STATUS_SUCCESS, timeout_ms);
+  EXPECT_EQ(CheckDosLinkTarget(dos_name, target), DosTargetCheck::kMatches);
+
+  const TestConfig &cfg = GetTestConfig();
+  if (!cfg.unprivileged_user.empty()) {
+    ::testing::Test::RecordProperty("unprivileged_user_tested", "1");
+    std::wstring password;
+    ScopedWstringScrub wipe{&password};
+    ASSERT_TRUE(ReadUnprivilegedPassword(cfg, &password));
+    fstest::core::UniqueHandle logon1;
+    ASSERT_TRUE(LogonLocalUserPrimaryToken(cfg.unprivileged_user, password,
+                                           &logon1, &error))
+        << error;
+    ExpectMountpointCleanupStatus("standard_local_user", pre_global,
+                                  logon1.get(), /*is_primary=*/true,
+                                  STATUS_SUCCESS, timeout_ms);
+    EXPECT_EQ(CheckDosLinkTarget(dos_name, target), DosTargetCheck::kMatches);
+    VerifyDistinctLogonCleanupIsolation(pre_global, cfg, password, logon1.get(),
+                                        timeout_ms);
+  } else {
+    ::testing::Test::RecordProperty("unprivileged_user_tested", "0");
+    std::fprintf(stderr,
+                 "[driver_test] NOTE: --unprivileged-user not configured; "
+                 "standard_local_user and distinct-logon cleanup checks were "
+                 "skipped.\n");
+  }
+
+  const FsctlOutcome owner_cleanup =
+      SendFsctlBounded(pre_global->get(), FSCTL_MOUNTPOINT_CLEANUP, nullptr, 0,
+                       nullptr, 0, timeout_ms);
+  ASSERT_TRUE(owner_cleanup.succeeded_strict())
+      << fstest::core::FormatNtStatus(owner_cleanup.status);
+  EXPECT_EQ(owner_cleanup.information, 0u);
+  DWORD query_err = ERROR_SUCCESS;
+  EXPECT_FALSE(QueryDosDeviceFirstTarget(dos_name, nullptr, &query_err))
+      << "Expected elevated owner cleanup to remove its stale symlink";
+  EXPECT_EQ(query_err, static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+  slot_guard.Disarm();
 }
 
+// Kept as a fast, mount-free check of the sandbox/identification gate
+// alongside MountpointCleanupRejectsUnauthorizedCallers (which also verifies
+// stale-link preservation and self-scoped cleanup).
 TEST(IoctlSecurityAndBoundsSuite,
      MountpointCleanupRejectsSandboxedAndIdentificationCallers) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
@@ -8116,6 +9315,1000 @@ TEST(IoctlSecurityAndBoundsSuite,
           slot_guard.Disarm();
         }
       }));
+}
+
+bool SendPoisonedEventStartExpectDenied(HANDLE global,
+                                        const std::vector<uint8_t> &start_buf,
+                                        DWORD timeout_ms,
+                                        EVENT_DRIVER_INFO *mounted_out,
+                                        bool *mounted_flag_out,
+                                        std::string *detail_out) {
+  std::array<uint8_t, sizeof(EVENT_DRIVER_INFO)> out_buf{};
+  out_buf.fill(kRejectPoisonByte);
+  const FsctlOutcome out = SendFsctlBounded(
+      global, FSCTL_EVENT_START, start_buf.empty() ? nullptr : start_buf.data(),
+      static_cast<ULONG>(start_buf.size()), out_buf.data(),
+      static_cast<ULONG>(out_buf.size()), timeout_ms);
+  if (out.ok() && out.information >= sizeof(EVENT_DRIVER_INFO)) {
+    EVENT_DRIVER_INFO info{};
+    std::memcpy(&info, out_buf.data(), sizeof(info));
+    if (info.Status == DOKAN_MOUNTED) {
+      *mounted_out = info;
+      *mounted_flag_out = true;
+    }
+  }
+  const bool untouched =
+      AllBytesEqual(out_buf.data(), 0u, out_buf.size(), kRejectPoisonByte);
+  if (!out.timed_out && out.status == STATUS_ACCESS_DENIED &&
+      out.information == 0u && untouched) {
+    return true;
+  }
+  *detail_out = "FSCTL_EVENT_START returned timed_out=" +
+                std::to_string(out.timed_out ? 1 : 0) +
+                " status=" + fstest::core::FormatNtStatus(out.status) +
+                " info=" + std::to_string(out.information) +
+                " untouched=" + std::to_string(untouched ? 1 : 0);
+  return false;
+}
+
+enum class DosSymlinkQueryResult { kFound, kAbsent, kError };
+DosSymlinkQueryResult QueryDosSymbolicLinkTarget(const std::wstring &dos_name,
+                                                 std::wstring *target_out,
+                                                 std::string *error_out);
+
+bool WaitForReplacementMountGone(HANDLE global, const std::wstring &new_dev,
+                                 const EVENT_DRIVER_INFO &info,
+                                 const std::wstring &mount_point,
+                                 bool has_optional, DWORD timeout_ms,
+                                 std::string *error_out) {
+  error_out->clear();
+  if (has_optional) {
+    // Poll FSCTL_EVENT_MOUNTPOINT_LIST directly via global instead of
+    // WaitUntilMountAbsent because --helper subprocesses exit wmain before
+    // DokanRuntime::Initialize loads dokan3.dll.
+    const std::wstring new_dev_nt = KernelDeviceToNtPath(new_dev);
+    if (!WaitUntilRawMountAbsent(
+            global, timeout_ms, [&new_dev_nt](const RawMountPointEntry &entry) {
+              const std::wstring entry_nt =
+                  KernelDeviceToNtPath(entry.device_name);
+              return ::_wcsicmp(entry_nt.c_str(), new_dev_nt.c_str()) == 0;
+            })) {
+      *error_out = "WaitUntilRawMountAbsent timed out for " +
+                   fstest::core::WideToUtf8(new_dev_nt);
+      return false;
+    }
+    return true;
+  }
+  if (info.ActualDriveLetter == L'\0' || mount_point.empty() ||
+      ::towupper(info.ActualDriveLetter) == ::towupper(mount_point[0])) {
+    return true;
+  }
+  // Query \??\<X>: directly via NtOpenSymbolicLinkObject instead of
+  // QueryDosDeviceW, which fails with ERROR_ACCESS_DENIED while impersonating
+  // a filtered-admin token whose logon DeviceMap grants DIRECTORY_QUERY only
+  // to SYSTEM and Administrators.
+  const std::wstring dos_name = std::wstring(1u, info.ActualDriveLetter) + L":";
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  for (;;) {
+    std::wstring target;
+    std::string query_err;
+    const DosSymlinkQueryResult res =
+        QueryDosSymbolicLinkTarget(dos_name, &target, &query_err);
+    if (res == DosSymlinkQueryResult::kAbsent) {
+      return true;
+    }
+    if (res == DosSymlinkQueryResult::kError) {
+      *error_out = query_err;
+      return false;
+    }
+    if (::GetTickCount64() >= deadline) {
+      *error_out = "timed out waiting for " +
+                   fstest::core::WideToUtf8(dos_name) +
+                   " (target=" + fstest::core::WideToUtf8(target) + ")";
+      return false;
+    }
+    WaitBoundedMs(20u);
+  }
+}
+
+bool VerifyReplaceMountLeavesOldDrive(HANDLE global,
+                                      const std::wstring &mount_point,
+                                      bool has_optional, DWORD timeout_ms,
+                                      std::wstring *unreleased_dev_out,
+                                      std::string *detail_out) {
+  unreleased_dev_out->clear();
+  RawEventStartParams params;
+  params.flags = DOKAN_EVENT_MOUNT_MANAGER;
+  params.mount_point = mount_point;
+  const std::vector<uint8_t> start_buf = PackEventStart(params);
+  EVENT_DRIVER_INFO info{};
+  const FsctlOutcome out =
+      SendFsctlBounded(global, FSCTL_EVENT_START, start_buf.data(),
+                       static_cast<ULONG>(start_buf.size()), &info,
+                       static_cast<ULONG>(sizeof(info)), timeout_ms);
+  const std::wstring new_dev =
+      ExtractFixedWideStr(info.DeviceName, std::size(info.DeviceName));
+  bool cleanup_ok = true;
+  std::string cleanup_err;
+  if (!new_dev.empty()) {
+    // Release strictly by DeviceName so the existing mount at mount_point is
+    // never targeted.
+    if (!ReleaseRawMountByDeviceName(new_dev, timeout_ms) &&
+        info.Status == DOKAN_MOUNTED) {
+      *unreleased_dev_out = new_dev;
+      cleanup_err = "ReleaseRawMountByDeviceName failed";
+      cleanup_ok = false;
+    } else if (!WaitForReplacementMountGone(global, new_dev, info, mount_point,
+                                            has_optional, timeout_ms,
+                                            &cleanup_err)) {
+      cleanup_ok = false;
+    }
+  }
+  if (out.timed_out || out.status != STATUS_SUCCESS) {
+    *detail_out = "replace FSCTL_EVENT_START returned status=" +
+                  fstest::core::FormatNtStatus(out.status);
+    return false;
+  }
+  if ((info.Flags & DOKAN_DRIVER_INFO_OLD_DRIVE_UNMOUNTED) != 0u ||
+      (info.Flags & DOKAN_DRIVER_INFO_OLD_DRIVE_LEFT_MOUNTED) == 0u) {
+    *detail_out = "replace FSCTL_EVENT_START unexpected flags=" +
+                  std::to_string(info.Flags) +
+                  " driver_status=" + std::to_string(info.Status);
+    return false;
+  }
+  if (!cleanup_ok) {
+    *detail_out =
+        "failed to clean up auto-assigned replacement mount: " + cleanup_err;
+    return false;
+  }
+  return true;
+}
+
+TEST(IoctlSecurityAndBoundsSuite, DenyOnlyTokenUserRejectedOnControlFsctls) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto pre_global =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+  bool has_optional = false;
+  std::string error;
+  ASSERT_TRUE(ProbeHasOptionalFsctls(pre_global->get(), timeout_ms,
+                                     &has_optional, &error))
+      << error;
+
+  fstest::core::UniqueHandle filtered_admin;
+  ASSERT_TRUE(
+      CreateFilteredAdminTokenWithIl(L"S-1-16-8192", &filtered_admin, &error))
+      << error;
+  std::vector<uint8_t> user_sid;
+  std::vector<uint8_t> owner_sid;
+  ASSERT_TRUE(QueryTokenUserSidBytes(filtered_admin.get(), &user_sid));
+  ASSERT_TRUE(QueryTokenOwnerSidBytes(filtered_admin.get(), &owner_sid));
+  ASSERT_TRUE(SidBytesEqual(user_sid, owner_sid));
+
+  fstest::core::UniqueHandle deny_only_user;
+  ASSERT_TRUE(
+      CreateDenyOnlyUserToken(/*disable_admin=*/true, &deny_only_user, &error))
+      << error;
+  fstest::core::UniqueHandle deny_only_admin;
+  ASSERT_TRUE(CreateDenyOnlyUserToken(/*disable_admin=*/false, &deny_only_admin,
+                                      &error))
+      << error;
+
+  MountSlot slot;
+  MountSlot fresh_slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&fresh_slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  SlotAbandonGuard fresh_guard(&fresh_slot);
+
+  EVENT_DRIVER_INFO mount_info{};
+  ASSERT_NO_FATAL_FAILURE(StartRawMountAsToken(
+      "filtered_admin_mount", pre_global, filtered_admin.get(),
+      slot.mount_point(), DOKAN_EVENT_MOUNT_MANAGER, has_optional, timeout_ms,
+      &mount_info));
+  const std::wstring dev_name = ExtractFixedWideStr(
+      mount_info.DeviceName, std::size(mount_info.DeviceName));
+  ScopedRawDeviceRelease rel_guard;
+  rel_guard.Arm(dev_name, timeout_ms);
+  const std::wstring active_mp =
+      mount_info.ActualDriveLetter != L'\0'
+          ? (std::wstring(1u, mount_info.ActualDriveLetter) + L":\\")
+          : slot.mount_point();
+  const std::wstring fresh_mp = fresh_slot.mount_point();
+
+  auto disk = OpenNtObject(KernelDeviceToNtPath(dev_name),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+  auto pre_disk =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*disk.value));
+
+  // Positive control: filtered_admin owns the mount and can query metrics.
+  RunImpersonatedCheck(
+      "filtered_admin_metrics_before", filtered_admin.get(),
+      /*is_primary=*/true, timeout_ms,
+      [pre_disk, timeout_ms](std::string *detail_out) {
+        VOLUME_METRICS metrics{};
+        const FsctlOutcome out = SendFsctlBounded(
+            pre_disk->get(), FSCTL_GET_VOLUME_METRICS, nullptr, 0, &metrics,
+            static_cast<ULONG>(sizeof(metrics)), timeout_ms);
+        AppendFsctlMismatch(detail_out, "FSCTL_GET_VOLUME_METRICS", out,
+                            STATUS_SUCCESS);
+        return detail_out->empty();
+      });
+
+  auto unexpected_mu = std::make_shared<std::mutex>();
+  auto unexpected_devs = std::make_shared<std::vector<std::wstring>>();
+  RunImpersonatedCheck(
+      "deny_only_user_control_fsctls", deny_only_user.get(),
+      /*is_primary=*/true, ImpersonatedStartJoinTimeoutMs(timeout_ms),
+      [pre_global, pre_disk, active_mp, fresh_mp, has_optional, timeout_ms,
+       unexpected_mu, unexpected_devs](std::string *detail_out) {
+        std::string failures;
+        auto check_start = [&](const char *tag, const std::wstring &mp,
+                               ULONG64 flags) {
+          RawEventStartParams params;
+          params.flags = flags;
+          params.mount_point = mp;
+          EVENT_DRIVER_INFO info{};
+          bool mounted = false;
+          std::string d;
+          if (!SendPoisonedEventStartExpectDenied(
+                  pre_global->get(), PackEventStart(params), timeout_ms, &info,
+                  &mounted, &d)) {
+            failures += std::string(tag) + ": " + d + "; ";
+          }
+          if (mounted) {
+            std::lock_guard<std::mutex> lock(*unexpected_mu);
+            unexpected_devs->push_back(ExtractFixedWideStr(
+                info.DeviceName, std::size(info.DeviceName)));
+          }
+        };
+        check_start("fresh_start", fresh_mp, DOKAN_EVENT_CURRENT_SESSION);
+        check_start("replace_start", active_mp, DOKAN_EVENT_MOUNT_MANAGER);
+        AppendFsctlMismatch(
+            &failures, "global_release_present",
+            ReleaseMountByNameRaw(pre_global->get(), active_mp, timeout_ms));
+        AppendFsctlMismatch(
+            &failures, "global_release_absent",
+            ReleaseMountByNameRaw(pre_global->get(), fresh_mp, timeout_ms));
+        std::string disk_detail;
+        if (!VerifyDiskControlFsctlsDeniedForBuild(
+                pre_disk->get(), has_optional, timeout_ms, &disk_detail)) {
+          failures += disk_detail + "; ";
+        }
+        const NTSTATUS expected_opt =
+            has_optional ? STATUS_ACCESS_DENIED : STATUS_INVALID_DEVICE_REQUEST;
+        AppendFsctlMismatch(
+            &failures, "FSCTL_MOUNTPOINT_CLEANUP",
+            SendFsctlBounded(pre_global->get(), FSCTL_MOUNTPOINT_CLEANUP,
+                             nullptr, 0, nullptr, 0, timeout_ms),
+            expected_opt);
+        *detail_out = std::move(failures);
+        return detail_out->empty();
+      });
+
+  RunImpersonatedCheck("deny_only_user_admin_start", deny_only_admin.get(),
+                       /*is_primary=*/true, timeout_ms,
+                       [pre_global, fresh_mp, timeout_ms, unexpected_mu,
+                        unexpected_devs](std::string *detail_out) {
+                         RawEventStartParams params;
+                         params.flags = DOKAN_EVENT_CURRENT_SESSION;
+                         params.mount_point = fresh_mp;
+                         EVENT_DRIVER_INFO info{};
+                         bool mounted = false;
+                         const bool ok = SendPoisonedEventStartExpectDenied(
+                             pre_global->get(), PackEventStart(params),
+                             timeout_ms, &info, &mounted, detail_out);
+                         if (mounted) {
+                           std::lock_guard<std::mutex> lock(*unexpected_mu);
+                           unexpected_devs->push_back(ExtractFixedWideStr(
+                               info.DeviceName, std::size(info.DeviceName)));
+                         }
+                         return ok;
+                       });
+
+  std::vector<std::wstring> devs_to_release;
+  {
+    std::lock_guard<std::mutex> lock(*unexpected_mu);
+    devs_to_release = *unexpected_devs;
+  }
+  for (const std::wstring &dev : devs_to_release) {
+    static_cast<void>(ReleaseRawMountByDeviceName(dev, timeout_ms));
+  }
+
+  // Original mount stays alive and is released by its filtered_admin owner.
+  ReleaseRawMountAsToken("filtered_admin_release", filtered_admin.get(),
+                         pre_disk, /*check_metrics_first=*/true, timeout_ms,
+                         &rel_guard);
+  pre_disk.reset();
+  if (WaitForRawMountGone(active_mp, has_optional, timeout_ms) &&
+      WaitForRawMountGone(slot.mount_point(), has_optional, timeout_ms)) {
+    slot_guard.Disarm();
+  }
+  if (WaitForRawMountGone(fresh_mp, has_optional, timeout_ms)) {
+    fresh_guard.Disarm();
+  }
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     WriteRestrictedTokensRejectedOnControlFsctls) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto pre_global =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+  bool has_optional = false;
+  std::string error;
+  ASSERT_TRUE(ProbeHasOptionalFsctls(pre_global->get(), timeout_ms,
+                                     &has_optional, &error))
+      << error;
+
+  MountSlot slot;
+  MountSlot fresh_slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&fresh_slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  SlotAbandonGuard fresh_guard(&fresh_slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), DOKAN_EVENT_CURRENT_SESSION,
+                            /*gc_interval_ms=*/0, timeout_ms, &error))
+      << error;
+  auto disk = OpenNtObject(KernelDeviceToNtPath(session.info().device_name),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+  auto pre_disk =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*disk.value));
+  const std::wstring present_mp = slot.mount_point();
+  const std::wstring fresh_mp = fresh_slot.mount_point();
+
+  for (const bool include_sids : {true, false}) {
+    const char *label =
+        include_sids ? "write_restricted_non_empty" : "write_restricted_empty";
+    SCOPED_TRACE(label);
+    fstest::core::UniqueHandle tok;
+    ASSERT_TRUE(CreateWriteRestrictedToken(include_sids, &tok, &error))
+        << error;
+    if (include_sids) {
+      ASSERT_NE(::IsTokenRestricted(tok.get()), FALSE);
+    } else {
+      ASSERT_EQ(::IsTokenRestricted(tok.get()), FALSE);
+    }
+    auto unexpected_info = std::make_shared<EVENT_DRIVER_INFO>();
+    auto unexpected_mounted = std::make_shared<std::atomic<bool>>(false);
+    RunImpersonatedCheck(
+        label, tok.get(), /*is_primary=*/true,
+        ImpersonatedStartJoinTimeoutMs(timeout_ms),
+        [pre_global, pre_disk, present_mp, fresh_mp, has_optional, timeout_ms,
+         unexpected_info, unexpected_mounted](std::string *detail_out) {
+          std::string failures;
+          RawEventStartParams params;
+          params.flags = DOKAN_EVENT_CURRENT_SESSION;
+          params.mount_point = fresh_mp;
+          bool mounted = false;
+          std::string start_detail;
+          if (!SendPoisonedEventStartExpectDenied(
+                  pre_global->get(), PackEventStart(params), timeout_ms,
+                  unexpected_info.get(), &mounted, &start_detail)) {
+            failures += start_detail + "; ";
+          }
+          if (mounted) {
+            unexpected_mounted->store(true, std::memory_order_release);
+          }
+          AppendFsctlMismatch(
+              &failures, "global_release_present",
+              ReleaseMountByNameRaw(pre_global->get(), present_mp, timeout_ms));
+          AppendFsctlMismatch(
+              &failures, "global_release_absent",
+              ReleaseMountByNameRaw(pre_global->get(), fresh_mp, timeout_ms));
+          std::string disk_detail;
+          if (!VerifyDiskControlFsctlsDeniedForBuild(
+                  pre_disk->get(), has_optional, timeout_ms, &disk_detail)) {
+            failures += disk_detail + "; ";
+          }
+          const NTSTATUS expected_opt = has_optional
+                                            ? STATUS_ACCESS_DENIED
+                                            : STATUS_INVALID_DEVICE_REQUEST;
+          AppendFsctlMismatch(
+              &failures, "FSCTL_MOUNTPOINT_CLEANUP",
+              SendFsctlBounded(pre_global->get(), FSCTL_MOUNTPOINT_CLEANUP,
+                               nullptr, 0, nullptr, 0, timeout_ms),
+              expected_opt);
+          ULONG debug_mode = 0u;
+          AppendFsctlMismatch(
+              &failures, "FSCTL_SET_DEBUG_MODE",
+              SendFsctlBounded(pre_global->get(), FSCTL_SET_DEBUG_MODE,
+                               &debug_mode,
+                               static_cast<ULONG>(sizeof(debug_mode)), nullptr,
+                               0, timeout_ms),
+              expected_opt);
+          std::vector<uint8_t> list_buf(4096u, 0u);
+          AppendFsctlMismatch(
+              &failures, "FSCTL_EVENT_MOUNTPOINT_LIST",
+              SendFsctlBounded(pre_global->get(), FSCTL_EVENT_MOUNTPOINT_LIST,
+                               nullptr, 0, list_buf.data(),
+                               static_cast<ULONG>(list_buf.size()), timeout_ms),
+              expected_opt);
+          *detail_out = std::move(failures);
+          return detail_out->empty();
+        });
+    if (unexpected_mounted->load(std::memory_order_acquire)) {
+      CleanupUnexpectedStartMount(fresh_mp, *unexpected_info, timeout_ms);
+      static_cast<void>(
+          WaitForRawMountGone(fresh_mp, has_optional, timeout_ms));
+    }
+  }
+
+  pre_disk.reset();
+  EXPECT_TRUE(session.Release(timeout_ms));
+  if (WaitForRawMountGone(present_mp, has_optional, timeout_ms)) {
+    slot_guard.Disarm();
+  }
+  if (WaitForRawMountGone(fresh_mp, has_optional, timeout_ms)) {
+    fresh_guard.Disarm();
+  }
+}
+
+struct LoadDriverProbeShared {
+  ULONG64 token_handle;
+};
+
+bool ReceiveLoadDriverTokenHandle(const std::wstring &go_name,
+                                  const std::wstring &shm_name,
+                                  DWORD timeout_ms,
+                                  fstest::core::UniqueHandle *token_out) {
+  fstest::core::UniqueHandle go_ev(
+      ::OpenEventW(SYNCHRONIZE, FALSE, go_name.c_str()));
+  fstest::core::UniqueHandle shm(
+      ::OpenFileMappingW(FILE_MAP_READ, FALSE, shm_name.c_str()));
+  if (!go_ev.valid() || !shm.valid()) {
+    std::fprintf(stderr, "[load-driver-primary-probe] open IPC err=%lu\n",
+                 ::GetLastError());
+    return false;
+  }
+  UniqueMappedView view(::MapViewOfFile(shm.get(), FILE_MAP_READ, 0, 0,
+                                        sizeof(LoadDriverProbeShared)));
+  if (view == nullptr ||
+      ::WaitForSingleObject(go_ev.get(), timeout_ms) != WAIT_OBJECT_0) {
+    std::fprintf(stderr, "[load-driver-primary-probe] map/wait IPC failed\n");
+    return false;
+  }
+  const ULONG64 raw =
+      static_cast<const LoadDriverProbeShared *>(view.get())->token_handle;
+  if (raw == 0u) {
+    return false;
+  }
+  token_out->reset(reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(raw)));
+  return token_out->valid();
+}
+
+int RunLoadDriverPrimaryProbeHelper(const std::vector<std::wstring> &args) {
+  std::wstring mount_point;
+  std::wstring go_name;
+  std::wstring shm_name;
+  if (!GetHelperArgValue(args, L"mount-point", &mount_point) ||
+      !GetHelperArgValue(args, L"go-event", &go_name) ||
+      !GetHelperArgValue(args, L"shm-name", &shm_name)) {
+    return 10;
+  }
+  const DWORD timeout_ms = ParseHelperTimeoutMs(args, /*fallback_ms=*/15000);
+  // Receive the parent-duplicated TOKEN_ADJUST_PRIVILEGES handle to this
+  // process's live primary token before mounting (CreateProcessAsUserW assigns
+  // a token whose default DACL omits the non-admin user SID under an elevated
+  // non-SYSTEM parent, so self OpenProcessToken returns ERROR_ACCESS_DENIED).
+  fstest::core::UniqueHandle self_tok;
+  if (!ReceiveLoadDriverTokenHandle(go_name, shm_name, timeout_ms, &self_tok)) {
+    return 15;
+  }
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  if (!global.ok()) {
+    std::fprintf(stderr, "[load-driver-primary-probe] open global err=%lu\n",
+                 global.error);
+    return 11;
+  }
+  RawEventStartParams params;
+  params.flags = DOKAN_EVENT_CURRENT_SESSION;
+  params.mount_point = mount_point;
+  const std::vector<uint8_t> start_buf = PackEventStart(params);
+  EVENT_DRIVER_INFO info{};
+  const FsctlOutcome start_out =
+      SendFsctlBounded(global.value->get(), FSCTL_EVENT_START, start_buf.data(),
+                       static_cast<ULONG>(start_buf.size()), &info,
+                       static_cast<ULONG>(sizeof(info)), timeout_ms);
+  if (start_out.timed_out || !start_out.ok() || info.Status != DOKAN_MOUNTED) {
+    std::fprintf(
+        stderr, "[load-driver-primary-probe] start failed status=%s ds=%lu\n",
+        fstest::core::FormatNtStatus(start_out.status).c_str(), info.Status);
+    return 12;
+  }
+  const std::wstring dev_name =
+      ExtractFixedWideStr(info.DeviceName, std::size(info.DeviceName));
+  auto disk = OpenNtObject(KernelDeviceToNtPath(dev_name),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  if (!disk.ok()) {
+    std::fprintf(stderr, "[load-driver-primary-probe] open disk failed %s\n",
+                 fstest::core::FormatNtStatus(disk.status).c_str());
+    return 13;
+  }
+
+  // With SeLoadDriverPrivilege enabled, the non-admin primary token is not
+  // cached in MatchesCachedMountAuth and succeeds via the slow path.
+  VOLUME_METRICS metrics{};
+  const FsctlOutcome ok_metrics = SendFsctlBounded(
+      disk.value->get(), FSCTL_GET_VOLUME_METRICS, nullptr, 0, &metrics,
+      static_cast<ULONG>(sizeof(metrics)), timeout_ms);
+  if (ok_metrics.timed_out || ok_metrics.status != STATUS_SUCCESS) {
+    std::fprintf(stderr, "[load-driver-primary-probe] metrics(on)=%s\n",
+                 fstest::core::FormatNtStatus(ok_metrics.status).c_str());
+    static_cast<void>(SendFsctlBounded(disk.value->get(), FSCTL_EVENT_RELEASE,
+                                       nullptr, 0, nullptr, 0, timeout_ms));
+    return 14;
+  }
+
+  std::string err;
+  if (!SetTokenPrivilegeState(self_tok.get(), SE_LOAD_DRIVER_NAME,
+                              /*enable=*/false, &err)) {
+    std::fprintf(stderr, "[load-driver-primary-probe] disable priv: %s\n",
+                 err.c_str());
+    return 16;
+  }
+
+  // Once SeLoadDriverPrivilege is disabled, TokenUser == OwnerSid must not
+  // authorize the non-admin primary token on a RequiresPrivilegedCaller mount.
+  const FsctlOutcome denied_metrics = SendFsctlBounded(
+      disk.value->get(), FSCTL_GET_VOLUME_METRICS, nullptr, 0, &metrics,
+      static_cast<ULONG>(sizeof(metrics)), timeout_ms);
+  const FsctlOutcome denied_rel =
+      SendFsctlBounded(disk.value->get(), FSCTL_EVENT_RELEASE, nullptr, 0,
+                       nullptr, 0, timeout_ms);
+
+  const bool reenabled = SetTokenPrivilegeState(
+      self_tok.get(), SE_LOAD_DRIVER_NAME, /*enable=*/true, &err);
+  FsctlOutcome rel_out{};
+  if (reenabled) {
+    rel_out = SendFsctlBounded(disk.value->get(), FSCTL_EVENT_RELEASE, nullptr,
+                               0, nullptr, 0, timeout_ms);
+  }
+  if (denied_metrics.timed_out ||
+      denied_metrics.status != STATUS_ACCESS_DENIED || denied_rel.timed_out ||
+      denied_rel.status != STATUS_ACCESS_DENIED) {
+    std::fprintf(stderr,
+                 "[load-driver-primary-probe] metrics(off)=%s rel(off)=%s\n",
+                 fstest::core::FormatNtStatus(denied_metrics.status).c_str(),
+                 fstest::core::FormatNtStatus(denied_rel.status).c_str());
+    return 17;
+  }
+  if (!reenabled || rel_out.timed_out || rel_out.status != STATUS_SUCCESS) {
+    std::fprintf(stderr, "[load-driver-primary-probe] release(on)=%s (%s)\n",
+                 fstest::core::FormatNtStatus(rel_out.status).c_str(),
+                 err.c_str());
+    return 18;
+  }
+  return 0;
+}
+
+const ScopedHelperRegistration kRegisterLoadDriverPrimaryProbe(
+    L"load-driver-primary-probe", &RunLoadDriverPrimaryProbeHelper);
+
+void RunLoadDriverPrimaryProbe(HANDLE global, HANDLE load_driver_tok,
+                               const std::wstring &mp, DWORD timeout_ms) {
+  std::vector<uint8_t> user_sid;
+  ASSERT_TRUE(QueryTokenUserSidBytes(load_driver_tok, &user_sid));
+  std::wstring sddl;
+  std::string error;
+  ASSERT_TRUE(BuildUserIpcSddl(user_sid, &sddl, &error)) << error;
+  fstest::core::Win32Result<fstest::core::UniqueLocalMem<void>> sd;
+  SECURITY_ATTRIBUTES sa{};
+  ASSERT_TRUE(BuildSharedIpcSecurityAttributes(sddl.c_str(), &sd, &sa, &error))
+      << error;
+
+  const std::wstring go_name = MakeUniqueKernelObjectName(L"ld_go");
+  const std::wstring shm_name = MakeUniqueKernelObjectName(L"ld_shm");
+  fstest::core::UniqueHandle go_ev(
+      ::CreateEventW(&sa, TRUE, FALSE, go_name.c_str()));
+  fstest::core::UniqueHandle shm(::CreateFileMappingW(
+      INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0,
+      static_cast<DWORD>(sizeof(LoadDriverProbeShared)), shm_name.c_str()));
+  ASSERT_TRUE(go_ev.valid() && shm.valid());
+  UniqueMappedView view(::MapViewOfFile(shm.get(),
+                                        FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+                                        sizeof(LoadDriverProbeShared)));
+  ASSERT_NE(view, nullptr);
+  auto *shared = static_cast<LoadDriverProbeShared *>(view.get());
+  shared->token_handle = 0u;
+
+  ChildHelperProcess child;
+  ASSERT_TRUE(child.Launch(L"load-driver-primary-probe",
+                           {L"--mount-point=" + mp, L"--go-event=" + go_name,
+                            L"--shm-name=" + shm_name,
+                            L"--timeout-ms=" + std::to_wstring(timeout_ms)},
+                           &error, load_driver_tok))
+      << error;
+
+  fstest::core::UniqueHandle child_tok;
+  ASSERT_NE(::OpenProcessToken(child.process_handle(),
+                               TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                               child_tok.put()),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  HANDLE remote_tok = nullptr;
+  ASSERT_NE(::DuplicateHandle(::GetCurrentProcess(), child_tok.get(),
+                              child.process_handle(), &remote_tok, 0, FALSE,
+                              DUPLICATE_SAME_ACCESS),
+            FALSE)
+      << fstest::core::FormatWin32Error(::GetLastError());
+  shared->token_handle =
+      static_cast<ULONG64>(reinterpret_cast<ULONG_PTR>(remote_tok));
+  ::SetEvent(go_ev.get());
+
+  DWORD exit_code = 1u;
+  const bool waited = child.Wait(timeout_ms + 5000u, &exit_code);
+  if (!waited) {
+    static_cast<void>(child.Terminate(1u, 5000u));
+  }
+  EXPECT_TRUE(waited);
+  EXPECT_EQ(exit_code, 0u);
+  if (!waited || exit_code != 0u) {
+    static_cast<void>(ReleaseMountByNameRaw(global, mp, timeout_ms));
+  }
+}
+
+void VerifyElevatedUserOwnerCleanupIsolation(
+    const std::shared_ptr<fstest::core::UniqueHandle> &global,
+    HANDLE elev_user_owner, HANDLE filtered_admin, DWORD timeout_ms) {
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring dos_name = std::wstring(1u, slot.drive_letter()) + L":";
+
+  std::wstring target;
+  ASSERT_NO_FATAL_FAILURE(RecordFailedSessionMountDeleteAsToken(
+      "elev_user_owner_cleanup_mount", global, elev_user_owner, slot, dos_name,
+      timeout_ms, &target));
+  ScopedSessionDosLink stale(dos_name, target);
+  DWORD link_err = ERROR_SUCCESS;
+  ASSERT_TRUE(stale.Create(&link_err))
+      << fstest::core::FormatWin32Error(link_err);
+
+  ExpectMountpointCleanupStatus("filtered_admin_vs_elev_user_owner", global,
+                                filtered_admin, /*is_primary=*/true,
+                                STATUS_SUCCESS, timeout_ms);
+  EXPECT_EQ(CheckDosLinkTarget(dos_name, target), DosTargetCheck::kMatches);
+
+  ExpectMountpointCleanupStatus("elev_user_owner_cleanup", global,
+                                elev_user_owner, /*is_primary=*/true,
+                                STATUS_SUCCESS, timeout_ms);
+  DWORD query_err = ERROR_SUCCESS;
+  EXPECT_FALSE(QueryDosDeviceFirstTarget(dos_name, nullptr, &query_err));
+  EXPECT_EQ(query_err, static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+  slot_guard.Disarm();
+}
+
+void VerifyNonAdminLoadDriverMountIsolation(
+    const std::shared_ptr<fstest::core::UniqueHandle> &global,
+    HANDLE filtered_admin, bool has_optional, DWORD timeout_ms) {
+  std::string error;
+  fstest::core::UniqueHandle load_driver_tok;
+  ASSERT_TRUE(CreateNonAdminLoadDriverToken(&load_driver_tok, &error)) << error;
+
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  EVENT_DRIVER_INFO info{};
+  ASSERT_NO_FATAL_FAILURE(StartRawMountAsToken(
+      "non_admin_load_driver_mount", global, load_driver_tok.get(),
+      slot.mount_point(), DOKAN_EVENT_CURRENT_SESSION, has_optional, timeout_ms,
+      &info));
+  const std::wstring dev_name =
+      ExtractFixedWideStr(info.DeviceName, std::size(info.DeviceName));
+  ScopedRawDeviceRelease rel_guard;
+  rel_guard.Arm(dev_name, timeout_ms);
+
+  auto disk = OpenNtObject(KernelDeviceToNtPath(dev_name),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+  auto pre_disk =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*disk.value));
+  const std::wstring mp = slot.mount_point();
+
+  RunImpersonatedCheck(
+      "filtered_admin_vs_load_driver", filtered_admin, /*is_primary=*/true,
+      timeout_ms, [global, pre_disk, mp, timeout_ms](std::string *detail_out) {
+        VOLUME_METRICS metrics{};
+        AppendFsctlMismatch(
+            detail_out, "FSCTL_GET_VOLUME_METRICS",
+            SendFsctlBounded(pre_disk->get(), FSCTL_GET_VOLUME_METRICS, nullptr,
+                             0, &metrics, static_cast<ULONG>(sizeof(metrics)),
+                             timeout_ms));
+        std::string rel_detail;
+        if (!VerifyReleaseDeniedOnHandles(global->get(), pre_disk->get(), mp,
+                                          timeout_ms, &rel_detail)) {
+          *detail_out += (detail_out->empty() ? "" : "; ") + rel_detail;
+        }
+        return detail_out->empty();
+      });
+
+  ReleaseRawMountAsToken("non_admin_load_driver_release", load_driver_tok.get(),
+                         pre_disk, /*check_metrics_first=*/true, timeout_ms,
+                         &rel_guard);
+  pre_disk.reset();
+  ASSERT_TRUE(WaitForRawMountGone(mp, has_optional, timeout_ms));
+
+  // Also exercise a non-impersonating child whose primary token holds
+  // SeLoadDriverPrivilege without BUILTIN\Administrators, verifying
+  // IsPrimaryTokenAuthorizedForOwner declines to cache it as an owner match.
+  RunLoadDriverPrimaryProbe(global->get(), load_driver_tok.get(), mp,
+                            timeout_ms);
+  if (WaitForRawMountGone(mp, has_optional, timeout_ms)) {
+    slot_guard.Disarm();
+  }
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     PrivilegedMountWithUserSidOwnerRejectsFilteredAdmin) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto pre_global =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+  bool has_optional = false;
+  std::string error;
+  ASSERT_TRUE(ProbeHasOptionalFsctls(pre_global->get(), timeout_ms,
+                                     &has_optional, &error))
+      << error;
+
+  fstest::core::UniqueHandle elev_user_owner;
+  ASSERT_TRUE(CreateElevatedUserOwnerToken(&elev_user_owner, &error)) << error;
+  fstest::core::UniqueHandle filtered_admin;
+  ASSERT_TRUE(
+      CreateFilteredAdminTokenWithIl(L"S-1-16-8192", &filtered_admin, &error))
+      << error;
+
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring mp = slot.mount_point();
+
+  EVENT_DRIVER_INFO info{};
+  ASSERT_NO_FATAL_FAILURE(StartRawMountAsToken(
+      "elev_user_owner_mount", pre_global, elev_user_owner.get(), mp,
+      /*flags=*/0, has_optional, timeout_ms, &info));
+  const std::wstring dev_name =
+      ExtractFixedWideStr(info.DeviceName, std::size(info.DeviceName));
+  ScopedRawDeviceRelease rel_guard;
+  rel_guard.Arm(dev_name, timeout_ms);
+
+  auto disk = OpenNtObject(KernelDeviceToNtPath(dev_name),
+                           FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+  auto pre_disk =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*disk.value));
+
+  auto unreleased_dev = std::make_shared<std::wstring>();
+  auto has_unreleased_dev = std::make_shared<std::atomic<bool>>(false);
+  const DWORD replace_join_ms = ImpersonatedStartJoinTimeoutMs(
+      timeout_ms <= 150000u ? timeout_ms * 2u : 300000u);
+  RunImpersonatedCheck(
+      "filtered_admin_vs_elev_user_owner", filtered_admin.get(),
+      /*is_primary=*/true, replace_join_ms,
+      [pre_global, pre_disk, mp, has_optional, timeout_ms, unreleased_dev,
+       has_unreleased_dev](std::string *detail_out) {
+        std::string failures;
+        std::string rel_detail;
+        if (!VerifyReleaseDeniedOnHandles(pre_global->get(), pre_disk->get(),
+                                          mp, timeout_ms, &rel_detail)) {
+          failures += rel_detail + "; ";
+        }
+        std::string disk_detail;
+        if (!VerifyDiskControlFsctlsDeniedForBuild(
+                pre_disk->get(), has_optional, timeout_ms, &disk_detail)) {
+          failures += disk_detail + "; ";
+        }
+        std::string replace_detail;
+        if (!VerifyReplaceMountLeavesOldDrive(
+                pre_global->get(), mp, has_optional, timeout_ms,
+                unreleased_dev.get(), &replace_detail)) {
+          failures += replace_detail + "; ";
+        }
+        if (!unreleased_dev->empty()) {
+          has_unreleased_dev->store(true, std::memory_order_release);
+        }
+        *detail_out = std::move(failures);
+        return detail_out->empty();
+      });
+  if (has_unreleased_dev->load(std::memory_order_acquire)) {
+    static_cast<void>(ReleaseRawMountByDeviceName(*unreleased_dev, timeout_ms));
+  }
+
+  ReleaseRawMountAsToken("elev_user_owner_release", elev_user_owner.get(),
+                         pre_disk, /*check_metrics_first=*/true, timeout_ms,
+                         &rel_guard);
+  pre_disk.reset();
+  if (WaitForRawMountGone(mp, has_optional, timeout_ms)) {
+    slot_guard.Disarm();
+  }
+
+  if (has_optional) {
+    VerifyElevatedUserOwnerCleanupIsolation(pre_global, elev_user_owner.get(),
+                                            filtered_admin.get(), timeout_ms);
+  }
+  VerifyNonAdminLoadDriverMountIsolation(pre_global, filtered_admin.get(),
+                                         has_optional, timeout_ms);
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     SandboxedEventReleaseAndStartFailBeforeLookupAndParse) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto pre_global =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+  bool has_optional = false;
+  std::string error;
+  ASSERT_TRUE(ProbeHasOptionalFsctls(pre_global->get(), timeout_ms,
+                                     &has_optional, &error))
+      << error;
+
+  MountSlot present_slot;
+  MountSlot absent_slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&present_slot, &error)) << error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&absent_slot, &error)) << error;
+  SlotAbandonGuard present_guard(&present_slot);
+  SlotAbandonGuard absent_guard(&absent_slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(present_slot.mount_point(),
+                            DOKAN_EVENT_CURRENT_SESSION,
+                            /*gc_interval_ms=*/0, timeout_ms, &error))
+      << error;
+  const std::wstring present_mp = present_slot.mount_point();
+  const std::wstring absent_mp = absent_slot.mount_point();
+  const std::wstring long_mp = L"C:\\" + std::wstring(512u, L'X');
+
+  constexpr wchar_t kOddMp[] = L"C:\\mnt\\dok";
+  constexpr size_t kOddHeader =
+      offsetof(DOKAN_UNICODE_STRING_INTERMEDIATE, Buffer);
+  std::vector<uint8_t> odd_buf(kOddHeader + sizeof(kOddMp), 0u);
+  auto *odd_str =
+      reinterpret_cast<PDOKAN_UNICODE_STRING_INTERMEDIATE>(odd_buf.data());
+  odd_str->Length = 9u;
+  odd_str->MaximumLength = static_cast<USHORT>(sizeof(kOddMp));
+  std::memcpy(odd_buf.data() + kOddHeader, kOddMp, sizeof(kOddMp));
+
+  RawEventStartParams base_params;
+  base_params.flags = DOKAN_EVENT_CURRENT_SESSION;
+  base_params.mount_point = absent_mp;
+  std::vector<uint8_t> zero_size_buf = PackEventStart(base_params);
+  reinterpret_cast<PEVENT_START>(zero_size_buf.data())->StructSize = 0u;
+
+  std::vector<uint8_t> oob_slice_buf = PackEventStart(base_params);
+  auto *oob_hdr = reinterpret_cast<PEVENT_START>(oob_slice_buf.data());
+  oob_hdr->MountPointOffset = static_cast<ULONG>(oob_slice_buf.size());
+  oob_hdr->MountPointLength = 6u;
+
+  RawEventStartParams bad_ver_params = base_params;
+  bad_ver_params.user_version = static_cast<ULONG>(DOKAN_DRIVER_VERSION) + 1u;
+  const std::vector<uint8_t> bad_ver_buf = PackEventStart(bad_ver_params);
+
+  // Unsandboxed positive controls confirm these inputs reach lookup, framing,
+  // and Tier 2 version negotiation.
+  const FsctlOutcome ctrl_absent =
+      ReleaseMountByNameRaw(pre_global->get(), absent_mp, timeout_ms);
+  ASSERT_FALSE(ctrl_absent.timed_out);
+  ASSERT_EQ(ctrl_absent.status, STATUS_BUFFER_TOO_SMALL)
+      << fstest::core::FormatNtStatus(ctrl_absent.status);
+  const FsctlOutcome ctrl_odd = SendFsctlBounded(
+      pre_global->get(), FSCTL_EVENT_RELEASE, odd_buf.data(),
+      static_cast<ULONG>(odd_buf.size()), nullptr, 0, timeout_ms);
+  ASSERT_FALSE(ctrl_odd.timed_out);
+  ASSERT_EQ(ctrl_odd.status, STATUS_BUFFER_OVERFLOW)
+      << fstest::core::FormatNtStatus(ctrl_odd.status);
+
+  const std::vector<uint8_t> empty_start_buf;
+  EVENT_DRIVER_INFO ctrl_info{};
+  const FsctlOutcome ctrl_empty = SendFsctlBounded(
+      pre_global->get(), FSCTL_EVENT_START, nullptr, 0, &ctrl_info,
+      static_cast<ULONG>(sizeof(ctrl_info)), timeout_ms);
+  ASSERT_EQ(ctrl_empty.status, STATUS_BUFFER_TOO_SMALL);
+  const FsctlOutcome ctrl_zero = SendFsctlBounded(
+      pre_global->get(), FSCTL_EVENT_START, zero_size_buf.data(),
+      static_cast<ULONG>(zero_size_buf.size()), &ctrl_info,
+      static_cast<ULONG>(sizeof(ctrl_info)), timeout_ms);
+  ASSERT_EQ(ctrl_zero.status, STATUS_INVALID_PARAMETER);
+  const FsctlOutcome ctrl_oob = SendFsctlBounded(
+      pre_global->get(), FSCTL_EVENT_START, oob_slice_buf.data(),
+      static_cast<ULONG>(oob_slice_buf.size()), &ctrl_info,
+      static_cast<ULONG>(sizeof(ctrl_info)), timeout_ms);
+  ASSERT_EQ(ctrl_oob.status, STATUS_INVALID_PARAMETER);
+  const FsctlOutcome ctrl_ver =
+      SendFsctlBounded(pre_global->get(), FSCTL_EVENT_START, bad_ver_buf.data(),
+                       static_cast<ULONG>(bad_ver_buf.size()), &ctrl_info,
+                       static_cast<ULONG>(sizeof(ctrl_info)), timeout_ms);
+  ASSERT_EQ(ctrl_ver.status, STATUS_SUCCESS);
+  ASSERT_EQ(ctrl_ver.information, sizeof(EVENT_DRIVER_INFO));
+  ASSERT_EQ(ctrl_info.Status, static_cast<ULONG>(DOKAN_START_FAILED));
+  ASSERT_EQ(ctrl_info.DetailStatus, STATUS_REVISION_MISMATCH);
+
+  ASSERT_NO_FATAL_FAILURE(RunSandboxedTokenMatrix([&](const char *label,
+                                                      HANDLE token,
+                                                      bool is_primary, bool) {
+    auto unexpected_mu = std::make_shared<std::mutex>();
+    auto unexpected_devs = std::make_shared<std::vector<std::wstring>>();
+    RunImpersonatedCheck(
+        label, token, is_primary, ImpersonatedStartJoinTimeoutMs(timeout_ms),
+        [pre_global, present_mp, absent_mp, long_mp, odd_buf, empty_start_buf,
+         zero_size_buf, oob_slice_buf, bad_ver_buf, timeout_ms, unexpected_mu,
+         unexpected_devs](std::string *detail_out) {
+          std::string failures;
+          auto check_rel = [&](const char *tag, const FsctlOutcome &out) {
+            AppendFsctlMismatch(&failures, tag, out);
+            if (out.information != 0u) {
+              failures += std::string("; ") + tag +
+                          " info=" + std::to_string(out.information);
+            }
+          };
+          check_rel(
+              "release_present",
+              ReleaseMountByNameRaw(pre_global->get(), present_mp, timeout_ms));
+          check_rel(
+              "release_absent",
+              ReleaseMountByNameRaw(pre_global->get(), absent_mp, timeout_ms));
+          check_rel("release_long", ReleaseMountByNameRaw(pre_global->get(),
+                                                          long_mp, timeout_ms));
+          check_rel("release_odd",
+                    SendFsctlBounded(pre_global->get(), FSCTL_EVENT_RELEASE,
+                                     odd_buf.data(),
+                                     static_cast<ULONG>(odd_buf.size()),
+                                     nullptr, 0, timeout_ms));
+          const std::array<
+              std::pair<const char *, const std::vector<uint8_t> *>, 4>
+              start_cases = {{
+                  {"start_undersized", &empty_start_buf},
+                  {"start_zero_struct_size", &zero_size_buf},
+                  {"start_oob_slice", &oob_slice_buf},
+                  {"start_bad_version", &bad_ver_buf},
+              }};
+          for (const auto &[tag, buf] : start_cases) {
+            EVENT_DRIVER_INFO info{};
+            bool mounted = false;
+            std::string d;
+            if (!SendPoisonedEventStartExpectDenied(
+                    pre_global->get(), *buf, timeout_ms, &info, &mounted, &d)) {
+              failures += std::string("; ") + tag + ": " + d;
+            }
+            if (mounted) {
+              std::lock_guard<std::mutex> lock(*unexpected_mu);
+              unexpected_devs->push_back(ExtractFixedWideStr(
+                  info.DeviceName, std::size(info.DeviceName)));
+            }
+          }
+          *detail_out = std::move(failures);
+          return detail_out->empty();
+        });
+    std::vector<std::wstring> devs_to_release;
+    {
+      std::lock_guard<std::mutex> lock(*unexpected_mu);
+      devs_to_release = *unexpected_devs;
+    }
+    for (const std::wstring &dev : devs_to_release) {
+      static_cast<void>(ReleaseRawMountByDeviceName(dev, timeout_ms));
+    }
+  }));
+
+  EXPECT_TRUE(session.Release(timeout_ms));
+  if (WaitForRawMountGone(present_mp, has_optional, timeout_ms)) {
+    present_guard.Disarm();
+  }
+  if (WaitForRawMountGone(absent_mp, has_optional, timeout_ms)) {
+    absent_guard.Disarm();
+  }
 }
 
 TEST(IoctlSecurityAndBoundsSuite, NotifyPathRejectedOnRegularFileHandle) {
@@ -14518,6 +16711,415 @@ TEST(IoctlSecurityAndBoundsSuite,
   global_guard.Disarm();
 }
 
+bool CreateFilteredImpersonationFromPid(DWORD parent_pid,
+                                        fstest::core::UniqueHandle *imp_out,
+                                        std::string *error_out) {
+  fstest::core::UniqueHandle proc(
+      ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, parent_pid));
+  if (!proc.valid()) {
+    *error_out = "OpenProcess(parent) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle parent_tok;
+  if (::OpenProcessToken(proc.get(), TOKEN_DUPLICATE | TOKEN_QUERY,
+                         parent_tok.put()) == FALSE) {
+    *error_out = "OpenProcessToken(parent) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  std::vector<uint8_t> admin_sid;
+  if (!MakeWellKnownSidBytes(WinBuiltinAdministratorsSid, &admin_sid)) {
+    *error_out = "CreateWellKnownSid(Administrators) failed";
+    return false;
+  }
+  SID_AND_ATTRIBUTES deny_sids[1] = {{admin_sid.data(), 0u}};
+  HANDLE raw = nullptr;
+  if (::CreateRestrictedToken(parent_tok.get(), DISABLE_MAX_PRIVILEGE, 1u,
+                              deny_sids, 0u, nullptr, 0u, nullptr,
+                              &raw) == FALSE) {
+    *error_out = "CreateRestrictedToken(parent) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle filtered(raw);
+  fstest::core::UniqueHandle imp;
+  if (::DuplicateTokenEx(filtered.get(), TOKEN_IMPERSONATE | TOKEN_QUERY,
+                         nullptr, SecurityImpersonation, TokenImpersonation,
+                         imp.put()) == FALSE) {
+    *error_out = "DuplicateTokenEx(parent filtered) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  bool is_admin = true;
+  if (!IsTokenAdminMember(imp.get(), /*is_primary=*/false, &is_admin,
+                          error_out)) {
+    return false;
+  }
+  if (is_admin) {
+    *error_out = "filtered parent token unexpectedly retained admin membership";
+    return false;
+  }
+  *imp_out = std::move(imp);
+  return true;
+}
+
+bool ExecuteCrossSessionReleaseProbe(DWORD parent_pid, DWORD cur_session_id,
+                                     const std::wstring &disk_nt,
+                                     const std::wstring &mount_point,
+                                     bool has_optional, DWORD timeout_ms,
+                                     std::string *error_out) {
+  DWORD my_session = 0u;
+  if (::ProcessIdToSessionId(::GetCurrentProcessId(), &my_session) == FALSE ||
+      my_session == cur_session_id) {
+    *error_out = "probe did not run in a distinct session";
+    return false;
+  }
+  fstest::core::UniqueHandle filtered_imp;
+  if (!CreateFilteredImpersonationFromPid(parent_pid, &filtered_imp,
+                                          error_out)) {
+    return false;
+  }
+  auto disk = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  if (!disk.ok()) {
+    *error_out = "OpenNtObject(disk) failed: " +
+                 fstest::core::FormatNtStatus(disk.status);
+    return false;
+  }
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  if (!global.ok()) {
+    *error_out = "OpenGlobalControlDevice failed: " +
+                 fstest::core::FormatWin32Error(global.error);
+    return false;
+  }
+
+  ScopedThreadImpersonation imp;
+  if (!imp.Impersonate(filtered_imp.get(), error_out)) {
+    return false;
+  }
+  HANDLE thread_raw = nullptr;
+  if (::OpenThreadToken(::GetCurrentThread(), TOKEN_QUERY,
+                        /*OpenAsSelf=*/TRUE, &thread_raw) == FALSE) {
+    *error_out = "OpenThreadToken failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  fstest::core::UniqueHandle thread_tok(thread_raw);
+  SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
+  DWORD returned = 0u;
+  if (::GetTokenInformation(thread_tok.get(), TokenImpersonationLevel, &level,
+                            static_cast<DWORD>(sizeof(level)),
+                            &returned) == FALSE ||
+      level != SecurityImpersonation) {
+    *error_out = "impersonation level was not SecurityImpersonation";
+    return false;
+  }
+
+  std::string failures;
+  VOLUME_METRICS metrics{};
+  AppendFsctlMismatch(
+      &failures, "cross_session_metrics",
+      SendFsctlBounded(disk.value->get(), FSCTL_GET_VOLUME_METRICS, nullptr, 0,
+                       &metrics, static_cast<ULONG>(sizeof(metrics)),
+                       timeout_ms));
+  AppendFsctlMismatch(&failures, "cross_session_release",
+                      SendFsctlBounded(disk.value->get(), FSCTL_EVENT_RELEASE,
+                                       nullptr, 0, nullptr, 0, timeout_ms));
+  std::wstring unreleased_dev;
+  std::string replace_detail;
+  if (!VerifyReplaceMountLeavesOldDrive(global.value->get(), mount_point,
+                                        has_optional, timeout_ms,
+                                        &unreleased_dev, &replace_detail)) {
+    failures += (failures.empty() ? "" : "; ") + replace_detail;
+  }
+  imp.Revert();
+
+  if (!unreleased_dev.empty()) {
+    static_cast<void>(ReleaseRawMountByDeviceName(unreleased_dev, timeout_ms));
+  }
+
+  // Positive control: privileged SYSTEM caller in the other session can still
+  // query the per-session mount.
+  AppendFsctlMismatch(
+      &failures, "cross_session_system_metrics",
+      SendFsctlBounded(disk.value->get(), FSCTL_GET_VOLUME_METRICS, nullptr, 0,
+                       &metrics, static_cast<ULONG>(sizeof(metrics)),
+                       timeout_ms),
+      STATUS_SUCCESS);
+  if (!failures.empty()) {
+    *error_out = std::move(failures);
+    return false;
+  }
+  return true;
+}
+
+bool LaunchCrossSessionReleaseChild(DWORD other_session_id,
+                                    const std::vector<std::wstring> &base_args,
+                                    const std::wstring &child_result_file,
+                                    DWORD timeout_ms, std::string *error_out) {
+  fstest::core::UniqueHandle base;
+  fstest::core::UniqueHandle priv_other;
+  if (::OpenProcessToken(::GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY,
+                         base.put()) == FALSE ||
+      ::DuplicateTokenEx(base.get(),
+                         TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY |
+                             TOKEN_ADJUST_SESSIONID | TOKEN_ADJUST_DEFAULT,
+                         nullptr, SecurityImpersonation, TokenPrimary,
+                         priv_other.put()) == FALSE) {
+    *error_out = "DuplicateTokenEx(cross-session) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  if (::SetTokenInformation(priv_other.get(), TokenSessionId, &other_session_id,
+                            static_cast<DWORD>(sizeof(other_session_id))) ==
+      FALSE) {
+    *error_out = "SetTokenInformation(TokenSessionId) failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  std::vector<std::wstring> args = base_args;
+  args.push_back(L"--timeout-ms=" + std::to_wstring(timeout_ms));
+  if (!child_result_file.empty()) {
+    args.push_back(L"--result-file=" + child_result_file);
+  }
+  ChildHelperProcess child;
+  std::string launch_err;
+  if (!child.Launch(L"cross-session-release-probe", args, &launch_err,
+                    priv_other.get())) {
+    *error_out = "cross-session Launch failed: " + launch_err;
+    return false;
+  }
+  DWORD exit_code = 1u;
+  const bool waited = child.Wait(timeout_ms + 5000u, &exit_code);
+  if (!waited) {
+    static_cast<void>(child.Terminate(1u, 5000u));
+  }
+  std::string content;
+  if (!child_result_file.empty()) {
+    content = WaitForHelperResultLine(child_result_file, 1000u);
+    ::DeleteFileW(child_result_file.c_str());
+  }
+  if (!waited || exit_code != 0u ||
+      (!child_result_file.empty() && content.rfind("OK", 0) != 0)) {
+    *error_out =
+        "cross-session child waited=" + std::to_string(waited ? 1 : 0) +
+        " exit_code=" + std::to_string(exit_code) + " result='" + content + "'";
+    return false;
+  }
+  return true;
+}
+
+bool ParseDecimalDword(const std::wstring &text, DWORD *value_out) {
+  wchar_t *end = nullptr;
+  const unsigned long val = std::wcstoul(text.c_str(), &end, 10);
+  if (end == text.c_str() || *end != L'\0') {
+    return false;
+  }
+  *value_out = static_cast<DWORD>(val);
+  return true;
+}
+
+int RunCrossSessionReleaseProbeHelper(const std::vector<std::wstring> &args) {
+  std::wstring pid_str;
+  std::wstring cur_str;
+  std::wstring other_str;
+  std::wstring disk_nt;
+  std::wstring drive_str;
+  std::wstring opt_str;
+  std::wstring result_file;
+  if (!GetHelperArgValue(args, L"parent-pid", &pid_str) ||
+      !GetHelperArgValue(args, L"cur-session", &cur_str) ||
+      !GetHelperArgValue(args, L"other-session", &other_str) ||
+      !GetHelperArgValue(args, L"disk-device", &disk_nt) ||
+      !GetHelperArgValue(args, L"drive-letter", &drive_str) ||
+      !GetHelperArgValue(args, L"has-optional", &opt_str)) {
+    return 10;
+  }
+  (void)GetHelperArgValue(args, L"result-file", &result_file);
+  const DWORD timeout_ms = ParseHelperTimeoutMs(args, /*fallback_ms=*/15000);
+  auto finish = [&](int code, const std::string &msg) {
+    WriteHelperResultFile(result_file,
+                          (code == 0 ? "OK\n" : "ERR:" + msg + "\n"));
+    return code;
+  };
+
+  DWORD parent_pid = 0u;
+  DWORD cur_session = 0u;
+  DWORD other_session = 0u;
+  if (!ParseDecimalDword(pid_str, &parent_pid) ||
+      !ParseDecimalDword(cur_str, &cur_session) ||
+      !ParseDecimalDword(other_str, &other_session) ||
+      cur_session == other_session || drive_str.size() != 1u ||
+      (opt_str != L"0" && opt_str != L"1")) {
+    return finish(11, "invalid arguments");
+  }
+  DWORD my_session = 0u;
+  if (::ProcessIdToSessionId(::GetCurrentProcessId(), &my_session) == FALSE) {
+    return finish(12, "ProcessIdToSessionId failed");
+  }
+  std::string err;
+  if (my_session == other_session) {
+    const std::wstring mount_point = drive_str + L":\\";
+    if (!ExecuteCrossSessionReleaseProbe(parent_pid, cur_session, disk_nt,
+                                         mount_point, opt_str == L"1",
+                                         timeout_ms, &err)) {
+      return finish(13, err);
+    }
+    return finish(0, "ok");
+  }
+  if (my_session != cur_session) {
+    return finish(14, "unexpected bridge session");
+  }
+  TOKEN_PRIVILEGES prev_tcb{};
+  bool tcb_changed = false;
+  if (!TryEnableCurrentProcessPrivilege(SE_TCB_NAME, &prev_tcb, &tcb_changed)) {
+    return finish(15, "SeTcbPrivilege unavailable in SYSTEM bridge");
+  }
+  const std::vector<std::wstring> base_args = {
+      L"--parent-pid=" + pid_str,      L"--cur-session=" + cur_str,
+      L"--other-session=" + other_str, L"--disk-device=" + disk_nt,
+      L"--drive-letter=" + drive_str,  L"--has-optional=" + opt_str,
+  };
+  const std::wstring child_result =
+      result_file.empty() ? L"" : (result_file + L".child");
+  const DWORD child_timeout_ms = (std::max)(timeout_ms / 2u, DWORD{1000u});
+  if (!LaunchCrossSessionReleaseChild(other_session, base_args, child_result,
+                                      child_timeout_ms, &err)) {
+    return finish(16, err);
+  }
+  return finish(0, "ok");
+}
+
+const ScopedHelperRegistration kRegisterCrossSessionReleaseProbe(
+    L"cross-session-release-probe", &RunCrossSessionReleaseProbeHelper);
+
+// Verifies a non-privileged caller in a different session cannot query,
+// release, or replace another session's CURRENT_SESSION mount even when
+// impersonating the owning user's filtered token.
+TEST(IoctlSecurityAndBoundsSuite,
+     CurrentSessionMountRejectsCrossSessionNonPrivilegedRelease) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto pre_global =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*global.value));
+  bool has_optional = false;
+  std::string error;
+  ASSERT_TRUE(ProbeHasOptionalFsctls(pre_global->get(), timeout_ms,
+                                     &has_optional, &error))
+      << error;
+
+  fstest::core::UniqueHandle filtered_admin;
+  ASSERT_TRUE(
+      CreateFilteredAdminTokenWithIl(L"S-1-16-8192", &filtered_admin, &error))
+      << error;
+  std::vector<uint8_t> user_sid;
+  std::vector<uint8_t> owner_sid;
+  bool is_admin = true;
+  ASSERT_TRUE(QueryTokenUserSidBytes(filtered_admin.get(), &user_sid));
+  ASSERT_TRUE(QueryTokenOwnerSidBytes(filtered_admin.get(), &owner_sid));
+  ASSERT_TRUE(SidBytesEqual(user_sid, owner_sid));
+  ASSERT_TRUE(IsTokenAdminMember(filtered_admin.get(), /*is_primary=*/true,
+                                 &is_admin, &error))
+      << error;
+  ASSERT_FALSE(is_admin);
+
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring mp = slot.mount_point();
+
+  EVENT_DRIVER_INFO info{};
+  ASSERT_NO_FATAL_FAILURE(StartRawMountAsToken(
+      "filtered_admin_session_mount", pre_global, filtered_admin.get(), mp,
+      DOKAN_EVENT_CURRENT_SESSION, has_optional, timeout_ms, &info));
+  const std::wstring dev_name =
+      ExtractFixedWideStr(info.DeviceName, std::size(info.DeviceName));
+  const std::wstring disk_nt = KernelDeviceToNtPath(dev_name);
+  ScopedRawDeviceRelease rel_guard;
+  rel_guard.Arm(dev_name, timeout_ms);
+
+  auto disk = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+  ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+  auto pre_disk =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*disk.value));
+
+  RunImpersonatedCheck(
+      "same_session_owner_metrics", filtered_admin.get(), /*is_primary=*/true,
+      timeout_ms, [pre_disk, timeout_ms](std::string *detail_out) {
+        VOLUME_METRICS metrics{};
+        AppendFsctlMismatch(
+            detail_out, "FSCTL_GET_VOLUME_METRICS",
+            SendFsctlBounded(pre_disk->get(), FSCTL_GET_VOLUME_METRICS, nullptr,
+                             0, &metrics, static_cast<ULONG>(sizeof(metrics)),
+                             timeout_ms),
+            STATUS_SUCCESS);
+        return detail_out->empty();
+      });
+
+  DWORD cur_session_id = 0u;
+  ASSERT_NE(::ProcessIdToSessionId(::GetCurrentProcessId(), &cur_session_id),
+            FALSE);
+  const DWORD other_session_id = (cur_session_id == 0u) ? 1u : 0u;
+  const std::wstring pid_str = std::to_wstring(::GetCurrentProcessId());
+  const std::wstring cur_str = std::to_wstring(cur_session_id);
+  const std::wstring other_str = std::to_wstring(other_session_id);
+  const std::wstring drive_str(1u, slot.drive_letter());
+  const std::wstring opt_str = has_optional ? L"1" : L"0";
+
+  TOKEN_PRIVILEGES prev_tcb{};
+  bool tcb_changed = false;
+  const bool has_tcb =
+      TryEnableCurrentProcessPrivilege(SE_TCB_NAME, &prev_tcb, &tcb_changed);
+  struct TcbRestoreGuard {
+    TOKEN_PRIVILEGES prev;
+    bool changed;
+    ~TcbRestoreGuard() { RestoreCurrentProcessPrivilege(prev, changed); }
+  } tcb_guard{prev_tcb, tcb_changed};
+
+  std::string detail;
+  if (has_tcb) {
+    wchar_t temp_dir[MAX_PATH]{};
+    const DWORD temp_len =
+        ::GetTempPathW(static_cast<DWORD>(std::size(temp_dir)), temp_dir);
+    std::wstring child_result;
+    if (temp_len > 0u && temp_len < std::size(temp_dir)) {
+      child_result = std::wstring(temp_dir, temp_len) + L"dokan_dt_csrel_" +
+                     pid_str + L"_" + std::to_wstring(::GetTickCount64()) +
+                     L".txt";
+    }
+    const std::vector<std::wstring> base_args = {
+        L"--parent-pid=" + pid_str,      L"--cur-session=" + cur_str,
+        L"--other-session=" + other_str, L"--disk-device=" + disk_nt,
+        L"--drive-letter=" + drive_str,  L"--has-optional=" + opt_str,
+    };
+    EXPECT_TRUE(LaunchCrossSessionReleaseChild(
+        other_session_id, base_args, child_result, timeout_ms, &detail))
+        << detail;
+  } else {
+    const DWORD bridge_timeout_ms =
+        timeout_ms <= 150000u ? timeout_ms * 2u : 300000u;
+    const std::wstring bridge_args =
+        L"--parent-pid=" + pid_str + L" --cur-session=" + cur_str +
+        L" --other-session=" + other_str + L" --disk-device=" + disk_nt +
+        L" --drive-letter=" + drive_str + L" --has-optional=" + opt_str;
+    EXPECT_TRUE(RunSession0ScheduledTaskHelper(
+        "S-1-5-18", L"csrel", L"cross-session-release-probe", bridge_args,
+        bridge_timeout_ms, &detail))
+        << detail;
+  }
+
+  ReleaseRawMountAsToken("same_session_owner_release", filtered_admin.get(),
+                         pre_disk, /*check_metrics_first=*/false, timeout_ms,
+                         &rel_guard);
+  pre_disk.reset();
+  if (WaitForRawMountGone(mp, has_optional, timeout_ms)) {
+    slot_guard.Disarm();
+  }
+}
+
 constexpr ULONG64 kPendingReplyIncidentalContext = 1u;
 constexpr ULONG64 kPendingReplyTargetContext = 2u;
 
@@ -17859,8 +20461,6 @@ void ExpectNoNewRedirectorDevices(
         << fstest::core::WideToUtf8(name);
   }
 }
-
-enum class DosSymlinkQueryResult { kFound, kAbsent, kError };
 
 // Queries \??\<dos_name> directly via NtOpenSymbolicLinkObject instead of
 // QueryDosDeviceW. QueryDosDeviceW opens \?? with DIRECTORY_QUERY, which fails

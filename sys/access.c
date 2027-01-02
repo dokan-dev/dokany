@@ -36,9 +36,6 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #ifndef SE_GROUP_OWNER
 #define SE_GROUP_OWNER 0x00000008UL
 #endif
-#ifndef SE_GROUP_USE_FOR_DENY_ONLY
-#define SE_GROUP_USE_FOR_DENY_ONLY 0x00000010UL
-#endif
 #ifndef SE_GROUP_INTEGRITY
 #define SE_GROUP_INTEGRITY 0x00000020UL
 #endif
@@ -192,22 +189,6 @@ static NTSTATUS OpenTokenKernelHandle(_In_ PACCESS_TOKEN Token,
   return STATUS_SUCCESS;
 }
 
-static BOOLEAN IsMandatoryLabelSid(_In_opt_ PSID Sid) {
-  static const SID_IDENTIFIER_AUTHORITY kMandatoryLabelAuthority =
-      SECURITY_MANDATORY_LABEL_AUTHORITY;
-  if (Sid == NULL || !RtlValidSid(Sid)) {
-    return FALSE;
-  }
-  // RtlIdentifierAuthoritySid is declared in ntifs.h but not exported by
-  // ntoskrnl.lib; read IdentifierAuthority from the validated SID_REVISION (1)
-  // header directly.
-  const SID *rawSid = (const SID *)Sid;
-  return RtlCompareMemory(&rawSid->IdentifierAuthority,
-                          &kMandatoryLabelAuthority,
-                          sizeof(kMandatoryLabelAuthority)) ==
-         sizeof(kMandatoryLabelAuthority);
-}
-
 static BOOLEAN QueryTokenFixed(_In_ HANDLE TokenHandle,
                                _In_ TOKEN_INFORMATION_CLASS InfoClass,
                                _Out_writes_bytes_(BufferSize) PVOID Buffer,
@@ -217,33 +198,6 @@ static BOOLEAN QueryTokenFixed(_In_ HANDLE TokenHandle,
   NTSTATUS status = ZwQueryInformationToken(TokenHandle, InfoClass, Buffer,
                                             BufferSize, &returnLength);
   return NT_SUCCESS(status) && returnLength >= BufferSize;
-}
-
-static BOOLEAN QueryTokenIntegrityRid(_In_ HANDLE TokenHandle,
-                                      _Out_ PULONG RidOut) {
-  *RidOut = 0;
-  union {
-    TOKEN_MANDATORY_LABEL Label;
-    UCHAR Buffer[TOKEN_INTEGRITY_LEVEL_MAX_SIZE];
-  } labelStorage;
-  ULONG returnLength = 0;
-  RtlZeroMemory(&labelStorage, sizeof(labelStorage));
-  NTSTATUS status =
-      ZwQueryInformationToken(TokenHandle, TokenIntegrityLevel, &labelStorage,
-                              sizeof(labelStorage), &returnLength);
-  if (!NT_SUCCESS(status) || returnLength < sizeof(TOKEN_MANDATORY_LABEL)) {
-    return FALSE;
-  }
-  PSID sid = labelStorage.Label.Label.Sid;
-  if (!IsMandatoryLabelSid(sid)) {
-    return FALSE;
-  }
-  PUCHAR subAuthorityCount = RtlSubAuthorityCountSid(sid);
-  if (*subAuthorityCount == 0) {
-    return FALSE;
-  }
-  *RidOut = *RtlSubAuthoritySid(sid, (ULONG)(*subAuthorityCount - 1));
-  return TRUE;
 }
 
 static NTSTATUS QueryTokenUserSid(_In_ HANDLE TokenHandle,
@@ -349,24 +303,6 @@ static NTSTATUS QueryTokenInfoAlloc(_In_ HANDLE TokenHandle,
   return STATUS_BUFFER_TOO_SMALL;
 }
 
-static BOOLEAN IsSandboxedToken(_In_ PACCESS_TOKEN Token,
-                                _In_ HANDLE TokenHandle) {
-  if (SeTokenIsRestricted(Token) || SeTokenIsWriteRestricted(Token)) {
-    return TRUE;
-  }
-  ULONG isAppContainer = 0;
-  if (!QueryTokenFixed(TokenHandle, TokenIsAppContainer, &isAppContainer,
-                       sizeof(isAppContainer)) ||
-      isAppContainer != 0) {
-    return TRUE;
-  }
-  ULONG integrityRid = 0;
-  if (!QueryTokenIntegrityRid(TokenHandle, &integrityRid)) {
-    return TRUE;
-  }
-  return integrityRid < SECURITY_MANDATORY_MEDIUM_RID;
-}
-
 static VOID ReleaseCallerTokens(_Inout_ PDOKAN_CALLER_TOKENS Caller) {
   if (Caller->ClientHandle != NULL) {
     ZwClose(Caller->ClientHandle);
@@ -404,8 +340,8 @@ static NTSTATUS CaptureAndValidateCallerTokens(
 
   NTSTATUS status = OpenTokenKernelHandle(Caller->Subject.PrimaryToken,
                                           TOKEN_QUERY, &Caller->PrimaryHandle);
-  if (!NT_SUCCESS(status) ||
-      IsSandboxedToken(Caller->Subject.PrimaryToken, Caller->PrimaryHandle)) {
+  if (!NT_SUCCESS(status) || DokanIsSandboxedToken(Caller->Subject.PrimaryToken,
+                                                   Caller->PrimaryHandle)) {
     ReleaseCallerTokens(Caller);
     return STATUS_ACCESS_DENIED;
   }
@@ -414,7 +350,8 @@ static NTSTATUS CaptureAndValidateCallerTokens(
     status = OpenTokenKernelHandle(Caller->Subject.ClientToken, TOKEN_QUERY,
                                    &Caller->ClientHandle);
     if (!NT_SUCCESS(status) ||
-        IsSandboxedToken(Caller->Subject.ClientToken, Caller->ClientHandle)) {
+        DokanIsSandboxedToken(Caller->Subject.ClientToken,
+                              Caller->ClientHandle)) {
       ReleaseCallerTokens(Caller);
       return STATUS_ACCESS_DENIED;
     }
@@ -523,8 +460,8 @@ static BOOLEAN HasNoHigherScalarAttributes(_In_ PACCESS_TOKEN CallerToken,
 
   ULONG callerIl = 0;
   ULONG reqIl = 0;
-  if (!QueryTokenIntegrityRid(CallerHandle, &callerIl) ||
-      !QueryTokenIntegrityRid(ReqHandle, &reqIl) || callerIl < reqIl) {
+  if (!DokanQueryTokenIntegrityRid(CallerHandle, &callerIl) ||
+      !DokanQueryTokenIntegrityRid(ReqHandle, &reqIl) || callerIl < reqIl) {
     return FALSE;
   }
 
@@ -646,7 +583,7 @@ static BOOLEAN IsIntegrityOnlyGroup(_In_ const SID_AND_ATTRIBUTES *Entry) {
       SE_GROUP_ENABLED | SE_GROUP_OWNER | SE_GROUP_USE_FOR_DENY_ONLY;
   return (Entry->Attributes & SE_GROUP_INTEGRITY) != 0 &&
          (Entry->Attributes & kNonIntegrityBits) == 0 &&
-         IsMandatoryLabelSid(Entry->Sid);
+         DokanIsMandatoryLabelSid(Entry->Sid);
 }
 
 static BOOLEAN HasGroupMatching(_In_ const TOKEN_GROUPS *Groups, _In_ PSID Sid,
@@ -1105,7 +1042,7 @@ static NTSTATUS ValidateAccessTokenRequest(
   *CurrentProcessOut = NULL;
   *EventInfoOut = NULL;
 
-  if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled()) {
     return STATUS_INVALID_DEVICE_REQUEST;
   }
   if (RequestContext->Irp->RequestorMode != UserMode) {
@@ -1113,15 +1050,15 @@ static NTSTATUS ValidateAccessTokenRequest(
     return STATUS_INVALID_PARAMETER;
   }
 
-  // The returned handle is inserted into PsGetCurrentProcess()'s handle table,
-  // so reject IRPs re-dispatched in System or another process context.
-  PEPROCESS currentProcess = PsGetCurrentProcess();
-  if (currentProcess == PsInitialSystemProcess ||
-      currentProcess != IoGetRequestorProcess(RequestContext->Irp)) {
+  // The returned handle is inserted into PsGetCurrentProcess()'s handle table
+  // and caller authorization inspects the current thread token, so reject IRPs
+  // re-dispatched outside the originating non-System process and thread.
+  if (!DokanIsInRequestorContext(RequestContext)) {
     DOKAN_LOG_FINE_IRP(RequestContext,
-                       "Caller process does not match IRP requestor process");
+                       "Caller context does not match IRP requestor");
     return STATUS_ACCESS_DENIED;
   }
+  PEPROCESS currentProcess = PsGetCurrentProcess();
 
   PDokanVCB vcb = RequestContext->Vcb;
   if (RequestContext->Dcb == NULL || vcb == NULL || IsUnmountPendingVcb(vcb)) {

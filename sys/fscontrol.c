@@ -490,6 +490,9 @@ static NTSTATUS DokanHandleUnload(__in PREQUEST_CONTEXT RequestContext) {
 
 NTSTATUS
 DokanGlobalUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled()) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
   switch (RequestContext->IrpSp->Parameters.FileSystemControl.FsControlCode) {
     case FSCTL_EVENT_START:
       return DokanEventStart(RequestContext);
@@ -860,6 +863,9 @@ static BOOLEAN IsSupportedDiskControlFsctl(__in ULONG FsControlCode) {
 
 NTSTATUS
 DokanDiskUserFsRequest(__in PREQUEST_CONTEXT RequestContext) {
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled()) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
   REQUEST_CONTEXT requestContext = *RequestContext;
   if (requestContext.Dcb == NULL) {
     return STATUS_INVALID_DEVICE_REQUEST;
