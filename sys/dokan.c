@@ -712,8 +712,25 @@ NTSTATUS DokanCheckOplock(
     __in_opt PVOID Context,
     __in_opt POPLOCK_WAIT_COMPLETE_ROUTINE CompletionRoutine,
     __in_opt POPLOCK_FS_PREPOST_IRP PostIrpRoutine) {
-  return FsRtlCheckOplock(DokanGetFcbOplock(Fcb), Irp, Context,
-                          CompletionRoutine, PostIrpRoutine);
+  // FsRtlCheckOplock may raise expected NTSTATUS exceptions (such as
+  // STATUS_INSUFFICIENT_RESOURCES when allocating an oplock wait record).
+  // FsRtl allocates the wait record before invoking PostIrpRoutine or queuing
+  // the IRP, so the caller retains ownership of Irp and Context on a caught
+  // exception. Convert those to a failure status while letting unexpected
+  // exceptions (such as STATUS_ACCESS_VIOLATION) continue searching.
+  NTSTATUS status = STATUS_UNSUCCESSFUL;
+  __try {
+    status = FsRtlCheckOplock(DokanGetFcbOplock(Fcb), Irp, Context,
+                              CompletionRoutine, PostIrpRoutine);
+  } __except (FsRtlIsNtstatusExpected((NTSTATUS)GetExceptionCode())
+                  ? EXCEPTION_EXECUTE_HANDLER
+                  : EXCEPTION_CONTINUE_SEARCH) {
+    status = (NTSTATUS)GetExceptionCode();
+    if (NT_SUCCESS(status)) {
+      status = STATUS_UNSUCCESSFUL;
+    }
+  }
+  return status;
 }
 
 VOID DokanCompleteIrpRequest(__in PIRP Irp, __in NTSTATUS Status) {

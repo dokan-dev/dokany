@@ -81,7 +81,7 @@ Return Value:
   NTSTATUS status = STATUS_INVALID_PARAMETER;
   PDokanCCB ccb;
   PDokanFCB fcb = NULL;
-  PEVENT_CONTEXT eventContext;
+  PEVENT_CONTEXT eventContext = NULL;
   ULONG eventLength;
   BOOLEAN fcbLocked = FALSE;
   BOOLEAN isPagingIo = FALSE;
@@ -237,12 +237,13 @@ Return Value:
       //  if FsRtlCheckOplock returns STATUS_PENDING the IRP has been posted
       //  to service an oplock break and we need to leave now.
       //
+      if (status == STATUS_PENDING) {
+        eventContext = NULL;
+        DOKAN_LOG_FINE_IRP(RequestContext,
+                           "FsRtlCheckOplock returned STATUS_PENDING");
+        __leave;
+      }
       if (status != STATUS_SUCCESS) {
-        if (status == STATUS_PENDING) {
-          DOKAN_LOG_FINE_IRP(RequestContext, "FsRtlCheckOplock returned STATUS_PENDING");
-        } else {
-          DokanFreeEventContext(eventContext);
-        }
         __leave;
       }
 
@@ -252,19 +253,28 @@ Return Value:
       //
       // FsRtlCheckLockForReadAccess does not block.
       if (!FsRtlCheckLockForReadAccess(&fcb->FileLock, RequestContext->Irp)) {
-        DokanFreeEventContext(eventContext);
         status = STATUS_FILE_LOCK_CONFLICT;
         __leave;
       }
     }
 
-    // register this IRP to pending IPR list and make it pending status
-    status = DokanRegisterPendingIrp(RequestContext, eventContext);
+    // DokanRegisterPendingIrp takes ownership of eventContext, including on
+    // error returns.
+    PEVENT_CONTEXT notifyContext = eventContext;
+    eventContext = NULL;
+    status = DokanRegisterPendingIrp(RequestContext, notifyContext);
   } __finally {
-    if (fcbLocked)
+    if (fcbLocked) {
       DokanFCBUnlock(fcb);
+    }
+    if (eventContext != NULL) {
+      DokanFreeEventContext(eventContext);
+    }
     if (status != STATUS_PENDING) {
       DokanFreeAllocatedMdl(RequestContext);
+      if (AbnormalTermination() || !NT_SUCCESS(status)) {
+        RequestContext->Irp->IoStatus.Information = 0;
+      }
     }
   }
 

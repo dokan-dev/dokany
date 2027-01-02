@@ -1419,21 +1419,24 @@ static NTSTATUS DokanCheckPosixBaseTarget(
                                              DOKAN_EVENT_CASE_SENSITIVE) == 0);
   NTSTATUS status = STATUS_SUCCESS;
   DokanFCBLockRW(DestFcb);
-  if (DokanFCBIsDetachedOrUnlinked(DestFcb) ||
-      !RtlEqualUnicodeString(&DestFcb->FileName, Check->DestName,
-                             caseInsensitive)) {
-    *OutRetry = TRUE;
-  } else if (DestFcb->PendingCreateCount > 0) {
-    *OutWaitFcb = DestFcb;
-  } else {
-    status = DokanCheckPosixTargetTypeAndOplockShareLocked(
-        RequestContext, DestFcb, Check->SrcIsDirectory);
-    if (status == STATUS_SUCCESS && CheckDeleteAndSections) {
-      status = DokanCheckPosixTargetDeleteAndSectionsLocked(
-          RequestContext, DestFcb, Check->IsSimpleRename);
+  __try {
+    if (DokanFCBIsDetachedOrUnlinked(DestFcb) ||
+        !RtlEqualUnicodeString(&DestFcb->FileName, Check->DestName,
+                               caseInsensitive)) {
+      *OutRetry = TRUE;
+    } else if (DestFcb->PendingCreateCount > 0) {
+      *OutWaitFcb = DestFcb;
+    } else {
+      status = DokanCheckPosixTargetTypeAndOplockShareLocked(
+          RequestContext, DestFcb, Check->SrcIsDirectory);
+      if (status == STATUS_SUCCESS && CheckDeleteAndSections) {
+        status = DokanCheckPosixTargetDeleteAndSectionsLocked(
+            RequestContext, DestFcb, Check->IsSimpleRename);
+      }
     }
+  } __finally {
+    DokanFCBUnlock(DestFcb);
   }
-  DokanFCBUnlock(DestFcb);
   return status;
 }
 
@@ -1448,17 +1451,21 @@ static NTSTATUS DokanBreakPosixTargetAdsOplocksAndShare(
     PDokanFCB adsFcb = AdsFcbs[i];
     NTSTATUS status = STATUS_SUCCESS;
     DokanFCBLockRW(adsFcb);
-    if (!DokanFCBIsDetachedOrUnlinked(adsFcb) &&
-        DokanIsAlternateStreamName(DestName, &adsFcb->FileName,
-                                   caseInsensitive)) {
+    __try {
+      if (DokanFCBIsDetachedOrUnlinked(adsFcb) ||
+          !DokanIsAlternateStreamName(DestName, &adsFcb->FileName,
+                                      caseInsensitive)) {
+        __leave;
+      }
       if (adsFcb->PendingCreateCount > 0) {
         *OutWaitFcb = adsFcb;
       } else {
         status = DokanBreakPosixTargetOplockAndCheckShareLocked(RequestContext,
                                                                 adsFcb);
       }
+    } __finally {
+      DokanFCBUnlock(adsFcb);
     }
-    DokanFCBUnlock(adsFcb);
     if (status != STATUS_SUCCESS || *OutWaitFcb != NULL) {
       return status;
     }
@@ -1476,15 +1483,18 @@ static NTSTATUS DokanCheckPosixTargetAdsSections(
     PDokanFCB adsFcb = AdsFcbs[i];
     NTSTATUS status = STATUS_SUCCESS;
     DokanFCBLockRW(adsFcb);
-    if (!DokanFCBIsDetachedOrUnlinked(adsFcb) &&
-        DokanIsAlternateStreamName(DestName, &adsFcb->FileName,
-                                   caseInsensitive)) {
-      // Do not reject delete-pending named streams: NTFS permits POSIX
-      // replacement of a base file whose alternate stream is delete-pending.
-      status = DokanCheckPosixTargetSectionsLocked(RequestContext, adsFcb,
-                                                   IsSimpleRename);
+    __try {
+      if (!DokanFCBIsDetachedOrUnlinked(adsFcb) &&
+          DokanIsAlternateStreamName(DestName, &adsFcb->FileName,
+                                     caseInsensitive)) {
+        // Do not reject delete-pending named streams: NTFS permits POSIX
+        // replacement of a base file whose alternate stream is delete-pending.
+        status = DokanCheckPosixTargetSectionsLocked(RequestContext, adsFcb,
+                                                     IsSimpleRename);
+      }
+    } __finally {
+      DokanFCBUnlock(adsFcb);
     }
-    DokanFCBUnlock(adsFcb);
     if (status != STATUS_SUCCESS) {
       return status;
     }
@@ -1514,53 +1524,61 @@ static NTSTATUS DokanCheckPosixRenameTargetOnce(
   PDokanFCB *adsFcbs = stackAds;
   ULONG adsCount = 0;
   NTSTATUS status = STATUS_SUCCESS;
-  if (hasResidentStreams) {
-    status = DokanCollectAndPinAlternateStreamFcbs(
-        vcb, Check->DestName, Check->SourceFcb, stackAds,
-        DOKAN_INLINE_FLUSH_FCB_COUNT, &adsFcbs, &adsCount);
-  }
-
-  if (status == STATUS_SUCCESS && destFcb != NULL) {
-    status = DokanCheckPosixBaseTarget(
-        RequestContext, destFcb, Check,
-        /*CheckDeleteAndSections=*/(BOOLEAN)(adsCount == 0), OutRetry,
-        OutWaitFcb);
-  }
-  if (status == STATUS_SUCCESS && !*OutRetry && *OutWaitFcb == NULL &&
-      adsCount > 0) {
-    status = DokanBreakPosixTargetAdsOplocksAndShare(
-        RequestContext, Check->DestName, adsFcbs, adsCount, OutWaitFcb);
-  }
-  if (status == STATUS_SUCCESS && !*OutRetry && *OutWaitFcb == NULL &&
-      adsCount > 0 && destFcb != NULL) {
-    // Re-check base type/oplock/share because destFcb->MainResource was
-    // dropped during the ADS share pass, and retry if destFcb was replaced.
-    status = DokanCheckPosixBaseTarget(RequestContext, destFcb, Check,
-                                       /*CheckDeleteAndSections=*/TRUE,
-                                       OutRetry, OutWaitFcb);
-  }
-  if (status == STATUS_SUCCESS && !*OutRetry && *OutWaitFcb == NULL &&
-      adsCount > 0) {
-    status = DokanCheckPosixTargetAdsSections(RequestContext, Check->DestName,
-                                              adsFcbs, adsCount,
-                                              Check->IsSimpleRename);
-  }
-
-  // Transfer strictly one already-held pin when returning *OutWaitFcb so
-  // callers never invoke DokanTryPinFcb without Vcb->Resource held.
-  PDokanFCB keepWait = *OutWaitFcb;
-  for (ULONG i = 0; i < adsCount; ++i) {
-    if (adsFcbs[i] == keepWait) {
-      keepWait = NULL;
-    } else {
-      DokanUnpinFcb(vcb, adsFcbs[i]);
+  __try {
+    if (hasResidentStreams) {
+      status = DokanCollectAndPinAlternateStreamFcbs(
+          vcb, Check->DestName, Check->SourceFcb, stackAds,
+          DOKAN_INLINE_FLUSH_FCB_COUNT, &adsFcbs, &adsCount);
     }
-  }
-  if (adsFcbs != stackAds) {
-    DokanFree(adsFcbs);
-  }
-  if (destFcb != NULL && destFcb != keepWait) {
-    DokanUnpinFcb(vcb, destFcb);
+
+    if (status == STATUS_SUCCESS && destFcb != NULL) {
+      status = DokanCheckPosixBaseTarget(
+          RequestContext, destFcb, Check,
+          /*CheckDeleteAndSections=*/(BOOLEAN)(adsCount == 0), OutRetry,
+          OutWaitFcb);
+    }
+    if (status == STATUS_SUCCESS && !*OutRetry && *OutWaitFcb == NULL &&
+        adsCount > 0) {
+      status = DokanBreakPosixTargetAdsOplocksAndShare(
+          RequestContext, Check->DestName, adsFcbs, adsCount, OutWaitFcb);
+    }
+    if (status == STATUS_SUCCESS && !*OutRetry && *OutWaitFcb == NULL &&
+        adsCount > 0 && destFcb != NULL) {
+      // Re-check base type/oplock/share because destFcb->MainResource was
+      // dropped during the ADS share pass, and retry if destFcb was replaced.
+      status = DokanCheckPosixBaseTarget(RequestContext, destFcb, Check,
+                                         /*CheckDeleteAndSections=*/TRUE,
+                                         OutRetry, OutWaitFcb);
+    }
+    if (status == STATUS_SUCCESS && !*OutRetry && *OutWaitFcb == NULL &&
+        adsCount > 0) {
+      status = DokanCheckPosixTargetAdsSections(RequestContext, Check->DestName,
+                                                adsFcbs, adsCount,
+                                                Check->IsSimpleRename);
+    }
+  } __finally {
+    // Transfer strictly one already-held pin when returning *OutWaitFcb so
+    // callers never invoke DokanTryPinFcb without Vcb->Resource held. On an
+    // exception unwind, release every pin (all target MainResource locks were
+    // already dropped by the callee __finally blocks above) and clear
+    // *OutWaitFcb because the caller will not receive it.
+    if (AbnormalTermination()) {
+      *OutWaitFcb = NULL;
+    }
+    PDokanFCB keepWait = *OutWaitFcb;
+    for (ULONG i = 0; i < adsCount; ++i) {
+      if (adsFcbs[i] == keepWait) {
+        keepWait = NULL;
+      } else {
+        DokanUnpinFcb(vcb, adsFcbs[i]);
+      }
+    }
+    if (adsFcbs != stackAds) {
+      DokanFree(adsFcbs);
+    }
+    if (destFcb != NULL && destFcb != keepWait) {
+      DokanUnpinFcb(vcb, destFcb);
+    }
   }
   return status;
 }
@@ -2139,7 +2157,7 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
   PDokanCCB ccb;
   PDokanFCB fcb = NULL;
   ULONG eventLength = 0;
-  PEVENT_CONTEXT eventContext;
+  PEVENT_CONTEXT eventContext = NULL;
   BOOLEAN isPagingIo = FALSE;
   BOOLEAN fcbLocked = FALSE;
 
@@ -2244,23 +2262,30 @@ DokanDispatchSetInformation(__in PREQUEST_CONTEXT RequestContext) {
       //  if FsRtlCheckOplock returns STATUS_PENDING the IRP has been posted
       //  to service an oplock break and we need to leave now.
       //
+      if (status == STATUS_PENDING) {
+        eventContext = NULL;
+        DOKAN_LOG_FINE_IRP(RequestContext,
+                           "FsRtlCheckOplock returned STATUS_PENDING");
+        __leave;
+      }
       if (status != STATUS_SUCCESS) {
-        if (status == STATUS_PENDING) {
-          DOKAN_LOG_FINE_IRP(RequestContext,
-                             "FsRtlCheckOplock returned STATUS_PENDING");
-        } else {
-          DokanFreeEventContext(eventContext);
-        }
         __leave;
       }
     }
 
-    // register this IRP to waiting IRP list and make it pending status
-    status = DokanRegisterPendingIrp(RequestContext, eventContext);
+    // DokanRegisterPendingIrp takes ownership of eventContext, including on
+    // error returns.
+    PEVENT_CONTEXT toSend = eventContext;
+    eventContext = NULL;
+    status = DokanRegisterPendingIrp(RequestContext, toSend);
 
   } __finally {
-    if (fcbLocked)
+    if (fcbLocked) {
       DokanFCBUnlock(fcb);
+    }
+    if (eventContext != NULL) {
+      DokanFreeEventContext(eventContext);
+    }
   }
 
   return status;

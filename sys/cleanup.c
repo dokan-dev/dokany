@@ -189,75 +189,84 @@ static VOID DokanExecuteCleanupWithOutcome(__in PREQUEST_CONTEXT RequestContext,
   ASSERT(fcb != NULL);
 
   DokanFCBLockRW(fcb);
+  __try {
+    DokanReleaseAttributeOnlyIfCounted(ccb);
+    LONG remainingUnclean = InterlockedDecrement(&fcb->UncleanCount);
+    ASSERT(fcb->PendingCleanupCount > 0);
+    --fcb->PendingCleanupCount;
 
-  DokanReleaseAttributeOnlyIfCounted(ccb);
-  LONG remainingUnclean = InterlockedDecrement(&fcb->UncleanCount);
-  ASSERT(fcb->PendingCleanupCount > 0);
-  --fcb->PendingCleanupCount;
+    DokanRemoveShareAccessIfAdded(RequestContext->IrpSp->FileObject, ccb);
 
-  DokanRemoveShareAccessIfAdded(RequestContext->IrpSp->FileObject, ccb);
+    // Unlock all outstanding byte-range locks under Fcb->MainResource before
+    // DokanCheckOplock so in-flight DokanDispatchLock calls serialize behind
+    // cleanup and any parked non-paging read or write resumed inline by
+    // DokanOplockComplete when this handle closes does not observe stale locks.
+    (VOID) FsRtlFastUnlockAll(&fcb->FileLock, fileObject,
+                              IoGetRequestorProcess(RequestContext->Irp), NULL);
 
-  // Unlock all outstanding byte-range locks under Fcb->MainResource before
-  // DokanCheckOplock so in-flight DokanDispatchLock calls serialize behind
-  // cleanup and any parked non-paging read or write resumed inline by
-  // DokanOplockComplete when this handle closes does not observe stale locks.
-  (VOID) FsRtlFastUnlockAll(&fcb->FileLock, fileObject,
-                            IoGetRequestorProcess(RequestContext->Irp), NULL);
-
-  // Emit FILE_ACTION_REMOVED and publish Unlinked before clearing
-  // HasOpenOrPendingCreate and before DokanCheckOplock wakes any parked creates
-  // so retried and subsequent opens detach this FCB instead of reusing stale
-  // DOKAN_FCB_STATE_DELETE_PENDING or DOKAN_FILE_DIRECTORY flags. Only latch
-  // FinalDeleteCompleted when user mode actually completed the final delete
-  // cleanup (UserModeCompleted == TRUE) with Outcome REMOVED or UNKNOWN;
-  // DECLINED suppresses removal and clears DELETE_PENDING (when no other
-  // committed intent or pending final delete retains it), ACCEPTED_PENDING
-  // keeps DELETE_PENDING without latching, and local OOM, canceled, unmount,
-  // and failed-reply teardowns neither emit a false removal notification nor
-  // drop section identity while keeping DELETE_PENDING active until OpenCount
-  // reaches 0. Latching FinalDeleteCompleted on the FCB ensures out-of-order
-  // concurrent cleanup completions still notify and publish Unlinked once
-  // UncleanCount reaches 0.
-  //
-  // Report removal before publishing Unlinked (and only while Unlinked is still
-  // FALSE) so a concurrent recreate of the same path waits on Fcb->MainResource
-  // instead of emitting FILE_ACTION_ADDED ahead of FILE_ACTION_REMOVED, and so
-  // removal fires at most once per FCB. Skip only the notification (still
-  // publishing Unlinked) when ReplacedByRename is TRUE: the FCB is already
-  // detached from Vcb->FcbTable (displaced by a rename onto the same path,
-  // serialized under Fcb->MainResource by
-  // DokanDetachConflictingRenameTargetLocked; evicted as a stale descendant or
-  // ADS; replaced after RenameOutcomeUnknown; or detached on AVL-insert OOM),
-  // so it no longer owns or fences Fcb->FileName and notifying could report a
-  // live replacement as removed.
-  DokanApplyCleanupDeleteOutcomeLocked(RequestContext, fcb, ccb, fileObject,
-                                       remainingUnclean, UserModeCompleted,
-                                       Outcome);
-  if (remainingUnclean == 0 && fcb->FinalDeleteCompleted &&
-      ReadAcquire8((CHAR const volatile *)&fcb->Unlinked) == FALSE) {
-    if (ReadAcquire8((CHAR const volatile *)&fcb->ReplacedByRename) == FALSE) {
-      ULONG notifyFilter = DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY)
-                               ? FILE_NOTIFY_CHANGE_DIR_NAME
-                               : FILE_NOTIFY_CHANGE_FILE_NAME;
-      DokanNotifyReportChange(RequestContext, fcb, notifyFilter,
-                              FILE_ACTION_REMOVED);
+    // Emit FILE_ACTION_REMOVED and publish Unlinked before clearing
+    // HasOpenOrPendingCreate and before DokanCheckOplock wakes any parked
+    // creates so retried and subsequent opens detach this FCB instead of
+    // reusing stale DOKAN_FCB_STATE_DELETE_PENDING or DOKAN_FILE_DIRECTORY
+    // flags. Only latch FinalDeleteCompleted when user mode actually completed
+    // the final delete cleanup (UserModeCompleted == TRUE) with Outcome REMOVED
+    // or UNKNOWN; DECLINED suppresses removal and clears DELETE_PENDING (when
+    // no other committed intent or pending final delete retains it),
+    // ACCEPTED_PENDING keeps DELETE_PENDING without latching, and local OOM,
+    // canceled, unmount, and failed-reply teardowns neither emit a false
+    // removal notification nor drop section identity while keeping
+    // DELETE_PENDING active until OpenCount reaches 0. Latching
+    // FinalDeleteCompleted on the FCB ensures out-of-order concurrent cleanup
+    // completions still notify and publish Unlinked once UncleanCount reaches
+    // 0.
+    //
+    // Report removal before publishing Unlinked (and only while Unlinked is
+    // still FALSE) so a concurrent recreate of the same path waits on
+    // Fcb->MainResource instead of emitting FILE_ACTION_ADDED ahead of
+    // FILE_ACTION_REMOVED, and so removal fires at most once per FCB. Skip only
+    // the notification (still publishing Unlinked) when ReplacedByRename is
+    // TRUE: the FCB is already detached from Vcb->FcbTable (displaced by a
+    // rename onto the same path, serialized under Fcb->MainResource by
+    // DokanDetachConflictingRenameTargetLocked; evicted as a stale descendant
+    // or ADS; replaced after RenameOutcomeUnknown; or detached on AVL-insert
+    // OOM), so it no longer owns or fences Fcb->FileName and notifying could
+    // report a live replacement as removed.
+    DokanApplyCleanupDeleteOutcomeLocked(RequestContext, fcb, ccb, fileObject,
+                                         remainingUnclean, UserModeCompleted,
+                                         Outcome);
+    if (remainingUnclean == 0 && fcb->FinalDeleteCompleted &&
+        ReadAcquire8((CHAR const volatile *)&fcb->Unlinked) == FALSE) {
+      if (ReadAcquire8((CHAR const volatile *)&fcb->ReplacedByRename) ==
+          FALSE) {
+        ULONG notifyFilter = DokanFCBFlagsIsSet(fcb, DOKAN_FILE_DIRECTORY)
+                                 ? FILE_NOTIFY_CHANGE_DIR_NAME
+                                 : FILE_NOTIFY_CHANGE_FILE_NAME;
+        DokanNotifyReportChange(RequestContext, fcb, notifyFilter,
+                                FILE_ACTION_REMOVED);
+      }
+      WriteRelease8((CHAR volatile *)&fcb->Unlinked, (CHAR)TRUE);
     }
-    WriteRelease8((CHAR volatile *)&fcb->Unlinked, (CHAR)TRUE);
+
+    // Publish HasOpenOrPendingCreate only after reporting FILE_ACTION_REMOVED
+    // and publishing Unlinked so a concurrent ancestor directory rename calling
+    // DokanHasOpenDescendantFcb (which reads HasOpenOrPendingCreate without
+    // acquiring Fcb->MainResource) cannot overtake the child's removal report.
+    DokanUpdateFcbOpenOrPendingCreateLocked(fcb);
+
+    // From Fastfat: Cleanup operations can always cleanup immediately therefore
+    // we execute it sync.
+    const NTSTATUS oplockStatus =
+        DokanCheckOplock(fcb, RequestContext->Irp, /*Context=*/NULL,
+                         /*CompletionRoutine=*/NULL,
+                         /*PostIrpRoutine=*/NULL);
+    if (!NT_SUCCESS(oplockStatus)) {
+      DOKAN_LOG_FINE_IRP(
+          RequestContext, "DokanCheckOplock during cleanup returned 0x%08lx %s",
+          (ULONG)oplockStatus, DokanGetNTSTATUSStr(oplockStatus));
+    }
+  } __finally {
+    DokanFCBUnlock(fcb);
   }
-
-  // Publish HasOpenOrPendingCreate only after reporting FILE_ACTION_REMOVED and
-  // publishing Unlinked so a concurrent ancestor directory rename calling
-  // DokanHasOpenDescendantFcb (which reads HasOpenOrPendingCreate without
-  // acquiring Fcb->MainResource) cannot overtake the child's removal report.
-  DokanUpdateFcbOpenOrPendingCreateLocked(fcb);
-
-  // From Fastfat: Cleanup operations can always cleanup immediately therefore
-  // we execute it sync.
-  DokanCheckOplock(fcb, RequestContext->Irp, /*Context=*/NULL,
-                   /*CompletionRoutine=*/NULL,
-                   /*PostIrpRoutine=*/NULL);
-
-  DokanFCBUnlock(fcb);
 }
 
 VOID DokanExecuteCleanup(__in PREQUEST_CONTEXT RequestContext,
