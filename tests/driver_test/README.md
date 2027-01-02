@@ -73,7 +73,13 @@ directory as the loaded `dokan3.dll` (used by
   `IoctlSecurityAndBoundsSuite.MountDevLinkCreatedRacesCreateAndQueries`
   (capped at `20`),
   `IoctlSecurityAndBoundsSuite.MountDevLinkCreatedRacesDebugLockAndVolumeGuid`
-  (capped at `20`), per-phase round budget for
+  (capped at `20`),
+  `IoctlSecurityAndBoundsSuite.LargeEventWriteConcurrentDuplicateAndUnmatchedSerial`
+  (capped at `4`),
+  `IoctlSecurityAndBoundsSuite.LargeEventWriteRacesCancel` (capped at `6`),
+  `IoctlSecurityAndBoundsSuite.LargeEventWriteRacesTimeout` (capped at `3`),
+  `IoctlSecurityAndBoundsSuite.LargeEventWriteRacesUnmount` (capped at `3`),
+  per-phase round budget for
   `UnloadSuite.NetworkMountUncFailureUnwindsAndAllowsRemount` (floored at
   `1000`, i.e., `max(1000, N)`, with early exit once coverage targets are met;
   skipped unless Driver Verifier Low Resources Simulation `0x4` is active on
