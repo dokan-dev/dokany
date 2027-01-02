@@ -81,14 +81,39 @@ constexpr LONGLONG kSeededFileSize = 8192;
 constexpr size_t kFileAllHeaderBytes =
     offsetof(fstest::nt::FileAllInfo, name_information) +
     offsetof(fstest::nt::FileNameInfo, file_name);
+constexpr size_t kFileAllAllocSizeOffset =
+    offsetof(fstest::nt::FileAllInfo, standard_information) +
+    offsetof(fstest::nt::FileStandardInfo, allocation_size);
+constexpr size_t kFileAllEndOfFileOffset =
+    offsetof(fstest::nt::FileAllInfo, standard_information) +
+    offsetof(fstest::nt::FileStandardInfo, end_of_file);
 static_assert(kFileAllHeaderBytes == 100u);
 static_assert(sizeof(fstest::nt::FileAllInfo) == 104u);
+static_assert(sizeof(fstest::nt::FileBasicInfo) == 40u);
 static_assert(sizeof(fstest::nt::FileStandardInfo) == 24u);
+static_assert(sizeof(fstest::nt::FileInternalInfo) == 8u);
+static_assert(sizeof(fstest::nt::FileEaInfo) == 4u);
 static_assert(sizeof(fstest::nt::FileNetworkOpenInfo) == 56u);
+static_assert(sizeof(fstest::nt::FileAttributeTagInfo) == 8u);
+static_assert(sizeof(fstest::nt::FileStandardLinkInfo) == 12u);
+static_assert(sizeof(fstest::nt::FileIdInfo) == 24u);
+static_assert(sizeof(fstest::nt::FileStatInfo) == 72u);
+static_assert(sizeof(fstest::nt::FileStatLxInfo) == 96u);
+static_assert(offsetof(fstest::nt::FileStatInfo, allocation_size) == 40u);
+static_assert(offsetof(fstest::nt::FileStatInfo, end_of_file) == 48u);
+static_assert(offsetof(fstest::nt::FileStatLxInfo, allocation_size) == 40u);
+static_assert(offsetof(fstest::nt::FileStatLxInfo, end_of_file) == 48u);
+constexpr size_t kFileStreamHeaderBytes =
+    offsetof(fstest::nt::FileStreamInfo, stream_name);
+static_assert(kFileStreamHeaderBytes == 24u);
+static_assert(sizeof(fstest::nt::FileStreamInfo) == 32u);
 
-// WDK <ntifs.h> FileNetworkPhysicalNameInformation (49).
+// WDK <ntifs.h> FilePipeInformation (23), FileNetworkPhysicalNameInformation
+// (49), and FileRemoteProtocolInformation (55).
+constexpr auto kFilePipeInfoClass = static_cast<FileInfoClass>(23UL);
 constexpr auto kFileNetworkPhysicalNameInfoClass =
     static_cast<FileInfoClass>(49UL);
+constexpr auto kFileRemoteProtocolInfoClass = static_cast<FileInfoClass>(55UL);
 
 struct FileNetworkPhysicalNameInfo {
   ULONG file_name_length;
@@ -247,6 +272,8 @@ struct InjectedQueryPlan {
   NTSTATUS status = STATUS_SUCCESS;
   ULONG payload_bytes = 0;
   bool spoof_all_info = false;
+  bool has_custom_payload = false;
+  std::vector<uint8_t> custom_payload;
 };
 
 struct DeferredQueryState {
@@ -337,6 +364,7 @@ struct RawQueryPumpState {
   DWORD timeout_ms = 15000;
   std::atomic<bool> stop{false};
   std::atomic<bool> isolate_filter_probes{false};
+  std::atomic<bool> record_target_queries{false};
   std::atomic<bool> suppress_target_size_queries{false};
   std::atomic<bool> suppress_size_queries_on_set_eof{false};
   std::atomic<LONGLONG> target_reported_size{kSeededFileSize};
@@ -360,6 +388,7 @@ struct RawQueryPumpState {
   ULONG64 last_planned_create_serial = 0;
   std::vector<EVENT_CONTEXT> orphan_frames;
   std::vector<CleanupObservation> cleanup_obs;
+  std::vector<ULONG> target_query_classes;
   DeferredQueryState deferred_query{};
   DeferredWriteState deferred_write{};
   DeferredOpState deferred_op{};
@@ -406,12 +435,39 @@ void ArmQueryInjection(RawQueryPumpState *st, ULONG info_class,
                        ULONG expected_request_len, NTSTATUS status,
                        ULONG payload_bytes, bool spoof_all_info = false) {
   std::lock_guard<std::mutex> lock(st->mu);
+  st->plan = InjectedQueryPlan{};
   st->plan.armed = true;
   st->plan.info_class = info_class;
   st->plan.expected_request_len = expected_request_len;
   st->plan.status = status;
   st->plan.payload_bytes = payload_bytes;
   st->plan.spoof_all_info = spoof_all_info;
+}
+
+void ArmQueryPayloadInjection(RawQueryPumpState *st, ULONG info_class,
+                              ULONG expected_request_len, NTSTATUS status,
+                              std::vector<uint8_t> payload) {
+  std::lock_guard<std::mutex> lock(st->mu);
+  st->plan = InjectedQueryPlan{};
+  st->plan.armed = true;
+  st->plan.info_class = info_class;
+  st->plan.expected_request_len = expected_request_len;
+  st->plan.status = status;
+  st->plan.payload_bytes = static_cast<ULONG>(payload.size());
+  st->plan.has_custom_payload = true;
+  st->plan.custom_payload = std::move(payload);
+}
+
+void DisarmQueryInjection(RawQueryPumpState *st) {
+  std::lock_guard<std::mutex> lock(st->mu);
+  st->plan = InjectedQueryPlan{};
+}
+
+size_t CountRecordedTargetQueries(RawQueryPumpState *st, ULONG info_class) {
+  std::lock_guard<std::mutex> lock(st->mu);
+  return static_cast<size_t>(std::count(st->target_query_classes.begin(),
+                                        st->target_query_classes.end(),
+                                        info_class));
 }
 
 bool TryConsumeQueryInjection(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
@@ -426,8 +482,8 @@ bool TryConsumeQueryInjection(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
       st->plan.expected_request_len != req_len) {
     return false;
   }
-  *out = st->plan;
-  st->plan.armed = false;
+  *out = std::move(st->plan);
+  st->plan = InjectedQueryPlan{};
   st->consumed_injections.fetch_add(1u, std::memory_order_acq_rel);
   return true;
 }
@@ -962,6 +1018,11 @@ bool IsSizePublishingInfoClass(ULONG info_class) noexcept {
 
 bool HandleRawQueryInformation(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
                                RawReplyBuffer *reply_buf) {
+  if (ev->Context == kTargetContext && ev->ProcessId == st->self_pid &&
+      st->record_target_queries.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->target_query_classes.push_back(ev->Operation.File.FileInformationClass);
+  }
   if (TryCaptureDeferredQuery(st, ev)) {
     return false;
   }
@@ -969,7 +1030,10 @@ bool HandleRawQueryInformation(RawQueryPumpState *st, const EVENT_CONTEXT *ev,
   if (TryConsumeQueryInjection(st, ev, &plan)) {
     EVENT_INFORMATION *reply =
         reply_buf->Reset(ev->SerialNumber, 0u, plan.payload_bytes);
-    if (plan.spoof_all_info && plan.payload_bytes > 0u) {
+    if (plan.has_custom_payload && !plan.custom_payload.empty()) {
+      std::memcpy(reply_buf->payload(), plan.custom_payload.data(),
+                  plan.custom_payload.size());
+    } else if (plan.spoof_all_info && plan.payload_bytes > 0u) {
       FillSpoofedFileAllPayload(reply_buf->payload(), plan.payload_bytes);
     }
     reply->Status = plan.status;
@@ -1534,6 +1598,570 @@ void ExerciseSpoofedFileAllReplies(RawQueryPumpState *st, HANDLE target) {
   }
 }
 
+struct FixedQueryClassSpec {
+  const char *label;
+  FileInfoClass info_class;
+  ULONG exact_len;
+  uint32_t min_os_build;
+};
+
+constexpr std::array<FixedQueryClassSpec, 10> kFixedQueryClasses = {{
+    {"FileBasicInformation", FileInfoClass::FileBasicInformation, 40u, 0u},
+    {"FileStandardInformation", FileInfoClass::FileStandardInformation, 24u,
+     0u},
+    {"FileInternalInformation", FileInfoClass::FileInternalInformation, 8u, 0u},
+    {"FileEaInformation", FileInfoClass::FileEaInformation, 4u, 0u},
+    {"FileNetworkOpenInformation", FileInfoClass::FileNetworkOpenInformation,
+     56u, 0u},
+    {"FileAttributeTagInformation", FileInfoClass::FileAttributeTagInformation,
+     8u, 0u},
+    {"FileStandardLinkInformation", FileInfoClass::FileStandardLinkInformation,
+     12u, fstest::core::kBuildWin10_1809},
+    {"FileIdInformation", FileInfoClass::FileIdInformation, 24u, 0u},
+    {"FileStatInformation", FileInfoClass::FileStatInformation, 72u,
+     fstest::core::kBuildWin10_1809},
+    {"FileStatLxInformation", FileInfoClass::FileStatLxInformation, 96u,
+     fstest::core::kBuildWin10_1809},
+}};
+
+struct QueryInjectionResult {
+  NTSTATUS status = STATUS_UNSUCCESSFUL;
+  ULONG_PTR information = 0;
+  bool consumed = false;
+  AlignedByteBuffer buf;
+
+  explicit QueryInjectionResult(ULONG request_len)
+      : buf(request_len, kSentinelByte) {}
+};
+
+QueryInjectionResult RunInjectedQuery(RawQueryPumpState *st, HANDLE target,
+                                      FileInfoClass info_class,
+                                      ULONG request_len, NTSTATUS reply_status,
+                                      std::vector<uint8_t> payload,
+                                      ULONG_PTR initial_iosb_info = 0u) {
+  QueryInjectionResult out(request_len);
+  const size_t before = st->consumed_injections.load(std::memory_order_acquire);
+  ArmQueryPayloadInjection(st, static_cast<ULONG>(info_class), request_len,
+                           reply_status, std::move(payload));
+  fstest::nt::IoStatusBlock iosb{};
+  iosb.information = initial_iosb_info;
+  out.status = fstest::core::Ntdll().NtQueryInformationFile(
+      target, &iosb, out.buf.data(), request_len, info_class);
+  DisarmQueryInjection(st);
+  out.information = iosb.information;
+  out.consumed =
+      (st->consumed_injections.load(std::memory_order_acquire) == before + 1u);
+  return out;
+}
+
+void ExpectRejectedInjectedQuery(RawQueryPumpState *st, HANDLE target,
+                                 FileInfoClass info_class, ULONG request_len,
+                                 NTSTATUS reply_status,
+                                 std::vector<uint8_t> payload,
+                                 NTSTATUS expected_status,
+                                 bool expect_iosb_written = false) {
+  // IopCompleteRequest updates the caller's IO_STATUS_BLOCK for NT_WARNING
+  // (such as STATUS_BUFFER_OVERFLOW and STATUS_NO_MORE_FILES), while leaving it
+  // untouched on synchronous NT_ERROR completions.
+  const ULONG_PTR init_info = expect_iosb_written ? 0x1234u : 0u;
+  const QueryInjectionResult res =
+      RunInjectedQuery(st, target, info_class, request_len, reply_status,
+                       std::move(payload), init_info);
+  EXPECT_TRUE(res.consumed);
+  EXPECT_EQ(res.status, expected_status) << FormatNtStatus(res.status);
+  EXPECT_EQ(res.information, 0u);
+  EXPECT_TRUE(AllBytesEqual(res.buf.data(), 0u, request_len, kSentinelByte));
+}
+
+void ExerciseFixedQueryLengthValidation(RawQueryPumpState *st, HANDLE target,
+                                        uint32_t os_build) {
+  constexpr ULONG kSlack = 32u;
+  for (const FixedQueryClassSpec &spec : kFixedQueryClasses) {
+    SCOPED_TRACE(spec.label);
+    if (os_build < spec.min_os_build) {
+      ::testing::Test::RecordProperty(spec.label, "skipped_pre_win10_1809");
+      continue;
+    }
+
+    // User-mode NtQueryInformationFile enforces IopQueryOperationLength before
+    // the FSD; the dispatch-side check guards direct kernel-mode/filter IRPs.
+    const ULONG short_req = spec.exact_len - 1u;
+    const QueryInjectionResult short_res =
+        RunInjectedQuery(st, target, spec.info_class, short_req, STATUS_SUCCESS,
+                         std::vector<uint8_t>(spec.exact_len, 0u));
+    EXPECT_FALSE(short_res.consumed);
+    EXPECT_EQ(short_res.status, STATUS_INFO_LENGTH_MISMATCH)
+        << FormatNtStatus(short_res.status);
+    EXPECT_TRUE(
+        AllBytesEqual(short_res.buf.data(), 0u, short_req, kSentinelByte));
+
+    const ULONG req_len = spec.exact_len + kSlack;
+    const std::array<std::pair<ULONG, NTSTATUS>, 5> kBadReplyLens = {{
+        {0u, STATUS_INVALID_PARAMETER},
+        {spec.exact_len - 1u, STATUS_INVALID_PARAMETER},
+        {spec.exact_len + 1u, STATUS_INVALID_PARAMETER},
+        {req_len, STATUS_INVALID_PARAMETER},
+        {req_len + 1u, STATUS_INSUFFICIENT_RESOURCES},
+    }};
+    for (const auto &[reply_len, expected] : kBadReplyLens) {
+      SCOPED_TRACE(reply_len);
+      ExpectRejectedInjectedQuery(
+          st, target, spec.info_class, req_len, STATUS_SUCCESS,
+          std::vector<uint8_t>(reply_len, 0x22u), expected);
+    }
+  }
+
+  // Exact-sized caller buffer with a 1-byte-past-caller reply returns
+  // STATUS_INSUFFICIENT_RESOURCES.
+  ExpectRejectedInjectedQuery(st, target, FileInfoClass::FileEaInformation, 4u,
+                              STATUS_SUCCESS, std::vector<uint8_t>(5u, 0x22u),
+                              STATUS_INSUFFICIENT_RESOURCES);
+}
+
+void WriteSizePair(std::vector<uint8_t> *payload, size_t alloc_off,
+                   size_t eof_off, LONGLONG alloc_size, LONGLONG eof) {
+  std::memcpy(payload->data() + alloc_off, &alloc_size, sizeof(alloc_size));
+  std::memcpy(payload->data() + eof_off, &eof, sizeof(eof));
+}
+
+void ExerciseQueryStatusBeforeSpanAndNonZeroSuccess(RawQueryPumpState *st,
+                                                    HANDLE target) {
+  struct NonOutputTarget {
+    const char *label;
+    FileInfoClass info_class;
+    ULONG req_len;
+  };
+  constexpr std::array<NonOutputTarget, 3> kTargets = {{
+      {"basic", FileInfoClass::FileBasicInformation, 64u},
+      {"standard", FileInfoClass::FileStandardInformation, 64u},
+      {"all", FileInfoClass::FileAllInformation, 256u},
+  }};
+  constexpr std::array<std::pair<NTSTATUS, bool>, 4> kNonOutputStatuses = {{
+      {STATUS_BUFFER_OVERFLOW, true},
+      {STATUS_NO_MORE_FILES, true},
+      {STATUS_ACCESS_DENIED, false},
+      {STATUS_OBJECT_NAME_NOT_FOUND, false},
+  }};
+  for (const NonOutputTarget &t : kTargets) {
+    SCOPED_TRACE(t.label);
+    for (const auto &[status, is_warning] : kNonOutputStatuses) {
+      SCOPED_TRACE(FormatNtStatus(status));
+      for (const ULONG reply_len : {ULONG{16u}, t.req_len + 64u}) {
+        SCOPED_TRACE(reply_len);
+        ExpectRejectedInjectedQuery(st, target, t.info_class, t.req_len, status,
+                                    std::vector<uint8_t>(reply_len, 0x5Au),
+                                    status, is_warning);
+      }
+    }
+  }
+
+  // Non-zero NT_SUCCESS (including informational 0x40000000) is rewritten to
+  // STATUS_INVALID_PARAMETER before checking BufferLength against the caller
+  // buffer and without updating cached FCB sizes.
+  struct NonZeroSuccessTarget {
+    const char *label;
+    FileInfoClass info_class;
+    ULONG req_len;
+    ULONG valid_len;
+    bool has_sizes;
+    size_t alloc_off;
+    size_t eof_off;
+  };
+  constexpr std::array<NonZeroSuccessTarget, 4> kSuccessTargets = {{
+      {"basic", FileInfoClass::FileBasicInformation, 72u, 40u, false, 0u, 0u},
+      {"standard", FileInfoClass::FileStandardInformation, 56u, 24u, true,
+       offsetof(fstest::nt::FileStandardInfo, allocation_size),
+       offsetof(fstest::nt::FileStandardInfo, end_of_file)},
+      {"netopen", FileInfoClass::FileNetworkOpenInformation, 88u, 56u, true,
+       offsetof(fstest::nt::FileNetworkOpenInfo, allocation_size),
+       offsetof(fstest::nt::FileNetworkOpenInfo, end_of_file)},
+      {"all", FileInfoClass::FileAllInformation, 256u,
+       static_cast<ULONG>(kFileAllHeaderBytes), true, kFileAllAllocSizeOffset,
+       kFileAllEndOfFileOffset},
+  }};
+  constexpr std::array<NTSTATUS, 2> kNonZeroSuccess = {
+      static_cast<NTSTATUS>(0x00000001L), STATUS_OBJECT_NAME_EXISTS};
+  for (const NonZeroSuccessTarget &t : kSuccessTargets) {
+    SCOPED_TRACE(t.label);
+    for (const NTSTATUS status : kNonZeroSuccess) {
+      SCOPED_TRACE(FormatNtStatus(status));
+      std::vector<uint8_t> valid_payload(t.valid_len, 0u);
+      if (t.has_sizes) {
+        WriteSizePair(&valid_payload, t.alloc_off, t.eof_off, 1024, 1024);
+      }
+      ExpectRejectedInjectedQuery(st, target, t.info_class, t.req_len, status,
+                                  std::move(valid_payload),
+                                  STATUS_INVALID_PARAMETER);
+      ExpectRejectedInjectedQuery(st, target, t.info_class, t.req_len, status,
+                                  std::vector<uint8_t>(t.req_len + 32u, 0x11u),
+                                  STATUS_INVALID_PARAMETER);
+    }
+  }
+}
+
+void ExerciseNegativeQuerySizeRejections(RawQueryPumpState *st, HANDLE target,
+                                         uint32_t os_build) {
+  struct SizeClassSpec {
+    const char *label;
+    FileInfoClass info_class;
+    ULONG req_len;
+    ULONG reply_len;
+    size_t alloc_off;
+    size_t eof_off;
+    uint32_t min_os_build;
+  };
+  constexpr std::array<SizeClassSpec, 5> kSizeClasses = {{
+      {"FileAllInformation", FileInfoClass::FileAllInformation, 256u,
+       static_cast<ULONG>(kFileAllHeaderBytes), kFileAllAllocSizeOffset,
+       kFileAllEndOfFileOffset, 0u},
+      {"FileStandardInformation", FileInfoClass::FileStandardInformation, 56u,
+       24u, offsetof(fstest::nt::FileStandardInfo, allocation_size),
+       offsetof(fstest::nt::FileStandardInfo, end_of_file), 0u},
+      {"FileNetworkOpenInformation", FileInfoClass::FileNetworkOpenInformation,
+       88u, 56u, offsetof(fstest::nt::FileNetworkOpenInfo, allocation_size),
+       offsetof(fstest::nt::FileNetworkOpenInfo, end_of_file), 0u},
+      {"FileStatInformation", FileInfoClass::FileStatInformation, 104u, 72u,
+       offsetof(fstest::nt::FileStatInfo, allocation_size),
+       offsetof(fstest::nt::FileStatInfo, end_of_file),
+       fstest::core::kBuildWin10_1809},
+      {"FileStatLxInformation", FileInfoClass::FileStatLxInformation, 128u, 96u,
+       offsetof(fstest::nt::FileStatLxInfo, allocation_size),
+       offsetof(fstest::nt::FileStatLxInfo, end_of_file),
+       fstest::core::kBuildWin10_1809},
+  }};
+  constexpr std::array<std::pair<LONGLONG, LONGLONG>, 5> kBadSizes = {{
+      {-1, 0},
+      {INT64_MIN, 0},
+      {4096, -1},
+      {4096, INT64_MIN},
+      {-1, -1},
+  }};
+  for (const SizeClassSpec &spec : kSizeClasses) {
+    if (os_build < spec.min_os_build) {
+      continue;
+    }
+    SCOPED_TRACE(spec.label);
+    for (const auto &[alloc_size, eof] : kBadSizes) {
+      SCOPED_TRACE(alloc_size);
+      SCOPED_TRACE(eof);
+      std::vector<uint8_t> payload(spec.reply_len, 0u);
+      WriteSizePair(&payload, spec.alloc_off, spec.eof_off, alloc_size, eof);
+      ExpectRejectedInjectedQuery(st, target, spec.info_class, spec.req_len,
+                                  STATUS_SUCCESS, std::move(payload),
+                                  STATUS_INVALID_PARAMETER);
+    }
+  }
+}
+
+std::vector<uint8_t> BuildValidFixedPayload(FileInfoClass info_class,
+                                            ULONG exact_len,
+                                            std::vector<uint8_t> *expected) {
+  std::vector<uint8_t> payload(exact_len, 0u);
+  switch (info_class) {
+    case FileInfoClass::FileBasicInformation: {
+      fstest::nt::FileBasicInfo info{};
+      info.creation_time.QuadPart = 0x01D9111122223333LL;
+      info.file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+      std::memcpy(payload.data(), &info, sizeof(info));
+      break;
+    }
+    case FileInfoClass::FileStandardInformation: {
+      fstest::nt::FileStandardInfo info{};
+      info.allocation_size.QuadPart = 0;
+      info.end_of_file.QuadPart = 4096;
+      info.number_of_links = 1u;
+      info.delete_pending = TRUE;
+      info.directory = FALSE;
+      std::memcpy(payload.data(), &info, sizeof(info));
+      *expected = payload;
+      // The driver overwrites DeletePending from FCB state.
+      (*expected)[offsetof(fstest::nt::FileStandardInfo, delete_pending)] =
+          FALSE;
+      return payload;
+    }
+    case FileInfoClass::FileInternalInformation: {
+      // Opaque 64-bit file IDs with the sign bit set must remain accepted.
+      const LONGLONG high_bit_id = -1;
+      std::memcpy(payload.data(), &high_bit_id, sizeof(high_bit_id));
+      break;
+    }
+    case FileInfoClass::FileEaInformation: {
+      const ULONG ea_size = 0x1234u;
+      std::memcpy(payload.data(), &ea_size, sizeof(ea_size));
+      break;
+    }
+    case FileInfoClass::FileNetworkOpenInformation: {
+      fstest::nt::FileNetworkOpenInfo info{};
+      info.creation_time.QuadPart = 0x01D9111122223333LL;
+      info.allocation_size.QuadPart = 0;
+      info.end_of_file.QuadPart = 4096;
+      info.file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+      std::memcpy(payload.data(), &info, sizeof(info));
+      break;
+    }
+    case FileInfoClass::FileAttributeTagInformation: {
+      fstest::nt::FileAttributeTagInfo info{};
+      info.file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+      info.reparse_tag = 0u;
+      std::memcpy(payload.data(), &info, sizeof(info));
+      break;
+    }
+    case FileInfoClass::FileStandardLinkInformation: {
+      fstest::nt::FileStandardLinkInfo info{};
+      info.number_of_accessible_links = 1u;
+      info.total_number_of_links = 1u;
+      std::memcpy(payload.data(), &info, sizeof(info));
+      break;
+    }
+    case FileInfoClass::FileIdInformation: {
+      fstest::nt::FileIdInfo info{};
+      info.volume_serial_number = 0x0102030405060708ULL;
+      info.file_id.identifier[0] = 0x42u;
+      std::memcpy(payload.data(), &info, sizeof(info));
+      break;
+    }
+    case FileInfoClass::FileStatInformation: {
+      fstest::nt::FileStatInfo info{};
+      info.file_id.QuadPart = -1;
+      info.allocation_size.QuadPart = INT64_MAX;
+      info.end_of_file.QuadPart = INT64_MAX;
+      info.file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+      info.number_of_links = 1u;
+      info.effective_access = FILE_READ_ATTRIBUTES;
+      std::memcpy(payload.data(), &info, sizeof(info));
+      break;
+    }
+    case FileInfoClass::FileStatLxInformation: {
+      fstest::nt::FileStatLxInfo info{};
+      info.file_id.QuadPart = -1;
+      info.allocation_size.QuadPart = INT64_MAX;
+      info.end_of_file.QuadPart = INT64_MAX;
+      info.file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+      info.number_of_links = 1u;
+      info.effective_access = FILE_READ_ATTRIBUTES;
+      // Populate non-zero LX fields through the final 4 bytes [92, 96) so the
+      // caller-side memcmp verifies the full 96-byte copy rather than zeroing.
+      info.lx_flags = 0x0Fu;
+      info.lx_uid = 1000u;
+      info.lx_gid = 1000u;
+      info.lx_mode = 0100644u;
+      info.lx_device_id_major = 3u;
+      info.lx_device_id_minor = 7u;
+      std::memcpy(payload.data(), &info, sizeof(info));
+      break;
+    }
+    default:
+      break;
+  }
+  *expected = payload;
+  return payload;
+}
+
+void ExerciseValidFixedAndSparseQueryReplies(RawQueryPumpState *st,
+                                             HANDLE target, uint32_t os_build) {
+  constexpr ULONG kSlack = 32u;
+  for (const FixedQueryClassSpec &spec : kFixedQueryClasses) {
+    if (os_build < spec.min_os_build) {
+      continue;
+    }
+    SCOPED_TRACE(spec.label);
+    std::vector<uint8_t> expected;
+    std::vector<uint8_t> payload =
+        BuildValidFixedPayload(spec.info_class, spec.exact_len, &expected);
+    const ULONG req_len = spec.exact_len + kSlack;
+    const QueryInjectionResult res =
+        RunInjectedQuery(st, target, spec.info_class, req_len, STATUS_SUCCESS,
+                         std::move(payload));
+    EXPECT_TRUE(res.consumed);
+    ASSERT_EQ(res.status, STATUS_SUCCESS) << FormatNtStatus(res.status);
+    ASSERT_EQ(res.information, static_cast<ULONG_PTR>(spec.exact_len));
+    EXPECT_EQ(std::memcmp(res.buf.data(), expected.data(), spec.exact_len), 0);
+    EXPECT_TRUE(
+        AllBytesEqual(res.buf.data(), spec.exact_len, req_len, kSentinelByte));
+  }
+
+  // Sparse/placeholder FileAllInformation (AllocationSize == 0 < EndOfFile)
+  // remains accepted.
+  std::vector<uint8_t> all_payload(kFileAllHeaderBytes, 0u);
+  WriteSizePair(&all_payload, kFileAllAllocSizeOffset, kFileAllEndOfFileOffset,
+                0, 4096);
+  const QueryInjectionResult all_res =
+      RunInjectedQuery(st, target, FileInfoClass::FileAllInformation, 256u,
+                       STATUS_SUCCESS, std::move(all_payload));
+  EXPECT_TRUE(all_res.consumed);
+  ASSERT_EQ(all_res.status, STATUS_SUCCESS) << FormatNtStatus(all_res.status);
+  ASSERT_GE(all_res.information, static_cast<ULONG_PTR>(kFileAllHeaderBytes));
+  fstest::nt::FileAllInfo all{};
+  std::memcpy(&all, all_res.buf.data(), kFileAllHeaderBytes);
+  EXPECT_EQ(all.standard_information.allocation_size.QuadPart, 0);
+  EXPECT_EQ(all.standard_information.end_of_file.QuadPart, 4096);
+}
+
+void WriteStreamEntry(std::vector<uint8_t> *buf, size_t offset,
+                      ULONG next_offset, std::wstring_view name,
+                      LONGLONG stream_size, LONGLONG alloc_size) {
+  const ULONG name_bytes = static_cast<ULONG>(name.size() * sizeof(wchar_t));
+  const size_t needed = offset + kFileStreamHeaderBytes + name_bytes;
+  if (buf->size() < needed) {
+    buf->resize(needed, 0u);
+  }
+  uint8_t *dst = buf->data() + offset;
+  std::memcpy(dst + offsetof(fstest::nt::FileStreamInfo, next_entry_offset),
+              &next_offset, sizeof(next_offset));
+  std::memcpy(dst + offsetof(fstest::nt::FileStreamInfo, stream_name_length),
+              &name_bytes, sizeof(name_bytes));
+  std::memcpy(dst + offsetof(fstest::nt::FileStreamInfo, stream_size),
+              &stream_size, sizeof(stream_size));
+  std::memcpy(
+      dst + offsetof(fstest::nt::FileStreamInfo, stream_allocation_size),
+      &alloc_size, sizeof(alloc_size));
+  if (name_bytes > 0u) {
+    std::memcpy(dst + kFileStreamHeaderBytes, name.data(), name_bytes);
+  }
+}
+
+std::vector<uint8_t> MakeTwoStreamChain(std::wstring_view first_name,
+                                        std::wstring_view second_name,
+                                        LONGLONG first_size = 123,
+                                        LONGLONG first_alloc = 4096,
+                                        LONGLONG second_size = 0,
+                                        LONGLONG second_alloc = 0) {
+  const size_t first_raw =
+      kFileStreamHeaderBytes + first_name.size() * sizeof(wchar_t);
+  const ULONG stride = static_cast<ULONG>((first_raw + 7u) & ~size_t{7u});
+  std::vector<uint8_t> buf;
+  WriteStreamEntry(&buf, 0u, stride, first_name, first_size, first_alloc);
+  WriteStreamEntry(&buf, stride, 0u, second_name, second_size, second_alloc);
+  return buf;
+}
+
+void ExpectValidStreamReply(RawQueryPumpState *st, HANDLE target,
+                            ULONG request_len, NTSTATUS reply_status,
+                            const std::vector<uint8_t> &payload) {
+  const QueryInjectionResult res = RunInjectedQuery(
+      st, target, FileInfoClass::FileStreamInformation, request_len,
+      reply_status, payload, /*initial_iosb_info=*/0x1234u);
+  EXPECT_TRUE(res.consumed);
+  ASSERT_EQ(res.status, reply_status) << FormatNtStatus(res.status);
+  ASSERT_EQ(res.information, static_cast<ULONG_PTR>(payload.size()));
+  if (!payload.empty()) {
+    EXPECT_EQ(std::memcmp(res.buf.data(), payload.data(), payload.size()), 0);
+  }
+  EXPECT_TRUE(AllBytesEqual(res.buf.data(), payload.size(), request_len,
+                            kSentinelByte));
+}
+
+void ExerciseInvalidStreamChains(RawQueryPumpState *st, HANDLE target) {
+  constexpr auto kStreamClass = FileInfoClass::FileStreamInformation;
+  constexpr ULONG kReqLen = 256u;
+  const auto expect_bad = [&](const char *label, NTSTATUS reply_status,
+                              std::vector<uint8_t> payload) {
+    SCOPED_TRACE(label);
+    ExpectRejectedInjectedQuery(st, target, kStreamClass, kReqLen, reply_status,
+                                std::move(payload), STATUS_INVALID_PARAMETER);
+  };
+
+  for (const ULONG short_len : {ULONG{1u}, ULONG{23u}, ULONG{24u}}) {
+    SCOPED_TRACE(short_len);
+    expect_bad("sub_header", STATUS_SUCCESS,
+               std::vector<uint8_t>(short_len, 0u));
+  }
+
+  // Unaligned NextEntryOffset (2-byte and 4-byte aligned, not 8-byte aligned).
+  for (const ULONG stride : {ULONG{38u}, ULONG{44u}}) {
+    SCOPED_TRACE(stride);
+    std::vector<uint8_t> unaligned;
+    WriteStreamEntry(&unaligned, 0u, stride, L"::$DATA", 1, 4096);
+    WriteStreamEntry(&unaligned, stride, 0u, L":ads:$DATA", 2, 4096);
+    expect_bad("unaligned_next", STATUS_SUCCESS, std::move(unaligned));
+  }
+
+  // NextEntryOffset overlapping entry 0's StreamName (24 + 10 = 34 > 32). Use
+  // a 3-entry chain so entry 1's NextEntryOffset (48 = 0x00000030) places the
+  // valid UTF-16LE code unit L'0' (0x30, 0x00) at bytes [32, 34) instead of
+  // U+0000, isolating the overlap check from the embedded-NUL check.
+  {
+    std::vector<uint8_t> overlap;
+    WriteStreamEntry(&overlap, 0u, 32u, L":a:$D", 1, 4096);
+    WriteStreamEntry(&overlap, 32u, 48u, L":ads:$DATA", 2, 4096);
+    WriteStreamEntry(&overlap, 80u, 0u, L":b:$DATA", 3, 4096);
+    ASSERT_EQ(overlap.size(), 120u);
+    expect_bad("overlapping_next", STATUS_SUCCESS, std::move(overlap));
+  }
+
+  // NextEntryOffset < header (16), dangling tail (80 in 84), past end (88),
+  // and 8-byte-aligned 32-bit wrap at entry 0 (0xFFFFFFF8) and entry 1
+  // (0xFFFFFFD8, wrapping 40 + next back to 0).
+  const std::vector<uint8_t> valid_two =
+      MakeTwoStreamChain(L"::$DATA", L":ads:$DATA");
+  ASSERT_EQ(valid_two.size(), 84u);
+  for (const ULONG bad_next :
+       {ULONG{16u}, ULONG{80u}, ULONG{88u}, ULONG{0xFFFFFFF8u}}) {
+    SCOPED_TRACE(bad_next);
+    std::vector<uint8_t> bad = valid_two;
+    std::memcpy(bad.data(), &bad_next, sizeof(bad_next));
+    expect_bad("bad_next_offset", STATUS_SUCCESS, std::move(bad));
+  }
+  {
+    std::vector<uint8_t> wrap_second = valid_two;
+    const ULONG wrap_next = 0xFFFFFFD8u;  // 40u + 0xFFFFFFD8u == 0u (mod 2^32).
+    std::memcpy(wrap_second.data() + 40u, &wrap_next, sizeof(wrap_next));
+    expect_bad("bad_next_offset_entry_1_wrap", STATUS_SUCCESS,
+               std::move(wrap_second));
+  }
+
+  // Invalid StreamNameLength: zero, odd, past remaining (on both STATUS_SUCCESS
+  // and STATUS_BUFFER_OVERFLOW, since stream entries are never truncated), and
+  // near-UINT32_MAX.
+  std::vector<uint8_t> single;
+  WriteStreamEntry(&single, 0u, 0u, L"::$DATA", 17, 4096);
+  ASSERT_EQ(single.size(), 38u);
+  constexpr size_t kNameLenOff =
+      offsetof(fstest::nt::FileStreamInfo, stream_name_length);
+  for (const ULONG bad_len :
+       {ULONG{0u}, ULONG{1u}, ULONG{13u}, ULONG{16u}, ULONG{0xFFFFFFFEu}}) {
+    SCOPED_TRACE(bad_len);
+    std::vector<uint8_t> bad = single;
+    std::memcpy(bad.data() + kNameLenOff, &bad_len, sizeof(bad_len));
+    expect_bad("bad_name_len_success", STATUS_SUCCESS, bad);
+    expect_bad("bad_name_len_overflow", STATUS_BUFFER_OVERFLOW, std::move(bad));
+  }
+  {
+    std::vector<uint8_t> bad_second = valid_two;
+    const ULONG too_long = 22u;  // ":ads:$DATA" is 20 bytes at offset 40.
+    std::memcpy(bad_second.data() + 40u + kNameLenOff, &too_long,
+                sizeof(too_long));
+    expect_bad("second_entry_name_oob", STATUS_SUCCESS, std::move(bad_second));
+  }
+
+  // Negative StreamSize / StreamAllocationSize on entry 0 and entry 1.
+  for (const LONGLONG neg : {LONGLONG{-1}, LONGLONG{INT64_MIN}}) {
+    SCOPED_TRACE(neg);
+    expect_bad("neg_size_0", STATUS_SUCCESS,
+               MakeTwoStreamChain(L"::$DATA", L":ads:$DATA", neg, 4096, 0, 0));
+    expect_bad("neg_alloc_0", STATUS_SUCCESS,
+               MakeTwoStreamChain(L"::$DATA", L":ads:$DATA", 0, neg, 0, 0));
+    expect_bad("neg_size_1", STATUS_SUCCESS,
+               MakeTwoStreamChain(L"::$DATA", L":ads:$DATA", 0, 0, neg, 4096));
+    expect_bad("neg_alloc_1_overflow", STATUS_BUFFER_OVERFLOW,
+               MakeTwoStreamChain(L"::$DATA", L":ads:$DATA", 0, 0, 0, neg));
+  }
+
+  // Forbidden UTF-16LE code units in StreamName (U+0000, '\', '/').
+  const std::array<std::wstring_view, 3> kBadNames = {{
+      std::wstring_view(L":a\0s:$DATA", 10u),
+      std::wstring_view(L":a\\s:$DATA", 10u),
+      std::wstring_view(L":a/s:$DATA", 10u),
+  }};
+  for (size_t i = 0; i < kBadNames.size(); ++i) {
+    SCOPED_TRACE(i);
+    expect_bad("bad_char_entry_0", STATUS_SUCCESS,
+               MakeTwoStreamChain(kBadNames[i], L":ads:$DATA"));
+    expect_bad("bad_char_entry_1", STATUS_BUFFER_OVERFLOW,
+               MakeTwoStreamChain(L"::$DATA", kBadNames[i]));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Helpers for disposition and position tests
 // ---------------------------------------------------------------------------
@@ -1964,7 +2592,7 @@ void VerifyNoBufferingSectorAlignment(std::wstring_view path, DWORD extra_flags,
 }
 
 template <typename Body>
-void RunWithRawQuerySession(Body &&body) {
+void RunWithRawQuerySession(Body &&body, ULONG64 event_flags = 0) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   MountSlot slot;
   std::string error;
@@ -1972,7 +2600,7 @@ void RunWithRawQuerySession(Body &&body) {
   SlotAbandonGuard slot_guard(&slot);
 
   RawDriverSession session;
-  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+  ASSERT_TRUE(session.Start(slot.mount_point(), event_flags,
                             /*gc_interval_ms=*/2000, timeout_ms, &error))
       << error;
   const std::wstring disk_nt_path =
@@ -2164,6 +2792,210 @@ TEST(FileInfoSuite, ShortQueryRepliesFailClosedWithoutClobberingFcbFileSize) {
     ASSERT_NO_FATAL_FAILURE(
         ExerciseSpoofedFileAllReplies(st, target.value->get()));
   });
+}
+
+TEST(FileInfoSuite,
+     QueryInformationAllowlistRejectsUnsupportedClassesBeforeIpc) {
+  ASSERT_NE(fstest::core::Ntdll().NtQueryInformationFile, nullptr);
+  const uint32_t os_build = fstest::core::GetOsInfo().build;
+  RunWithRawQuerySession([os_build](RawQueryPumpState *st, const std::wstring &,
+                                    const std::wstring &nt_prefix, DWORD) {
+    st->isolate_filter_probes.store(true, std::memory_order_release);
+    constexpr ACCESS_MASK kFileAccess = FILE_READ_ATTRIBUTES | FILE_READ_EA |
+                                        FILE_READ_DATA | FILE_WRITE_DATA |
+                                        SYNCHRONIZE;
+    constexpr ULONG kFileOpts = fstest::nt::kFileNonDirectoryFile |
+                                fstest::nt::kFileSynchronousIoNonalert;
+    auto target = OpenNtObject(nt_prefix + L"target.bin", kFileAccess,
+                               kShareAll, kFileOpts);
+    ASSERT_TRUE(target.ok()) << FormatNtStatus(target.status);
+    st->record_target_queries.store(true, std::memory_order_release);
+
+    struct UnsupportedCase {
+      const char *label;
+      FileInfoClass info_class;
+      ULONG req_len;
+      NTSTATUS expected_status;
+      uint32_t min_os_build;
+    };
+    constexpr std::array<UnsupportedCase, 7> kCases = {{
+        {"FileAlternateNameInformation",
+         FileInfoClass::FileAlternateNameInformation, 512u,
+         STATUS_NOT_IMPLEMENTED, 0u},
+        {"FileCompressionInformation",
+         FileInfoClass::FileCompressionInformation, 64u, STATUS_NOT_IMPLEMENTED,
+         0u},
+        {"FileHardLinkInformation", FileInfoClass::FileHardLinkInformation,
+         512u, STATUS_INVALID_PARAMETER, 0u},
+        {"FileRemoteProtocolInformation", kFileRemoteProtocolInfoClass, 512u,
+         STATUS_INVALID_PARAMETER, 0u},
+        {"FilePipeInformation", kFilePipeInfoClass, 32u,
+         STATUS_INVALID_PARAMETER, 0u},
+        {"FileCaseSensitiveInformation",
+         FileInfoClass::FileCaseSensitiveInformation, 16u,
+         STATUS_INVALID_PARAMETER, fstest::core::kBuildWin10_1809},
+        {"FileStreamInformation_AltStreamOff",
+         FileInfoClass::FileStreamInformation, 512u, STATUS_INVALID_PARAMETER,
+         0u},
+    }};
+
+    for (const UnsupportedCase &tc : kCases) {
+      if (os_build < tc.min_os_build) {
+        continue;
+      }
+      SCOPED_TRACE(tc.label);
+      // The completion-side allowlist independently returns the same rejection
+      // status, so the IPC counters below prove no forwarding at dispatch; arm
+      // STATUS_SUCCESS so a missing guard on both sides also fails the status.
+      const QueryInjectionResult res = RunInjectedQuery(
+          st, target.value->get(), tc.info_class, tc.req_len, STATUS_SUCCESS,
+          std::vector<uint8_t>(tc.req_len, 0u));
+      EXPECT_FALSE(res.consumed);
+      EXPECT_EQ(
+          CountRecordedTargetQueries(st, static_cast<ULONG>(tc.info_class)),
+          0u);
+      EXPECT_EQ(res.status, tc.expected_status) << FormatNtStatus(res.status);
+      EXPECT_TRUE(AllBytesEqual(res.buf.data(), 0u, tc.req_len, kSentinelByte));
+    }
+
+    // Confirm a supported query still reaches the pump and is recorded.
+    const QueryInjectionResult ok = RunInjectedQuery(
+        st, target.value->get(), FileInfoClass::FileBasicInformation, 72u,
+        STATUS_SUCCESS, std::vector<uint8_t>(40u, 0u));
+    EXPECT_TRUE(ok.consumed);
+    EXPECT_EQ(ok.status, STATUS_SUCCESS) << FormatNtStatus(ok.status);
+    EXPECT_EQ(ok.information, 40u);
+    EXPECT_GE(CountRecordedTargetQueries(st, kFileBasicInfoClass), 1u);
+  });
+}
+
+TEST(FileInfoSuite,
+     QueryInformationEnforcesExactFixedSizesStatusAndNonNegativeSizes) {
+  ASSERT_NE(fstest::core::Ntdll().NtQueryInformationFile, nullptr);
+  const uint32_t os_build = fstest::core::GetOsInfo().build;
+  RunWithRawQuerySession([os_build](RawQueryPumpState *st,
+                                    const std::wstring &root_dos,
+                                    const std::wstring &nt_prefix,
+                                    DWORD timeout_ms) {
+    st->isolate_filter_probes.store(true, std::memory_order_release);
+    constexpr ACCESS_MASK kFileAccess = FILE_READ_ATTRIBUTES | FILE_READ_EA |
+                                        FILE_READ_DATA | FILE_WRITE_DATA |
+                                        SYNCHRONIZE;
+    constexpr ULONG kFileOpts = fstest::nt::kFileNonDirectoryFile |
+                                fstest::nt::kFileSynchronousIoNonalert;
+    auto target = OpenNtObject(nt_prefix + L"target.bin", kFileAccess,
+                               kShareAll, kFileOpts);
+    ASSERT_TRUE(target.ok()) << FormatNtStatus(target.status);
+    auto sentinel = OpenNtObject(nt_prefix + L"sentinel.bin", kFileAccess,
+                                 kShareAll, kFileOpts);
+    ASSERT_TRUE(sentinel.ok()) << FormatNtStatus(sentinel.status);
+
+    const auto target_std = QueryStandardInfo(target.value->get());
+    ASSERT_TRUE(target_std.ok()) << FormatNtStatus(target_std.status);
+    ASSERT_EQ(target_std.value->end_of_file.QuadPart, kSeededFileSize);
+    const auto sentinel_std = QueryStandardInfo(sentinel.value->get());
+    ASSERT_TRUE(sentinel_std.ok()) << FormatNtStatus(sentinel_std.status);
+    ASSERT_EQ(sentinel_std.value->end_of_file.QuadPart, kSeededFileSize);
+
+    st->suppress_target_size_queries.store(true, std::memory_order_release);
+    ASSERT_NO_FATAL_FAILURE(
+        ExerciseFixedQueryLengthValidation(st, target.value->get(), os_build));
+    ASSERT_NO_FATAL_FAILURE(ExerciseQueryStatusBeforeSpanAndNonZeroSuccess(
+        st, target.value->get()));
+    ASSERT_NO_FATAL_FAILURE(
+        ExerciseNegativeQuerySizeRejections(st, target.value->get(), os_build));
+    ASSERT_NO_FATAL_FAILURE(VerifyTargetFcbFileSizeRemainedSeeded(
+        root_dos, target.value->get(), sentinel.value->get(), timeout_ms));
+    st->suppress_target_size_queries.store(false, std::memory_order_release);
+
+    ASSERT_NO_FATAL_FAILURE(ExerciseValidFixedAndSparseQueryReplies(
+        st, target.value->get(), os_build));
+  });
+}
+
+TEST(FileInfoSuite, FileStreamInformationValidatesReplyChainsAndStatuses) {
+  ASSERT_NE(fstest::core::Ntdll().NtQueryInformationFile, nullptr);
+  RunWithRawQuerySession(
+      [](RawQueryPumpState *st, const std::wstring &,
+         const std::wstring &nt_prefix, DWORD) {
+        st->isolate_filter_probes.store(true, std::memory_order_release);
+        constexpr ACCESS_MASK kFileAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        constexpr ULONG kFileOpts = fstest::nt::kFileNonDirectoryFile |
+                                    fstest::nt::kFileSynchronousIoNonalert;
+        auto target = OpenNtObject(nt_prefix + L"target.bin", kFileAccess,
+                                   kShareAll, kFileOpts);
+        ASSERT_TRUE(target.ok()) << FormatNtStatus(target.status);
+        const HANDLE h = target.value->get();
+        constexpr auto kStreamClass = FileInfoClass::FileStreamInformation;
+
+        // Empty replies are valid on STATUS_SUCCESS (no streams) and
+        // STATUS_BUFFER_OVERFLOW (first entry does not fit).
+        ASSERT_NO_FATAL_FAILURE(
+            ExpectValidStreamReply(st, h, 256u, STATUS_SUCCESS, {}));
+        ASSERT_NO_FATAL_FAILURE(
+            ExpectValidStreamReply(st, h, 32u, STATUS_BUFFER_OVERFLOW, {}));
+        ASSERT_NO_FATAL_FAILURE(
+            ExpectValidStreamReply(st, h, 256u, STATUS_BUFFER_OVERFLOW, {}));
+
+        // Valid single-entry (including sparse and INT64_MAX) and multi-entry
+        // chains on both STATUS_SUCCESS and STATUS_BUFFER_OVERFLOW.
+        std::vector<uint8_t> single;
+        WriteStreamEntry(&single, 0u, 0u, L"::$DATA", 10, 0);
+        ASSERT_NO_FATAL_FAILURE(
+            ExpectValidStreamReply(st, h, 256u, STATUS_SUCCESS, single));
+        ASSERT_NO_FATAL_FAILURE(ExpectValidStreamReply(
+            st, h, 256u, STATUS_BUFFER_OVERFLOW, single));
+
+        std::vector<uint8_t> max_sizes;
+        WriteStreamEntry(&max_sizes, 0u, 0u, L"::$DATA", INT64_MAX, INT64_MAX);
+        ASSERT_NO_FATAL_FAILURE(
+            ExpectValidStreamReply(st, h, 256u, STATUS_SUCCESS, max_sizes));
+
+        const std::vector<uint8_t> two =
+            MakeTwoStreamChain(L"::$DATA", L":ads:$DATA");
+        ASSERT_NO_FATAL_FAILURE(
+            ExpectValidStreamReply(st, h, 256u, STATUS_SUCCESS, two));
+        ASSERT_NO_FATAL_FAILURE(
+            ExpectValidStreamReply(st, h, 256u, STATUS_BUFFER_OVERFLOW, two));
+
+        ASSERT_NO_FATAL_FAILURE(ExerciseInvalidStreamChains(st, h));
+
+        // Output-bearing replies larger than the caller buffer fail with
+        // STATUS_INSUFFICIENT_RESOURCES.
+        ExpectRejectedInjectedQuery(st, h, kStreamClass, 64u, STATUS_SUCCESS,
+                                    two, STATUS_INSUFFICIENT_RESOURCES);
+        ExpectRejectedInjectedQuery(st, h, kStreamClass, 64u,
+                                    STATUS_BUFFER_OVERFLOW, two,
+                                    STATUS_INSUFFICIENT_RESOURCES);
+
+        // Non-overflow NT_WARNING and NT_ERROR preserve their status with
+        // Information == 0, even with non-zero or oversized BufferLength.
+        for (const ULONG reply_len : {ULONG{38u}, ULONG{128u}}) {
+          SCOPED_TRACE(reply_len);
+          ExpectRejectedInjectedQuery(
+              st, h, kStreamClass, 64u, STATUS_NO_MORE_FILES,
+              std::vector<uint8_t>(reply_len, 0x5Au), STATUS_NO_MORE_FILES,
+              /*expect_iosb_written=*/true);
+          ExpectRejectedInjectedQuery(
+              st, h, kStreamClass, 64u, STATUS_ACCESS_DENIED,
+              std::vector<uint8_t>(reply_len, 0x5Au), STATUS_ACCESS_DENIED,
+              /*expect_iosb_written=*/false);
+        }
+
+        // Non-zero NT_SUCCESS is rejected before checking buffer span.
+        for (const NTSTATUS status :
+             {static_cast<NTSTATUS>(0x00000001L), STATUS_OBJECT_NAME_EXISTS}) {
+          SCOPED_TRACE(FormatNtStatus(status));
+          ExpectRejectedInjectedQuery(st, h, kStreamClass, 64u, status, {},
+                                      STATUS_INVALID_PARAMETER);
+          ExpectRejectedInjectedQuery(st, h, kStreamClass, 64u, status, single,
+                                      STATUS_INVALID_PARAMETER);
+          ExpectRejectedInjectedQuery(st, h, kStreamClass, 64u, status,
+                                      std::vector<uint8_t>(128u, 0x11u),
+                                      STATUS_INVALID_PARAMETER);
+        }
+      },
+      DOKAN_EVENT_ALTERNATIVE_STREAM_ON);
 }
 
 TEST(FileInfoSuite, RawRootDeleteWithZeroEchoIsRejected) {
@@ -3815,9 +4647,10 @@ void ExerciseDelayedQueryBehindShrinkAndOverwrite(
         /*expected_eof=*/0, timeout_ms));
   }
 
-  // 4. Fresh query replying negative sizes must not poison cached FileSize.
+  // 4. Fresh query replying negative sizes is rejected with
+  // STATUS_INVALID_PARAMETER and must not alter cached FileSize.
   {
-    SCOPED_TRACE("negative_query_reply_ignored");
+    SCOPED_TRACE("negative_query_reply_rejected");
     ASSERT_NO_FATAL_FAILURE(WriteBytesAtOffsetNt(target, 4080, 16u));
     auto q_out = std::make_shared<DeferredQueryOutcome>();
     ScopedWorker q_worker(timeout_ms);
@@ -3828,9 +4661,9 @@ void ExerciseDelayedQueryBehindShrinkAndOverwrite(
     ASSERT_TRUE(CompleteDeferredQuery(st, kNegativeSize, kNegativeSize,
                                       STATUS_SUCCESS));
     ASSERT_TRUE(q_worker.Join(timeout_ms));
-    EXPECT_EQ(q_out->status.load(std::memory_order_acquire), STATUS_SUCCESS);
-    EXPECT_EQ(q_out->end_of_file.load(std::memory_order_acquire),
-              kNegativeSize);
+    EXPECT_EQ(q_out->status.load(std::memory_order_acquire),
+              STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(q_out->end_of_file.load(std::memory_order_acquire), -1);
     ASSERT_NO_FATAL_FAILURE(ExpectCachedTargetFileSize(
         root_dos, target, sentinel, sentinel_eof, /*in_place_offset=*/100,
         /*expected_eof=*/4096, timeout_ms));
