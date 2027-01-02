@@ -173,20 +173,11 @@ static VOID DokanExecuteCleanupWithOutcome(__in PREQUEST_CONTEXT RequestContext,
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
 
   // Cleanup must be success in any case
-  if (!fileObject || !RequestContext->Vcb || !RequestContext->Dcb ||
-      !fileObject->FsContext2) {
+  if (fileObject == NULL || RequestContext->Vcb == NULL ||
+      RequestContext->Dcb == NULL ||
+      !DokanTryGetOwnedFileObjectCcb(RequestContext, fileObject, &ccb, &fcb)) {
     return;
   }
-
-  ccb = fileObject->FsContext2;
-  ASSERT(ccb != NULL);
-
-  if (!IsCcbAndDcbSameMount(RequestContext, ccb, RequestContext->Dcb)) {
-    return;
-  }
-
-  fcb = ccb->Fcb;
-  ASSERT(fcb != NULL);
 
   DokanFCBLockRW(fcb);
   __try {
@@ -343,25 +334,22 @@ Return Value:
 
   if (fileObject != NULL && RequestContext->Dcb != NULL &&
       fileObject->FsContext2 == NULL) {
-    DokanCleanupDiskFileObject(RequestContext, fileObject);
+    // On a VCB, only owned VolumeFileHeader/PreStartFileHeader handles hold a
+    // Vcb->OpenFileCount reference keeping Vcb->Dcb alive (and can arm
+    // keepalive or park pull IRPs); direct DCB opens have Vcb == NULL.
+    if (RequestContext->Vcb == NULL ||
+        DokanIsOwnedVcbHeaderFileObject(RequestContext->Vcb, fileObject)) {
+      DokanCleanupDiskFileObject(RequestContext, fileObject);
+    }
     return STATUS_SUCCESS;
   }
 
   // Cleanup must be success in any case
-  if (!fileObject || !RequestContext->Vcb || !RequestContext->Dcb ||
-      !fileObject->FsContext2) {
+  if (fileObject == NULL || RequestContext->Vcb == NULL ||
+      RequestContext->Dcb == NULL ||
+      !DokanTryGetOwnedFileObjectCcb(RequestContext, fileObject, &ccb, &fcb)) {
     return STATUS_SUCCESS;
   }
-
-  ccb = fileObject->FsContext2;
-  ASSERT(ccb != NULL);
-
-  if (!IsCcbAndDcbSameMount(RequestContext, ccb, RequestContext->Dcb)) {
-    return STATUS_SUCCESS;
-  }
-
-  fcb = ccb->Fcb;
-  ASSERT(fcb != NULL);
 
   DokanFCBLockRW(fcb);
   // Publish FO_CLEANUP_COMPLETE atomically under Fcb->MainResource RW before

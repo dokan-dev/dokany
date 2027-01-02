@@ -12150,6 +12150,198 @@ TEST(IoctlSecurityAndBoundsSuite, DiskControlFsctlsRouteOnlyToDiskHandle) {
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 
+void VerifyRawNetworkPreStartKeepalive(DWORD timeout_ms) {
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+
+  RawEventStartParams params;
+  params.device_type = DOKAN_NETWORK_FILE_SYSTEM;
+  params.flags = DOKAN_EVENT_CURRENT_SESSION;
+  params.mount_point = slot.mount_point();
+  params.unc_name = MakeUniqueUncName(L"preka");
+  const std::vector<uint8_t> start_buf = PackEventStart(params);
+  EVENT_DRIVER_INFO info{};
+  const FsctlOutcome start_out =
+      SendFsctlBounded(global.value->get(), FSCTL_EVENT_START, start_buf.data(),
+                       static_cast<ULONG>(start_buf.size()), &info,
+                       static_cast<ULONG>(sizeof(info)), timeout_ms);
+  ASSERT_FALSE(start_out.timed_out);
+  ASSERT_EQ(start_out.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(start_out.status);
+  ASSERT_EQ(start_out.information, sizeof(info));
+  ASSERT_EQ(info.Status, static_cast<ULONG>(DOKAN_MOUNTED))
+      << fstest::core::FormatNtStatus(info.DetailStatus);
+
+  const std::wstring dev_name =
+      ExtractFixedWideStr(info.DeviceName, std::size(info.DeviceName));
+  if (dev_name.empty()) {
+    CleanupUnexpectedStartMount(slot.mount_point(), info, timeout_ms);
+    FAIL() << "FSCTL_EVENT_START returned an empty DeviceName";
+  }
+  ScopedRawDeviceRelease release_guard;
+  release_guard.Arm(dev_name, timeout_ms);
+
+  // Opened before any pull IRP arms HasEventWait, so DokanHandlePreStartCreate
+  // assigns FsContext = &Vcb->PreStartFileHeader with FsContext2 == NULL.
+  const std::wstring redir_nt = KernelDeviceToNtPath(dev_name);
+  auto keepalive =
+      OpenNtObject(redir_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(keepalive.ok()) << fstest::core::FormatNtStatus(keepalive.status);
+
+  const FsctlOutcome activate =
+      SendFsctlBounded(keepalive.value->get(), FSCTL_ACTIVATE_KEEPALIVE,
+                       nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(activate.timed_out);
+  EXPECT_EQ(activate.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(activate.status);
+  EXPECT_EQ(activate.information, 0u);
+
+  const FsctlOutcome noop_pull =
+      SendFsctlBounded(keepalive.value->get(), FSCTL_EVENT_PROCESS_N_PULL,
+                       nullptr, 0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(noop_pull.timed_out);
+  EXPECT_EQ(noop_pull.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(noop_pull.status);
+  EXPECT_EQ(noop_pull.information, 0u);
+
+  const std::vector<uint8_t> notify_buf =
+      BuildNotifyPathPayload(L"\\net_prestart_probe.txt");
+  const FsctlOutcome notify = SendFsctlBounded(
+      keepalive.value->get(), FSCTL_NOTIFY_PATH, notify_buf.data(),
+      static_cast<ULONG>(notify_buf.size()), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(notify.timed_out);
+  EXPECT_EQ(notify.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(notify.status);
+  EXPECT_EQ(notify.information, 0u);
+
+  auto second =
+      OpenNtObject(redir_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE, /*create_options=*/0);
+  ASSERT_TRUE(second.ok()) << fstest::core::FormatNtStatus(second.status);
+  const FsctlOutcome dup =
+      SendFsctlBounded(second.value->get(), FSCTL_ACTIVATE_KEEPALIVE, nullptr,
+                       0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(dup.timed_out);
+  EXPECT_EQ(dup.status, STATUS_INVALID_DEVICE_STATE)
+      << fstest::core::FormatNtStatus(dup.status);
+  EXPECT_EQ(dup.information, 0u);
+  second.value->reset();
+  WaitBoundedMs(200);
+  EXPECT_TRUE(FindActiveMountPoint(slot.mount_point(), nullptr, &error))
+      << error;
+
+  keepalive.value->reset();
+  const bool unmounted = WaitUntilMountAbsent(slot.mount_point(), timeout_ms);
+  EXPECT_TRUE(unmounted)
+      << "Closing activated pre-start network keepalive handle did not unmount";
+  if (unmounted) {
+    release_guard.Disarm();
+    slot_guard.Disarm();
+    return;
+  }
+  release_guard.ReleaseNow();
+  if (!WaitUntilMountAbsent(slot.mount_point(), timeout_ms)) {
+    static_cast<void>(ReleaseMountByNameRaw(global.value->get(),
+                                            slot.mount_point(), timeout_ms));
+  }
+  if (WaitUntilMountAbsent(slot.mount_point(), timeout_ms)) {
+    slot_guard.Disarm();
+  }
+}
+
+// Verifies network redirector control FSCTLs continue to accept pre-start
+// control handles (FsContext == &Vcb->PreStartFileHeader, FsContext2 == NULL)
+// while rejecting regular file handles (FsContext2 != NULL). Note that NULL
+// FileObject and FO_STREAM_FILE inputs are only reachable from KernelMode.
+TEST(IoctlSecurityAndBoundsSuite,
+     NetworkPreStartControlHandleAcceptsKeepaliveAndFileHandleRejects) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  ASSERT_NO_FATAL_FAILURE(VerifyRawNetworkPreStartKeepalive(timeout_ms));
+
+  auto fs = ControllableFs::Create(L"NetRouteVol");
+  fs->SeedFile(L"\\net_file.txt", {'n', 'e', 't'});
+  MountConfig cfg;
+  cfg.extra_options = DOKAN_OPTION_NETWORK;
+  cfg.unc_name = MakeUniqueUncName(L"netctl");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, cfg, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  std::wstring kernel_device;
+  ASSERT_TRUE(FindActiveMountPoint(mount.mount_point(), &kernel_device, &error))
+      << error;
+  auto redir = OpenNtObject(KernelDeviceToNtPath(kernel_device),
+                            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            /*create_options=*/0);
+  ASSERT_TRUE(redir.ok()) << fstest::core::FormatNtStatus(redir.status);
+
+  // STATUS_INVALID_DEVICE_STATE confirms dokan3.dll's own startup keepalive
+  // activation (opened before ArmEventDispatch) succeeded on the network
+  // redirector device.
+  const FsctlOutcome redir_keepalive =
+      SendFsctlBounded(redir.value->get(), FSCTL_ACTIVATE_KEEPALIVE, nullptr, 0,
+                       nullptr, 0, timeout_ms);
+  EXPECT_FALSE(redir_keepalive.timed_out);
+  EXPECT_EQ(redir_keepalive.status, STATUS_INVALID_DEVICE_STATE)
+      << fstest::core::FormatNtStatus(redir_keepalive.status);
+
+  const FsctlOutcome redir_pull =
+      SendFsctlBounded(redir.value->get(), FSCTL_EVENT_PROCESS_N_PULL, nullptr,
+                       0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(redir_pull.timed_out);
+  EXPECT_EQ(redir_pull.status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(redir_pull.status);
+
+  const std::wstring file_nt =
+      fstest::core::VerbatimToNtPath(mount.Path(L"net_file.txt"));
+  auto file_h =
+      OpenNtObject(file_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                   FILE_NON_DIRECTORY_FILE);
+  ASSERT_TRUE(file_h.ok()) << fstest::core::FormatNtStatus(file_h.status);
+
+  const std::vector<uint8_t> notify_buf =
+      BuildNotifyPathPayload(L"\\net_file_probe.txt");
+  const FsctlOutcome file_keepalive =
+      SendFsctlBounded(file_h.value->get(), FSCTL_ACTIVATE_KEEPALIVE, nullptr,
+                       0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(file_keepalive.timed_out);
+  EXPECT_EQ(file_keepalive.status, STATUS_INVALID_DEVICE_REQUEST)
+      << fstest::core::FormatNtStatus(file_keepalive.status);
+  EXPECT_EQ(file_keepalive.information, 0u);
+
+  const FsctlOutcome file_pull =
+      SendFsctlBounded(file_h.value->get(), FSCTL_EVENT_PROCESS_N_PULL, nullptr,
+                       0, nullptr, 0, timeout_ms);
+  EXPECT_FALSE(file_pull.timed_out);
+  EXPECT_EQ(file_pull.status, STATUS_INVALID_DEVICE_REQUEST)
+      << fstest::core::FormatNtStatus(file_pull.status);
+  EXPECT_EQ(file_pull.information, 0u);
+
+  const FsctlOutcome file_notify = SendFsctlBounded(
+      file_h.value->get(), FSCTL_NOTIFY_PATH, notify_buf.data(),
+      static_cast<ULONG>(notify_buf.size()), nullptr, 0, timeout_ms);
+  EXPECT_FALSE(file_notify.timed_out);
+  EXPECT_EQ(file_notify.status, STATUS_INVALID_DEVICE_REQUEST)
+      << fstest::core::FormatNtStatus(file_notify.status);
+  EXPECT_EQ(file_notify.information, 0u);
+
+  file_h.value->reset();
+  redir.value->reset();
+  WaitBoundedMs(200);
+  EXPECT_TRUE(FindActiveMountPoint(mount.mount_point(), nullptr, &error))
+      << error;
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
 TEST(IoctlSecurityAndBoundsSuite, RawFsctlNotifyPathRejectsZeroAndOddLengths) {
   const DWORD timeout_ms = GetTestConfig().timeout_ms;
   auto fs = ControllableFs::Create(L"NotifyLenVol");
@@ -19292,6 +19484,54 @@ TEST(IoctlSecurityAndBoundsSuite,
     VerifyRequestOplockRejectsShortBuffers(dir_h.get(), timeout_ms);
   }
 
+  ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+// Verifies oplock FSCTLs on a bare volume handle (FsContext2 == NULL) fail with
+// STATUS_INVALID_PARAMETER and zero Information without modifying the output
+// buffer. Note that IrpSp->FileObject == NULL is only reachable from
+// KernelMode callers and cannot be produced through NtFsControlFile.
+TEST(IoctlSecurityAndBoundsSuite, RequestOplockRejectsBareVolumeHandle) {
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  auto fs = ControllableFs::Create(L"OplockBareVol");
+  ScopedMount mount;
+  std::string error;
+  ASSERT_TRUE(mount.Mount(fs, MountConfig{}, &error)) << error;
+  ASSERT_TRUE(WaitForDispatchReady(fs, mount, timeout_ms, &error)) << error;
+
+  fstest::core::UniqueHandle vol(
+      ::CreateFileW(mount.VolumeDevicePath().c_str(), GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+  ASSERT_TRUE(vol.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+
+  REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
+  in_buf.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+  in_buf.StructureLength = sizeof(in_buf);
+  in_buf.RequestedOplockLevel = OPLOCK_LEVEL_CACHE_READ;
+  in_buf.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
+
+  std::array<uint8_t, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER)> out_buf{};
+  out_buf.fill(0xA5u);
+  const FsctlOutcome req =
+      SendFsctlBounded(vol.get(), FSCTL_REQUEST_OPLOCK, &in_buf,
+                       static_cast<ULONG>(sizeof(in_buf)), out_buf.data(),
+                       static_cast<ULONG>(out_buf.size()), timeout_ms);
+  EXPECT_FALSE(req.timed_out);
+  EXPECT_EQ(req.status, STATUS_INVALID_PARAMETER)
+      << fstest::core::FormatNtStatus(req.status);
+  EXPECT_EQ(req.information, 0u);
+  EXPECT_TRUE(AllBytesEqual(out_buf.data(), 0, out_buf.size(), 0xA5u));
+
+  const FsctlOutcome l1 =
+      SendFsctlBounded(vol.get(), FSCTL_REQUEST_OPLOCK_LEVEL_1, nullptr, 0,
+                       nullptr, 0, timeout_ms);
+  EXPECT_FALSE(l1.timed_out);
+  EXPECT_EQ(l1.status, STATUS_INVALID_PARAMETER)
+      << fstest::core::FormatNtStatus(l1.status);
+  EXPECT_EQ(l1.information, 0u);
+
+  vol.reset();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
 }
 

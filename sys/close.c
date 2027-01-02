@@ -44,26 +44,24 @@ Return Value:
 --*/
 {
   PFILE_OBJECT fileObject;
-  PDokanCCB ccb;
+  PDokanCCB ccb = NULL;
   PEVENT_CONTEXT eventContext;
   ULONG eventLength;
-  PDokanFCB fcb;
+  PDokanFCB fcb = NULL;
 
   fileObject = RequestContext->IrpSp->FileObject;
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
 
   if (fileObject == NULL || RequestContext->Vcb == NULL ||
-      !fileObject->FsContext2) {
+      RequestContext->Dcb == NULL ||
+      !DokanTryGetOwnedFileObjectCcb(RequestContext, fileObject, &ccb, &fcb)) {
     return STATUS_SUCCESS;
   }
 
-  if (!DokanCheckCCB(RequestContext, fileObject->FsContext2)) {
-    ccb = fileObject->FsContext2;
-    ASSERT(ccb != NULL);
-
-    fcb = ccb->Fcb;
-    ASSERT(fcb != NULL);
-
+  // Only silently free a verified same-mount CCB/FCB when unmount is pending;
+  // foreign or cross-mount file objects already returned above.
+  if (IsUnmountPendingVcb(RequestContext->Vcb)) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Not mounted");
     DokanFCBLockRW(fcb);
     DokanFreeCCB(RequestContext, ccb);
     fileObject->FsContext2 = NULL;
@@ -73,12 +71,6 @@ Return Value:
 
     return STATUS_SUCCESS;
   }
-
-  ccb = fileObject->FsContext2;
-  ASSERT(ccb != NULL);
-
-  fcb = ccb->Fcb;
-  ASSERT(fcb != NULL);
 
   OplockDebugRecordMajorFunction(fcb, IRP_MJ_CLOSE);
   DokanFCBLockRW(fcb);

@@ -477,6 +477,63 @@ static NTSTATUS DokanDispatchMajorFunction(
   }
 }
 
+// Completes VCB IRP_MJ_CLOSE with a NULL FileObject and VCB
+// IRP_MJ_CLEANUP/IRP_MJ_CLOSE for FO_STREAM_FILE objects directly without
+// touching FsContext2 or Vcb->OpenFileCount. Dokan never calls
+// IoCreateStreamFileObject* and rejects FO_STREAM_FILE on IRP_MJ_CREATE, so no
+// stream file object owns a DokanCCB or a Vcb->OpenFileCount reference.
+static BOOLEAN DokanTryCompleteUncountedVcbIrp(
+    _In_opt_ const DokanVCB *Vcb, _In_ UCHAR MajorFunction,
+    _Inout_opt_ PFILE_OBJECT FileObject, _Inout_ PIRP Irp) {
+  if (Vcb == NULL) {
+    return FALSE;
+  }
+  if (FileObject == NULL) {
+    if (MajorFunction == IRP_MJ_CLOSE) {
+      DokanCompleteIrpRequest(Irp, STATUS_SUCCESS);
+      return TRUE;
+    }
+    return FALSE;
+  }
+  if (!FlagOn(FileObject->Flags, FO_STREAM_FILE)) {
+    return FALSE;
+  }
+  if (MajorFunction == IRP_MJ_CLEANUP) {
+    InterlockedOr((LONG volatile *)&FileObject->Flags, FO_CLEANUP_COMPLETE);
+    DokanCompleteIrpRequest(Irp, STATUS_SUCCESS);
+    return TRUE;
+  }
+  if (MajorFunction == IRP_MJ_CLOSE) {
+    DokanCompleteIrpRequest(Irp, STATUS_SUCCESS);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static _IRQL_requires_max_(APC_LEVEL) BOOLEAN
+    DokanIsCountedVcbClose(_In_ PREQUEST_CONTEXT RequestContext,
+                           _In_opt_ const FILE_OBJECT *FileObject) {
+  if (RequestContext->Vcb == NULL || FileObject == NULL ||
+      FlagOn(FileObject->Flags, FO_STREAM_FILE)) {
+    return FALSE;
+  }
+  // Every successful VCB IRP_MJ_CREATE with FsContext2 == NULL tags FsContext
+  // with &Vcb->VolumeFileHeader (SetFileObjectForVCB) or
+  // &Vcb->PreStartFileHeader (DokanHandlePreStartCreate). Require one of those
+  // headers (or an owned same-mount CCB when FsContext2 != NULL) so a foreign,
+  // cross-mount, or already-closed CCB-backed FILE_OBJECT (whose FsContext2 was
+  // cleared by DokanDispatchClose) cannot decrement this VCB's OpenFileCount.
+  // Volume and pre-start closes keep FsContext intact for upper filters during
+  // post-close, so the FsContext2 == NULL branch checks header-tag identity
+  // rather than duplicate-close history.
+  if (FileObject->FsContext2 == NULL) {
+    return DokanIsOwnedVcbHeaderFileObject(RequestContext->Vcb, FileObject);
+  }
+  PDokanCCB ccb = NULL;
+  PDokanFCB fcb = NULL;
+  return DokanTryGetOwnedFileObjectCcb(RequestContext, FileObject, &ccb, &fcb);
+}
+
 NTSTATUS
 DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
                      BOOLEAN IsTopLevelIrp) {
@@ -493,6 +550,13 @@ DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
   UCHAR majorFunction = requestContext.IrpSp->MajorFunction;
   PFILE_OBJECT fileObject = requestContext.IrpSp->FileObject;
   PDokanVCB vcb = requestContext.Vcb;
+  if (majorFunction == IRP_MJ_CREATE && fileObject != NULL &&
+      FlagOn(fileObject->Flags, FO_STREAM_FILE)) {
+    // Stream file objects are created via IoCreateStreamFileObject* without
+    // IRP_MJ_CREATE and are excluded from open-handle accounting on close.
+    DokanCompleteIrpRequest(Irp, STATUS_INVALID_PARAMETER);
+    return STATUS_INVALID_PARAMETER;
+  }
 #if DOKAN_ENABLE_OPTIONAL_FSCTLS
   BOOLEAN isNonStreamFile =
       (BOOLEAN)(fileObject != NULL &&
@@ -526,29 +590,14 @@ DokanDispatchRequest(__in PDEVICE_OBJECT DeviceObject, __in PIRP Irp,
     requestContext.OwnsDiskHandleRef = TRUE;
   }
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
-  // Sample FsContext before DokanDispatchClose runs so filter-synthesized
-  // FO_STREAM_FILE objects (FsContext == NULL, never seen in IRP_MJ_CREATE)
-  // do not decrement Vcb->OpenFileCount.
-  BOOLEAN isCountedClose =
-      (BOOLEAN)(majorFunction == IRP_MJ_CLOSE && vcb != NULL &&
-                fileObject != NULL &&
-                !(FlagOn(fileObject->Flags, FO_STREAM_FILE) &&
-                  fileObject->FsContext == NULL));
-  BOOLEAN isUncountedStreamFile =
-      (BOOLEAN)(vcb != NULL && fileObject != NULL &&
-                FlagOn(fileObject->Flags, FO_STREAM_FILE) &&
-                fileObject->FsContext == NULL &&
-                fileObject->FsContext2 == NULL);
-  if (vcb != NULL &&
-      ((majorFunction == IRP_MJ_CLOSE &&
-        (fileObject == NULL || isUncountedStreamFile)) ||
-       (majorFunction == IRP_MJ_CLEANUP && isUncountedStreamFile))) {
-    if (majorFunction == IRP_MJ_CLEANUP) {
-      InterlockedOr((LONG volatile *)&fileObject->Flags, FO_CLEANUP_COMPLETE);
-    }
-    DokanCompleteIrpRequest(Irp, STATUS_SUCCESS);
+  if (DokanTryCompleteUncountedVcbIrp(vcb, majorFunction, fileObject, Irp)) {
     return STATUS_SUCCESS;
   }
+  // Sample before DokanDispatchClose clears FsContext2 so only non-stream
+  // closes owned by this VCB release a Vcb->OpenFileCount reference.
+  BOOLEAN isCountedClose =
+      (BOOLEAN)(majorFunction == IRP_MJ_CLOSE &&
+                DokanIsCountedVcbClose(&requestContext, fileObject));
 
   BOOLEAN isRetryCreate = FALSE;
   if (majorFunction == IRP_MJ_CREATE && vcb != NULL && fileObject != NULL &&

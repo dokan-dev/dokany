@@ -478,8 +478,12 @@ NTSTATUS DokanDispatchNetworkRedirectorFsctl(
       ReadAcquire(&RequestContext->Vcb->Condition) >= VcbDismounted) {
     return STATUS_NO_SUCH_DEVICE;
   }
-  if (RequestContext->Dcb != NULL &&
-      DokanIsNetworkFileSystem(RequestContext->Dcb->VolumeDeviceType)) {
+  // Inspect Vcb->DeviceObject->DeviceType (initialized from
+  // Dcb->VolumeDeviceType at mount and pinned by the in-flight IRP) rather than
+  // dereferencing RequestContext->Dcb before DokanDiskUserFsRequest validates
+  // FileObject ownership.
+  if (RequestContext->Vcb != NULL && RequestContext->Dcb != NULL &&
+      DokanIsNetworkFileSystem(RequestContext->Vcb->DeviceObject->DeviceType)) {
     return DokanDiskUserFsRequest(RequestContext);
   }
   return STATUS_INVALID_DEVICE_REQUEST;
