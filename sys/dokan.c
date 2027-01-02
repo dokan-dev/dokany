@@ -89,8 +89,9 @@ static PFN_FSRTL_OPLOCK_BREAK_H2 DokanResolveFsRtlOplockBreakH2(
 
 // Strict leaf spinlock guarding DokanResourceDebugInfo fields when
 // LockDebugEnabled is TRUE, so DokanLockWarn snapshots a coherent
-// (ExclusiveOwnerThread, ExclusiveLockSite) pair without adding per-FCB/VCB
-// storage. Never call logging, ERESOURCE, or pageable routines while held.
+// (ExclusiveOwnerThread, ExclusiveOwnerThreadId, ExclusiveLockSite) tuple
+// without adding per-FCB/VCB storage. Never call logging, ERESOURCE, or
+// pageable routines while held.
 static KSPIN_LOCK g_DokanLockDebugSpinLock;
 
 LOOKASIDE_LIST_EX DokanIrpEntryLookasideList;
@@ -931,6 +932,36 @@ VOID DokanFreeMdl(__in PIRP Irp) {
 
 static const UNICODE_STRING noName = RTL_CONSTANT_STRING(L"<no name>");
 
+static PCWSTR DokanGetLockDebugLabel(__in_opt const void *ObjectPointer,
+                                     __in const ERESOURCE *Resource) {
+  _Static_assert(FIELD_OFFSET(DokanFCB, Identifier) == 0,
+                 "DokanFCB must begin with FSD_IDENTIFIER");
+  _Static_assert(FIELD_OFFSET(DokanVCB, Identifier) == 0,
+                 "DokanVCB must begin with FSD_IDENTIFIER");
+  if (ObjectPointer == NULL) {
+    return L"unknown.ERESOURCE";
+  }
+  const FSD_IDENTIFIER *id = (const FSD_IDENTIFIER *)ObjectPointer;
+  if (id->Type == FCB) {
+    const DokanFCB *fcb = (const DokanFCB *)ObjectPointer;
+    if (Resource == &fcb->PagingIoResource) {
+      return L"FCB.PagingIoResource";
+    }
+    if (Resource == &fcb->MainResource) {
+      return L"FCB.MainResource";
+    }
+    return L"FCB.ERESOURCE";
+  }
+  if (id->Type == VCB) {
+    const DokanVCB *vcb = (const DokanVCB *)ObjectPointer;
+    if (Resource == &vcb->Resource) {
+      return L"VCB.Resource";
+    }
+    return L"VCB.ERESOURCE";
+  }
+  return L"unknown.ERESOURCE";
+}
+
 // Marked DECLSPEC_NOINLINE in non-paged code so PAGE callers of the lock-debug
 // macros can never inline KeAcquireSpinLock into a pageable section.
 static DECLSPEC_NOINLINE VOID DokanLockWarn(
@@ -942,11 +973,16 @@ static DECLSPEC_NOINLINE VOID DokanLockWarn(
     ObjectName = &noName;
   }
 
-  // Snapshot owner and call site once and release the leaf spinlock before
-  // formatting so both sinks log the same coherent pair at the caller's IRQL.
+  PCWSTR lockLabel = DokanGetLockDebugLabel(ObjectPointer, Resource);
+  ULONG currentThreadId = HandleToULong(PsGetCurrentThreadId());
+
+  // Snapshot owner, TID, and call site once and release the leaf spinlock
+  // before formatting so both sinks log the same coherent tuple at the
+  // caller's IRQL.
   KIRQL oldIrql;
   KeAcquireSpinLock(&g_DokanLockDebugSpinLock, &oldIrql);
   PKTHREAD ownerThread = DebugInfo->ExclusiveOwnerThread;
+  ULONG ownerThreadId = DebugInfo->ExclusiveOwnerThreadId;
   const char *ownerSite = DebugInfo->ExclusiveLockSite;
   KeReleaseSpinLock(&g_DokanLockDebugSpinLock, oldIrql);
 
@@ -954,13 +990,15 @@ static DECLSPEC_NOINLINE VOID DokanLockWarn(
     if (ownerSite == NULL) {
       ownerSite = "<unknown>";
     }
+    // Emit only object/lock labels and numeric TIDs to the System Event Log;
+    // keep raw kernel pointers restricted to DbgPrintEx below.
     DokanLogInfo(Logger,
-                 L"Stuck trying to lock \"%wZ\" (%p with ERESOURCE %p)"
-                 L" in thread %p at %S."
-                 L" Current exclusive owner is thread %p"
+                 L"Stuck trying to lock \"%wZ\" (%ls)"
+                 L" in thread %lu at %S."
+                 L" Current exclusive owner is thread %lu"
                  L" with outermost lock at %S.",
-                 ObjectName, ObjectPointer, Resource, KeGetCurrentThread(),
-                 Site, ownerThread, ownerSite);
+                 ObjectName, lockLabel, currentThreadId, Site, ownerThreadId,
+                 ownerSite);
     // This is like DDbgPrint but gets written "unconditionally" as long as you
     // have the Debug Print Filter set up in the registry. Normal DDbgPrint
     // calls are utterly stripped from release builds. We know that
@@ -978,11 +1016,10 @@ static DECLSPEC_NOINLINE VOID DokanLockWarn(
     }
   } else {
     DokanLogInfo(Logger,
-                 L"Stuck trying to lock \"%wZ\" (%p with ERESOURCE %p)"
-                 L" in thread %p at %S."
+                 L"Stuck trying to lock \"%wZ\" (%ls)"
+                 L" in thread %lu at %S."
                  L" This resource has an unknown shared lock.",
-                 ObjectName, ObjectPointer, Resource, KeGetCurrentThread(),
-                 Site);
+                 ObjectName, lockLabel, currentThreadId, Site);
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
       DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
                  "Stuck trying to lock \"%wZ\" (%p with ERESOURCE %p)"
@@ -995,9 +1032,12 @@ static DECLSPEC_NOINLINE VOID DokanLockWarn(
 }
 
 static VOID DokanLockNotifyResolved(__in const ERESOURCE *Resource,
-                                    __in PDOKAN_LOGGER Logger) {
-  DokanLogInfo(Logger, L"Blocking on ERESOURCE %p has resolved on thread %p",
-               Resource, KeGetCurrentThread());
+                                    __in PDOKAN_LOGGER Logger,
+                                    __in const void *ObjectPointer) {
+  PCWSTR lockLabel = DokanGetLockDebugLabel(ObjectPointer, Resource);
+  ULONG currentThreadId = HandleToULong(PsGetCurrentThreadId());
+  DokanLogInfo(Logger, L"Blocking on ERESOURCE %ls has resolved on thread %lu",
+               lockLabel, currentThreadId);
   DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
              "Blocking on ERESOURCE %p has resolved on thread %p\n", Resource,
              KeGetCurrentThread());
@@ -1009,15 +1049,17 @@ static DECLSPEC_NOINLINE VOID DokanRecordExclusiveLockDebugInfo(
   // ExIsResourceAcquiredSharedLite returns the current thread's exclusive
   // acquisition count (LockDebugEnabled is snapshotted per mount). Update the
   // fields together under g_DokanLockDebugSpinLock so a concurrent
-  // DokanLockWarn observes a coherent (owner, site) pair.
+  // DokanLockWarn observes a coherent (owner, TID, site) tuple.
   ULONG acquiredCount = ExIsResourceAcquiredSharedLite(Resource);
   PKTHREAD currentThread = KeGetCurrentThread();
+  ULONG currentThreadId = HandleToULong(PsGetCurrentThreadId());
   KIRQL oldIrql;
   KeAcquireSpinLock(&g_DokanLockDebugSpinLock, &oldIrql);
   if (acquiredCount <= 1 || DebugInfo->ExclusiveLockCount == 0 ||
       DebugInfo->ExclusiveOwnerThread != currentThread) {
     DebugInfo->ExclusiveLockSite = Site;
     DebugInfo->ExclusiveOwnerThread = currentThread;
+    DebugInfo->ExclusiveOwnerThreadId = currentThreadId;
   }
   DebugInfo->ExclusiveLockCount = acquiredCount;
   KeReleaseSpinLock(&g_DokanLockDebugSpinLock, oldIrql);
@@ -1078,7 +1120,7 @@ VOID DokanResourceLockWithDebugInfo(__in BOOLEAN Writable,
     DokanRecordExclusiveLockDebugInfo(Resource, DebugInfo, Site);
   }
   if (warned) {
-    DokanLockNotifyResolved(Resource, Logger);
+    DokanLockNotifyResolved(Resource, Logger, ObjectPointer);
   }
 }
 
@@ -1090,6 +1132,7 @@ DECLSPEC_NOINLINE VOID DokanResourceUnlockWithDebugInfo(
     KeAcquireSpinLock(&g_DokanLockDebugSpinLock, &oldIrql);
     if (acquiredCount <= 1) {
       DebugInfo->ExclusiveOwnerThread = NULL;
+      DebugInfo->ExclusiveOwnerThreadId = 0;
       DebugInfo->ExclusiveLockSite = NULL;
       DebugInfo->ExclusiveLockCount = 0;
     } else {

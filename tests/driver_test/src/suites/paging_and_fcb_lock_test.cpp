@@ -6562,8 +6562,44 @@ struct LockWarnScanSummary {
   bool saw_leaked_name = false;
   bool saw_resolved = false;
   bool saw_missing_site = false;
+  bool saw_hex_address = false;
   bool saw_release_done = false;
 };
+
+bool IsAsciiHexDigit(wchar_t ch) noexcept {
+  return (ch >= L'0' && ch <= L'9') || (ch >= L'A' && ch <= L'F') ||
+         (ch >= L'a' && ch <= L'f');
+}
+
+bool IsAsciiAlnum(wchar_t ch) noexcept {
+  return (ch >= L'0' && ch <= L'9') || (ch >= L'A' && ch <= L'Z') ||
+         (ch >= L'a' && ch <= L'z');
+}
+
+// Detects 64-bit kernel pointer formatting (%p, %I64x, %llx -> 16 contiguous
+// hex digits, or standalone 0x-prefixed hex tokens) in System Event Log text.
+// GUIDs inside device names have at most 12 contiguous hex digits.
+bool ContainsHexAddressToken(std::wstring_view text) noexcept {
+  size_t hex_run = 0u;
+  for (size_t i = 0u; i < text.size(); ++i) {
+    const wchar_t ch = text[i];
+    if (ch == L'0' && i + 2u < text.size() &&
+        (text[i + 1u] == L'x' || text[i + 1u] == L'X') &&
+        IsAsciiHexDigit(text[i + 2u]) &&
+        (i == 0u || !IsAsciiAlnum(text[i - 1u]))) {
+      return true;
+    }
+    if (IsAsciiHexDigit(ch)) {
+      ++hex_run;
+      if (hex_run >= 16u) {
+        return true;
+      }
+    } else {
+      hex_run = 0u;
+    }
+  }
+  return false;
+}
 
 // Reads dokan3 DOKANFS_INFO_MSG payload strings (%2) after after_record in
 // ascending RecordNumber order.
@@ -6668,6 +6704,9 @@ bool ScanSystemEventLogForLockWarn(DWORD after_record,
                              str.find(kResolvedMid) != std::wstring::npos;
     if (is_resolved) {
       summary->saw_resolved = true;
+      if (ContainsHexAddressToken(str)) {
+        summary->saw_hex_address = true;
+      }
     }
     if (str == kEventReleaseDoneMsg && summary->saw_no_name &&
         summary->saw_resolved) {
@@ -6689,10 +6728,13 @@ bool ScanSystemEventLogForLockWarn(DWORD after_record,
   // Joining adjacent chunks catches "(null)" / "<unknown>" split across a
   // DokanPrintToSysLog packet boundary when packets do not interleave; with
   // multiple concurrent waiters this check is best-effort, while
-  // DebugLockWarnAndResolvedLogCoherentOwnerAndPointers strictly reassembles
+  // DebugLockWarnAndResolvedLogCoherentOwnerAndThreadIds strictly reassembles
   // and parses a single waiter's message.
   summary->saw_missing_site = joined.find(L"(null)") != std::wstring::npos ||
                               joined.find(L"<unknown>") != std::wstring::npos;
+  if (ContainsHexAddressToken(joined)) {
+    summary->saw_hex_address = true;
+  }
   return true;
 }
 
@@ -6766,6 +6808,7 @@ FsctlOutcome SendHeldWriteReply(HANDLE disk, const HeldRawEvent &held,
 struct QueryWaitResult {
   fstest::core::UniqueHandle started;
   fstest::core::UniqueHandle done;
+  std::atomic<DWORD> thread_id{0};
   std::atomic<NTSTATUS> status{STATUS_UNSUCCESSFUL};
   std::atomic<ULONGLONG> elapsed_ms{0};
   std::mutex mu;
@@ -6781,6 +6824,7 @@ struct QueryWaitResult {
 void RunTimedNameQuery(const std::shared_ptr<fstest::core::UniqueHandle> &h,
                        const std::shared_ptr<QueryWaitResult> &out) {
   const ULONGLONG t0 = ::GetTickCount64();
+  out->thread_id.store(::GetCurrentThreadId(), std::memory_order_release);
   ::SetEvent(out->started.get());
   const auto res = fstest::core::QueryFileNameInfo(h->get());
   out->elapsed_ms.store(::GetTickCount64() - t0, std::memory_order_release);
@@ -7316,6 +7360,8 @@ TEST(PagingAndFcbLockSuite, DebugLockContentionRacesConcurrentRename) {
       << "DokanLockWarn logged mutable FCB FileName instead of \"<no name>\"";
   EXPECT_FALSE(summary.saw_missing_site)
       << "DokanLockWarn logged a missing or NULL owner call site";
+  EXPECT_FALSE(summary.saw_hex_address)
+      << "Lock-debug System Event Log entry contained a hex address token";
 }
 
 struct RawFcbMountHarness {
@@ -13744,25 +13790,28 @@ bool ConsumeWideUntil(std::wstring_view *cur, std::wstring_view delim,
   return true;
 }
 
-// On 64-bit Windows kernels (x64/ARM64, the only dokan3.sys architectures),
-// RtlStringCchVPrintfW formats %p as 16 zero-padded uppercase hex digits with
-// no 0x prefix (unlike %I64x, which emits lowercase hex for kernel addresses).
-bool IsKernelPointerHex(std::wstring_view token) noexcept {
-  if (token.size() != 16u) {
+bool IsKnownLockDebugLabel(std::wstring_view token) noexcept {
+  return token == L"FCB.MainResource" || token == L"FCB.PagingIoResource" ||
+         token == L"VCB.Resource";
+}
+
+// Parses a non-zero canonical unsigned 32-bit decimal thread ID (%lu).
+bool ParseDecimalThreadId(std::wstring_view token, DWORD *tid_out) noexcept {
+  if (token.empty() || token.front() == L'0') {
     return false;
   }
-  bool nonzero = false;
+  uint64_t value = 0u;
   for (const wchar_t ch : token) {
-    const bool is_digit = (ch >= L'0' && ch <= L'9');
-    const bool is_upper_hex = (ch >= L'A' && ch <= L'F');
-    if (!is_digit && !is_upper_hex) {
+    if (ch < L'0' || ch > L'9') {
       return false;
     }
-    if (ch != L'0') {
-      nonzero = true;
+    value = value * 10u + static_cast<uint64_t>(ch - L'0');
+    if (value > UINT32_MAX) {
+      return false;
     }
   }
-  return nonzero;
+  *tid_out = static_cast<DWORD>(value);
+  return true;
 }
 
 bool IsCallSiteToken(std::wstring_view token) noexcept {
@@ -13792,42 +13841,40 @@ bool IsCallSiteToken(std::wstring_view token) noexcept {
 }
 
 struct ParsedLockWarn {
-  std::wstring object_ptr;
-  std::wstring resource_ptr;
-  std::wstring waiter_thread;
+  std::wstring lock_label;
+  DWORD waiter_tid = 0u;
   std::wstring waiter_site;
   bool has_exclusive_owner = false;
-  std::wstring owner_thread;
+  DWORD owner_tid = 0u;
   std::wstring owner_site;
 };
 
 struct ParsedLockResolved {
-  std::wstring resource_ptr;
-  std::wstring waiter_thread;
+  std::wstring lock_label;
+  DWORD waiter_tid = 0u;
 };
 
 bool ParseLockWarnMessage(std::wstring_view msg, ParsedLockWarn *out) {
   std::wstring_view cur = msg;
-  std::wstring_view obj;
-  std::wstring_view res;
+  std::wstring_view label;
   std::wstring_view waiter;
   std::wstring_view waiter_site;
   if (!ConsumeWidePrefix(&cur, L"Stuck trying to lock \"<no name>\" (") ||
-      !ConsumeWideUntil(&cur, L" with ERESOURCE ", &obj) ||
-      !ConsumeWideUntil(&cur, L") in thread ", &res) ||
+      !ConsumeWideUntil(&cur, L") in thread ", &label) ||
       !ConsumeWideUntil(&cur, L" at ", &waiter) ||
       !ConsumeWideUntil(&cur, L". ", &waiter_site)) {
     return false;
   }
-  if (!IsKernelPointerHex(obj) || !IsKernelPointerHex(res) ||
-      !IsKernelPointerHex(waiter) || !IsCallSiteToken(waiter_site)) {
+  DWORD waiter_tid = 0u;
+  if (!IsKnownLockDebugLabel(label) ||
+      !ParseDecimalThreadId(waiter, &waiter_tid) ||
+      !IsCallSiteToken(waiter_site)) {
     return false;
   }
-  out->object_ptr.assign(obj);
-  out->resource_ptr.assign(res);
-  out->waiter_thread.assign(waiter);
+  out->lock_label.assign(label);
+  out->waiter_tid = waiter_tid;
   out->waiter_site.assign(waiter_site);
-  out->owner_thread.clear();
+  out->owner_tid = 0u;
   out->owner_site.clear();
   if (cur == L"This resource has an unknown shared lock.") {
     out->has_exclusive_owner = false;
@@ -13840,27 +13887,31 @@ bool ParseLockWarnMessage(std::wstring_view msg, ParsedLockWarn *out) {
     return false;
   }
   const std::wstring_view owner_site = cur.substr(0, cur.size() - 1u);
-  if (!IsKernelPointerHex(owner) || !IsCallSiteToken(owner_site)) {
+  DWORD owner_tid = 0u;
+  if (!ParseDecimalThreadId(owner, &owner_tid) ||
+      !IsCallSiteToken(owner_site)) {
     return false;
   }
   out->has_exclusive_owner = true;
-  out->owner_thread.assign(owner);
+  out->owner_tid = owner_tid;
   out->owner_site.assign(owner_site);
   return true;
 }
 
 bool ParseLockResolvedMessage(std::wstring_view msg, ParsedLockResolved *out) {
   std::wstring_view cur = msg;
-  std::wstring_view res;
+  std::wstring_view label;
   if (!ConsumeWidePrefix(&cur, L"Blocking on ERESOURCE ") ||
-      !ConsumeWideUntil(&cur, L" has resolved on thread ", &res)) {
+      !ConsumeWideUntil(&cur, L" has resolved on thread ", &label)) {
     return false;
   }
-  if (!IsKernelPointerHex(res) || !IsKernelPointerHex(cur)) {
+  DWORD waiter_tid = 0u;
+  if (!IsKnownLockDebugLabel(label) ||
+      !ParseDecimalThreadId(cur, &waiter_tid)) {
     return false;
   }
-  out->resource_ptr.assign(res);
-  out->waiter_thread.assign(cur);
+  out->lock_label.assign(label);
+  out->waiter_tid = waiter_tid;
   return true;
 }
 
@@ -13938,7 +13989,19 @@ bool CollectDokanLockLogAfter(DWORD after_record, CollectedLockLog *out,
   return true;
 }
 
-void VerifyCollectedLockLog(const CollectedLockLog &log) {
+bool HasLockWarnForWaiter(const CollectedLockLog &log, DWORD waiter_tid) {
+  for (const std::wstring &raw : log.warnings) {
+    ParsedLockWarn warn;
+    if (ParseLockWarnMessage(raw, &warn) && warn.waiter_tid == waiter_tid) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void VerifyCollectedLockLog(const CollectedLockLog &log,
+                            DWORD expected_owner_tid,
+                            DWORD expected_waiter_tid) {
   EXPECT_TRUE(log.saw_release_done);
   EXPECT_TRUE(log.pending_warning.empty())
       << "Unfinalized trailing DokanLockWarn fragment: "
@@ -13950,6 +14013,9 @@ void VerifyCollectedLockLog(const CollectedLockLog &log) {
 
   std::vector<ParsedLockResolved> parsed_resolved;
   for (const std::wstring &raw : log.resolved) {
+    EXPECT_FALSE(ContainsHexAddressToken(raw))
+        << "DokanLockNotifyResolved contained a hex address token: "
+        << fstest::core::WideToUtf8(raw);
     ParsedLockResolved item;
     if (!ParseLockResolvedMessage(raw, &item)) {
       ADD_FAILURE() << "Malformed DokanLockNotifyResolved message: "
@@ -13960,8 +14026,12 @@ void VerifyCollectedLockLog(const CollectedLockLog &log) {
   }
 
   size_t exclusive_count = 0u;
+  bool saw_expected_waiter = false;
   ParsedLockWarn first_exclusive;
   for (const std::wstring &raw : log.warnings) {
+    EXPECT_FALSE(ContainsHexAddressToken(raw))
+        << "DokanLockWarn contained a hex address token: "
+        << fstest::core::WideToUtf8(raw);
     ParsedLockWarn warn;
     if (!ParseLockWarnMessage(raw, &warn)) {
       ADD_FAILURE() << "Malformed DokanLockWarn message: "
@@ -13971,39 +14041,46 @@ void VerifyCollectedLockLog(const CollectedLockLog &log) {
     if (!warn.has_exclusive_owner) {
       continue;
     }
-    EXPECT_NE(warn.owner_thread, warn.waiter_thread);
+    EXPECT_EQ(warn.lock_label, L"FCB.MainResource");
+    EXPECT_EQ(warn.owner_tid, expected_owner_tid);
+    EXPECT_NE(warn.owner_tid, warn.waiter_tid);
     EXPECT_TRUE(warn.owner_site.starts_with(L"DokanAcquireFcbForSectionSync:"))
         << "Unexpected owner site: "
         << fstest::core::WideToUtf8(warn.owner_site);
     const bool matched =
         std::any_of(parsed_resolved.begin(), parsed_resolved.end(),
                     [&](const ParsedLockResolved &res) {
-                      return res.resource_ptr == warn.resource_ptr &&
-                             res.waiter_thread == warn.waiter_thread;
+                      return res.lock_label == warn.lock_label &&
+                             res.waiter_tid == warn.waiter_tid;
                     });
-    EXPECT_TRUE(matched) << "No matching DokanLockNotifyResolved for ERESOURCE="
-                         << fstest::core::WideToUtf8(warn.resource_ptr)
-                         << " thread="
-                         << fstest::core::WideToUtf8(warn.waiter_thread);
+    EXPECT_TRUE(matched) << "No matching DokanLockNotifyResolved for label="
+                         << fstest::core::WideToUtf8(warn.lock_label)
+                         << " tid=" << warn.waiter_tid;
+    if (warn.waiter_tid == expected_waiter_tid) {
+      saw_expected_waiter = true;
+    }
     if (exclusive_count == 0u) {
       first_exclusive = warn;
     } else {
-      EXPECT_EQ(warn.object_ptr, first_exclusive.object_ptr);
-      EXPECT_EQ(warn.resource_ptr, first_exclusive.resource_ptr);
-      EXPECT_EQ(warn.owner_thread, first_exclusive.owner_thread);
+      EXPECT_EQ(warn.lock_label, first_exclusive.lock_label);
+      EXPECT_EQ(warn.owner_tid, first_exclusive.owner_tid);
       EXPECT_EQ(warn.owner_site, first_exclusive.owner_site);
     }
     ++exclusive_count;
   }
   EXPECT_GE(exclusive_count, 1u)
       << "Expected an exclusive-owner DokanLockWarn entry";
+  EXPECT_TRUE(saw_expected_waiter)
+      << "Expected DokanLockWarn for blocked waiter tid="
+      << expected_waiter_tid;
 }
 
-// Verifies single-waiter DOKAN_EVENT_DEBUG_LOCK contention emits %p-formatted
-// pointers, a coherent (ExclusiveOwnerThread, ExclusiveLockSite) snapshot in
-// DokanLockWarn, and a matching (ERESOURCE, thread) DokanLockNotifyResolved.
+// Verifies single-waiter DOKAN_EVENT_DEBUG_LOCK contention emits object/lock
+// type labels and numeric decimal thread IDs (with zero hex kernel addresses),
+// a coherent (ExclusiveOwnerThreadId, ExclusiveLockSite) snapshot in
+// DokanLockWarn, and a matching (label, TID) DokanLockNotifyResolved.
 TEST(PagingAndFcbLockSuite,
-     DebugLockWarnAndResolvedLogCoherentOwnerAndPointers) {
+     DebugLockWarnAndResolvedLogCoherentOwnerAndThreadIds) {
   // Keep >= 5 s of headroom above the 10 s mount-start Event Log fence so the
   // idle raw pump's SendFsctlBounded wait cannot time out while fencing.
   const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{15000});
@@ -14056,6 +14133,7 @@ TEST(PagingAndFcbLockSuite,
       std::move(*reply_disk.value));
 
   auto map_err = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+  auto map_tid = std::make_shared<std::atomic<DWORD>>(0u);
   auto map_done = std::make_shared<fstest::core::UniqueHandle>(
       ::CreateEventW(nullptr, TRUE, FALSE, nullptr));
   ASSERT_TRUE(map_done->valid());
@@ -14072,7 +14150,9 @@ TEST(PagingAndFcbLockSuite,
       env.st->map_std_info_eof = kBlockSize;
       env.st->hold_std_info = true;
     }
-    ASSERT_TRUE(map_worker.Start([h = handles.map_h, map_err, map_done] {
+    ASSERT_TRUE(map_worker.Start([h = handles.map_h, map_err, map_tid,
+                                  map_done] {
+      map_tid->store(::GetCurrentThreadId(), std::memory_order_release);
       ::SetLastError(ERROR_SUCCESS);
       fstest::core::UniqueHandle sec(::CreateFileMappingW(
           h->get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
@@ -14091,13 +14171,15 @@ TEST(PagingAndFcbLockSuite,
     // Keep a single waiter blocked past the 1 s DokanLockWarn threshold so its
     // multi-packet System Event Log chunks cannot interleave with a peer
     // waiter.
+    const DWORD waiter_tid = q1->thread_id.load(std::memory_order_acquire);
+    ASSERT_NE(waiter_tid, 0u);
     WaitBoundedMs(1100u);
     const ULONGLONG warn_deadline = ::GetTickCount64() + 2500u;
     while (::GetTickCount64() < warn_deadline) {
       CollectedLockLog probe;
       DWORD probe_err = ERROR_SUCCESS;
       if (CollectDokanLockLogAfter(baseline_record, &probe, &probe_err) &&
-          !probe.warnings.empty()) {
+          HasLockWarnForWaiter(probe, waiter_tid)) {
         break;
       }
       WaitBoundedMs(50u);
@@ -14151,7 +14233,12 @@ TEST(PagingAndFcbLockSuite,
     WaitBoundedMs(50u);
   }
   ASSERT_TRUE(last_ok) << fstest::core::FormatWin32Error(scan_err);
-  VerifyCollectedLockLog(log);
+  const DWORD expected_owner_tid = map_tid->load(std::memory_order_acquire);
+  const DWORD expected_waiter_tid =
+      q1->thread_id.load(std::memory_order_acquire);
+  ASSERT_NE(expected_owner_tid, 0u);
+  ASSERT_NE(expected_waiter_tid, 0u);
+  VerifyCollectedLockLog(log, expected_owner_tid, expected_waiter_tid);
 }
 
 struct FlagRaceState {

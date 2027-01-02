@@ -339,6 +339,11 @@ NTSTATUS DokanHandleQueryPathIoctl(__in PREQUEST_CONTEXT RequestContext,
   if (RequestContext->Irp->RequestorMode != KernelMode) {
     return STATUS_INVALID_DEVICE_REQUEST;
   }
+  // Case-insensitive RtlEqualUnicodeString in EqualsUncPrefixCaseInsensitive
+  // requires PASSIVE_LEVEL.
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+    return STATUS_INVALID_DEVICE_REQUEST;
+  }
 
   PWCHAR path = NULL;
   ULONG pathLengthBytes = 0;

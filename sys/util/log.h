@@ -104,15 +104,29 @@ VOID DokanShutdownLogCache(VOID);
 // Guarded by #if DBG because KdPrintEx expands to nothing when !DBG; skipping
 // DokanGetDebugMode() avoids an un-eliminable volatile load in Release builds.
 #if DBG
-#define DDbgPrint(Format, ...)                                            \
-  do {                                                                    \
-    if (DokanGetDebugMode() != 0u) {                                      \
-      KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,                 \
-                 "[" DOKAN_DRIVER_NAME_STR "]" Format "\n" __VA_OPT__(, ) \
-                     __VA_ARGS__));                                       \
-    }                                                                     \
+// Returns TRUE when a narrow printf-style format string contains a Unicode
+// conversion specifier (%C, %S, %lc, %ls, %lC, %lS, %lZ, or %w*). Strictly
+// non-paged so DDbgPrint can skip KdPrintEx for wide formats above
+// PASSIVE_LEVEL (per the WDK DbgPrintEx IRQL contract).
+_IRQL_requires_max_(HIGH_LEVEL) BOOLEAN
+    DokanDbgFormatHasWideSpecifier(_In_z_ PCSTR Format);
+
+#define DOKAN_DBG_PRINT_AT_IRQL(Irql, Format, ...)                            \
+  do {                                                                        \
+    if (DokanGetDebugMode() != 0u &&                                          \
+        ((Irql) == PASSIVE_LEVEL ||                                           \
+         !DokanDbgFormatHasWideSpecifier("[" DOKAN_DRIVER_NAME_STR "]" Format \
+                                         "\n"))) {                            \
+      KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,                     \
+                 "[" DOKAN_DRIVER_NAME_STR "]" Format "\n" __VA_OPT__(, )     \
+                     __VA_ARGS__));                                           \
+    }                                                                         \
   } while (0)
+
+#define DDbgPrint(Format, ...) \
+  DOKAN_DBG_PRINT_AT_IRQL(KeGetCurrentIrql(), Format __VA_OPT__(, ) __VA_ARGS__)
 #else
+#define DOKAN_DBG_PRINT_AT_IRQL(Irql, Format, ...) ((void)0)
 #define DDbgPrint(Format, ...) ((void)0)
 #endif
 
@@ -133,7 +147,8 @@ VOID DokanShutdownLogCache(VOID);
 #define DOKAN_CACHED_LOG(RequestContext, Format, ...)                   \
   {                                                                     \
     KIRQL Kirql = KeGetCurrentIrql();                                   \
-    DDbgPrint("[%d]" Format, Kirql __VA_OPT__(, ) __VA_ARGS__);         \
+    DOKAN_DBG_PRINT_AT_IRQL(Kirql, "[%d]" Format,                       \
+                            Kirql __VA_OPT__(, ) __VA_ARGS__);          \
     if (Kirql == PASSIVE_LEVEL && IsLogCacheEnabled()) {                \
       DOKAN_PUSH_LOG(RequestContext, Format __VA_OPT__(, ) __VA_ARGS__) \
     }                                                                   \
