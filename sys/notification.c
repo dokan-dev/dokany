@@ -913,11 +913,14 @@ ULONG GetCurrentSessionId(__in PREQUEST_CONTEXT RequestContext) {
 // Returns TRUE (fail-closed) when the caller token is restricted, an
 // AppContainer token, or runs below Medium integrity level. Because
 // FSCTL_EVENT_RELEASE and FSCTL_SET_DEBUG_MODE use FILE_ANY_ACCESS on the
-// global control device (DOKAN_GLOBAL_DEVICE_NAME, default Medium IL
-// NO_WRITE_UP), a Low/Untrusted-IL, AppContainer, or restricted child process
-// running as the same user can open the control device for
-// FILE_READ_ATTRIBUTES and issue privileged control FSCTLs. Rejecting
-// sandboxed tokens before both privilege and owner checks prevents sandboxed
+// global control device (DOKAN_GLOBAL_DEVICE_NAME, on which
+// DokanApplyDefaultDeviceOwnerAndLabel via DokanCreateSecureDevice explicitly
+// sets O:SY, G:SY, and S:(ML;;NW;;;ME) rather than relying on an implicit
+// default), a Low/Untrusted-IL or restricted caller matching sddl (such as RC)
+// can still open the control device for FILE_READ_ATTRIBUTES, and an
+// AppContainer caller (omitted from sddl, so denied a direct open) could still
+// issue FSCTLs on an already-open handle. Rejecting sandboxed tokens at
+// dispatch time before both privilege and owner checks prevents sandboxed
 // processes from unmounting volumes or changing the global debug mode.
 static BOOLEAN IsSandboxedTokenHandle(__in HANDLE TokenHandle) {
   ULONG isAppContainer = 0;
@@ -1060,12 +1063,14 @@ BOOLEAN DokanIsCallerAuthorizedForRelease(__in PREQUEST_CONTEXT RequestContext,
     }
 
     // Compare against the immutable TokenOwner SID captured at UserMode
-    // FSCTL_EVENT_START rather than querying the live device SD: a permissive
-    // VolumeSecurityDescriptor granting WRITE_OWNER or WRITE_DAC on a disk
-    // device would otherwise allow a non-owner to replace the device owner SID.
-    // TokenOwner matches ObAssignSecurity (user SID for standard users;
-    // BUILTIN\Administrators for elevated admins, keeping filtered admin tokens
-    // rejected because they fail SeTokenIsAdmin above).
+    // FSCTL_EVENT_START rather than querying the live device SD: named devices
+    // carry an explicit O:SY owner (set via DokanCreateSecureDevice), and a
+    // permissive VolumeSecurityDescriptor granting WRITE_OWNER or WRITE_DAC on
+    // a disk device would otherwise allow a non-owner to replace the device
+    // owner SID. TokenOwner matches what ObAssignSecurity assigns by default
+    // (user SID for standard users; BUILTIN\Administrators for elevated admins,
+    // keeping filtered admin tokens rejected because they fail SeTokenIsAdmin
+    // above).
     NTSTATUS status =
         SeQueryInformationToken(token, TokenUser, (PVOID *)&callerUser);
     if (NT_SUCCESS(status) && callerUser != NULL &&

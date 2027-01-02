@@ -1356,23 +1356,21 @@ DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
   RtlInitUnicodeString(&fsCdDeviceName, DOKAN_GLOBAL_FS_CD_DEVICE_NAME);
 
   // Set FILE_DEVICE_SECURE_OPEN on the three global control devices so the I/O
-  // Manager applies sddl to trailing-name and relative opens as well as bare
-  // opens. Per-mount disk and network volume devices keep this flag gated on an
-  // explicit VolumeSecurityDescriptor.
+  // Manager applies the device security descriptor to trailing-name and
+  // relative opens as well as bare opens. Per-mount disk and network volume
+  // devices keep this flag gated on an explicit VolumeSecurityDescriptor.
   status =
-      IoCreateDeviceSecure(DriverObject,             // DriverObject
-                           sizeof(DOKAN_GLOBAL),     // DeviceExtensionSize
-                           &deviceName,              // DeviceName
-                           FILE_DEVICE_UNKNOWN,      // DeviceType
-                           FILE_DEVICE_SECURE_OPEN,  // DeviceCharacteristics
-                           FALSE,                    // Not Exclusive
-                           &sddl,                    // Default SDDL String
-                           NULL,                     // Device Class GUID
-                           &deviceObject);           // DeviceObject
+      DokanCreateSecureDevice(DriverObject,             // DriverObject
+                              sizeof(DOKAN_GLOBAL),     // DeviceExtensionSize
+                              &deviceName,              // DeviceName
+                              FILE_DEVICE_UNKNOWN,      // DeviceType
+                              FILE_DEVICE_SECURE_OPEN,  // DeviceCharacteristics
+                              &sddl,                    // Default SDDL String
+                              &deviceObject);           // DeviceObject
 
   if (!NT_SUCCESS(status)) {
-    DOKAN_LOG_("IoCreateDevice returned 0x%x %s", status,
-              DokanGetNTSTATUSStr(status));
+    DOKAN_LOG_("DokanCreateSecureDevice returned 0x%x %s", status,
+               DokanGetNTSTATUSStr(status));
     return status;
   }
   DOKAN_LOG_("\"%wZ\" created", &deviceName);
@@ -1381,38 +1379,34 @@ DokanCreateGlobalDiskDevice(__in PDRIVER_OBJECT DriverObject,
   // completes all fallible initialization.
 
   status =
-      IoCreateDeviceSecure(DriverObject,                  // DriverObject
-                           0,                             // DeviceExtensionSize
-                           &fsDiskDeviceName,             // DeviceName
-                           FILE_DEVICE_DISK_FILE_SYSTEM,  // DeviceType
-                           FILE_DEVICE_SECURE_OPEN,  // DeviceCharacteristics
-                           FALSE,                    // Not Exclusive
-                           &sddl,                    // Default SDDL String
-                           NULL,                     // Device Class GUID
-                           &fsDiskDeviceObject);     // DeviceObject
+      DokanCreateSecureDevice(DriverObject,       // DriverObject
+                              0,                  // DeviceExtensionSize
+                              &fsDiskDeviceName,  // DeviceName
+                              FILE_DEVICE_DISK_FILE_SYSTEM,  // DeviceType
+                              FILE_DEVICE_SECURE_OPEN,  // DeviceCharacteristics
+                              &sddl,                    // Default SDDL String
+                              &fsDiskDeviceObject);     // DeviceObject
 
   if (!NT_SUCCESS(status)) {
-    DOKAN_LOG_("IoCreateDevice Disk FileSystem failed: 0x%x %s", status,
-              DokanGetNTSTATUSStr(status));
+    DOKAN_LOG_("DokanCreateSecureDevice Disk FileSystem failed: 0x%x %s",
+               status, DokanGetNTSTATUSStr(status));
     IoDeleteDevice(deviceObject);
     return status;
   }
   DOKAN_LOG_("DokanDiskFileSystemDevice: \"%wZ\" created", &fsDiskDeviceName);
 
   status =
-      IoCreateDeviceSecure(DriverObject,     // DriverObject
-                           0,                // DeviceExtensionSize
-                           &fsCdDeviceName,  // DeviceName
-                           FILE_DEVICE_CD_ROM_FILE_SYSTEM,  // DeviceType
-                           FILE_DEVICE_SECURE_OPEN,  // DeviceCharacteristics
-                           FALSE,                    // Not Exclusive
-                           &sddl,                    // Default SDDL String
-                           NULL,                     // Device Class GUID
-                           &fsCdDeviceObject);       // DeviceObject
+      DokanCreateSecureDevice(DriverObject,     // DriverObject
+                              0,                // DeviceExtensionSize
+                              &fsCdDeviceName,  // DeviceName
+                              FILE_DEVICE_CD_ROM_FILE_SYSTEM,  // DeviceType
+                              FILE_DEVICE_SECURE_OPEN,  // DeviceCharacteristics
+                              &sddl,                    // Default SDDL String
+                              &fsCdDeviceObject);       // DeviceObject
 
   if (!NT_SUCCESS(status)) {
-    DOKAN_LOG_("IoCreateDevice Cd FileSystem failed: 0x%x %s", status,
-              DokanGetNTSTATUSStr(status));
+    DOKAN_LOG_("DokanCreateSecureDevice Cd FileSystem failed: 0x%x %s", status,
+               DokanGetNTSTATUSStr(status));
     IoDeleteDevice(fsDiskDeviceObject);
     IoDeleteDevice(deviceObject);
     return status;
@@ -1750,6 +1744,262 @@ VOID DokanDeleteMountPoint(__in_opt PREQUEST_CONTEXT RequestContext,
 
 //#define DOKAN_NET_PROVIDER
 
+#define DOKAN_MEDIUM_LABEL_SID_SIZE \
+  (FIELD_OFFSET(SID, SubAuthority) + sizeof(ULONG))
+#define DOKAN_MEDIUM_LABEL_ACE_SIZE                     \
+  (FIELD_OFFSET(SYSTEM_MANDATORY_LABEL_ACE, SidStart) + \
+   DOKAN_MEDIUM_LABEL_SID_SIZE)
+#define DOKAN_MEDIUM_LABEL_SACL_SIZE (sizeof(ACL) + DOKAN_MEDIUM_LABEL_ACE_SIZE)
+
+typedef union _DOKAN_MEDIUM_LABEL_ACE_STORAGE {
+  SYSTEM_MANDATORY_LABEL_ACE Ace;
+  UCHAR Bytes[DOKAN_MEDIUM_LABEL_ACE_SIZE];
+  ULONG Align[DOKAN_MEDIUM_LABEL_ACE_SIZE / sizeof(ULONG)];
+} DOKAN_MEDIUM_LABEL_ACE_STORAGE;
+
+typedef union _DOKAN_MEDIUM_LABEL_SACL_STORAGE {
+  ACL Acl;
+  ULONG Align[DOKAN_MEDIUM_LABEL_SACL_SIZE / sizeof(ULONG)];
+} DOKAN_MEDIUM_LABEL_SACL_STORAGE;
+
+_Static_assert(DOKAN_MEDIUM_LABEL_SID_SIZE % sizeof(ULONG) == 0u,
+               "Medium mandatory label SID size must be ULONG-aligned");
+_Static_assert(FIELD_OFFSET(SYSTEM_MANDATORY_LABEL_ACE, SidStart) %
+                       sizeof(ULONG) ==
+                   0u,
+               "SYSTEM_MANDATORY_LABEL_ACE.SidStart must be ULONG-aligned");
+_Static_assert(DOKAN_MEDIUM_LABEL_ACE_SIZE % sizeof(ULONG) == 0u &&
+                   DOKAN_MEDIUM_LABEL_ACE_SIZE <= MAXUSHORT,
+               "Medium mandatory label ACE size must fit aligned USHORT");
+_Static_assert(DOKAN_MEDIUM_LABEL_SACL_SIZE % sizeof(ULONG) == 0u &&
+                   DOKAN_MEDIUM_LABEL_SACL_SIZE <= MAXUSHORT,
+               "Medium mandatory label SACL size must fit aligned USHORT");
+_Static_assert(sizeof(DOKAN_MEDIUM_LABEL_ACE_STORAGE) ==
+                   DOKAN_MEDIUM_LABEL_ACE_SIZE,
+               "Unexpected padding in DOKAN_MEDIUM_LABEL_ACE_STORAGE");
+_Static_assert(sizeof(DOKAN_MEDIUM_LABEL_SACL_STORAGE) ==
+                   DOKAN_MEDIUM_LABEL_SACL_SIZE,
+               "Unexpected padding in DOKAN_MEDIUM_LABEL_SACL_STORAGE");
+
+// Builds an absolute security descriptor holding O:SY, G:SY, and
+// S:(ML;;NW;;;ME) using caller-provided stack storage. The DACL is left absent
+// so ZwSetSecurityObject(OWNER | GROUP | LABEL) preserves the existing DACL.
+static _IRQL_requires_max_(APC_LEVEL) NTSTATUS
+    BuildDefaultDeviceOwnerAndLabelSd(
+        _Out_ PISECURITY_DESCRIPTOR Sd,
+        _Out_ DOKAN_MEDIUM_LABEL_SACL_STORAGE *SaclStorage) {
+  RtlZeroMemory(Sd, sizeof(*Sd));
+  RtlZeroMemory(SaclStorage, sizeof(*SaclStorage));
+  if (SeExports == NULL || SeExports->SeLocalSystemSid == NULL ||
+      SeExports->SeMediumMandatorySid == NULL) {
+    return STATUS_UNSUCCESSFUL;
+  }
+
+  PSID mediumSid = SeExports->SeMediumMandatorySid;
+  if (!RtlValidSid(mediumSid) ||
+      RtlLengthSid(mediumSid) != DOKAN_MEDIUM_LABEL_SID_SIZE) {
+    return STATUS_INVALID_SID;
+  }
+
+  // Copy the SID through the byte-array member rather than &Ace.SidStart (a
+  // single ULONG) so the write stays within the declared object bounds.
+  const ULONG sidOffset =
+      (ULONG)FIELD_OFFSET(SYSTEM_MANDATORY_LABEL_ACE, SidStart);
+  const ULONG aceSize = (ULONG)DOKAN_MEDIUM_LABEL_ACE_SIZE;
+  DOKAN_MEDIUM_LABEL_ACE_STORAGE aceStorage;
+  RtlZeroMemory(&aceStorage, sizeof(aceStorage));
+  aceStorage.Ace.Header.AceType = SYSTEM_MANDATORY_LABEL_ACE_TYPE;
+  aceStorage.Ace.Header.AceFlags = 0;
+  aceStorage.Ace.Header.AceSize = (USHORT)aceSize;
+  aceStorage.Ace.Mask = SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
+  RtlCopyMemory(aceStorage.Bytes + sidOffset, mediumSid,
+                DOKAN_MEDIUM_LABEL_SID_SIZE);
+
+  NTSTATUS status = RtlCreateAcl(&SaclStorage->Acl, (ULONG)sizeof(*SaclStorage),
+                                 ACL_REVISION);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  status = RtlAddAce(&SaclStorage->Acl, ACL_REVISION, MAXULONG,
+                     aceStorage.Bytes, aceSize);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
+  status = RtlCreateSecurityDescriptor(Sd, SECURITY_DESCRIPTOR_REVISION);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  status = RtlSetOwnerSecurityDescriptor(Sd, SeExports->SeLocalSystemSid,
+                                         /*OwnerDefaulted=*/FALSE);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  status = RtlSetGroupSecurityDescriptor(Sd, SeExports->SeLocalSystemSid,
+                                         /*GroupDefaulted=*/FALSE);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  // Public WDK km/ headers omit RtlSetSaclSecurityDescriptor (unlike
+  // RtlSetDaclSecurityDescriptor and RtlGetSaclSecurityDescriptor). Populate
+  // the SACL fields directly on the freshly initialized absolute
+  // SECURITY_DESCRIPTOR to avoid a manual NTSYSAPI declaration, then validate
+  // the completed descriptor with RtlValidSecurityDescriptor.
+  ASSERT(Sd->Revision == SECURITY_DESCRIPTOR_REVISION &&
+         !FlagOn(Sd->Control, SE_SELF_RELATIVE));
+  Sd->Sacl = &SaclStorage->Acl;
+  Sd->Control = (SECURITY_DESCRIPTOR_CONTROL)(((ULONG)Sd->Control |
+                                               (ULONG)SE_SACL_PRESENT) &
+                                              ~(ULONG)SE_SACL_DEFAULTED);
+  if (!RtlValidSecurityDescriptor(Sd)) {
+    return STATUS_INVALID_SECURITY_DESCR;
+  }
+  return STATUS_SUCCESS;
+}
+
+typedef struct _DOKAN_DEVICE_OWNER_LABEL_CONTEXT {
+  PDEVICE_OBJECT DeviceObject;
+  NTSTATUS Status;
+  BOOLEAN Ran;
+} DOKAN_DEVICE_OWNER_LABEL_CONTEXT, *PDOKAN_DEVICE_OWNER_LABEL_CONTEXT;
+
+static _IRQL_requires_(PASSIVE_LEVEL) BOOLEAN
+    IsUnimpersonatedSystemThread(VOID) {
+  PETHREAD currentThread = PsGetCurrentThread();
+  if (PsGetCurrentProcess() != PsInitialSystemProcess ||
+      IoThreadToProcess(currentThread) != PsInitialSystemProcess) {
+    return FALSE;
+  }
+  BOOLEAN copyOnOpen = FALSE;
+  BOOLEAN effectiveOnly = FALSE;
+  SECURITY_IMPERSONATION_LEVEL impersonationLevel = SecurityAnonymous;
+  PACCESS_TOKEN impersonationToken = PsReferenceImpersonationToken(
+      currentThread, &copyOnOpen, &effectiveOnly, &impersonationLevel);
+  if (impersonationToken != NULL) {
+    PsDereferenceImpersonationToken(impersonationToken);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static _IRQL_requires_(PASSIVE_LEVEL) _Must_inspect_result_ NTSTATUS
+    ApplyDefaultDeviceOwnerAndLabelDirect(_In_ PDEVICE_OBJECT DeviceObject) {
+  SECURITY_DESCRIPTOR sd;
+  DOKAN_MEDIUM_LABEL_SACL_STORAGE saclStorage;
+  NTSTATUS status = BuildDefaultDeviceOwnerAndLabelSd(&sd, &saclStorage);
+  if (!NT_SUCCESS(status)) {
+    DOKAN_LOG_("Failed to build default device security descriptor: 0x%x %s",
+               status, DokanGetNTSTATUSStr(status));
+    return status;
+  }
+
+  HANDLE deviceHandle = NULL;
+  __try {
+    // Pass ObjectType = NULL (valid for KernelMode, matching
+    // DokanSetVolumeSecurity) because IoDeviceObjectType is not declared in
+    // public WDK headers.
+    status =
+        ObOpenObjectByPointer(DeviceObject, OBJ_KERNEL_HANDLE, NULL,
+                              WRITE_OWNER, NULL, KernelMode, &deviceHandle);
+    if (!NT_SUCCESS(status)) {
+      DOKAN_LOG_("Failed to open device handle for owner/label: 0x%x %s",
+                 status, DokanGetNTSTATUSStr(status));
+      __leave;
+    }
+
+    status = ZwSetSecurityObject(deviceHandle,
+                                 OWNER_SECURITY_INFORMATION |
+                                     GROUP_SECURITY_INFORMATION |
+                                     LABEL_SECURITY_INFORMATION,
+                                 &sd);
+    if (!NT_SUCCESS(status)) {
+      DOKAN_LOG_("ZwSetSecurityObject(owner/group/label) failed: 0x%x %s",
+                 status, DokanGetNTSTATUSStr(status));
+      __leave;
+    }
+  } __finally {
+    if (deviceHandle != NULL) {
+      ZwClose(deviceHandle);
+    }
+  }
+
+  return status;
+}
+
+static KSTART_ROUTINE DokanApplyDefaultDeviceOwnerAndLabelSysProc;
+static VOID DokanApplyDefaultDeviceOwnerAndLabelSysProc(_In_ PVOID Context) {
+  PDOKAN_DEVICE_OWNER_LABEL_CONTEXT ctx =
+      (PDOKAN_DEVICE_OWNER_LABEL_CONTEXT)Context;
+  ctx->Status = ApplyDefaultDeviceOwnerAndLabelDirect(ctx->DeviceObject);
+  ctx->Ran = TRUE;
+  PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static _IRQL_requires_(PASSIVE_LEVEL) _Must_inspect_result_ NTSTATUS
+    DokanApplyDefaultDeviceOwnerAndLabel(_In_ PDEVICE_OBJECT DeviceObject) {
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled());
+  if (DeviceObject == NULL) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  if (!FlagOn(DeviceObject->Flags, DO_DEVICE_INITIALIZING)) {
+    ASSERT(FALSE);
+    return STATUS_INVALID_DEVICE_STATE;
+  }
+
+  // Even with PreviousMode == KernelMode, ZwSetSecurityObject with
+  // OWNER_SECURITY_INFORMATION validates O:SY against the calling thread's
+  // effective token and fails with STATUS_INVALID_OWNER unless the caller is
+  // LOCAL SYSTEM or has SeRestorePrivilege enabled. Run inline only on an
+  // unimpersonated System thread (such as DriverEntry); otherwise run
+  // synchronously in a dedicated System thread, which acquires no Dokan locks
+  // and does not inherit thread impersonation.
+  if (IsUnimpersonatedSystemThread()) {
+    return ApplyDefaultDeviceOwnerAndLabelDirect(DeviceObject);
+  }
+
+  // DokanStartSystemThread waits for the routine before failing if
+  // ObReferenceObjectByHandle fails, so prefer ctx.Status once it ran.
+  DOKAN_DEVICE_OWNER_LABEL_CONTEXT ctx = {DeviceObject, STATUS_UNSUCCESSFUL,
+                                          FALSE};
+  NTSTATUS runStatus =
+      RunAsSystem(DokanApplyDefaultDeviceOwnerAndLabelSysProc, &ctx);
+  return ctx.Ran ? ctx.Status : runStatus;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL) _Must_inspect_result_ NTSTATUS
+    DokanCreateSecureDevice(
+        _In_ PDRIVER_OBJECT DriverObject, _In_ ULONG DeviceExtensionSize,
+        _In_ PUNICODE_STRING DeviceName, _In_ DEVICE_TYPE DeviceType,
+        _In_ ULONG DeviceCharacteristics,
+        _In_ PCUNICODE_STRING DefaultSddlString,
+        _Outptr_result_nullonfailure_ PDEVICE_OBJECT *DeviceObject) {
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled());
+  *DeviceObject = NULL;
+  PDEVICE_OBJECT createdDevice = NULL;
+  NTSTATUS status = IoCreateDeviceSecure(
+      DriverObject, DeviceExtensionSize, DeviceName, DeviceType,
+      DeviceCharacteristics, /*Exclusive=*/FALSE, DefaultSddlString,
+      /*DeviceClassGuid=*/NULL, &createdDevice);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  if (createdDevice == NULL) {
+    return STATUS_UNSUCCESSFUL;
+  }
+
+  status = DokanApplyDefaultDeviceOwnerAndLabel(createdDevice);
+  if (!NT_SUCCESS(status)) {
+    DOKAN_LOG_(
+        "DokanApplyDefaultDeviceOwnerAndLabel failed for \"%wZ\": 0x%x %s",
+        DeviceName, status, DokanGetNTSTATUSStr(status));
+    IoDeleteDevice(createdDevice);
+    return status;
+  }
+
+  *DeviceObject = createdDevice;
+  return STATUS_SUCCESS;
+}
+
 NTSTATUS
 DokanSetVolumeSecurity(__in PDEVICE_OBJECT DeviceObject,
                        __in PSECURITY_DESCRIPTOR SecurityDescriptor) {
@@ -1950,16 +2200,14 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
     // Create DeviceObject for the Disk Device
     //
     if (!isNetworkFileSystem) {
-      status =
-          IoCreateDeviceSecure(DriverObject,          // DriverObject
-                               sizeof(DokanDCB),      // DeviceExtensionSize
-                               &diskDeviceName,       // DeviceName
-                               FILE_DEVICE_DISK,      // DeviceType
-                               DeviceCharacteristics, // DeviceCharacteristics
-                               FALSE,                 // Not Exclusive
-                               &sddl,                 // Default SDDL String
-                               NULL,                  // Device Class GUID
-                               &diskDeviceObject);    // DeviceObject
+      status = DokanCreateSecureDevice(
+          DriverObject,           // DriverObject
+          sizeof(DokanDCB),       // DeviceExtensionSize
+          &diskDeviceName,        // DeviceName
+          FILE_DEVICE_DISK,       // DeviceType
+          DeviceCharacteristics,  // DeviceCharacteristics
+          &sddl,                  // Default SDDL String
+          &diskDeviceObject);     // DeviceObject
     } else {
       status = IoCreateDevice(DriverObject,          // DriverObject
                               sizeof(DokanDCB),      // DeviceExtensionSize
@@ -1971,10 +2219,11 @@ DokanCreateDiskDevice(__in PDRIVER_OBJECT DriverObject, __in ULONG MountId,
     }
 
     if (!NT_SUCCESS(status)) {
-      DokanLogError(&logger, status,
+      DokanLogError(
+          &logger, status,
           (isNetworkFileSystem
-              ? L"IoCreateDevice(FILE_DEVICE_UNKNOWN) failed."
-              : L"IoCreateDeviceSecure(FILE_DEVICE_DISK) failed."));
+               ? L"IoCreateDevice(FILE_DEVICE_DISK) failed."
+               : L"DokanCreateSecureDevice(FILE_DEVICE_DISK) failed."));
       __leave;
     }
 

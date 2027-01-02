@@ -30,8 +30,6 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "util/irp_buffer_helper.h"
 #include "util/str.h"
 
-#include <wdmsec.h>
-
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, DokanOplockRequest)
 #endif
@@ -1484,20 +1482,20 @@ NTSTATUS DokanMountVolume(__in PREQUEST_CONTEXT RequestContext) {
                          FALSE,                       // Not Exclusive
                          &volDeviceObject);           // DeviceObject
     } else {
-      status = IoCreateDeviceSecure(
+      status = DokanCreateSecureDevice(
           driverObject,                // DriverObject
           sizeof(DokanVCB),            // DeviceExtensionSize
           dcb->DiskDeviceName,         // DeviceName
           dcb->VolumeDeviceType,       // DeviceType
           dcb->DeviceCharacteristics,  // DeviceCharacteristics
-          FALSE,                       // Not Exclusive
           &sddl,                       // Default SDDL String
-          NULL,                        // Device Class GUID
           &volDeviceObject);           // DeviceObject
     }
 
     if (!NT_SUCCESS(status)) {
-      DokanLogError(&logger, status, L"IoCreateDevice failed.");
+      DokanLogError(&logger, status,
+                    isNetworkFileSystem ? L"DokanCreateSecureDevice failed."
+                                        : L"IoCreateDevice failed.");
       __leave;
     }
 
