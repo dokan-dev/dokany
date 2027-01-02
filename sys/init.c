@@ -78,6 +78,14 @@ static VOID FreeDcbNames(__in PDokanDCB Dcb) {
     DokanFreeUnicodeString(Dcb->PersistentSymbolicLinkName);
     Dcb->PersistentSymbolicLinkName = NULL;
   }
+  if (Dcb->ReparseTeardownMountPoint != NULL) {
+    DokanFreeUnicodeString(Dcb->ReparseTeardownMountPoint);
+    Dcb->ReparseTeardownMountPoint = NULL;
+  }
+  if (Dcb->ReparseTeardownTarget != NULL) {
+    DokanFreeUnicodeString(Dcb->ReparseTeardownTarget);
+    Dcb->ReparseTeardownTarget = NULL;
+  }
   if (Dcb->VolumeLabel != NULL) {
     DokanFree(Dcb->VolumeLabel);
     Dcb->VolumeLabel = NULL;
@@ -1594,15 +1602,196 @@ VOID DokanDeleteMountPointSysProc(__in PVOID Context) {
 #endif  // DOKAN_ENABLE_OPTIONAL_FSCTLS
 }
 
+#define DOKAN_DRIVE_LETTER_SNAPSHOT_CHARS 16u
+#define DOKAN_PERSISTENT_LINK_SNAPSHOT_CHARS 64u
+// Replacing "\??\" (4 WCHARs) with "\GLOBAL??\" (10 WCHARs) adds 6 WCHARs.
+#define DOKAN_GLOBAL_PERSISTENT_LINK_STACK_CHARS 70u
+#define DOKAN_SYMLINK_DELETE_MAX_ATTEMPTS 4u
+// Relative 10 ms delay in 100-ns units between transient resource retries.
+#define DOKAN_SYMLINK_DELETE_RETRY_DELAY_100NS (-10LL * 1000LL * 10LL)
+
+// Direct global DOS devices object directory prefix (distinct from
+// DOKAN_GLOBAL_DOS_DEVICES_PREFIX, which traverses \DosDevices\Global).
+#define DOKAN_GLOBAL_OBJMGR_PREFIX L"\\GLOBAL??\\"
+#define DOKAN_GLOBAL_OBJMGR_PREFIX_BYTES \
+  (sizeof(DOKAN_GLOBAL_OBJMGR_PREFIX) - sizeof(WCHAR))
+
+static const UNICODE_STRING kGlobalDosDevicesPrefix =
+    RTL_CONSTANT_STRING(DOKAN_GLOBAL_OBJMGR_PREFIX);
+
+_Static_assert(DOKAN_CORE_DOS_DEVICES_PREFIX_CHARS + 2u + 1u <=
+                   DOKAN_DRIVE_LETTER_SNAPSHOT_CHARS,
+               "DriveLetterBuf must hold \\DosDevices\\X: plus NUL");
+_Static_assert(DOKAN_GLOBAL_OBJMGR_PREFIX_BYTES / sizeof(WCHAR) + 2u + 1u <=
+                   DOKAN_DRIVE_LETTER_SNAPSHOT_CHARS,
+               "Global drive-letter buffer must hold \\GLOBAL??\\X: plus NUL");
+_Static_assert(sizeof(L"\\??\\Volume{00000000-0000-0000-0000-000000000000}") /
+                       sizeof(WCHAR) <=
+                   DOKAN_PERSISTENT_LINK_SNAPSHOT_CHARS,
+               "PersistentLinkBuf must hold \\??\\Volume{GUID} plus NUL");
+_Static_assert(DOKAN_PERSISTENT_LINK_SNAPSHOT_CHARS -
+                       (sizeof(L"\\??\\") / sizeof(WCHAR) - 1u) +
+                       (DOKAN_GLOBAL_OBJMGR_PREFIX_BYTES / sizeof(WCHAR)) ==
+                   DOKAN_GLOBAL_PERSISTENT_LINK_STACK_CHARS,
+               "Global persistent-link buffer must fit any inline snapshot");
+
+typedef struct _MOUNT_POINT_DELETE_SNAPSHOT {
+  BOOLEAN HasDriveLetter;
+  BOOLEAN HasPersistentLink;
+  BOOLEAN HasInlinePersistentLink;
+  BOOLEAN ReparsePointCreated;
+  BOOLEAN MountPointLinkCreated;
+  UNICODE_STRING DriveLetter;
+  UNICODE_STRING PersistentLink;
+  PUNICODE_STRING ReparseMountPoint;
+  PUNICODE_STRING ReparseTarget;
+  // Keep inline buffers compact (160 B total) because DokanEventRelease can run
+  // on DokanEventStart and DokanDispatchCleanup stacks.
+  WCHAR DriveLetterBuf[DOKAN_DRIVE_LETTER_SNAPSHOT_CHARS];
+  WCHAR PersistentLinkBuf[DOKAN_PERSISTENT_LINK_SNAPSHOT_CHARS];
+} MOUNT_POINT_DELETE_SNAPSHOT;
+
+_Success_(return != FALSE) static BOOLEAN CopyUnicodeStringToInlineBuffer(
+    _In_ const UNICODE_STRING *Src, _In_ USHORT CopyBytes,
+    _Out_writes_z_(BufferChars) PWCHAR Buffer,
+    _In_ _In_range_(1, DOKAN_PERSISTENT_LINK_SNAPSHOT_CHARS) USHORT BufferChars,
+    _Out_ PUNICODE_STRING Dest) {
+  RtlZeroMemory(Dest, sizeof(*Dest));
+  Buffer[0] = L'\0';
+  if (Src->Buffer == NULL || CopyBytes == 0 ||
+      (CopyBytes % sizeof(WCHAR)) != 0 || CopyBytes > Src->Length ||
+      Src->Length > Src->MaximumLength) {
+    return FALSE;
+  }
+  const USHORT copyChars = (USHORT)(CopyBytes / sizeof(WCHAR));
+  if (copyChars >= BufferChars) {
+    return FALSE;
+  }
+  RtlCopyMemory(Buffer, Src->Buffer, (SIZE_T)copyChars * sizeof(WCHAR));
+  Buffer[copyChars] = L'\0';
+  Dest->Buffer = Buffer;
+  Dest->Length = CopyBytes;
+  Dest->MaximumLength = (USHORT)(CopyBytes + sizeof(WCHAR));
+  return TRUE;
+}
+
+static VOID DeleteVerifiedSymbolicLinkWithRetry(
+    _In_ PUNICODE_STRING MountPoint, _In_ PUNICODE_STRING ExpectedTarget,
+    _In_ PDOKAN_LOGGER Logger) {
+  BOOLEAN shouldRetry = FALSE;
+  for (ULONG attempt = 0; attempt < DOKAN_SYMLINK_DELETE_MAX_ATTEMPTS;
+       ++attempt) {
+    shouldRetry = DeleteVerifiedSymbolicLink(MountPoint, ExpectedTarget, NULL);
+    if (!shouldRetry || attempt + 1u >= DOKAN_SYMLINK_DELETE_MAX_ATTEMPTS) {
+      break;
+    }
+    LARGE_INTEGER delay;
+    delay.QuadPart = DOKAN_SYMLINK_DELETE_RETRY_DELAY_100NS;
+    (VOID) KeDelayExecutionThread(KernelMode, /*Alertable=*/FALSE, &delay);
+  }
+  if (shouldRetry) {
+    DokanLogError(Logger, STATUS_INSUFFICIENT_RESOURCES,
+                  L"Failed to delete symbolic link \"%wZ\" after %lu attempts.",
+                  MountPoint, (ULONG)DOKAN_SYMLINK_DELETE_MAX_ATTEMPTS);
+  }
+}
+
+// Rewrites "\DosDevices\<X>:" to "\GLOBAL??\<X>:" on the stack and deletes it
+// inline via same-handle target verification, bypassing the caller's per-logon
+// DeviceMap without spawning a system thread.
+static DECLSPEC_NOINLINE VOID DeleteVerifiedGlobalDriveLetter(
+    _In_ const UNICODE_STRING *DriveLetter, _In_ PUNICODE_STRING ExpectedTarget,
+    _In_ PDOKAN_LOGGER Logger) {
+  const USHORT minBytes =
+      (USHORT)((DOKAN_CORE_DOS_DEVICES_PREFIX_CHARS + 2u) * sizeof(WCHAR));
+  if (!IsValidSymbolicLinkString(DriveLetter) ||
+      DriveLetter->Length < minBytes || !IsMountPointDriveLetter(DriveLetter)) {
+    return;
+  }
+  const WCHAR driveChar =
+      DriveLetter->Buffer[DOKAN_CORE_DOS_DEVICES_PREFIX_CHARS];
+  if (driveChar == L'\0' || driveChar == L'\\') {
+    return;
+  }
+
+  const USHORT prefixBytes = (USHORT)DOKAN_GLOBAL_OBJMGR_PREFIX_BYTES;
+  const USHORT prefixChars = (USHORT)(prefixBytes / sizeof(WCHAR));
+  WCHAR globalBuf[DOKAN_DRIVE_LETTER_SNAPSHOT_CHARS];
+  RtlZeroMemory(globalBuf, sizeof(globalBuf));
+  RtlCopyMemory(globalBuf, DOKAN_GLOBAL_OBJMGR_PREFIX, prefixBytes);
+  globalBuf[prefixChars] = driveChar;
+  globalBuf[prefixChars + 1u] = L':';
+  globalBuf[prefixChars + 2u] = L'\0';
+
+  UNICODE_STRING globalLink;
+  globalLink.Length = (USHORT)((prefixChars + 2u) * sizeof(WCHAR));
+  globalLink.MaximumLength = (USHORT)(globalLink.Length + sizeof(WCHAR));
+  globalLink.Buffer = globalBuf;
+  DeleteVerifiedSymbolicLinkWithRetry(&globalLink, ExpectedTarget, Logger);
+}
+
+static VOID DeleteAndFreeGlobalPersistentLink(
+    _In_opt_ PUNICODE_STRING GlobalLink, _In_ PUNICODE_STRING ExpectedTarget,
+    _In_ PDOKAN_LOGGER Logger) {
+  if (GlobalLink == NULL) {
+    DokanLogError(Logger, STATUS_INSUFFICIENT_RESOURCES,
+                  L"Failed to rewrite long persistent symbolic link for "
+                  L"fallback deletion.");
+    return;
+  }
+  DeleteVerifiedSymbolicLinkWithRetry(GlobalLink, ExpectedTarget, Logger);
+  DokanFreeUnicodeString(GlobalLink);
+}
+
+// Rewrites "\??\Volume{...}" to "\GLOBAL??\Volume{...}" using stack storage for
+// standard names (<= 63 WCHARs, covering 48-WCHAR volume GUID links) and falls
+// back to pool allocation only for longer non-standard names.
+static DECLSPEC_NOINLINE VOID DeleteVerifiedGlobalPersistentLink(
+    _In_ const UNICODE_STRING *PersistentLink,
+    _In_ PUNICODE_STRING ExpectedTarget, _In_ PDOKAN_LOGGER Logger) {
+  if (!IsValidSymbolicLinkString(PersistentLink) ||
+      PersistentLink->Length <= g_ObjectManagerPrefix.Length ||
+      !StartsWithVolumeGuidPrefix(PersistentLink)) {
+    return;
+  }
+
+  const USHORT prefixBytes = (USHORT)DOKAN_GLOBAL_OBJMGR_PREFIX_BYTES;
+  const USHORT suffixBytes =
+      (USHORT)(PersistentLink->Length - g_ObjectManagerPrefix.Length);
+  WCHAR globalBuf[DOKAN_GLOBAL_PERSISTENT_LINK_STACK_CHARS];
+  if (suffixBytes <= sizeof(globalBuf) - prefixBytes - sizeof(WCHAR)) {
+    RtlZeroMemory(globalBuf, sizeof(globalBuf));
+    RtlCopyMemory(globalBuf, DOKAN_GLOBAL_OBJMGR_PREFIX, prefixBytes);
+    RtlCopyMemory(
+        (PCHAR)globalBuf + prefixBytes,
+        (const CHAR *)PersistentLink->Buffer + g_ObjectManagerPrefix.Length,
+        suffixBytes);
+    const USHORT totalBytes = (USHORT)(prefixBytes + suffixBytes);
+    globalBuf[totalBytes / sizeof(WCHAR)] = L'\0';
+
+    UNICODE_STRING globalLink;
+    globalLink.Length = totalBytes;
+    globalLink.MaximumLength = (USHORT)(totalBytes + sizeof(WCHAR));
+    globalLink.Buffer = globalBuf;
+    DeleteVerifiedSymbolicLinkWithRetry(&globalLink, ExpectedTarget, Logger);
+    return;
+  }
+
+  PUNICODE_STRING heapGlobalLink =
+      ChangePrefix(PersistentLink, &g_ObjectManagerPrefix, /*HasPrefix=*/TRUE,
+                   &kGlobalDosDevicesPrefix);
+  DeleteAndFreeGlobalPersistentLink(heapGlobalLink, ExpectedTarget, Logger);
+}
+
 static VOID DeleteDirectoryReparseMountPoint(
     __in_opt PREQUEST_CONTEXT RequestContext, __in PDokanDCB Dcb,
     __in_opt PUNICODE_STRING MountPoint,
-    __in_opt PUNICODE_STRING PersistentSymbolicLink, __in NTSTATUS CopyStatus,
+    __in_opt PUNICODE_STRING PersistentSymbolicLink,
     __in PDOKAN_LOGGER Logger) {
-  if (!NT_SUCCESS(CopyStatus) || MountPoint == NULL ||
-      PersistentSymbolicLink == NULL) {
-    DokanLogError(Logger, CopyStatus,
-                  L"Failed to snapshot mount point for deletion.");
+  if (MountPoint == NULL || PersistentSymbolicLink == NULL) {
+    DokanLogError(Logger, STATUS_INVALID_PARAMETER,
+                  L"Missing pre-allocated mount point snapshot for directory "
+                  L"reparse deletion.");
   } else {
     // Verify the directory still points to this Dokan volume before deleting.
     DeleteVerifiedDirectoryReparsePoint(Dcb->DeviceObject->DriverObject,
@@ -1611,65 +1800,102 @@ static VOID DeleteDirectoryReparseMountPoint(
   }
   // Inform MountManager we are removing the reparse point.
   NotifyDirectoryMountPointDeleted(Dcb, MountPoint);
-  // Remove the device from MountManager DB that should no longer have a
-  // mount point attached.
-  DokanSendVolumeDeletePoints(NULL, Dcb->DiskDeviceName);
 }
 
-typedef struct _MOUNT_POINT_DELETE_SNAPSHOT {
-  BOOLEAN HasMountPoint;
-  BOOLEAN IsDriveLetter;
-  BOOLEAN HasPersistentLink;
-  BOOLEAN ReparsePointCreated;
-  BOOLEAN MountPointLinkCreated;
-  PUNICODE_STRING MountPoint;
-  PUNICODE_STRING PersistentSymbolicLink;
-  NTSTATUS CopyStatus;
-} MOUNT_POINT_DELETE_SNAPSHOT;
+static DECLSPEC_NOINLINE VOID DeleteMountManagerPointsWithFallback(
+    _In_ PDokanDCB Dcb, _In_ const MOUNT_POINT_DELETE_SNAPSHOT *Snapshot,
+    _In_ PDOKAN_LOGGER Logger) {
+  // Deleting by DeviceName alone makes Mount Manager forget the volume rather
+  // than leaving a do-not-assign record (including when MountPoint is empty,
+  // FSCTL_SET_REPARSE_POINT failed, or DcbDismounting raced
+  // IOCTL_MOUNTDEV_LINK_CREATED before PersistentSymbolicLinkName was stored).
+  NTSTATUS deleteStatus =
+      DokanSendVolumeDeletePoints(NULL, Dcb->DiskDeviceName);
+  if (NT_SUCCESS(deleteStatus)) {
+    return;
+  }
+
+  DokanLogError(Logger, deleteStatus,
+                L"DokanSendVolumeDeletePoints failed for \"%wZ\": 0x%08X; "
+                L"falling back to verified symbolic-link deletion.",
+                DokanSafeLogUnicodeString(Dcb->DiskDeviceName),
+                (ULONG)deleteStatus);
+  if (Dcb->DiskDeviceName == NULL) {
+    return;
+  }
+
+  if (Snapshot->HasDriveLetter) {
+    DeleteVerifiedGlobalDriveLetter(&Snapshot->DriveLetter, Dcb->DiskDeviceName,
+                                    Logger);
+  }
+  if (Snapshot->HasInlinePersistentLink) {
+    DeleteVerifiedGlobalPersistentLink(&Snapshot->PersistentLink,
+                                       Dcb->DiskDeviceName, Logger);
+    return;
+  }
+  if (Snapshot->ReparseTarget != NULL) {
+    DeleteVerifiedGlobalPersistentLink(Snapshot->ReparseTarget,
+                                       Dcb->DiskDeviceName, Logger);
+    return;
+  }
+  if (!Snapshot->HasPersistentLink) {
+    return;
+  }
+
+  // Non-standard >63-WCHAR PersistentSymbolicLinkName on a non-reparse mount:
+  // rewrite under Dcb->Resource and perform symbolic-link deletion unlocked.
+  PUNICODE_STRING heapGlobalLink = NULL;
+  KeEnterCriticalRegion();
+  ExAcquireResourceSharedLite(&Dcb->Resource, TRUE);
+  if (Dcb->PersistentSymbolicLinkName != NULL &&
+      StartsWithVolumeGuidPrefix(Dcb->PersistentSymbolicLinkName)) {
+    heapGlobalLink =
+        ChangePrefix(Dcb->PersistentSymbolicLinkName, &g_ObjectManagerPrefix,
+                     /*HasPrefix=*/TRUE, &kGlobalDosDevicesPrefix);
+  }
+  ExReleaseResourceLite(&Dcb->Resource);
+  KeLeaveCriticalRegion();
+  DeleteAndFreeGlobalPersistentLink(heapGlobalLink, Dcb->DiskDeviceName,
+                                    Logger);
+}
 
 static VOID SnapshotMountPointForDelete(
     __in PDokanDCB Dcb, __in BOOLEAN UseMountManager,
     __out MOUNT_POINT_DELETE_SNAPSHOT *Snapshot) {
   RtlZeroMemory(Snapshot, sizeof(*Snapshot));
-  Snapshot->CopyStatus = STATUS_SUCCESS;
+  const USHORT driveLetterBytes =
+      (USHORT)((DOKAN_CORE_DOS_DEVICES_PREFIX_CHARS + 2u) * sizeof(WCHAR));
 
+  // Acquire exclusively so pre-allocated ReparseTeardown* pointers can be moved
+  // out without allocating, and never borrow mutable Dcb->MountPoint across
+  // unlock (HandleMountDevLinkCreated may replace it).
   KeEnterCriticalRegion();
-  ExAcquireResourceSharedLite(&Dcb->Resource, TRUE);
-  Snapshot->HasMountPoint =
-      (BOOLEAN)(Dcb->MountPoint != NULL && Dcb->MountPoint->Length > 0);
-  BOOLEAN needCopy = FALSE;
-  if (Snapshot->HasMountPoint) {
-    Snapshot->IsDriveLetter = IsMountPointDriveLetter(Dcb->MountPoint);
-    Snapshot->HasPersistentLink =
-        (BOOLEAN)(Dcb->PersistentSymbolicLinkName != NULL);
-    Snapshot->ReparsePointCreated =
-        (BOOLEAN)(ReadAcquire8((CHAR const volatile *)&Dcb
-                                   ->DirectoryReparsePointCreated) != FALSE);
-    Snapshot->MountPointLinkCreated =
-        (BOOLEAN)(ReadAcquire8(
-                      (CHAR const volatile *)&Dcb->MountPointLinkCreated) !=
-                  FALSE);
-    // Skip duplicating MountPoint when teardown does not need the path
-    // (MountManager drive-letter deletion, failed directory mounts, or legacy
-    // mounts that never created a drive-letter symlink), keeping unmount
-    // OOM-safe.
-    needCopy = (BOOLEAN)((!UseMountManager && Snapshot->IsDriveLetter &&
-                          Snapshot->MountPointLinkCreated) ||
-                         (UseMountManager && !Snapshot->IsDriveLetter &&
-                          Snapshot->HasPersistentLink &&
-                          Snapshot->ReparsePointCreated));
+  ExAcquireResourceExclusiveLite(&Dcb->Resource, TRUE);
+  if (Dcb->MountPoint != NULL && IsMountPointDriveLetter(Dcb->MountPoint)) {
+    Snapshot->HasDriveLetter = CopyUnicodeStringToInlineBuffer(
+        Dcb->MountPoint, driveLetterBytes, Snapshot->DriveLetterBuf,
+        DOKAN_DRIVE_LETTER_SNAPSHOT_CHARS, &Snapshot->DriveLetter);
   }
-  if (needCopy) {
-    Snapshot->MountPoint = DokanAllocDuplicateString(Dcb->MountPoint);
-    if (Snapshot->MountPoint == NULL) {
-      Snapshot->CopyStatus = STATUS_INSUFFICIENT_RESOURCES;
-    } else if (UseMountManager) {
-      Snapshot->PersistentSymbolicLink =
-          DokanAllocDuplicateString(Dcb->PersistentSymbolicLinkName);
-      if (Snapshot->PersistentSymbolicLink == NULL) {
-        Snapshot->CopyStatus = STATUS_INSUFFICIENT_RESOURCES;
-      }
-    }
+  if (Dcb->PersistentSymbolicLinkName != NULL &&
+      Dcb->PersistentSymbolicLinkName->Length > 0) {
+    Snapshot->HasPersistentLink = TRUE;
+    Snapshot->HasInlinePersistentLink = CopyUnicodeStringToInlineBuffer(
+        Dcb->PersistentSymbolicLinkName,
+        Dcb->PersistentSymbolicLinkName->Length, Snapshot->PersistentLinkBuf,
+        DOKAN_PERSISTENT_LINK_SNAPSHOT_CHARS, &Snapshot->PersistentLink);
+  }
+  Snapshot->ReparsePointCreated =
+      (BOOLEAN)(ReadAcquire8((CHAR const volatile *)&Dcb
+                                 ->DirectoryReparsePointCreated) != FALSE);
+  Snapshot->MountPointLinkCreated =
+      (BOOLEAN)(ReadAcquire8(
+                    (CHAR const volatile *)&Dcb->MountPointLinkCreated) !=
+                FALSE);
+  if (UseMountManager) {
+    Snapshot->ReparseMountPoint = Dcb->ReparseTeardownMountPoint;
+    Dcb->ReparseTeardownMountPoint = NULL;
+    Snapshot->ReparseTarget = Dcb->ReparseTeardownTarget;
+    Dcb->ReparseTeardownTarget = NULL;
   }
   ExReleaseResourceLite(&Dcb->Resource);
   KeLeaveCriticalRegion();
@@ -1677,6 +1903,7 @@ static VOID SnapshotMountPointForDelete(
 
 VOID DokanDeleteMountPoint(__in_opt PREQUEST_CONTEXT RequestContext,
                            __in PDokanDCB Dcb) {
+  ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreAllApcsDisabled());
   DOKAN_INIT_LOGGER(logger, Dcb->DeviceObject->DriverObject, 0);
   BOOLEAN useMountManager =
       (BOOLEAN)(ReadAcquire8((CHAR const volatile *)&Dcb->UseMountManager) !=
@@ -1687,22 +1914,16 @@ VOID DokanDeleteMountPoint(__in_opt PREQUEST_CONTEXT RequestContext,
   if (useMountManager) {
     WriteRelease8((CHAR volatile *)&Dcb->UseMountManager,
                   (CHAR)FALSE);  // To avoid recursive call
-    if (snap.HasMountPoint && !snap.IsDriveLetter && snap.HasPersistentLink &&
-        snap.ReparsePointCreated) {
-      DeleteDirectoryReparseMountPoint(RequestContext, Dcb, snap.MountPoint,
-                                       snap.PersistentSymbolicLink,
-                                       snap.CopyStatus, &logger);
+    if (snap.ReparsePointCreated) {
+      DeleteDirectoryReparseMountPoint(RequestContext, Dcb,
+                                       snap.ReparseMountPoint,
+                                       snap.ReparseTarget, &logger);
     } else {
       DokanLogInfo(&logger,
                    L"Issuing a clean mount manager delete for device \"%wZ\"",
                    Dcb->DiskDeviceName);
-      // This is the correct way to do it. It makes the mount manager forget
-      // the volume rather than leaving a do-not-assign record (including when
-      // MountPoint is empty, FSCTL_SET_REPARSE_POINT failed, or DcbDismounting
-      // raced IOCTL_MOUNTDEV_LINK_CREATED before PersistentSymbolicLinkName
-      // was recorded).
-      DokanSendVolumeDeletePoints(NULL, Dcb->DiskDeviceName);
     }
+    DeleteMountManagerPointsWithFallback(Dcb, &snap, &logger);
     // Pair IOCTL_MOUNTMGR_VOLUME_ARRIVAL_NOTIFICATION with removal on build
     // 19041+ so Mount Manager drops its in-memory record for this non-PnP disk
     // device (IOCTL_MOUNTMGR_DELETE_POINTS alone only removes symbolic links).
@@ -1715,35 +1936,27 @@ VOID DokanDeleteMountPoint(__in_opt PREQUEST_CONTEXT RequestContext,
                       (ULONG)removalStatus);
       }
     }
-    DokanFreeUnicodeString(snap.PersistentSymbolicLink);
-    DokanFreeUnicodeString(snap.MountPoint);
+    DokanFreeUnicodeString(snap.ReparseTarget);
+    DokanFreeUnicodeString(snap.ReparseMountPoint);
     return;
   }
-  if (!snap.HasMountPoint || !snap.IsDriveLetter ||
-      !snap.MountPointLinkCreated) {
+  if (!snap.HasDriveLetter || !snap.MountPointLinkCreated) {
     return;
   }
-  if (!NT_SUCCESS(snap.CopyStatus) || snap.MountPoint == NULL) {
-    DokanLogError(&logger, snap.CopyStatus,
-                  L"Failed to snapshot mount point for deletion.");
-    return;
-  }
-  PUNICODE_STRING mountPoint = snap.MountPoint;
-  DOKAN_MOUNT_POINT_SYS_CONTEXT ctx = {Dcb, mountPoint, STATUS_SUCCESS, FALSE};
   if (Dcb->MountGlobally) {
-    // Run DokanDeleteMountPointSysProc synchronously in a system thread.
-    NTSTATUS runStatus = RunAsSystem(DokanDeleteMountPointSysProc, &ctx);
-    if (!NT_SUCCESS(runStatus)) {
-      DokanLogError(&logger, runStatus,
-                    L"RunAsSystem failed for DokanDeleteMountPointSysProc.");
-    }
+    // Delete \GLOBAL??\<X>: inline at PASSIVE_LEVEL instead of calling
+    // RunAsSystem so teardown does not depend on PsCreateSystemThread under low
+    // memory.
+    DeleteVerifiedGlobalDriveLetter(&snap.DriveLetter, Dcb->DiskDeviceName,
+                                    &logger);
   } else {
     DOKAN_LOG(
         "Device mounted for current session only so run "
         "DokanDeleteMountPointSysProc without System thread.");
+    DOKAN_MOUNT_POINT_SYS_CONTEXT ctx = {Dcb, &snap.DriveLetter, STATUS_SUCCESS,
+                                         FALSE};
     DokanDeleteMountPointSysProc(&ctx);
   }
-  DokanFreeUnicodeString(mountPoint);
 }
 
 //#define DOKAN_NET_PROVIDER

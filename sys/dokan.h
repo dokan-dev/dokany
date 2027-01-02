@@ -438,15 +438,15 @@ typedef struct _DokanDiskControlBlock {
   FSD_IDENTIFIER Identifier;
 
   // Guards VolumeLabel, PersistentSymbolicLinkName, MountPoint,
-  // MountPointDetermined, and MountState claims. Acquire inside a critical
-  // region at <= APC_LEVEL (PASSIVE_LEVEL when calling RtlEqualUnicodeString or
-  // logging). Lock order: DokanGlobal->Resource -> VcbListLock -> Vcb->Resource
-  // -> Fcb->MainResource -> Fcb->PagingIoResource, and (never nested with
-  // Vcb->Resource in either direction) Dcb->Resource ->
-  // DokanGlobal->MountPointListLock -> MOUNT_ENTRY.Resource (with
-  // DokanGlobal->MountManagerLock -> Dcb->Resource). Never hold across Mount
-  // Manager IOCTLs, Zw*/Io* symbolic-link calls, RunAsSystem, or
-  // DokanEventRelease.
+  // ReparseTeardownMountPoint, ReparseTeardownTarget, MountPointDetermined,
+  // and MountState claims. Acquire inside a critical region at <= APC_LEVEL
+  // (PASSIVE_LEVEL when calling RtlEqualUnicodeString or logging). Lock order:
+  // DokanGlobal->Resource -> VcbListLock -> Vcb->Resource -> Fcb->MainResource
+  // -> Fcb->PagingIoResource, and (never nested with Vcb->Resource in either
+  // direction) Dcb->Resource -> DokanGlobal->MountPointListLock ->
+  // MOUNT_ENTRY.Resource (with DokanGlobal->MountManagerLock ->
+  // Dcb->Resource). Never hold across Mount Manager IOCTLs, Zw*/Io*
+  // symbolic-link calls, RunAsSystem, or DokanEventRelease.
   ERESOURCE Resource;
 
   PDOKAN_GLOBAL Global;
@@ -491,6 +491,13 @@ typedef struct _DokanDiskControlBlock {
   PUNICODE_STRING PersistentSymbolicLinkName;
   // Guarded by Dcb->Resource.
   PUNICODE_STRING MountPoint;
+  // Pre-allocated in SetupDirectoryReparseMountPoint before setting the
+  // directory reparse point and published under Dcb->Resource exclusive before
+  // DirectoryReparsePointCreated becomes TRUE. Consumed without allocation by
+  // SnapshotMountPointForDelete under Dcb->Resource exclusive, or freed in
+  // FreeDcbNames if unconsumed.
+  PUNICODE_STRING ReparseTeardownMountPoint;
+  PUNICODE_STRING ReparseTeardownTarget;
   PUNICODE_STRING UNCName;
   LPWSTR VolumeLabel;
 
@@ -518,9 +525,10 @@ typedef struct _DokanDiskControlBlock {
   USHORT UseAltStream;
   BOOLEAN UseMountManager;
   BOOLEAN SymbolicLinkDeleted;
-  // Set via WriteRelease8 only when FSCTL_SET_REPARSE_POINT succeeds in
-  // SetupDirectoryReparseMountPoint; checked via ReadAcquire8 before teardown
-  // deletes any reparse point on MountPoint.
+  // Set via WriteRelease8 under Dcb->Resource exclusive only when
+  // FSCTL_SET_REPARSE_POINT succeeds in SetupDirectoryReparseMountPoint;
+  // checked via ReadAcquire8 before teardown deletes the reparse point recorded
+  // in ReparseTeardownMountPoint.
   BOOLEAN DirectoryReparsePointCreated;
   // Set via WriteRelease8 only when IoCreateSymbolicLink succeeds for a
   // legacy non-MountManager drive-letter mount; checked via ReadAcquire8 before

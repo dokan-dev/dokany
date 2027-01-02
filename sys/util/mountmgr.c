@@ -217,42 +217,56 @@ DokanSendVolumeRemovalNotification(PUNICODE_STRING DeviceName) {
                                     DeviceName);
 }
 
+#define DOKAN_MOUNTMGR_DELETE_POINTS_INITIAL_EXTRA 1024u
+#define DOKAN_MOUNTMGR_DELETE_POINTS_MAX_OUTPUT (1u << 20)
+#define DOKAN_MOUNTMGR_DELETE_POINTS_MAX_ATTEMPTS 4u
+
+static BOOLEAN IsValidOptionalMountMgrString(
+    _In_opt_ const UNICODE_STRING *Str) {
+  if (Str == NULL) {
+    return TRUE;
+  }
+  return (BOOLEAN)(!((Str->Length > 0 && Str->Buffer == NULL) ||
+                     Str->Length > Str->MaximumLength ||
+                     (Str->Length % sizeof(WCHAR)) != 0));
+}
+
 // Note that invoking this with a drive letter MountPoint and no DeviceName has
 // the weird side-effect of inserting a mount manager database record telling it
 // to never in the future auto-assign a drive letter to the thing currently
 // using that drive letter.
 NTSTATUS
-DokanSendVolumeDeletePoints(__in PUNICODE_STRING MountPoint,
-                            __in PUNICODE_STRING DeviceName) {
-  NTSTATUS status;
-  PMOUNTMGR_MOUNT_POINT point;
-  PMOUNTMGR_MOUNT_POINTS deletedPoints;
-  ULONG length;
-  ULONG olength;
+DokanSendVolumeDeletePoints(_In_opt_ PUNICODE_STRING MountPoint,
+                            _In_opt_ PUNICODE_STRING DeviceName) {
+  if (!IsValidOptionalMountMgrString(MountPoint) ||
+      !IsValidOptionalMountMgrString(DeviceName)) {
+    return STATUS_INVALID_PARAMETER;
+  }
+  const BOOLEAN hasMountPoint =
+      (BOOLEAN)(MountPoint != NULL && MountPoint->Length > 0 &&
+                MountPoint->Buffer != NULL);
+  const BOOLEAN hasDeviceName =
+      (BOOLEAN)(DeviceName != NULL && DeviceName->Length > 0 &&
+                DeviceName->Buffer != NULL);
+  if (!hasMountPoint && !hasDeviceName) {
+    return STATUS_INVALID_PARAMETER;
+  }
 
-  length = sizeof(MOUNTMGR_MOUNT_POINT);
-  if (MountPoint != NULL) {
+  ULONG length = sizeof(MOUNTMGR_MOUNT_POINT);
+  if (hasMountPoint) {
     length += MountPoint->Length;
   }
-  if (DeviceName != NULL) {
+  if (hasDeviceName) {
     length += DeviceName->Length;
   }
-  point = DokanAllocZero(length);
+  PMOUNTMGR_MOUNT_POINT point = DokanAllocZero(length);
   if (point == NULL) {
-    DOKAN_LOG("Can't allocate MOUNTMGR_CREATE_POINT_INPUT");
-    return STATUS_INSUFFICIENT_RESOURCES;
-  }
-
-  olength = sizeof(MOUNTMGR_MOUNT_POINTS) + 1024;
-  deletedPoints = DokanAllocZero(olength);
-  if (deletedPoints == NULL) {
-    DOKAN_LOG("Can't allocate PMOUNTMGR_MOUNT_POINTS");
-    DokanFree(point);
+    DOKAN_LOG("Can't allocate MOUNTMGR_MOUNT_POINT");
     return STATUS_INSUFFICIENT_RESOURCES;
   }
 
   ULONG nextStringOffset = sizeof(MOUNTMGR_MOUNT_POINT);
-  if (MountPoint != NULL) {
+  if (hasMountPoint) {
     DOKAN_LOG_("MountPoint: \"%wZ\"", MountPoint);
     point->SymbolicLinkNameOffset = nextStringOffset;
     point->SymbolicLinkNameLength = MountPoint->Length;
@@ -261,7 +275,7 @@ DokanSendVolumeDeletePoints(__in PUNICODE_STRING MountPoint,
     RtlCopyMemory((PCHAR)point + point->SymbolicLinkNameOffset,
                   MountPoint->Buffer, MountPoint->Length);
   }
-  if (DeviceName != NULL) {
+  if (hasDeviceName) {
     DOKAN_LOG_("DeviceName:\"%wZ\"", DeviceName);
     point->DeviceNameOffset = nextStringOffset;
     point->DeviceNameLength = DeviceName->Length;
@@ -269,11 +283,43 @@ DokanSendVolumeDeletePoints(__in PUNICODE_STRING MountPoint,
                   DeviceName->Length);
   }
 
-  status = DokanSendIoContlToMountManager(IOCTL_MOUNTMGR_DELETE_POINTS, point,
-                                          length, deletedPoints, olength);
+  NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
+  ULONG olength = sizeof(MOUNTMGR_MOUNT_POINTS) +
+                  DOKAN_MOUNTMGR_DELETE_POINTS_INITIAL_EXTRA;
+  PMOUNTMGR_MOUNT_POINTS deletedPoints = NULL;
+  for (ULONG attempt = 0; attempt < DOKAN_MOUNTMGR_DELETE_POINTS_MAX_ATTEMPTS;
+       ++attempt) {
+    deletedPoints = DokanAllocZero(olength);
+    if (deletedPoints == NULL) {
+      DOKAN_LOG("Can't allocate PMOUNTMGR_MOUNT_POINTS");
+      status = STATUS_INSUFFICIENT_RESOURCES;
+      break;
+    }
 
+    status = DokanSendIoContlToMountManager(IOCTL_MOUNTMGR_DELETE_POINTS, point,
+                                            length, deletedPoints, olength);
+    if (status != STATUS_BUFFER_OVERFLOW) {
+      break;
+    }
+    const ULONG requiredSize = deletedPoints->Size;
+    if (attempt + 1u >= DOKAN_MOUNTMGR_DELETE_POINTS_MAX_ATTEMPTS ||
+        requiredSize <= olength ||
+        requiredSize > DOKAN_MOUNTMGR_DELETE_POINTS_MAX_OUTPUT) {
+      DOKAN_LOG_(
+          "IOCTL_MOUNTMGR_DELETE_POINTS overflow not retried (attempt=%lu "
+          "olength=%lu required=%lu)",
+          attempt + 1u, olength, requiredSize);
+      break;
+    }
+    DokanFree(deletedPoints);
+    deletedPoints = NULL;
+    olength = requiredSize;
+  }
+
+  if (deletedPoints != NULL) {
+    DokanFree(deletedPoints);
+  }
   DokanFree(point);
-  DokanFree(deletedPoints);
   return status;
 }
 

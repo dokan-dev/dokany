@@ -3622,10 +3622,10 @@ void CleanupAndCheckDriveSymlinkUnderLrs(
       << (expected_target.empty() ? "new \\Device\\DokanRedirector3{GUID}"
                                   : fstest::core::WideToUtf8(expected_target))
       << ")";
-  // Pre-existing DokanDeleteMountPoint (sys/init.c) allocates a snapshot copy
-  // of Dcb->MountPoint before deleting a legacy drive-letter symlink; if LRS
-  // fails that copy, remove the per-session link so it cannot linger in the
-  // DOS device map or collide with later rounds, and record the count.
+  // SnapshotMountPointForDelete (sys/init.c) is allocation-free, while
+  // per-session symlink deletion does not retry transient Zw* resource errors;
+  // remove any leftover per-session link so it cannot linger in the DOS device
+  // map or collide with later rounds, and record the count.
   ++stats->leftover_drive_symlinks;
   RemoveSessionDosLink(dos_name, target);
   std::wstring remaining;
@@ -3840,7 +3840,7 @@ TEST(UnloadSuite, NetworkMountUncFailureUnwindsAndAllowsRemount) {
   ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
 
   // Phase 1: raw non-MountManager directory MountPoint isolates MUP lifecycle
-  // from legacy drive-letter symlink creation and snapshot allocation in
+  // from legacy drive-letter symlink creation and deletion in
   // DokanDeleteMountPoint (empty MountPoint is rejected by FSCTL_EVENT_START).
   std::string error;
   MountSlot dir_slot;

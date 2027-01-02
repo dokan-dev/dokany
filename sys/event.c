@@ -2980,6 +2980,61 @@ static VOID EnsureDriveLetterMountPoint(__in PDokanDCB Dcb,
   }
 }
 
+static NTSTATUS PrepareDirectoryReparseSnapshot(
+    _In_ PREQUEST_CONTEXT RequestContext, _In_ PDokanDCB Dcb,
+    _Out_ PBOOLEAN HasPersistentLink,
+    _Outptr_result_maybenull_ PCHAR *OutReparseInput,
+    _Out_ PULONG OutReparseInputLength,
+    _Outptr_result_maybenull_ PUNICODE_STRING *OutMountPoint,
+    _Outptr_result_maybenull_ PUNICODE_STRING *OutTarget) {
+  *HasPersistentLink = FALSE;
+  *OutReparseInput = NULL;
+  *OutReparseInputLength = 0;
+  *OutMountPoint = NULL;
+  *OutTarget = NULL;
+
+  NTSTATUS status = STATUS_SUCCESS;
+  // Snapshot the reparse request and pre-allocate the teardown mount-point and
+  // target copies under Dcb->Resource so external directory and Mount Manager
+  // I/O run unlocked and unmount never needs to allocate these strings.
+  KeEnterCriticalRegion();
+  ExAcquireResourceSharedLite(&Dcb->Resource, TRUE);
+  if (Dcb->PersistentSymbolicLinkName != NULL) {
+    *HasPersistentLink = TRUE;
+    if (Dcb->PersistentSymbolicLinkName->Buffer == NULL ||
+        Dcb->PersistentSymbolicLinkName->Length == 0 ||
+        Dcb->MountPoint == NULL || Dcb->MountPoint->Buffer == NULL ||
+        Dcb->MountPoint->Length == 0) {
+      status = STATUS_INVALID_PARAMETER;
+    } else {
+      *OutReparseInput = CreateSetReparsePointRequest(
+          RequestContext, Dcb->PersistentSymbolicLinkName,
+          OutReparseInputLength);
+      *OutMountPoint = DokanAllocDuplicateString(Dcb->MountPoint);
+      *OutTarget = DokanAllocDuplicateString(Dcb->PersistentSymbolicLinkName);
+      if (*OutReparseInput == NULL || *OutMountPoint == NULL ||
+          *OutTarget == NULL) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+      }
+    }
+  }
+  ExReleaseResourceLite(&Dcb->Resource);
+  KeLeaveCriticalRegion();
+
+  if (!NT_SUCCESS(status)) {
+    if (*OutReparseInput != NULL) {
+      DokanFree(*OutReparseInput);
+      *OutReparseInput = NULL;
+    }
+    *OutReparseInputLength = 0;
+    DokanFreeUnicodeString(*OutMountPoint);
+    *OutMountPoint = NULL;
+    DokanFreeUnicodeString(*OutTarget);
+    *OutTarget = NULL;
+  }
+  return status;
+}
+
 static VOID SetupDirectoryReparseMountPoint(
     __in PREQUEST_CONTEXT RequestContext, __in PDokanDCB Dcb,
     __inout PEVENT_DRIVER_INFO DriverInfo, __in PDOKAN_LOGGER Logger) {
@@ -2987,30 +3042,10 @@ static VOID SetupDirectoryReparseMountPoint(
   ULONG setReparseInputLength = 0;
   PCHAR setReparseInput = NULL;
   PUNICODE_STRING mountPointCopy = NULL;
-  NTSTATUS snapshotStatus = STATUS_SUCCESS;
-
-  // Snapshot the reparse request and mount point under Dcb->Resource so
-  // external directory and Mount Manager I/O run without holding the DCB lock.
-  KeEnterCriticalRegion();
-  ExAcquireResourceSharedLite(&Dcb->Resource, TRUE);
-  if (Dcb->PersistentSymbolicLinkName != NULL) {
-    hasPersistentLink = TRUE;
-    setReparseInput = CreateSetReparsePointRequest(
-        RequestContext, Dcb->PersistentSymbolicLinkName,
-        &setReparseInputLength);
-    if (setReparseInput == NULL) {
-      snapshotStatus = STATUS_INSUFFICIENT_RESOURCES;
-    } else if (Dcb->MountPoint == NULL || Dcb->MountPoint->Length == 0) {
-      snapshotStatus = STATUS_INVALID_PARAMETER;
-    } else {
-      mountPointCopy = DokanAllocDuplicateString(Dcb->MountPoint);
-      if (mountPointCopy == NULL) {
-        snapshotStatus = STATUS_INSUFFICIENT_RESOURCES;
-      }
-    }
-  }
-  ExReleaseResourceLite(&Dcb->Resource);
-  KeLeaveCriticalRegion();
+  PUNICODE_STRING teardownTarget = NULL;
+  NTSTATUS snapshotStatus = PrepareDirectoryReparseSnapshot(
+      RequestContext, Dcb, &hasPersistentLink, &setReparseInput,
+      &setReparseInputLength, &mountPointCopy, &teardownTarget);
 
   if (!hasPersistentLink) {
     DokanLogError(Logger, STATUS_UNSUCCESSFUL,
@@ -3022,16 +3057,22 @@ static VOID SetupDirectoryReparseMountPoint(
     DriverInfo->DetailStatus = STATUS_UNSUCCESSFUL;
     return;
   }
-  if (!NT_SUCCESS(snapshotStatus)) {
-    DokanLogError(Logger, snapshotStatus,
+  if (!NT_SUCCESS(snapshotStatus) || setReparseInput == NULL ||
+      mountPointCopy == NULL || teardownTarget == NULL) {
+    NTSTATUS failStatus = NT_SUCCESS(snapshotStatus)
+                              ? STATUS_INSUFFICIENT_RESOURCES
+                              : snapshotStatus;
+    DokanLogError(Logger, failStatus,
                   L"Failed to prepare directory reparse mount point request.");
     DriverInfo->Status = DOKAN_START_FAILED;
     DriverInfo->Flags |= DOKAN_DRIVER_INFO_NO_MOUNT_POINT_ASSIGNED |
                          DOKAN_DRIVER_INFO_SET_REPARSE_POINT_FAILED;
-    DriverInfo->DetailStatus = snapshotStatus;
+    DriverInfo->DetailStatus = failStatus;
     if (setReparseInput != NULL) {
       DokanFree(setReparseInput);
     }
+    DokanFreeUnicodeString(mountPointCopy);
+    DokanFreeUnicodeString(teardownTarget);
     return;
   }
 
@@ -3043,9 +3084,26 @@ static VOID SetupDirectoryReparseMountPoint(
       mountPointCopy, setReparseInput, setReparseInputLength);
   DokanFree(setReparseInput);
   if (NT_SUCCESS(status)) {
+    // Notify Mount Manager while mountPointCopy is still locally owned so no
+    // DCB-owned pointer is borrowed across an external IOCTL; DokanEventRelease
+    // waits on MountCompletedEvent (signaled after FinalizePostMountPointSetup
+    // returns) before reading DirectoryReparsePointCreated or ReparseTeardown*.
+    NotifyDirectoryMountPointCreated(Dcb, mountPointCopy);
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&Dcb->Resource, TRUE);
+    PUNICODE_STRING oldMountPoint = Dcb->ReparseTeardownMountPoint;
+    PUNICODE_STRING oldTarget = Dcb->ReparseTeardownTarget;
+    Dcb->ReparseTeardownMountPoint = mountPointCopy;
+    Dcb->ReparseTeardownTarget = teardownTarget;
     WriteRelease8((CHAR volatile *)&Dcb->DirectoryReparsePointCreated,
                   (CHAR)TRUE);
-    NotifyDirectoryMountPointCreated(Dcb, mountPointCopy);
+    ExReleaseResourceLite(&Dcb->Resource);
+    KeLeaveCriticalRegion();
+    mountPointCopy = NULL;
+    teardownTarget = NULL;
+    ASSERT(oldMountPoint == NULL && oldTarget == NULL);
+    DokanFreeUnicodeString(oldMountPoint);
+    DokanFreeUnicodeString(oldTarget);
   } else {
     DokanLogError(Logger, status,
                   L"Failed to set reparse point on MountPoint \"%wZ\"",
@@ -3056,6 +3114,7 @@ static VOID SetupDirectoryReparseMountPoint(
     DriverInfo->DetailStatus = status;
   }
   DokanFreeUnicodeString(mountPointCopy);
+  DokanFreeUnicodeString(teardownTarget);
 }
 
 static VOID FinalizePostMountPointSetup(__in PREQUEST_CONTEXT RequestContext,
