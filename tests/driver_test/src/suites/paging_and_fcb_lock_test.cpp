@@ -35,6 +35,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "fstest/core/nt_types.h"
 #include "fstest/core/ntdll.h"
 #include "fstest/core/path.h"
+#include "fstest/core/security.h"
 #include "fstest/core/status.h"
 #include "sys/public.h"
 
@@ -6541,6 +6542,8 @@ struct RawFcbPumpState {
   std::atomic<bool> last_timed_out{false};
   std::atomic<NTSTATUS> trailing_status{STATUS_SUCCESS};
   std::atomic<bool> trailing_timed_out{false};
+  std::atomic<uint64_t> total_creates_seen{0};
+  std::atomic<uint64_t> self_creates_seen{0};
 
   std::mutex mu;
   bool hold_target_create = false;
@@ -6574,6 +6577,7 @@ struct RawFcbPumpState {
   std::wstring tracked_target_key;
   ULONG64 last_src_fcb_id = 0;
   ULONG64 last_target_fcb_id = 0;
+  ULONG last_target_file_name_offset = 0;
   ULONG64 active_target_ctx = 0;
   ULONG64 next_target_ctx = kRawFcbTargetCtxBase;
   int target_open_count = 0;
@@ -6638,6 +6642,9 @@ bool HandleRawFcbCreate(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
   const ACCESS_MASK desired =
       ev->Operation.Create.SecurityContext.DesiredAccess;
   const bool is_self = ev->ProcessId == st->self_pid;
+  st->total_creates_seen.fetch_add(1u, std::memory_order_release);
+  st->self_creates_seen.fetch_add(static_cast<uint64_t>(is_self),
+                                  std::memory_order_release);
   bool is_dir =
       (ev->Operation.Create.CreateOptions & FILE_DIRECTORY_FILE) != 0u;
   ULONG64 ctx = is_dir ? kRawFcbDirCtx : kRawFcbDefaultCtx;
@@ -6673,6 +6680,7 @@ bool HandleRawFcbCreate(RawFcbPumpState *st, const EVENT_CONTEXT *ev,
       ctx = SelectRawSrcCreateContext(desired, is_dir);
     } else if (is_target) {
       st->last_target_fcb_id = ev->Operation.Create.FcbId;
+      st->last_target_file_name_offset = ev->Operation.Create.FileNameOffset;
       if (st->track_target_closes) {
         ctx = st->active_target_ctx;
         ++st->target_open_count;
@@ -8299,9 +8307,10 @@ struct RawFcbMountHarness {
     win32_prefix = drive + L":\\";
     ASSERT_NO_FATAL_FAILURE(
         WaitForRawFcbDispatch(st, nt_prefix, probe_name, timeout_ms));
-    if (gc_interval_ms > 0u) {
+    if (gc_interval_ms >= MIN_FCB_GARBAGE_COLLECTION_INTERVAL) {
       // Consume the GC thread's zero-due-time initial timer signal so
-      // subsequent probes receive the full gc_interval_ms window.
+      // subsequent probes receive the full gc_interval_ms window (values below
+      // MIN_FCB_GARBAGE_COLLECTION_INTERVAL disable GC per sys/public.h).
       auto warmup = OpenNtObject(
           nt_prefix + L"gc_warmup.bin", FILE_READ_ATTRIBUTES | SYNCHRONIZE,
           kShareAll, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
@@ -8322,6 +8331,593 @@ struct RawFcbMountHarness {
     slot_guard->Disarm();
   }
 };
+
+// Matches MAX_FCB_GARBAGE_COLLECTION_INTERVAL in kernel-only sys/dokan.h.
+constexpr ULONG kExpectedMaxFcbGcIntervalMs = 300000u;
+
+bool ContainsOrderedSubstrings(const std::vector<std::wstring> &chunks,
+                               const std::vector<std::wstring> &needles,
+                               size_t *first_match_index_out = nullptr) {
+  auto it = chunks.begin();
+  for (size_t i = 0u; i < needles.size(); ++i) {
+    const std::wstring &needle = needles[i];
+    it = std::find_if(it, chunks.end(), [&needle](const std::wstring &chunk) {
+      return chunk.find(needle) != std::wstring::npos;
+    });
+    if (it == chunks.end()) {
+      return false;
+    }
+    if (i == 0u && first_match_index_out != nullptr) {
+      *first_match_index_out = static_cast<size_t>(it - chunks.begin());
+    }
+    ++it;
+  }
+  return true;
+}
+
+bool WaitForOrderedDokanInfoLogs(DWORD after_record,
+                                 const std::vector<std::wstring> &needles,
+                                 DWORD timeout_ms,
+                                 std::vector<std::wstring> *chunks_out,
+                                 size_t *first_match_index_out,
+                                 DWORD *error_out) {
+  *error_out = ERROR_SUCCESS;
+  const ULONGLONG deadline =
+      ::GetTickCount64() + (std::min)(timeout_ms, DWORD{10000});
+  for (;;) {
+    std::vector<std::wstring> chunks;
+    const bool ok =
+        ReadDokanInfoEventStringsAfter(after_record, &chunks, error_out);
+    size_t first_idx = 0u;
+    if (ok && ContainsOrderedSubstrings(chunks, needles, &first_idx)) {
+      if (chunks_out != nullptr) {
+        *chunks_out = std::move(chunks);
+      }
+      if (first_match_index_out != nullptr) {
+        *first_match_index_out = first_idx;
+      }
+      return true;
+    }
+    if (::GetTickCount64() >= deadline) {
+      if (ok) {
+        *error_out = ERROR_TIMEOUT;
+      }
+      return false;
+    }
+    WaitBoundedMs(50u);
+  }
+}
+
+void OpenAndCloseTrackedRawTarget(const RawFcbMountHarness &env,
+                                  const std::wstring &rel_path,
+                                  ULONG64 *fcb_id_out) {
+  *fcb_id_out = 0;
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    env.st->tracked_target_key = ControllableFs::NormalizeKey(L"\\" + rel_path);
+    env.st->last_target_fcb_id = 0;
+    env.st->active_target_ctx = env.st->next_target_ctx++;
+    env.st->target_open_count = 0;
+    env.st->track_target_closes = true;
+    ::ResetEvent(env.st->target_closed.get());
+  }
+  auto h = OpenNtObject(env.nt_prefix + rel_path,
+                        FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(h.ok()) << fstest::core::FormatNtStatus(h.status);
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    *fcb_id_out = env.st->last_target_fcb_id;
+  }
+  ASSERT_NE(*fcb_id_out, 0u);
+  ASSERT_NO_FATAL_FAILURE(CloseHandleExpectSuccess(&*h.value, "gc target"));
+  ASSERT_EQ(::WaitForSingleObject(env.st->target_closed.get(), env.timeout_ms),
+            WAIT_OBJECT_0);
+  std::lock_guard<std::mutex> lock(env.st->mu);
+  env.st->track_target_closes = false;
+}
+
+void RunClampedGcIntervalCase(ULONG interval_ms, DWORD timeout_ms) {
+  SCOPED_TRACE("gc_interval_ms=" + std::to_string(interval_ms));
+  DWORD pre_start = 0u;
+  DWORD ev_err = ERROR_SUCCESS;
+  ASSERT_TRUE(QueryLatestSystemEventRecord(&pre_start, &ev_err))
+      << fstest::core::FormatWin32Error(ev_err);
+
+  RawFcbMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(env.Start(/*event_flags=*/0u, interval_ms,
+                                    L"gc_clamp_probe.bin", timeout_ms));
+
+  const std::wstring clamp_msg =
+      L"Clamping FCB garbage collection interval from " +
+      std::to_wstring(interval_ms) + L" ms to " +
+      std::to_wstring(kExpectedMaxFcbGcIntervalMs) + L" ms.";
+  const std::wstring start_msg = L"Starting FCB garbage collector with " +
+                                 std::to_wstring(kExpectedMaxFcbGcIntervalMs) +
+                                 L" ms interval.";
+  ASSERT_TRUE(WaitForOrderedDokanInfoLogs(
+      pre_start, {clamp_msg, start_msg}, timeout_ms, nullptr, nullptr, &ev_err))
+      << "Expected clamped GC startup logs; err="
+      << fstest::core::FormatWin32Error(ev_err);
+
+  // Open/close a file, confirm the GC timer does not spin immediately, and
+  // reopen it to verify retention on Vcb->FcbGarbageList.
+  ULONG64 first_fcb_id = 0u;
+  ASSERT_NO_FATAL_FAILURE(OpenAndCloseTrackedRawTarget(
+      env, L"gc_clamp_retained.bin", &first_fcb_id));
+  std::string error;
+  VolumeMetricsSnapshot before_reopen{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(env.session.info().device_name,
+                                    &before_reopen, timeout_ms, &error))
+      << error;
+  WaitBoundedMs(100u);
+  VolumeMetricsSnapshot after_wait{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(env.session.info().device_name, &after_wait,
+                                    timeout_ms, &error))
+      << error;
+  EXPECT_LE(after_wait.normal_gc_passes, before_reopen.normal_gc_passes + 1u);
+
+  ULONG64 second_fcb_id = 0u;
+  ASSERT_NO_FATAL_FAILURE(OpenAndCloseTrackedRawTarget(
+      env, L"gc_clamp_retained.bin", &second_fcb_id));
+  EXPECT_EQ(second_fcb_id, first_fcb_id);
+  VolumeMetricsSnapshot after_reopen{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(env.session.info().device_name,
+                                    &after_reopen, timeout_ms, &error))
+      << error;
+  EXPECT_GE(after_reopen.fcb_gc_cancellations,
+            before_reopen.fcb_gc_cancellations + 1u);
+
+  DWORD pre_stop = 0u;
+  ASSERT_TRUE(QueryLatestSystemEventRecord(&pre_stop, &ev_err))
+      << fstest::core::FormatWin32Error(ev_err);
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+  EXPECT_TRUE(WaitForOrderedDokanInfoLogs(
+      pre_stop,
+      {L"Stopping FCB garbage collector.", std::wstring(kEventReleaseDoneMsg)},
+      timeout_ms, nullptr, nullptr, &ev_err))
+      << fstest::core::FormatWin32Error(ev_err);
+}
+
+void RunSubMinGcIntervalCase(ULONG interval_ms, DWORD timeout_ms) {
+  SCOPED_TRACE("submin gc_interval_ms=" + std::to_string(interval_ms));
+  DWORD pre_start = 0u;
+  DWORD ev_err = ERROR_SUCCESS;
+  ASSERT_TRUE(QueryLatestSystemEventRecord(&pre_start, &ev_err))
+      << fstest::core::FormatWin32Error(ev_err);
+
+  RawFcbMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(env.Start(/*event_flags=*/0u, interval_ms,
+                                    L"gc_submin_probe.bin", timeout_ms));
+  const ULONG mount_id = env.session.info().mount_id;
+
+  ULONG64 first_fcb_id = 0u;
+  ULONG64 second_fcb_id = 0u;
+  ASSERT_NO_FATAL_FAILURE(
+      OpenAndCloseTrackedRawTarget(env, L"gc_submin_file.bin", &first_fcb_id));
+  ASSERT_NO_FATAL_FAILURE(
+      OpenAndCloseTrackedRawTarget(env, L"gc_submin_file.bin", &second_fcb_id));
+  EXPECT_NE(second_fcb_id, first_fcb_id);
+  std::string error;
+  VolumeMetricsSnapshot metrics{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(env.session.info().device_name, &metrics,
+                                    timeout_ms, &error))
+      << error;
+  EXPECT_EQ(metrics.normal_gc_cycles, 0u);
+  EXPECT_EQ(metrics.normal_gc_passes, 0u);
+  EXPECT_EQ(metrics.fcb_gc_cancellations, 0u);
+
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+  const std::wstring mount_marker =
+      L"Event start using mount ID: " +
+      std::to_wstring(static_cast<int>(mount_id)) + L";";
+  std::vector<std::wstring> chunks;
+  size_t first_idx = 0u;
+  ASSERT_TRUE(WaitForOrderedDokanInfoLogs(
+      pre_start,
+      {L"Not using FCB garbage collection", mount_marker,
+       std::wstring(kEventReleaseDoneMsg)},
+      timeout_ms, &chunks, &first_idx, &ev_err))
+      << fstest::core::FormatWin32Error(ev_err);
+  for (size_t i = first_idx; i < chunks.size(); ++i) {
+    EXPECT_EQ(chunks[i].find(L"Starting FCB garbage collector"),
+              std::wstring::npos)
+        << fstest::core::WideToUtf8(chunks[i]);
+  }
+}
+
+// Verifies EVENT_START.FcbGarbageCollectionIntervalMs values above
+// MAX_FCB_GARBAGE_COLLECTION_INTERVAL (including values with bit 31 set that
+// would become negative if cast directly to KeSetTimerEx's signed LONG Period)
+// clamp to 300,000 ms, start the GC timer, retain closed FCBs, and unmount
+// cleanly, while non-zero values below MIN_FCB_GARBAGE_COLLECTION_INTERVAL
+// continue to disable GC per sys/public.h.
+TEST(PagingAndFcbLockSuite, FcbGcIntervalUpperBoundClampedAndSubMinDisabled) {
+  const DWORD timeout_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  const ULONG kOversizedIntervals[] = {
+      kExpectedMaxFcbGcIntervalMs + 1u,
+      0x7FFFFFFFu,
+      0x80000000u,
+      0xFFFFFFFFu,
+  };
+  for (const ULONG interval_ms : kOversizedIntervals) {
+    ASSERT_NO_FATAL_FAILURE(RunClampedGcIntervalCase(interval_ms, timeout_ms));
+  }
+  ASSERT_NO_FATAL_FAILURE(RunSubMinGcIntervalCase(
+      static_cast<ULONG>(MIN_FCB_GARBAGE_COLLECTION_INTERVAL - 1u),
+      timeout_ms));
+}
+
+// Builds a rooted volume-relative path of exact length total_chars ending with
+// suffix, keeping every component <= 255 WCHARs (for suffix.size() <= 55) with
+// no consecutive or trailing backslashes and at least one fill WCHAR preceding
+// suffix so stream suffixes such as "::$DATA" always attach to a non-empty
+// leaf.
+std::wstring MakeExactSegmentedPath(size_t total_chars, wchar_t fill,
+                                    std::wstring_view suffix) {
+  constexpr size_t kMaxFillPerComponent = 200u;
+  const size_t base_chars = total_chars - suffix.size();
+  std::wstring path;
+  path.reserve(total_chars);
+  while (path.size() < base_chars) {
+    const size_t remaining = base_chars - path.size();
+    size_t chunk = 0u;
+    if (remaining <= kMaxFillPerComponent + 1u) {
+      chunk = remaining - 1u;
+    } else if (remaining == kMaxFillPerComponent + 2u) {
+      // Avoid leaving a 1-WCHAR remainder that would produce a trailing '\'.
+      chunk = kMaxFillPerComponent / 2u;
+    } else {
+      chunk = kMaxFillPerComponent;
+    }
+    path.push_back(L'\\');
+    path.append(chunk, fill);
+  }
+  path.append(suffix);
+  return path;
+}
+
+std::wstring FormatFourDigitTag(size_t index) {
+  std::wstring tag(4u, L'0');
+  for (size_t i = 4u; i > 0u; --i) {
+    tag[i - 1u] = static_cast<wchar_t>(L'0' + (index % 10u));
+    index /= 10u;
+  }
+  return tag;
+}
+
+void MeasureRawCreateFileNameOffset(RawFcbMountHarness *env,
+                                    const std::wstring &nt_root,
+                                    const std::wstring &vol_rel_path,
+                                    ULONG *offset_out) {
+  *offset_out = 0u;
+  {
+    std::lock_guard<std::mutex> lock(env->st->mu);
+    env->st->tracked_target_key = ControllableFs::NormalizeKey(vol_rel_path);
+    env->st->last_target_file_name_offset = 0u;
+  }
+  auto h = OpenNtObject(nt_root + vol_rel_path,
+                        FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+  ASSERT_TRUE(h.ok()) << fstest::core::FormatNtStatus(h.status);
+  ASSERT_NO_FATAL_FAILURE(CloseHandleExpectSuccess(&*h.value, "offset probe"));
+  std::lock_guard<std::mutex> lock(env->st->mu);
+  *offset_out = env->st->last_target_file_name_offset;
+  env->st->tracked_target_key.clear();
+  ASSERT_GE(*offset_out, static_cast<ULONG>(sizeof(EVENT_CONTEXT)));
+}
+
+void FindMaxFittingCreatePathChars(RawFcbMountHarness *env,
+                                   const std::wstring &nt_root,
+                                   size_t max_chars, size_t *fit_chars_out,
+                                   bool *fixed_offset_out) {
+  *fit_chars_out = 0u;
+  *fixed_offset_out = false;
+  ULONG offset_1 = 0u;
+  ULONG offset_5 = 0u;
+  ASSERT_NO_FATAL_FAILURE(MeasureRawCreateFileNameOffset(
+      env, nt_root, MakeExactSegmentedPath(256u, L'p', L"1"), &offset_1));
+  ASSERT_NO_FATAL_FAILURE(MeasureRawCreateFileNameOffset(
+      env, nt_root, MakeExactSegmentedPath(1280u, L'p', L"5"), &offset_5));
+  if (offset_5 == offset_1) {
+    ASSERT_LT(static_cast<size_t>(offset_1) + sizeof(WCHAR),
+              static_cast<size_t>(EVENT_CONTEXT_MAX_SIZE));
+    const size_t fit_bytes = static_cast<size_t>(EVENT_CONTEXT_MAX_SIZE) -
+                             static_cast<size_t>(offset_1) - sizeof(WCHAR);
+    *fit_chars_out = fit_bytes / sizeof(WCHAR);
+    *fixed_offset_out = true;
+    ASSERT_LE(*fit_chars_out, max_chars);
+    return;
+  }
+  // If AccessState.ObjectName grows with the path on this OS configuration,
+  // locate the exact largest fitting volume-relative length via binary search.
+  size_t lo = 1280u;
+  size_t hi = max_chars;
+  size_t seq = 0u;
+  while (lo < hi) {
+    const size_t mid = lo + (hi - lo + 1u) / 2u;
+    const std::wstring rel =
+        MakeExactSegmentedPath(mid, L'q', FormatFourDigitTag(seq++));
+    auto res = OpenNtObject(
+        nt_root + rel, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    if (res.ok()) {
+      res.value->reset();
+      lo = mid;
+    } else {
+      ASSERT_EQ(res.status, STATUS_INVALID_PARAMETER)
+          << fstest::core::FormatNtStatus(res.status);
+      hi = mid - 1u;
+    }
+  }
+  *fit_chars_out = lo;
+}
+
+void ExpectOversizedCreateBurstPrechecked(
+    RawFcbMountHarness *env, const std::wstring &nt_root,
+    const std::vector<std::wstring> &vol_rel_paths, const char *label) {
+  SCOPED_TRACE(label);
+  std::string error;
+  const uint64_t total_before =
+      env->st->total_creates_seen.load(std::memory_order_acquire);
+  const uint64_t self_before =
+      env->st->self_creates_seen.load(std::memory_order_acquire);
+  VolumeMetricsSnapshot before{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(env->session.info().device_name, &before,
+                                    env->timeout_ms, &error))
+      << error;
+
+  for (const std::wstring &rel : vol_rel_paths) {
+    auto res = OpenNtObject(
+        nt_root + rel, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    EXPECT_EQ(res.status, STATUS_INVALID_PARAMETER)
+        << "len=" << rel.size() << " "
+        << fstest::core::FormatNtStatus(res.status);
+  }
+
+  VolumeMetricsSnapshot after{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(env->session.info().device_name, &after,
+                                    env->timeout_ms, &error))
+      << error;
+  const uint64_t total_after =
+      env->st->total_creates_seen.load(std::memory_order_acquire);
+  const uint64_t self_after =
+      env->st->self_creates_seen.load(std::memory_order_acquire);
+  const uint64_t pump_delta = total_after - total_before;
+  const uint64_t alloc_delta = after.fcb_allocations - before.fcb_allocations;
+  EXPECT_EQ(self_after, self_before);
+  EXPECT_GE(
+      after.large_irp_canceled,
+      before.large_irp_canceled + static_cast<uint64_t>(vol_rel_paths.size()));
+  // Allow tiny slack only for unrelated background opens that fail prior to
+  // reaching the raw pump; none of the oversized creates should allocate FCBs.
+  EXPECT_LE(alloc_delta, pump_delta + 2u)
+      << "alloc_delta=" << alloc_delta << " pump_delta=" << pump_delta;
+}
+
+void ExpectSdOverflowCreatesRejectedWithoutRetention(
+    RawFcbMountHarness *env, const std::wstring &nt_root, size_t fit_chars) {
+  auto sd_res = fstest::core::SddlToSecurityDescriptor(
+      L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;WD)(A;;FR;;;BU)(A;;FR;;;AU)"
+      L"(A;;FR;;;IU)(A;;FR;;;SU)(A;;FR;;;NU)"
+      L"(A;;FR;;;S-1-5-21-1-2-3-1001)(A;;FR;;;S-1-5-21-1-2-3-1002)");
+  ASSERT_TRUE(sd_res.ok()) << fstest::core::FormatWin32Error(sd_res.error);
+  void *sd = sd_res.value->get();
+  ASSERT_GE(::GetSecurityDescriptorLength(sd), DWORD{128});
+
+  constexpr size_t kBurst = 16u;
+  ASSERT_GT(fit_chars, 64u);
+  const size_t path_chars = fit_chars - 8u;
+  std::string error;
+  const uint64_t self_before =
+      env->st->self_creates_seen.load(std::memory_order_acquire);
+  VolumeMetricsSnapshot before{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(env->session.info().device_name, &before,
+                                    env->timeout_ms, &error))
+      << error;
+
+  for (size_t i = 0u; i < kBurst; ++i) {
+    const std::wstring rel =
+        MakeExactSegmentedPath(path_chars, L's', FormatFourDigitTag(i));
+    auto res = fstest::core::NtCreateFilePath(
+        nt_root + rel, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_ATTRIBUTE_NORMAL, kShareAll, fstest::nt::kFileCreate,
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        /*root_directory=*/nullptr, /*ea_buffer=*/nullptr, /*ea_length=*/0u,
+        /*allocation_size=*/nullptr, fstest::nt::kObjCaseInsensitive, sd);
+    EXPECT_EQ(res.status, STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(res.status);
+  }
+
+  VolumeMetricsSnapshot after{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(env->session.info().device_name, &after,
+                                    env->timeout_ms, &error))
+      << error;
+  EXPECT_EQ(env->st->self_creates_seen.load(std::memory_order_acquire),
+            self_before);
+  EXPECT_GE(after.large_irp_canceled, before.large_irp_canceled + kBurst);
+  // Positive control: these paths pass the sd_len == 0 pre-check, enter
+  // DokanBuildCreateEventContext, fail after SeAssignSecurity, and immediately
+  // delete their never-opened FCBs instead of retaining them for GC.
+  EXPECT_GE(after.fcb_allocations, before.fcb_allocations + kBurst);
+  EXPECT_GE(after.fcb_deletions, before.fcb_deletions + kBurst);
+}
+
+void WaitAndExpectNoDokanCreateBoundsErrors(DWORD baseline_record,
+                                            DWORD timeout_ms) {
+  const ULONGLONG deadline =
+      ::GetTickCount64() + (std::min)(timeout_ms, DWORD{10000});
+  bool saw_release_done = false;
+  bool last_ok = false;
+  DWORD last_err = ERROR_SUCCESS;
+  size_t error_count = 0u;
+  size_t bounds_error_count = 0u;
+  std::wstring first_error;
+  for (;;) {
+    saw_release_done = false;
+    error_count = 0u;
+    bounds_error_count = 0u;
+    first_error.clear();
+    last_ok = ScanSystemEventLogStringsAfter(
+        baseline_record,
+        [&](const EVENTLOGRECORD &rec, std::wstring_view text) {
+          if (rec.EventType == EVENTLOG_INFORMATION_TYPE &&
+              rec.EventID == kDokanfsInfoEventId &&
+              text == kEventReleaseDoneMsg) {
+            saw_release_done = true;
+            return;
+          }
+          if (rec.EventType != EVENTLOG_ERROR_TYPE) {
+            return;
+          }
+          ++error_count;
+          if (first_error.empty() && !text.empty()) {
+            first_error.assign(text);
+          }
+          if (text.find(L"Create event frame failed bounds validation") !=
+              std::wstring_view::npos) {
+            ++bounds_error_count;
+          }
+        },
+        &last_err, kDokanEventLogSource);
+    if ((last_ok && saw_release_done) || ::GetTickCount64() >= deadline) {
+      break;
+    }
+    WaitBoundedMs(50u);
+  }
+  ASSERT_TRUE(last_ok) << fstest::core::FormatWin32Error(last_err);
+  ASSERT_TRUE(saw_release_done)
+      << "Timed out waiting for unmount System Event Log fence";
+  EXPECT_EQ(bounds_error_count, 0u);
+  EXPECT_EQ(error_count, 0u) << "Unexpected dokan3 System Event Log error: "
+                             << fstest::core::WideToUtf8(first_error);
+}
+
+// Verifies IRP_MJ_CREATE pre-checks the outbound EVENT_CONTEXT frame budget
+// before allocating an FCB/CCB (including the trailing UTF-16 NUL boundary and
+// untrimmed :$DATA / ::$DATA paths whose lookup key alone would fit), accepts
+// exact-fit paths (including :$DATA / ::$DATA and a stripped trailing '\'),
+// and emits no System Event Log errors on either pre-check or
+// security-descriptor-driven frame overflows.
+TEST(PagingAndFcbLockSuite,
+     OversizedCreateFramePrecheckedWithoutEventLogError) {
+  constexpr size_t kMaxCreateFileNameBytes =
+      static_cast<size_t>(EVENT_CONTEXT_MAX_SIZE) - sizeof(EVENT_CONTEXT) -
+      sizeof(WCHAR);
+  static_assert((kMaxCreateFileNameBytes % sizeof(WCHAR)) == 0u);
+  constexpr size_t kMaxCreateFileNameChars =
+      kMaxCreateFileNameBytes / sizeof(WCHAR);
+
+  const DWORD timeout_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  DWORD pre_start = 0u;
+  DWORD ev_err = ERROR_SUCCESS;
+  ASSERT_TRUE(QueryLatestSystemEventRecord(&pre_start, &ev_err))
+      << fstest::core::FormatWin32Error(ev_err);
+
+  RawFcbMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(env.Start(DOKAN_EVENT_ALTERNATIVE_STREAM_ON,
+                                    kExpectedMaxFcbGcIntervalMs,
+                                    L"oversize_probe.bin", timeout_ms));
+  DWORD baseline_record = 0u;
+  ASSERT_TRUE(
+      WaitForDokanMountStartFence(pre_start, env.session.info().mount_id,
+                                  timeout_ms, &baseline_record, &ev_err))
+      << fstest::core::FormatWin32Error(ev_err);
+
+  const std::wstring nt_root =
+      L"\\??\\" + std::wstring(1, env.slot.drive_letter()) + L":";
+  size_t fit_chars = 0u;
+  bool fixed_offset = false;
+  ASSERT_NO_FATAL_FAILURE(FindMaxFittingCreatePathChars(
+      &env, nt_root, kMaxCreateFileNameChars, &fit_chars, &fixed_offset));
+  ASSERT_GT(fit_chars, 64u);
+  ::testing::Test::RecordProperty("max_fit_create_chars",
+                                  std::to_string(fit_chars));
+
+  // Subcase A: exact-fit paths (plain, ::$DATA, :s:$DATA, and trailing '\').
+  std::string error;
+  VolumeMetricsSnapshot before_fit{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(env.session.info().device_name, &before_fit,
+                                    timeout_ms, &error))
+      << error;
+  const std::wstring fit_paths[] = {
+      MakeExactSegmentedPath(fit_chars, L'a', L""),
+      MakeExactSegmentedPath(fit_chars, L'b', L"::$DATA"),
+      MakeExactSegmentedPath(fit_chars, L'c', L":s:$DATA"),
+  };
+  for (const std::wstring &rel : fit_paths) {
+    ASSERT_EQ(rel.size(), fit_chars);
+    auto res = OpenNtObject(
+        nt_root + rel, FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    EXPECT_TRUE(res.ok()) << fstest::core::FormatNtStatus(res.status);
+  }
+  if (fixed_offset) {
+    const std::wstring dir_with_slash =
+        MakeExactSegmentedPath(fit_chars, L'd', L"") + L"\\";
+    auto res = OpenNtObject(nt_root + dir_with_slash,
+                            FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
+                            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    EXPECT_TRUE(res.ok()) << fstest::core::FormatNtStatus(res.status);
+  }
+  VolumeMetricsSnapshot after_fit{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(env.session.info().device_name, &after_fit,
+                                    timeout_ms, &error))
+      << error;
+  EXPECT_EQ(after_fit.large_irp_canceled, before_fit.large_irp_canceled);
+
+  // Subcase B: oversized plain names. Burst kBurst distinct paths at the exact
+  // measured fit_chars + 1 boundary (exceeding the +2 allocation slack in
+  // ExpectOversizedCreateBurstPrechecked so a missing trailing UTF-16 NUL or
+  // omitted AccessState name length cannot slip through), plus larger paths
+  // stepping past kMaxCreateFileNameChars.
+  constexpr size_t kBurst = 16u;
+  std::vector<std::wstring> oversized_boundary;
+  oversized_boundary.reserve(kBurst);
+  for (size_t i = 0u; i < kBurst; ++i) {
+    oversized_boundary.push_back(
+        MakeExactSegmentedPath(fit_chars + 1u, L'e', FormatFourDigitTag(i)));
+  }
+  ASSERT_NO_FATAL_FAILURE(ExpectOversizedCreateBurstPrechecked(
+      &env, nt_root, oversized_boundary, "oversized_plain_boundary"));
+
+  std::vector<std::wstring> oversized_larger;
+  oversized_larger.reserve(kBurst / 2u);
+  for (size_t i = 0u; i < kBurst / 2u; ++i) {
+    oversized_larger.push_back(MakeExactSegmentedPath(
+        kMaxCreateFileNameChars + 1u + i, L'o', FormatFourDigitTag(i)));
+  }
+  ASSERT_NO_FATAL_FAILURE(ExpectOversizedCreateBurstPrechecked(
+      &env, nt_root, oversized_larger, "oversized_plain_larger"));
+
+  // Subcase C: borderline ::$DATA / :s:$DATA paths anchored to fit_chars + 1
+  // whose trimmed FCB lookup key (fit_chars - 6 and fit_chars - 5 WCHARs,
+  // saving 12 and 10 bytes vs. at most 8 bytes of 8-byte-aligned ObjectName
+  // slot growth even when !fixed_offset) fits while the untrimmed wire name
+  // overflows (DokanComputeCreateLookupKey forwards the untrimmed name in
+  // EVENT_CONTEXT). Each suffix sends kBurst / 2 (> 2 slack) distinct paths.
+  std::vector<std::wstring> oversized_streams;
+  oversized_streams.reserve(kBurst);
+  for (size_t i = 0u; i < kBurst / 2u; ++i) {
+    const std::wstring tag = FormatFourDigitTag(i);
+    oversized_streams.push_back(
+        MakeExactSegmentedPath(fit_chars + 1u, L'u', tag + L"::$DATA"));
+    oversized_streams.push_back(
+        MakeExactSegmentedPath(fit_chars + 1u, L'v', tag + L":s:$DATA"));
+  }
+  ASSERT_NO_FATAL_FAILURE(ExpectOversizedCreateBurstPrechecked(
+      &env, nt_root, oversized_streams, "oversized_data_stream"));
+
+  // Subcase D: security-descriptor-driven overflow inside
+  // DokanBuildCreateEventContext (passes the sd_len == 0 pre-check).
+  ASSERT_NO_FATAL_FAILURE(ExpectSdOverflowCreatesRejectedWithoutRetention(
+      &env, nt_root, fit_chars));
+
+  ASSERT_NO_FATAL_FAILURE(env.Stop());
+  ASSERT_NO_FATAL_FAILURE(
+      WaitAndExpectNoDokanCreateBoundsErrors(baseline_record, timeout_ms));
+}
 
 void WriteRawPattern(HANDLE handle, DWORD byte_count) {
   const std::vector<uint8_t> buf(byte_count, 0x5Au);
@@ -9636,35 +10232,6 @@ TEST(PagingAndFcbLockSuite, PosixRenameDoesNotBlockOnLockedLiveTarget) {
       env, L"pbatch_sa.txt", L"pbatch_sb.txt", /*batched_reply=*/true,
       /*lock_source=*/true));
   ASSERT_NO_FATAL_FAILURE(env.Stop());
-}
-
-void OpenAndCloseTrackedRawTarget(const RawFcbMountHarness &env,
-                                  const std::wstring &rel_path,
-                                  ULONG64 *fcb_id_out) {
-  *fcb_id_out = 0;
-  {
-    std::lock_guard<std::mutex> lock(env.st->mu);
-    env.st->tracked_target_key = ControllableFs::NormalizeKey(L"\\" + rel_path);
-    env.st->last_target_fcb_id = 0;
-    env.st->active_target_ctx = env.st->next_target_ctx++;
-    env.st->target_open_count = 0;
-    env.st->track_target_closes = true;
-    ::ResetEvent(env.st->target_closed.get());
-  }
-  auto h = OpenNtObject(env.nt_prefix + rel_path,
-                        FILE_READ_ATTRIBUTES | SYNCHRONIZE, kShareAll,
-                        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
-  ASSERT_TRUE(h.ok()) << fstest::core::FormatNtStatus(h.status);
-  {
-    std::lock_guard<std::mutex> lock(env.st->mu);
-    *fcb_id_out = env.st->last_target_fcb_id;
-  }
-  ASSERT_NE(*fcb_id_out, 0u);
-  ASSERT_NO_FATAL_FAILURE(CloseHandleExpectSuccess(&*h.value, "gc target"));
-  ASSERT_EQ(::WaitForSingleObject(env.st->target_closed.get(), env.timeout_ms),
-            WAIT_OBJECT_0);
-  std::lock_guard<std::mutex> lock(env.st->mu);
-  env.st->track_target_closes = false;
 }
 
 bool CancelRawRenameUntilDone(HANDLE file_handle, HANDLE worker_thread,

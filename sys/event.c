@@ -3789,6 +3789,32 @@ static VOID CleanupFailedEventStartAfterDcb(
   DokanFree(DokanControl);
 }
 
+// Sanitizes EVENT_START.FcbGarbageCollectionIntervalMs. Non-zero values below
+// MIN_FCB_GARBAGE_COLLECTION_INTERVAL disable GC (returning 0, matching
+// sys/public.h); values above MAX_FCB_GARBAGE_COLLECTION_INTERVAL are clamped
+// so the timer period stays bounded and fits in KeSetTimerEx's signed LONG.
+static ULONG DokanSanitizeFcbGcIntervalMs(__in PDOKAN_LOGGER Logger,
+                                          __in ULONG IntervalMs) {
+  if (IntervalMs == 0) {
+    return 0;
+  }
+  if (IntervalMs < MIN_FCB_GARBAGE_COLLECTION_INTERVAL) {
+    DokanLogInfo(Logger,
+                 L"Not using FCB garbage collection because the"
+                 L" specified interval of %lu is too low to be useful.",
+                 IntervalMs);
+    return 0;
+  }
+  if (IntervalMs > MAX_FCB_GARBAGE_COLLECTION_INTERVAL) {
+    DokanLogInfo(Logger,
+                 L"Clamping FCB garbage collection interval from %lu ms to "
+                 L"%lu ms.",
+                 IntervalMs, (ULONG)MAX_FCB_GARBAGE_COLLECTION_INTERVAL);
+    return MAX_FCB_GARBAGE_COLLECTION_INTERVAL;
+  }
+  return IntervalMs;
+}
+
 // start event dispatching
 NTSTATUS
 DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
@@ -4249,19 +4275,8 @@ DokanEventStart(__in PREQUEST_CONTEXT RequestContext) {
     }
     dcb->IrpTimeout = parsed.Header.IrpTimeout;
   }
-  dcb->FcbGarbageCollectionIntervalMs =
-      parsed.Header.FcbGarbageCollectionIntervalMs;
-  // Sanitize the garbage collection parameter.
-  if (dcb->FcbGarbageCollectionIntervalMs > 0) {
-    if (dcb->FcbGarbageCollectionIntervalMs <
-        MIN_FCB_GARBAGE_COLLECTION_INTERVAL) {
-      DokanLogInfo(&logger,
-                   L"Not using FCB garbage collection because the"
-                   L" specified interval of %lu is too low to be useful.",
-                   dcb->FcbGarbageCollectionIntervalMs);
-      dcb->FcbGarbageCollectionIntervalMs = 0;
-    }
-  }
+  dcb->FcbGarbageCollectionIntervalMs = DokanSanitizeFcbGcIntervalMs(
+      &logger, parsed.Header.FcbGarbageCollectionIntervalMs);
 
   DokanLogInfo(&logger, L"Event start using mount ID: %d; device name: %s.",
                dcb->MountId, driverInfo->DeviceName);

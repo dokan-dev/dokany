@@ -295,7 +295,8 @@ static BOOLEAN DokanInitCandidateFcb(__in PREQUEST_CONTEXT RequestContext,
 // Replaces an Unlinked or RenameOutcomeUnknown FCB currently occupying
 // *FcbInTable with a freshly initialized Candidate under exclusive
 // Vcb->Resource. Allocates an owned FileName copy and initializes Candidate
-// before mutating the table so failure leaves the existing entry intact.
+// before mutating the table so failure leaves the existing entry intact and
+// returns NULL without freeing Candidate (caller retains ownership).
 static PDokanFCB DokanReplaceUnlinkedFcbLocked(
     __in PREQUEST_CONTEXT RequestContext, __in PDokanVCB Vcb,
     __inout PDokanFCB *FcbInTable, __in PDokanFCB Candidate,
@@ -305,7 +306,6 @@ static PDokanFCB DokanReplaceUnlinkedFcbLocked(
   ASSERT(!existingFcb->ReplacedByRename);
 
   if (!DokanInitCandidateFcb(RequestContext, Vcb, Candidate, FileName)) {
-    ExFreeToLookasideListEx(&g_DokanFCBLookasideList, Candidate);
     return NULL;
   }
 
@@ -338,6 +338,76 @@ static VOID DokanResetFcbOpenLifetimeFlags(__in PDokanFCB Fcb) {
   Fcb->FinalDeleteCompleted = FALSE;
 }
 
+// Attempts one FcbTable lookup, insert, or stale-entry replacement using the
+// caller-owned uninitialized *CandidateInOut (whose FileName aliases FileName).
+// Caller must hold Vcb->Resource exclusively and no FCB lock. On non-NULL
+// return, *CandidateInOut is cleared to NULL (published or returned to
+// g_DokanFCBLookasideList). On NULL return, Vcb->FcbTable is unchanged, no
+// table-slot or existing-FCB pointer is retained, and *CandidateInOut stays
+// caller-owned so DokanGetFCB may safely run DokanForceFcbGarbageCollection
+// and retry or free it.
+static _Ret_maybenull_ PDokanFCB DokanTryGetOrInsertFcbLocked(
+    __in PREQUEST_CONTEXT RequestContext, __in PDokanVCB Vcb,
+    __inout PDokanFCB *CandidateInOut, __in const UNICODE_STRING *FileName) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+  PDokanFCB candidate = *CandidateInOut;
+  ASSERT(candidate != NULL);
+  if (candidate == NULL) {
+    return NULL;
+  }
+
+  BOOLEAN newElement = FALSE;
+  PDokanFCB *fcbInTable = (PDokanFCB *)RtlInsertElementGenericTableAvl(
+      &Vcb->FcbTable, &candidate, sizeof(PDokanFCB), &newElement);
+  if (fcbInTable == NULL) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "Failed to insert FCB for %wZ",
+                       FileName);
+    return NULL;
+  }
+
+  PDokanFCB fcb = *fcbInTable;
+  if (newElement) {
+    ASSERT(fcb == candidate);
+    if (!DokanInitCandidateFcb(RequestContext, Vcb, fcb, FileName)) {
+      BOOLEAN removed = RtlDeleteElementGenericTableAvl(&Vcb->FcbTable, &fcb);
+      ASSERT(removed);
+      UNREFERENCED_PARAMETER(removed);
+      return NULL;
+    }
+    DokanAccountFcbTableInsertLocked(Vcb, &fcb->FileName);
+    DOKAN_LOG_FINE_IRP(RequestContext, "New FCB %p allocated for %wZ", fcb,
+                       &fcb->FileName);
+    *CandidateInOut = NULL;
+    return fcb;
+  }
+
+  if (ReadAcquire8((CHAR const volatile *)&fcb->Unlinked) != FALSE ||
+      ReadAcquire8((CHAR const volatile *)&fcb->RenameOutcomeUnknown) !=
+          FALSE) {
+    PDokanFCB replaced = DokanReplaceUnlinkedFcbLocked(
+        RequestContext, Vcb, fcbInTable, candidate, FileName);
+    if (replaced != NULL) {
+      *CandidateInOut = NULL;
+    }
+    return replaced;
+  }
+
+  ExFreeToLookasideListEx(&g_DokanFCBLookasideList, candidate);
+  *CandidateInOut = NULL;
+  DOKAN_LOG_FINE_IRP(RequestContext, "Found existing FCB %p for %wZ", fcb,
+                     &fcb->FileName);
+  DokanCancelFcbGarbageCollection(fcb, FileName);
+  if (InterlockedCompareExchange(&fcb->OpenCount, 0, 0) == 0) {
+    // No open handles remain (either the FCB is kept alive by a transient
+    // kernel pin such as FlushAllCachedFcb, or its last DokanFreeFCB just
+    // decremented OpenCount before acquiring Vcb->Resource). Reset
+    // per-open-lifetime flags without freeing FileName.Buffer while
+    // references remain active.
+    DokanResetFcbOpenLifetimeFlags(fcb);
+  }
+  return fcb;
+}
+
 PDokanFCB DokanGetFCB(__in PREQUEST_CONTEXT RequestContext,
                       __in const UNICODE_STRING *FileName) {
   PDokanVCB vcb = RequestContext->Vcb;
@@ -352,52 +422,25 @@ PDokanFCB DokanGetFCB(__in PREQUEST_CONTEXT RequestContext,
     return NULL;
   }
 
-  BOOLEAN newElement = FALSE;
-  PDokanFCB *fcbInTable = (PDokanFCB *)RtlInsertElementGenericTableAvl(
-      &vcb->FcbTable, &candidate, sizeof(PDokanFCB), &newElement);
-  if (fcbInTable == NULL) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "Failed to insert FCB for %wZ",
-                       FileName);
+  PDokanFCB fcb =
+      DokanTryGetOrInsertFcbLocked(RequestContext, vcb, &candidate, FileName);
+  // Retry once after forcing GC when AVL-node, FileName.Buffer, or FCB resource
+  // initialization fails. Run forced GC strictly here with no fcbInTable or
+  // existingFcb pointer held (never inside DokanInitCandidateFcb), because
+  // forced GC can reap and unlink a GC-queued entry before
+  // DokanReplaceUnlinkedFcbLocked finishes.
+  if (fcb == NULL && candidate != NULL && DokanForceFcbGarbageCollection(vcb)) {
+    RtlZeroMemory(candidate, sizeof(DokanFCB));
+    candidate->FileName = *FileName;
+    fcb =
+        DokanTryGetOrInsertFcbLocked(RequestContext, vcb, &candidate, FileName);
+  }
+  if (candidate != NULL) {
     ExFreeToLookasideListEx(&g_DokanFCBLookasideList, candidate);
+  }
+  if (fcb == NULL) {
     DokanVCBUnlock(vcb);
     return NULL;
-  }
-
-  PDokanFCB fcb = *fcbInTable;
-  if (newElement) {
-    if (!DokanInitCandidateFcb(RequestContext, vcb, fcb, FileName)) {
-      BOOLEAN removed = RtlDeleteElementGenericTableAvl(&vcb->FcbTable, &fcb);
-      ASSERT(removed);
-      UNREFERENCED_PARAMETER(removed);
-      ExFreeToLookasideListEx(&g_DokanFCBLookasideList, fcb);
-      DokanVCBUnlock(vcb);
-      return NULL;
-    }
-    DokanAccountFcbTableInsertLocked(vcb, &fcb->FileName);
-    DOKAN_LOG_FINE_IRP(RequestContext, "New FCB %p allocated for %wZ", fcb,
-                       &fcb->FileName);
-  } else if (ReadAcquire8((CHAR const volatile *)&fcb->Unlinked) != FALSE ||
-             ReadAcquire8((CHAR const volatile *)&fcb->RenameOutcomeUnknown) !=
-                 FALSE) {
-    fcb = DokanReplaceUnlinkedFcbLocked(RequestContext, vcb, fcbInTable,
-                                        candidate, FileName);
-    if (fcb == NULL) {
-      DokanVCBUnlock(vcb);
-      return NULL;
-    }
-  } else {
-    ExFreeToLookasideListEx(&g_DokanFCBLookasideList, candidate);
-    DOKAN_LOG_FINE_IRP(RequestContext, "Found existing FCB %p for %wZ", fcb,
-                       &fcb->FileName);
-    DokanCancelFcbGarbageCollection(fcb, FileName);
-    if (InterlockedCompareExchange(&fcb->OpenCount, 0, 0) == 0) {
-      // No open handles remain (either the FCB is kept alive by a transient
-      // kernel pin such as FlushAllCachedFcb, or its last DokanFreeFCB just
-      // decremented OpenCount before acquiring Vcb->Resource). Reset
-      // per-open-lifetime flags without freeing FileName.Buffer while
-      // references remain active.
-      DokanResetFcbOpenLifetimeFlags(fcb);
-    }
   }
 
   InterlockedIncrement(&fcb->RefCount);
@@ -435,8 +478,9 @@ static VOID DokanReleaseFcbReference(__in PDokanVCB Vcb, __in PDokanFCB Fcb) {
   // Every caller that increments RefCount from 0 holds Vcb->Resource
   // exclusively, so RefCount == 0 is stable while we hold Vcb->Resource.
   if (!DokanScheduleFcbForGarbageCollection(Vcb, Fcb)) {
-    // We get here when garbage collection is disabled, ReplacedByRename is
-    // set, Unlinked is set, or RenameOutcomeUnknown is set.
+    // Delete immediately when GC is disabled, the FCB was never opened, it is
+    // detached/unlinked/rename-unknown, or FcbGarbageList is at its count or
+    // byte cap.
     DokanDeleteFcb(Vcb, Fcb, /*RemoveFromTable=*/!Fcb->ReplacedByRename);
   } else {
     DokanFCBUnlock(Fcb);
@@ -532,6 +576,7 @@ VOID DokanDeleteFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
   ASSERT(Fcb->PendingCleanupCount == 0);
   ASSERT(Fcb->OpenCount == 0);
   ASSERT(Fcb->RefCount == 0);
+  ASSERT(Fcb->NextGarbageCollectableFcb.Flink == NULL);
 
   if (DeleteFromTable) {
     BOOLEAN removed = RtlDeleteElementGenericTableAvl(&Vcb->FcbTable, &Fcb);
@@ -568,34 +613,83 @@ VOID DokanDeleteFcb(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
   ExFreeToLookasideListEx(&g_DokanFCBLookasideList, Fcb);
 }
 
+// Returns the non-paged bytes tracked for an FCB queued in Vcb->FcbGarbageList:
+// the DokanFCB struct, its NUL-terminated FileName buffer
+// (DokanWrapUnicodeString records MaximumLength == Length, excluding the
+// trailing NUL allocated by DokanCopyUnicodeStringBuffer and
+// DokanAllocPendingRenameContext), and its Vcb->FcbTable AVL node.
+static SIZE_T DokanGetFcbGarbageBytes(__in const DokanFCB *Fcb) {
+  return sizeof(DokanFCB) + (SIZE_T)Fcb->FileName.MaximumLength +
+         sizeof(WCHAR) + g_DokanFcbAvlNodeSize;
+}
+
+static VOID DokanRemoveFcbFromGarbageListLocked(__inout PDokanVCB Vcb,
+                                                __inout PDokanFCB Fcb) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+  ASSERT(Fcb->NextGarbageCollectableFcb.Flink != NULL);
+  if (Fcb->NextGarbageCollectableFcb.Flink == NULL) {
+    return;
+  }
+  const SIZE_T fcbBytes = DokanGetFcbGarbageBytes(Fcb);
+  RemoveEntryList(&Fcb->NextGarbageCollectableFcb);
+  Fcb->NextGarbageCollectableFcb.Flink = NULL;
+  Fcb->NextGarbageCollectableFcb.Blink = NULL;
+  Fcb->GarbageCollectionGracePeriodPassed = FALSE;
+  ASSERT(Vcb->FcbGarbageCount > 0);
+  if (Vcb->FcbGarbageCount > 0) {
+    --Vcb->FcbGarbageCount;
+  }
+  ASSERT(Vcb->FcbGarbageBytes >= fcbBytes);
+  if (Vcb->FcbGarbageBytes >= fcbBytes) {
+    Vcb->FcbGarbageBytes -= fcbBytes;
+  } else {
+    Vcb->FcbGarbageBytes = 0;
+  }
+}
+
 BOOLEAN DokanScheduleFcbForGarbageCollection(__in PDokanVCB Vcb,
                                              __in PDokanFCB Fcb) {
-  DOKAN_INIT_LOGGER(logger, Vcb->Dcb->DeviceObject->DriverObject, 0);
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Fcb->MainResource));
+  if (Fcb->NextGarbageCollectableFcb.Flink != NULL) {
+    // Keep an already-queued FCB listed without double-counting so the caller
+    // does not delete an entry that is still linked into FcbGarbageList.
+    DOKAN_INIT_LOGGER(logger, Vcb->Dcb->DeviceObject->DriverObject, 0);
+    DokanLogInfo(&logger,
+                 L"Warning: scheduled an FCB for garbage collection when it is"
+                 L" already scheduled.");
+    return TRUE;
+  }
   if (Vcb->FcbGarbageCollectorThread == NULL) {
     return FALSE;
   }
-  if (Fcb->ReplacedByRename ||
+  if (!Fcb->EverOpened || Fcb->ReplacedByRename ||
       ReadAcquire8((CHAR const volatile *)&Fcb->Unlinked) != FALSE ||
       ReadAcquire8((CHAR const volatile *)&Fcb->RenameOutcomeUnknown) !=
           FALSE ||
       DokanFCBIsPosixUnlinked(Fcb)) {
     return FALSE;
   }
-  if (Fcb->NextGarbageCollectableFcb.Flink != NULL) {
-    // This is probably not intentional but theoretically OK.
-    DokanLogInfo(&logger,
-                 L"Warning: scheduled an FCB for garbage collection when it is"
-                 L" already scheduled.");
-    return TRUE;
+  // Do not reap another queued FCB here: the caller holds Fcb->MainResource RW,
+  // so calling GarbageCollectFCB would nest two Fcb->MainResource locks.
+  const SIZE_T maxGarbageBytes = (SIZE_T)DOKAN_MAX_FCB_GARBAGE_BYTES;
+  const SIZE_T fcbBytes = DokanGetFcbGarbageBytes(Fcb);
+  if (Vcb->FcbGarbageCount >= (ULONG)DOKAN_MAX_FCB_GARBAGE_COUNT ||
+      fcbBytes > maxGarbageBytes ||
+      Vcb->FcbGarbageBytes > maxGarbageBytes - fcbBytes) {
+    return FALSE;
   }
   Fcb->GarbageCollectionGracePeriodPassed = FALSE;
   InsertTailList(&Vcb->FcbGarbageList, &Fcb->NextGarbageCollectableFcb);
+  ++Vcb->FcbGarbageCount;
+  Vcb->FcbGarbageBytes += fcbBytes;
   KeSetEvent(&Vcb->FcbGarbageListNotEmpty, IO_NO_INCREMENT, FALSE);
   return TRUE;
 }
 
 VOID DokanCancelFcbGarbageCollection(__in PDokanFCB Fcb,
                                      __in const UNICODE_STRING *NewFileName) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Fcb->Vcb->Resource));
   if (Fcb->NextGarbageCollectableFcb.Flink != NULL) {
     ++Fcb->Vcb->VolumeMetrics.FcbGarbageCollectionCancellations;
     // Refresh casing in place and clear per-open-lifetime flags. No concurrent
@@ -606,16 +700,14 @@ VOID DokanCancelFcbGarbageCollection(__in PDokanFCB Fcb,
       RtlCopyMemory(Fcb->FileName.Buffer, NewFileName->Buffer,
                     NewFileName->Length);
     }
-    RemoveEntryList(&Fcb->NextGarbageCollectableFcb);
-    Fcb->NextGarbageCollectableFcb.Flink = NULL;
-    Fcb->GarbageCollectionGracePeriodPassed = FALSE;
+    DokanRemoveFcbFromGarbageListLocked(Fcb->Vcb, Fcb);
     DokanResetFcbOpenLifetimeFlags(Fcb);
   }
 }
 
 VOID GarbageCollectFCB(__in PDokanVCB Vcb, __in PDokanFCB Fcb,
                        __in BOOLEAN RemoveFromTable) {
-  RemoveEntryList(&Fcb->NextGarbageCollectableFcb);
+  DokanRemoveFcbFromGarbageListLocked(Vcb, Fcb);
   DokanFCBLockRW(Fcb);
   DokanDeleteFcb(Vcb, Fcb, RemoveFromTable);
 }
@@ -645,16 +737,19 @@ ULONG DeleteFcbGarbageAndGetRemainingCount(__in PDokanVCB Vcb,
     }
   }
   ASSERT(!Force || remainingCount == 0);
+  ASSERT(remainingCount == Vcb->FcbGarbageCount);
   // When an FCB gets deleted by a GC cycle already in progress at the time of
   // its scheduling, there's no point in triggering a follow-up cycle for that
   // one.
   if (remainingCount == 0) {
+    ASSERT(Vcb->FcbGarbageBytes == 0);
     KeClearEvent(&Vcb->FcbGarbageListNotEmpty);
   }
   return remainingCount;
 }
 
 BOOLEAN DokanForceFcbGarbageCollection(__in PDokanVCB Vcb) {
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&Vcb->Resource));
   if (Vcb->FcbGarbageCollectorThread == NULL ||
       IsListEmpty(&Vcb->FcbGarbageList)) {
     return FALSE;
@@ -720,10 +815,18 @@ VOID FcbGarbageCollectorThread(__in PVOID pVcb) {
   LARGE_INTEGER timeout = {0};
   PDokanVCB Vcb = pVcb;
   DOKAN_INIT_LOGGER(logger, Vcb->Dcb->DeviceObject->DriverObject, 0);
+  // Defensively clamp Period so the cast to KeSetTimerEx's signed LONG Period
+  // is always positive and bounded.
+  ULONG intervalMs = Vcb->Dcb->FcbGarbageCollectionIntervalMs;
+  if (intervalMs < MIN_FCB_GARBAGE_COLLECTION_INTERVAL) {
+    intervalMs = MIN_FCB_GARBAGE_COLLECTION_INTERVAL;
+  } else if (intervalMs > MAX_FCB_GARBAGE_COLLECTION_INTERVAL) {
+    intervalMs = MAX_FCB_GARBAGE_COLLECTION_INTERVAL;
+  }
   KeInitializeTimerEx(&timer, SynchronizationTimer);
-  KeSetTimerEx(&timer, timeout, Vcb->Dcb->FcbGarbageCollectionIntervalMs, NULL);
+  KeSetTimerEx(&timer, timeout, (LONG)intervalMs, NULL);
   DokanLogInfo(&logger, L"Starting FCB garbage collector with %lu ms interval.",
-               Vcb->Dcb->FcbGarbageCollectionIntervalMs);
+               intervalMs);
   for (;;) {
     status = WaitForNewFcbGarbage(Vcb);
     if (status != STATUS_SUCCESS) {
@@ -1955,6 +2058,7 @@ VOID DokanRenameFcb(__in PREQUEST_CONTEXT RequestContext, __in PDokanFCB Fcb,
                     __in PWCH FileName, __in USHORT FileNameLength) {
   ASSERT(ExIsResourceAcquiredExclusiveLite(&RequestContext->Vcb->Resource));
   ASSERT(ExIsResourceAcquiredExclusiveLite(&Fcb->MainResource));
+  ASSERT(Fcb->NextGarbageCollectableFcb.Flink == NULL);
 
   // Only remove Fcb from FcbTable if it is still the active entry for its old
   // name. A displaced FCB (ReplacedByRename == TRUE) retains its old FileName
