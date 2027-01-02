@@ -79,6 +79,9 @@ directory as the loaded `dokan3.dll` (used by
   `IoctlSecurityAndBoundsSuite.LargeEventWriteRacesCancel` (capped at `6`),
   `IoctlSecurityAndBoundsSuite.LargeEventWriteRacesTimeout` (capped at `3`),
   `IoctlSecurityAndBoundsSuite.LargeEventWriteRacesUnmount` (capped at `3`),
+  `PagingAndFcbLockSuite.UserModeLockAndCleanupOrderingNeverEnqueuesLockAfterCleanup`
+  (clamped to `[1, 50]`, stopping new iterations after the first once
+  `min(--timeout-ms, 10000)` ms elapse),
   per-phase round budget for
   `UnloadSuite.NetworkMountUncFailureUnwindsAndAllowsRemount` (floored at
   `1000`, i.e., `max(1000, N)`, with early exit once coverage targets are met;

@@ -186,10 +186,6 @@ DokanDispatchLock(__in PREQUEST_CONTEXT RequestContext) {
       __leave;
     }
 
-    // Never hold Fcb->MainResource across user-mode event dispatch.
-    DokanFCBUnlock(fcb);
-    fcbLocked = FALSE;
-
     eventLength = sizeof(EVENT_CONTEXT);
     eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
 
@@ -216,7 +212,13 @@ DokanDispatchLock(__in PREQUEST_CONTEXT RequestContext) {
         RequestContext->IrpSp->Parameters.LockControl.Key;
     eventContext->Operation.Lock.Reserved0 = 0;
 
-    // register this IRP to waiting IRP list and make it pending status
+    // Keep Fcb->MainResource shared across non-blocking registration and event
+    // enqueue (matching read, write, and flush dispatch) so a concurrent
+    // DokanDispatchCleanup cannot set FO_CLEANUP_COMPLETE and enqueue
+    // IRP_MJ_CLEANUP ahead of an IRP_MN_LOCK that passed the precondition
+    // check. DokanRegisterPendingIrp and DokanEventNotification do not wait on
+    // user mode, and DokanCompleteLock acquires no FCB/VCB ERESOURCE; do not
+    // touch Irp after registration returns.
     status = DokanRegisterPendingIrp(RequestContext, eventContext);
   } __finally {
     if (fcbLocked) {
@@ -229,5 +231,13 @@ DokanDispatchLock(__in PREQUEST_CONTEXT RequestContext) {
 
 VOID DokanCompleteLock(__in PREQUEST_CONTEXT RequestContext,
                        __in PEVENT_INFORMATION EventInfo) {
-  RequestContext->Irp->IoStatus.Status = EventInfo->Status;
+  NTSTATUS status = EventInfo->Status;
+  if (NT_SUCCESS(status) && status != STATUS_SUCCESS) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Unexpected non-zero NT_SUCCESS status 0x%08lX.",
+                       (ULONG)status);
+    status = STATUS_INVALID_PARAMETER;
+  }
+  RequestContext->Irp->IoStatus.Information = 0;
+  RequestContext->Irp->IoStatus.Status = status;
 }

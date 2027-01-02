@@ -20,9 +20,11 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "harness/dokan_headers.h"
+#include "harness/async_io.h"
 #include "harness/controllable_fs.h"
 #include "harness/gate.h"
 #include "harness/mount_allocator.h"
+#include "harness/notify_helpers.h"
 #include "harness/raw_ioctl.h"
 #include "harness/scoped_mount.h"
 #include "harness/test_config.h"
@@ -448,22 +450,26 @@ bool OpenRawTargetHandle(HANDLE disk, RawSessionStopGuard *stop_guard,
                          std::wstring_view nt_path, std::wstring_view suffix,
                          ACCESS_MASK access, ULONG64 context_id,
                          DWORD timeout_ms,
-                         fstest::core::UniqueHandle *handle_out) {
+                         fstest::core::UniqueHandle *handle_out,
+                         ULONG create_options = FILE_SYNCHRONOUS_IO_NONALERT,
+                         ULONG create_reply_flags = 0u) {
   struct OpenState {
     std::wstring path;
     ACCESS_MASK access = 0;
+    ULONG create_options = 0;
     NTSTATUS status = STATUS_UNSUCCESSFUL;
     fstest::core::UniqueHandle handle;
   };
   auto state = std::make_shared<OpenState>();
   state->path = std::wstring(nt_path);
   state->access = access;
+  state->create_options = create_options;
 
   ScopedWorker worker;
   ReleaseSessionOnAbort abort_guard{stop_guard};
   if (!worker.Start([state] {
         auto r = OpenNtObject(state->path, state->access, kShareAll,
-                              FILE_SYNCHRONOUS_IO_NONALERT);
+                              state->create_options);
         state->status = r.status;
         if (r.ok()) {
           state->handle = std::move(*r.value);
@@ -471,17 +477,23 @@ bool OpenRawTargetHandle(HANDLE disk, RawSessionStopGuard *stop_guard,
       })) {
     return false;
   }
+  const DWORD self_pid = ::GetCurrentProcessId();
+  constexpr ULONG kFilterProbeOpts = fstest::nt::kFileCompleteIfOplocked |
+                                     fstest::nt::kFileOpenForBackupIntent;
   CapturedSecurityEvent ev{};
   if (!PullMatchingEvent(
           disk, timeout_ms,
           [&](const EVENT_CONTEXT *c, ULONG len) {
-            return CreateEventMatchesSuffix(c, len, suffix);
+            return c->ProcessId == self_pid &&
+                   CreateEventMatchesSuffix(c, len, suffix) &&
+                   (c->Operation.Create.CreateOptions & kFilterProbeOpts) == 0u;
           },
           &ev)) {
     return false;
   }
-  const EVENT_INFORMATION reply =
+  EVENT_INFORMATION reply =
       MakeSimpleReply(ev.serial, STATUS_SUCCESS, context_id, kFileOpened);
+  reply.Operation.Create.Flags = create_reply_flags;
   const FsctlOutcome send = SendCreateReplyNoPull(disk, reply, timeout_ms);
   if (!send.succeeded_strict()) {
     return false;
@@ -532,7 +544,10 @@ void VerifyQuerySecurityOverflowAndArmValidation(
       {64u, 65u},
       {0u, 128u},
       {0u, static_cast<ULONG>(VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE) + 1u},
+      {static_cast<ULONG>(VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE),
+       static_cast<ULONG>(VOLUME_SECURITY_DESCRIPTOR_MAX_SIZE) + 1u},
       {0u, DOKAN_MAX_SELF_RELATIVE_SD_BYTES},
+      {DOKAN_MAX_SELF_RELATIVE_SD_BYTES - 1u, DOKAN_MAX_SELF_RELATIVE_SD_BYTES},
   };
   for (const auto &tc : kValidOverflows) {
     SCOPED_TRACE("out_len=" + std::to_string(tc.out_len) +
@@ -567,6 +582,10 @@ void VerifyQuerySecurityOverflowAndArmValidation(
       {"needed_131221", 0u, 0u, DOKAN_MAX_SELF_RELATIVE_SD_BYTES + 1u, 0u},
       {"needed_u32max", 0u, 0u, 0xFFFFFFFFu, 0u},
       {"needed_eq_caller", 64u, 0u, 64u, 0u},
+      {"needed_eq_max_caller", DOKAN_MAX_SELF_RELATIVE_SD_BYTES, 0u,
+       DOKAN_MAX_SELF_RELATIVE_SD_BYTES, 0u},
+      {"needed_gt_max_with_max_caller", DOKAN_MAX_SELF_RELATIVE_SD_BYTES, 0u,
+       DOKAN_MAX_SELF_RELATIVE_SD_BYTES + 1u, 0u},
       {"needed_lt_caller", 64u, 0u, 32u, 0u},
       {"inline_buflen_nonzero", 0u, 4u, 128u, 0u},
       {"reserved0_nonzero", 0u, 0u, 128u, 1u},
@@ -1147,6 +1166,239 @@ TEST(SecurityDispatchAndCompletionSuite,
     }
 
     CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &h, timeout_ms);
+    stop_guard.ReleaseNow();
+    EXPECT_TRUE(stop_guard.released);
+  }
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
+void ArmSecurityNotify(HANDLE dir_handle, AsyncRequestGuard *guard) {
+  guard->req->Reset();
+  DWORD ignored = 0;
+  const BOOL ok = ::ReadDirectoryChangesW(
+      dir_handle, guard->req->bytes(), guard->req->size(),
+      /*bWatchSubtree=*/FALSE, FILE_NOTIFY_CHANGE_SECURITY, &ignored,
+      &guard->req->ov, nullptr);
+  ASSERT_TRUE(ok) << fstest::core::FormatWin32Error(::GetLastError());
+  guard->req->pending = true;
+}
+
+void CollectSecurityNotifyUntil(HANDLE dir_handle, AsyncRequestGuard *guard,
+                                std::wstring_view stop_name, DWORD timeout_ms,
+                                std::vector<NotifyRecord> *seen_out) {
+  seen_out->clear();
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    DWORD err = ERROR_SUCCESS;
+    DWORD bytes = 0;
+    ASSERT_TRUE(WaitOverlappedError(dir_handle, guard->req.get(), timeout_ms,
+                                    &err, &bytes));
+    ASSERT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS))
+        << fstest::core::FormatWin32Error(err);
+    std::vector<NotifyRecord> records;
+    std::string parse_err;
+    ASSERT_TRUE(TryParseNotifyRecords(guard->req->bytes(), bytes, &records,
+                                      &parse_err, EmptyNotifyBehavior::kReject))
+        << parse_err;
+    bool found = false;
+    for (const NotifyRecord &rec : records) {
+      seen_out->push_back(rec);
+      if (fstest::core::EqualsIgnoreCase(rec.name, stop_name)) {
+        found = true;
+      }
+    }
+    if (found) {
+      return;
+    }
+    ASSERT_NO_FATAL_FAILURE(ArmSecurityNotify(dir_handle, guard));
+  }
+  FAIL() << "Did not observe expected FILE_NOTIFY_CHANGE_SECURITY record";
+}
+
+void RunRawSetSecurityWithReply(HANDLE disk, RawSessionStopGuard *stop_guard,
+                                HANDLE target, ULONG64 target_ctx,
+                                SECURITY_INFORMATION sec_info,
+                                const std::vector<uint8_t> &sd_bytes,
+                                NTSTATUS reply_status, DWORD timeout_ms,
+                                NTSTATUS *client_status_out) {
+  struct SetState {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    SECURITY_INFORMATION sec_info = 0;
+    std::vector<uint8_t> sd;
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+  };
+  auto state = std::make_shared<SetState>();
+  state->handle = target;
+  state->sec_info = sec_info;
+  state->sd = sd_bytes;
+
+  const auto set_fn = fstest::core::Ntdll().NtSetSecurityObject;
+  ScopedWorker worker;
+  ReleaseSessionOnAbort abort_guard{stop_guard};
+  ASSERT_TRUE(worker.Start([state, set_fn] {
+    state->status = set_fn(state->handle, state->sec_info, state->sd.data());
+  }));
+  CapturedSecurityEvent ev{};
+  ASSERT_TRUE(PullMatchingEvent(
+      disk, timeout_ms,
+      [target_ctx](const EVENT_CONTEXT *c, ULONG) {
+        return c->MajorFunction == kIrpMjSetSecurity &&
+               c->Context == target_ctx;
+      },
+      &ev));
+  const EVENT_INFORMATION reply =
+      MakeSimpleReply(ev.serial, reply_status, /*context=*/0u);
+  const FsctlOutcome sent =
+      SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL, &reply, sizeof(reply),
+                       nullptr, 0, timeout_ms);
+  ASSERT_TRUE(sent.succeeded_strict())
+      << fstest::core::FormatNtStatus(sent.status);
+  ASSERT_TRUE(JoinWhilePumping(disk, &worker, timeout_ms));
+  abort_guard.armed = false;
+  *client_status_out = state->status;
+}
+
+TEST(SecurityDispatchAndCompletionSuite,
+     SetSecurityRejectsNonZeroNtSuccessWithoutNotification) {
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtSetSecurityObject, nullptr);
+
+  std::vector<uint8_t> valid_sd;
+  ASSERT_TRUE(BuildSampleSelfRelativeSd(&valid_sd));
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  ASSERT_TRUE(session.Start(slot.mount_point(), /*event_flags=*/0,
+                            /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session.OpenDiskDevice(&error)) << error;
+  ASSERT_TRUE(ArmRawSession(session.disk_handle(), timeout_ms).ok());
+
+  const std::wstring prefix =
+      L"\\??\\" + std::wstring(1, slot.mount_point()[0]) + L":\\";
+  constexpr ULONG64 kDirCtx = 0x301u;
+  constexpr ULONG64 kTargetCtx = 0x302u;
+  constexpr ULONG64 kSentinelCtx = 0x303u;
+  constexpr wchar_t kTargetName[] = L"ssec_target.txt";
+  constexpr wchar_t kSentinelName[] = L"ssec_sentinel.txt";
+
+  fstest::core::UniqueHandle dir_h;
+  fstest::core::UniqueHandle target_h;
+  fstest::core::UniqueHandle sentinel_h;
+  {
+    RawSessionStopGuard stop_guard(&session, nullptr, timeout_ms);
+    ASSERT_TRUE(OpenRawTargetHandle(
+        session.disk_handle(), &stop_guard, prefix + L"ssec_dir", L"\\ssec_dir",
+        FILE_LIST_DIRECTORY | SYNCHRONIZE, kDirCtx, timeout_ms, &dir_h,
+        FILE_DIRECTORY_FILE, DOKAN_CREATE_REPLY_DIRECTORY));
+    ASSERT_TRUE(OpenRawTargetHandle(session.disk_handle(), &stop_guard,
+                                    prefix + L"ssec_dir\\" + kTargetName,
+                                    std::wstring(L"\\ssec_dir\\") + kTargetName,
+                                    WRITE_DAC | READ_CONTROL | SYNCHRONIZE,
+                                    kTargetCtx, timeout_ms, &target_h));
+    ASSERT_TRUE(
+        OpenRawTargetHandle(session.disk_handle(), &stop_guard,
+                            prefix + L"ssec_dir\\" + kSentinelName,
+                            std::wstring(L"\\ssec_dir\\") + kSentinelName,
+                            WRITE_DAC | READ_CONTROL | SYNCHRONIZE,
+                            kSentinelCtx, timeout_ms, &sentinel_h));
+
+    AsyncRequestGuard notify_guard;
+    notify_guard.handle = dir_h.get();
+    notify_guard.req = std::make_unique<AsyncRequest>(4096u);
+    ASSERT_TRUE(notify_guard.req->valid());
+    ASSERT_NO_FATAL_FAILURE(ArmSecurityNotify(dir_h.get(), &notify_guard));
+
+    struct StatusCase {
+      const char *name;
+      NTSTATUS reply_status;
+      NTSTATUS expected_status;
+    };
+    constexpr StatusCase kCases[] = {
+        {"status_wait_1", static_cast<NTSTATUS>(0x00000001L),
+         STATUS_INVALID_PARAMETER},
+        {"status_timeout", STATUS_TIMEOUT, STATUS_INVALID_PARAMETER},
+        {"status_pending", STATUS_PENDING, STATUS_INVALID_PARAMETER},
+        {"status_reparse", kStatusReparse, STATUS_INVALID_PARAMETER},
+        {"status_info_name_exists", static_cast<NTSTATUS>(0x40000000L),
+         STATUS_INVALID_PARAMETER},
+        {"status_max_positive", static_cast<NTSTATUS>(0x7FFFFFFFL),
+         STATUS_INVALID_PARAMETER},
+        {"status_warning_overflow", STATUS_BUFFER_OVERFLOW,
+         STATUS_BUFFER_OVERFLOW},
+        {"status_access_denied", STATUS_ACCESS_DENIED, STATUS_ACCESS_DENIED},
+    };
+    for (const auto &tc : kCases) {
+      SCOPED_TRACE(tc.name);
+      NTSTATUS st = STATUS_UNSUCCESSFUL;
+      ASSERT_NO_FATAL_FAILURE(RunRawSetSecurityWithReply(
+          session.disk_handle(), &stop_guard, target_h.get(), kTargetCtx,
+          DACL_SECURITY_INFORMATION, valid_sd, tc.reply_status, timeout_ms,
+          &st));
+      EXPECT_EQ(st, tc.expected_status) << fstest::core::FormatNtStatus(st);
+    }
+
+    EXPECT_EQ(::WaitForSingleObject(notify_guard.req->event.get(), 0),
+              WAIT_TIMEOUT);
+
+    // Emit a synchronous STATUS_SUCCESS fence notification on a sibling file so
+    // any suppressed or unexpected target notification would precede it.
+    NTSTATUS sentinel_st = STATUS_UNSUCCESSFUL;
+    ASSERT_NO_FATAL_FAILURE(RunRawSetSecurityWithReply(
+        session.disk_handle(), &stop_guard, sentinel_h.get(), kSentinelCtx,
+        DACL_SECURITY_INFORMATION, valid_sd, STATUS_SUCCESS, timeout_ms,
+        &sentinel_st));
+    EXPECT_EQ(sentinel_st, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(sentinel_st);
+
+    std::vector<NotifyRecord> seen;
+    ASSERT_NO_FATAL_FAILURE(CollectSecurityNotifyUntil(
+        dir_h.get(), &notify_guard, kSentinelName, timeout_ms, &seen));
+    bool saw_sentinel_modified = false;
+    for (const NotifyRecord &rec : seen) {
+      EXPECT_FALSE(fstest::core::EqualsIgnoreCase(rec.name, kTargetName))
+          << "Unexpected FILE_NOTIFY_CHANGE_SECURITY for rejected/failed reply";
+      if (fstest::core::EqualsIgnoreCase(rec.name, kSentinelName) &&
+          rec.action == FILE_ACTION_MODIFIED) {
+        saw_sentinel_modified = true;
+      }
+    }
+    EXPECT_TRUE(saw_sentinel_modified);
+
+    // Positive control: STATUS_SUCCESS on target itself emits
+    // FILE_NOTIFY_CHANGE_SECURITY (FILE_ACTION_MODIFIED).
+    ASSERT_NO_FATAL_FAILURE(ArmSecurityNotify(dir_h.get(), &notify_guard));
+    NTSTATUS target_ok_st = STATUS_UNSUCCESSFUL;
+    ASSERT_NO_FATAL_FAILURE(RunRawSetSecurityWithReply(
+        session.disk_handle(), &stop_guard, target_h.get(), kTargetCtx,
+        DACL_SECURITY_INFORMATION, valid_sd, STATUS_SUCCESS, timeout_ms,
+        &target_ok_st));
+    EXPECT_EQ(target_ok_st, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(target_ok_st);
+
+    ASSERT_NO_FATAL_FAILURE(CollectSecurityNotifyUntil(
+        dir_h.get(), &notify_guard, kTargetName, timeout_ms, &seen));
+    bool saw_target_modified = false;
+    for (const NotifyRecord &rec : seen) {
+      if (fstest::core::EqualsIgnoreCase(rec.name, kTargetName) &&
+          rec.action == FILE_ACTION_MODIFIED) {
+        saw_target_modified = true;
+      }
+    }
+    EXPECT_TRUE(saw_target_modified);
+
+    notify_guard.CancelAndDrain();
+    CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &sentinel_h,
+                            timeout_ms);
+    CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &target_h,
+                            timeout_ms);
+    CloseHandleWhilePumping(session.disk_handle(), &stop_guard, &dir_h,
+                            timeout_ms);
     stop_guard.ReleaseNow();
     EXPECT_TRUE(stop_guard.released);
   }
