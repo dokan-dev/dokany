@@ -49,6 +49,17 @@ extern "C" {
 
 // Private WDK and sys/public.h mirrors pinned via _Static_assert in
 // sys/create.c.
+#define DOKAN_CORE_FILE_SUPERSEDED 0x00000000u
+#define DOKAN_CORE_FILE_OPENED 0x00000001u
+#define DOKAN_CORE_FILE_CREATED 0x00000002u
+#define DOKAN_CORE_FILE_OVERWRITTEN 0x00000003u
+#define DOKAN_CORE_FILE_EXISTS 0x00000004u
+#define DOKAN_CORE_FILE_DOES_NOT_EXIST 0x00000005u
+
+#define DOKAN_CORE_FILE_NON_DIRECTORY_FILE 0x00000040u
+
+#define DOKAN_CORE_STATUS_OBJECT_NAME_COLLISION 0xC0000035u
+
 #define DOKAN_CORE_FILE_ALL_ACCESS 0x001F01FFu
 #define DOKAN_CORE_ACCESS_SYSTEM_SECURITY 0x01000000u
 #define DOKAN_CORE_MAXIMUM_ALLOWED 0x02000000u
@@ -125,11 +136,58 @@ bool DokanCoreShouldMarkDeleteOnClose(uint32_t create_options,
 //   STATUS_OBJECT_PATH_NOT_FOUND, STATUS_ACCESS_DENIED, etc.).
 // - Rewrites any non-zero NT_SUCCESS reply code to STATUS_INVALID_PARAMETER
 //   with `*out_info = 0`.
+// - On STATUS_SUCCESS, rejects `orig_disposition > FILE_OVERWRITE_IF` and
+//   validates `reply_info` against `open_target_dir` and the effective
+//   disposition (downgrading `FILE_OPEN_IF` to `FILE_OPEN` when
+//   `is_read_only && !open_target_dir`, matching
+//   DokanCoreEffectiveCreateOptions and dokan/create.c):
+//   - `open_target_dir`: {FILE_EXISTS, FILE_DOES_NOT_EXIST}
+//   - FILE_OPEN: {FILE_OPENED}
+//   - FILE_CREATE: {FILE_CREATED}
+//   - FILE_OPEN_IF: {FILE_OPENED, FILE_CREATED}
+//   - FILE_OVERWRITE: {FILE_OVERWRITTEN}
+//   - FILE_OVERWRITE_IF: {FILE_OVERWRITTEN, FILE_CREATED}
+//   - FILE_SUPERSEDE: {FILE_SUPERSEDED, FILE_CREATED}
+//   Any other value rewrites `*out_status` to STATUS_INVALID_PARAMETER and
+//   `*out_info` to 0.
+// - On !NT_SUCCESS, preserves FILE_EXISTS only on STATUS_OBJECT_NAME_COLLISION
+//   and FILE_DOES_NOT_EXIST on all other !NT_SUCCESS statuses (matching
+//   dokan/create.c), clamping any other value to 0.
 // Returns false on NULL output pointers.
 bool DokanCoreNormalizeCreateReply(uint32_t reply_status, uint64_t reply_info,
                                    bool is_read_only, uint32_t orig_disposition,
                                    bool open_target_dir, uint32_t *out_status,
                                    uint64_t *out_info);
+
+// Validates DOKAN_CREATE_REPLY_DIRECTORY on a STATUS_SUCCESS IRP_MJ_CREATE
+// reply against the live FCB state, effective disposition, and request options
+// (`effective_disposition` is passed explicitly; bits 24..31 of
+// `create_options` are ignored):
+// - Rejects `effective_disposition > FILE_OVERWRITE_IF`.
+// - Rejects `reply_is_dir` or FILE_DIRECTORY_FILE when `fcb_known_file` is true
+//   (a non-directory FCB with UncleanCount > 0 or a non-NULL
+//   DataSectionObject / ImageSectionObject).
+// - Rejects `!reply_is_dir` when `fcb_is_dir` is true (DOKAN_FILE_DIRECTORY is
+//   already set on the FCB).
+// - When `open_target_dir` is true (SL_OPEN_TARGET_DIRECTORY parent open),
+//   requires `reply_is_dir` and ignores FILE_NON_DIRECTORY_FILE and destructive
+//   dispositions.
+// - When `open_target_dir` is false, rejects `reply_is_dir` on destructive
+//   dispositions (FILE_SUPERSEDE, FILE_OVERWRITE, FILE_OVERWRITE_IF; [MS-FSA]
+//   2.1.5.1.2), FILE_DIRECTORY_FILE with `!reply_is_dir`, and
+//   FILE_NON_DIRECTORY_FILE with `reply_is_dir` (or `fcb_is_dir`).
+//   FILE_CREATED with `reply_is_dir` and without FILE_DIRECTORY_FILE remains
+//   permitted so directory-index creates (`::$INDEX_ALLOCATION` /
+//   `:$I30:$INDEX_ALLOCATION`) can succeed.
+// Callers must not derive `fcb_known_file` from sticky EverOpened or
+// OpenCount > 1: GC-window resurrection clears DOKAN_FILE_DIRECTORY while
+// keeping EverOpened, and concurrent first creates of a directory increment
+// OpenCount before UncleanCount.
+bool DokanCoreValidateCreateReplyDirectory(uint32_t create_options,
+                                           uint32_t effective_disposition,
+                                           bool open_target_dir,
+                                           bool fcb_is_dir, bool fcb_known_file,
+                                           bool reply_is_dir);
 
 // Validates EVENT_INFORMATION.Operation.Create.{Flags, Reserved0} and, on
 // NT_SUCCESS replies (`is_success == true`), the reported EndOfFile and
@@ -143,8 +201,10 @@ bool DokanCoreValidateCreateReplyFlags(uint32_t flags, uint32_t reserved0,
                                        int64_t allocation_size);
 
 // Validates EVENT_INFORMATION.Operation.Create.GrantedAccess on an NT_SUCCESS
-// IRP_MJ_CREATE reply. Callers must map any GENERIC_* bits in `remaining`
-// beforehand (e.g. via RtlMapGenericMask with IoGetFileObjectGenericMapping).
+// IRP_MJ_CREATE reply. When `has_granted_access` is true, callers must map any
+// GENERIC_* bits in `remaining` beforehand (e.g. via RtlMapGenericMask with
+// IoGetFileObjectGenericMapping); when false, only MAXIMUM_ALLOWED is inspected
+// in `remaining`.
 // - When `!has_granted_access`: rejects non-zero `granted`, and rejects
 //   `MAXIMUM_ALLOWED` opens when `require_on_max_allowed` is true, with
 //   STATUS_INVALID_PARAMETER.

@@ -4635,8 +4635,13 @@ bool HandleReplyBatchCreate(ReplyBatchPumpState *st, const uint8_t *frame,
                                       DOKAN_EVENT_INFO_CREATE_REPLY);
     return true;
   }
-  if (is_target && TryHoldFirstEvent(st, HoldFirstKind::kTargetCreate,
-                                     ev.SerialNumber, kBatchTargetCtx)) {
+  constexpr ULONG kFilterProbeOpts = fstest::nt::kFileCompleteIfOplocked |
+                                     fstest::nt::kFileOpenForBackupIntent;
+  const bool is_filter_probe =
+      (ev.Operation.Create.CreateOptions & kFilterProbeOpts) != 0u;
+  if (is_target && !is_filter_probe &&
+      TryHoldFirstEvent(st, HoldFirstKind::kTargetCreate, ev.SerialNumber,
+                        kBatchTargetCtx)) {
     return false;
   }
 
@@ -7019,6 +7024,7 @@ struct CreateSizeEffectCase {
   LONGLONG alloc;
   bool expect_barrier;
   LONGLONG notify_probe_offset;
+  NTSTATUS expected_create_status = STATUS_SUCCESS;
 };
 
 void RunBatchedCreateSizeEffectCase(const CreateSizeEffectCase &tc) {
@@ -7114,7 +7120,8 @@ void RunBatchedCreateSizeEffectCase(const CreateSizeEffectCase &tc) {
 
     ASSERT_TRUE(create_worker.Join(wait_ms));
     ASSERT_TRUE(q_worker.Join(wait_ms));
-    EXPECT_EQ(create_status->load(std::memory_order_acquire), STATUS_SUCCESS)
+    EXPECT_EQ(create_status->load(std::memory_order_acquire),
+              tc.expected_create_status)
         << fstest::core::FormatNtStatus(
                create_status->load(std::memory_order_acquire));
     ExpectSizeQueryResult(*q_res, kBatchLargeFileSize);
@@ -7179,10 +7186,220 @@ TEST(DokanEventResultSuite, BatchedReplyCreateSizeEffectBarriers) {
        kBatchInitialFileSize, kBatchInitialFileSize, false, 8192},
       {"plain_open", fstest::nt::kFileOpen,
        static_cast<ULONG>(fstest::nt::kFileOpened), 0u, 0, 0, false, 8192},
+      {"rejected_info_has_sizes", fstest::nt::kFileOpen,
+       static_cast<ULONG>(fstest::nt::kFileCreated), kHasSizes, 8192, 8192,
+       false, 8192, STATUS_INVALID_PARAMETER},
   };
   for (const auto &tc : kCases) {
     ASSERT_NO_FATAL_FAILURE(RunBatchedCreateSizeEffectCase(tc));
   }
+}
+
+struct HeldTargetCreateResult {
+  fstest::core::UniqueHandle done;
+  fstest::core::UniqueHandle handle;
+  std::atomic<NTSTATUS> status{STATUS_PENDING};
+
+  bool Init() {
+    done.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    return done.valid();
+  }
+};
+
+void StartAndHoldTargetCreate(
+    const ReplyBatchMountHarness &env, const std::wstring &nt_file,
+    ACCESS_MASK access, ULONG disposition, ULONG create_options, DWORD wait_ms,
+    ScopedWorker *worker, HeldBatchEvent *ev_out,
+    std::shared_ptr<HeldTargetCreateResult> *res_out) {
+  auto res = std::make_shared<HeldTargetCreateResult>();
+  ASSERT_TRUE(res->Init());
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    ::ResetEvent(env.st->first_held.get());
+    env.st->hold_first = HoldFirstKind::kTargetCreate;
+  }
+  ASSERT_TRUE(
+      worker->Start([nt_file, access, disposition, create_options, res] {
+        auto r = fstest::core::NtCreateFilePath(
+            nt_file, access, FILE_ATTRIBUTE_NORMAL, fstest::core::kShareAll,
+            disposition, create_options);
+        res->status.store(r.status, std::memory_order_release);
+        if (r.ok()) {
+          res->handle = std::move(*r.value);
+        }
+        ::SetEvent(res->done.get());
+      }));
+  HANDLE waits[2] = {env.st->first_held.get(), res->done.get()};
+  ASSERT_EQ(::WaitForMultipleObjects(2u, waits, FALSE, wait_ms), WAIT_OBJECT_0)
+      << "Target create finished before pump held it; status="
+      << fstest::core::FormatNtStatus(
+             res->status.load(std::memory_order_acquire));
+  std::optional<HeldBatchEvent> held;
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    held = env.st->held_first_ev;
+    env.st->held_first_ev.reset();
+  }
+  ASSERT_TRUE(held.has_value());
+  *ev_out = *held;
+  *res_out = std::move(res);
+}
+
+// Verifies that a rejected DOKAN_CREATE_REPLY_DIRECTORY reply on a live
+// regular-file FCB does not emit DOKAN_SIZE_EFFECT_MARK_DIR in
+// DokanClassifyCreateSizeEffect and therefore does not suppress the size-epoch
+// barrier of a subsequent FILE_OVERWRITE reply in the same batch.
+TEST(DokanEventResultSuite,
+     BatchedReplyRejectedDirCreateDoesNotMaskOverwriteBarrier) {
+  const DWORD wait_ms = (std::max)(GetTestConfig().timeout_ms, DWORD{10000});
+  constexpr wchar_t kLeaf[] = L"batch_rej_dir.bin";
+  constexpr ULONG64 kRejectedCtx = 0x7711ULL;
+  ReplyBatchMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(
+      env.Start(DOKAN_EVENT_ALLOW_IPC_BATCHING, kLeaf, wait_ms));
+
+  BatchTargetHandles handles;
+  ASSERT_NO_FATAL_FAILURE(OpenBatchTargetHandles(
+      env, kLeaf, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      &handles));
+  ASSERT_NO_FATAL_FAILURE(SeedAndSeekBatchWriteTarget(handles));
+
+  const std::wstring nt_file = env.nt_prefix + kLeaf;
+  auto op_open =
+      OpenNtObject(nt_file, FILE_READ_DATA | SYNCHRONIZE,
+                   fstest::core::kShareAll, fstest::nt::kFileNonDirectoryFile);
+  ASSERT_TRUE(op_open.ok()) << fstest::core::FormatNtStatus(op_open.status);
+  fstest::core::UniqueHandle oplock_h = std::move(*op_open.value);
+
+  std::shared_ptr<fstest::core::UniqueHandle> peer_h;
+  ASSERT_NO_FATAL_FAILURE(OpenAndSeedPeerFile(env, &peer_h));
+
+  std::shared_ptr<HeldTargetCreateResult> c1_res;
+  std::shared_ptr<HeldTargetCreateResult> c2_res;
+  {
+    ScopedWorker c1_worker(wait_ms);
+    ScopedWorker c2_worker(wait_ms);
+    ScopedWorker q_worker(wait_ms);
+    HeldBatchRepliesGuard guard(env.st, env.reply_disk, wait_ms);
+
+    HeldBatchEvent c1_ev{};
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldTargetCreate(
+        env, nt_file, FILE_READ_ATTRIBUTES | SYNCHRONIZE, fstest::nt::kFileOpen,
+        fstest::nt::kFileSynchronousIoNonalert, wait_ms, &c1_worker, &c1_ev,
+        &c1_res));
+    guard.extra_evs.push_back(c1_ev);
+
+    HeldBatchEvent c2_ev{};
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldTargetCreate(
+        env, nt_file, DELETE | FILE_WRITE_DATA | SYNCHRONIZE,
+        fstest::nt::kFileOverwrite,
+        fstest::nt::kFileNonDirectoryFile |
+            fstest::nt::kFileSynchronousIoNonalert,
+        wait_ms, &c2_worker, &c2_ev, &c2_res));
+    guard.first_ev = c2_ev;
+    ASSERT_LT(c1_ev.serial, c2_ev.serial);
+
+    std::shared_ptr<SizeQueryResult> q_res;
+    ASSERT_NO_FATAL_FAILURE(StartAndHoldSizeQuery(
+        env, handles.query_h,
+        fstest::nt::FileInfoClass::FileStandardInformation, wait_ms, &q_worker,
+        &guard, &q_res));
+    ASSERT_LT(c2_ev.serial, guard.query2_ev->serial);
+
+    std::vector<uint8_t> batch;
+    EVENT_INFORMATION c1_hdr{};
+    c1_hdr.Flags = DOKAN_EVENT_INFO_CREATE_REPLY | DOKAN_EVENT_INFO_NO_PULL;
+    c1_hdr.SerialNumber = c1_ev.serial;
+    c1_hdr.Context = kRejectedCtx;
+    c1_hdr.Status = STATUS_SUCCESS;
+    c1_hdr.Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
+    c1_hdr.Operation.Create.Information =
+        static_cast<ULONG>(fstest::nt::kFileOpened);
+    AppendReplyBatchFrame(&batch, c1_hdr, nullptr, 0u, /*pad_to_8=*/true);
+
+    EVENT_INFORMATION c2_hdr{};
+    c2_hdr.Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+    c2_hdr.SerialNumber = c2_ev.serial;
+    c2_hdr.Context = kBatchTargetCtx;
+    c2_hdr.Status = STATUS_SUCCESS;
+    c2_hdr.Operation.Create.Information =
+        static_cast<ULONG>(fstest::nt::kFileOverwritten);
+    AppendReplyBatchFrame(&batch, c2_hdr, nullptr, 0u, /*pad_to_8=*/true);
+
+    AppendStdInfoReplyFrame(&batch, guard.query2_ev->serial,
+                            kBatchLargeFileSize, /*pad_to_8=*/false);
+    env.st->suppress_target_std_info.store(true, std::memory_order_release);
+
+    constexpr ULONG kFrame = DOKAN_EVENT_CONTEXT_V3_0_SIZE;
+    std::vector<uint64_t> orphan_words((2u * kFrame) / sizeof(uint64_t), 0u);
+    const FsctlOutcome ack =
+        SendFsctlBounded(env.batch_disk->get(), FSCTL_EVENT_PROCESS_N_PULL,
+                         batch.data(), static_cast<ULONG>(batch.size()),
+                         orphan_words.data(), 2u * kFrame, wait_ms);
+    if (!ack.timed_out && ack.status == STATUS_SUCCESS) {
+      guard.ClearPending();
+    }
+    ASSERT_FALSE(ack.timed_out);
+    ASSERT_EQ(ack.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(ack.status);
+    ASSERT_EQ(ack.information, kFrame);
+    EVENT_CONTEXT orphan{};
+    std::memcpy(&orphan, orphan_words.data(), kFrame);
+    EXPECT_EQ(orphan.MajorFunction,
+              static_cast<UCHAR>(DOKAN_IRP_ORPHAN_CREATE));
+    EXPECT_EQ(orphan.Context, kRejectedCtx);
+    EXPECT_EQ(orphan.Operation.OrphanCreate.OriginalSerialNumber, c1_ev.serial);
+    EXPECT_EQ(orphan.Operation.OrphanCreate.Reason, STATUS_INVALID_PARAMETER);
+
+    ASSERT_TRUE(c1_worker.Join(wait_ms));
+    ASSERT_TRUE(c2_worker.Join(wait_ms));
+    ASSERT_TRUE(q_worker.Join(wait_ms));
+    EXPECT_EQ(c1_res->status.load(std::memory_order_acquire),
+              STATUS_INVALID_PARAMETER)
+        << fstest::core::FormatNtStatus(
+               c1_res->status.load(std::memory_order_acquire));
+    EXPECT_FALSE(c1_res->handle.valid());
+    EXPECT_EQ(c2_res->status.load(std::memory_order_acquire), STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(
+               c2_res->status.load(std::memory_order_acquire));
+    EXPECT_TRUE(c2_res->handle.valid());
+    ExpectSizeQueryResult(*q_res, kBatchLargeFileSize);
+  }
+  c2_res->handle.reset();
+  c1_res->handle.reset();
+
+  // Q(16384) must remain suppressed so cached AllocationSize stays 4096 and
+  // cached FileSize stays 0 after C2's overwrite.
+  ASSERT_NO_FATAL_FAILURE(ExpectBatchAllocSizeBound(
+      handles.op_h->get(), oplock_h.get(), /*lock_offset=*/12288u,
+      /*expect_at_most_offset=*/true, wait_ms));
+
+  env.st->auto_ack_target_writes.store(true, std::memory_order_release);
+  fstest::core::UniqueHandle root_dir;
+  AsyncRequestGuard notify_guard;
+  ASSERT_NO_FATAL_FAILURE(
+      OpenAndArmRootSizeNotify(env, &root_dir, &notify_guard));
+  ASSERT_NO_FATAL_FAILURE(WriteSyncBytesAtOffset(handles.op_h->get(), 0, 16u));
+  ASSERT_NO_FATAL_FAILURE(
+      WriteSyncBytesAtOffset(peer_h->get(), kBatchInitialFileSize, 16u));
+  std::vector<NotifyRecord> seen;
+  ASSERT_NO_FATAL_FAILURE(CollectBatchSizeNotifyUntil(
+      root_dir.get(), &notify_guard, kBatchPeerName, wait_ms, &seen));
+  bool saw_target = false;
+  for (const NotifyRecord &rec : seen) {
+    if (fstest::core::EqualsIgnoreCase(rec.name, kLeaf)) {
+      saw_target = true;
+    }
+  }
+  EXPECT_TRUE(saw_target);
+
+  notify_guard.CancelAndDrain();
+  root_dir.reset();
+  peer_h.reset();
+  oplock_h.reset();
+  handles.Reset();
+  ASSERT_NO_FATAL_FAILURE(
+      env.ReleaseAndExpectClean(wait_ms, /*require_primary_release=*/true));
 }
 
 struct AllInfoQueryResult {

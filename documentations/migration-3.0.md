@@ -474,7 +474,14 @@ and `Unmounted` change only to `const DOKAN_FILE_INFO *`).
     `FILE_OVERWRITTEN` = `3`) with `DOKAN_CREATE_RESULT_HAS_INFORMATION`
     (`1u << 0`). The flag is **required** on `FILE_OPEN_IF`,
     `FILE_OVERWRITE_IF`, and `FILE_SUPERSEDE` (because `FILE_SUPERSEDED` is
-    `0`) and validated against `CreateDisposition`.
+    `0`) and validated against `CreateDisposition`. `dokan3.sys` also enforces
+    `Information` (treating read-only `FILE_OPEN_IF` as `FILE_OPEN`) and
+    rejects a `DokanFileInfo->IsDirectory` value that contradicts
+    `FILE_DIRECTORY_FILE`, `FILE_NON_DIRECTORY_FILE`, a destructive disposition
+    (`FILE_SUPERSEDE`, `FILE_OVERWRITE`, `FILE_OVERWRITE_IF`),
+    `SL_OPEN_TARGET_DIRECTORY`, or a live or section-backed FCB of the opposite
+    type with `STATUS_INVALID_PARAMETER` (retiring the open via inline `0x21`
+    `DOKAN_IRP_ORPHAN_CREATE`).
   - `DOKAN_CREATE_RESULT_HAS_GRANTED_ACCESS` (`1u << 1`) is **required** when
     `MAXIMUM_ALLOWED` is set in `Params->DesiredAccess` (validated against
     `RemainingDesiredAccess`, or `DesiredAccess` when both
@@ -769,7 +776,25 @@ arms no longer carry inline `FileName`/`DirectoryName` payloads (#1060), and
   - `Create` (32 B): `DOKAN_CREATE_REPLY_DIRECTORY` (`1u`),
     `DOKAN_CREATE_REPLY_HAS_GRANTED_ACCESS` (`2u`, required on
     `MAXIMUM_ALLOWED` opens and forbidden otherwise; #1727, #1735), and
-    `DOKAN_CREATE_REPLY_HAS_SIZES` (`4u`).
+    `DOKAN_CREATE_REPLY_HAS_SIZES` (`4u`). On `STATUS_SUCCESS`, `dokan3.sys`
+    requires `Operation.Create.Information` to match `SL_OPEN_TARGET_DIRECTORY`
+    (`FILE_EXISTS` or `FILE_DOES_NOT_EXIST`) or the effective disposition
+    (read-only `FILE_OPEN_IF` is treated as `FILE_OPEN`): `FILE_OPEN` ->
+    `FILE_OPENED`, `FILE_CREATE` -> `FILE_CREATED`, `FILE_OPEN_IF` ->
+    `FILE_OPENED`/`FILE_CREATED`, `FILE_OVERWRITE` -> `FILE_OVERWRITTEN`,
+    `FILE_OVERWRITE_IF` -> `FILE_OVERWRITTEN`/`FILE_CREATED`, `FILE_SUPERSEDE`
+    -> `FILE_SUPERSEDED`/`FILE_CREATED`. It also requires
+    `DOKAN_CREATE_REPLY_DIRECTORY` on `SL_OPEN_TARGET_DIRECTORY`, forbids it on
+    non-target-directory `FILE_SUPERSEDE`/`FILE_OVERWRITE`/`FILE_OVERWRITE_IF`,
+    and requires it to agree with `FILE_DIRECTORY_FILE`,
+    `FILE_NON_DIRECTORY_FILE`, and the live FCB type (including closed
+    regular-file FCBs with an active `DataSectionObject` or
+    `ImageSectionObject`; closed FCBs resurrected from the GC list with no
+    active section may change type). Violations fail with
+    `STATUS_INVALID_PARAMETER`, `Information == 0`, and inline `0x21`. On
+    `!NT_SUCCESS`, `Information` keeps `FILE_EXISTS` only on
+    `STATUS_OBJECT_NAME_COLLISION` and `FILE_DOES_NOT_EXIST` on other failure
+    statuses, clamping all other values to `0`.
   - `Read` (8 B): `CurrentByteOffset` is removed; `Flags` and `DirectLength`
     must be `0` on `0x812`.
   - `Write` (32 B): `BytesWritten` replaces `BufferLength`;

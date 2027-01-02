@@ -28169,6 +28169,1352 @@ TEST(IoctlSecurityAndBoundsSuite, OrphanCreateInlineEmissionAndNoPullContract) {
   slot_guard.Disarm();
 }
 
+constexpr UCHAR kCrvIrpMjSetInformation = 0x06;
+constexpr UCHAR kCrvSlOpenTargetDirectory = 0x04;
+constexpr ULONG64 kCrvRootCtx = 0xC000u;
+constexpr ULONG64 kCrvDirCtxBit = 0x10000000ULL;
+constexpr ULONG64 kCrvLiveFileCtx = 0xC101u;
+constexpr ULONG64 kCrvMappedFileCtx = 0xC102u;
+constexpr ULONG64 kCrvRenameSrcCtx = 0xC103u;
+constexpr ULONG64 kCrvMappedReopenCtx = 0xC151u;
+constexpr LONGLONG kCrvLiveFileSize = 4096;
+constexpr LONGLONG kCrvMappedFileSize = 1024LL * 1024LL;
+constexpr size_t kCrvMappedSecondOffset = 1020u * 1024u;
+constexpr uint8_t kCrvLiveFileByte = 0x53u;
+constexpr uint8_t kCrvMappedLowByte = 0x41u;
+constexpr uint8_t kCrvMappedHighByte = 0x42u;
+
+bool ExtractCrvCreatePath(const EVENT_CONTEXT *ev, ULONG ev_len,
+                          std::wstring *out) {
+  const ULONG hdr_size = ev->HeaderSize;
+  const ULONG name_off = ev->Operation.Create.FileNameOffset;
+  const ULONG name_len = ev->Operation.Create.FileNameLength;
+  if (hdr_size < DOKAN_EVENT_CONTEXT_V3_0_SIZE || hdr_size > ev_len ||
+      (name_len % sizeof(WCHAR)) != 0u) {
+    return false;
+  }
+  if (name_len == 0u) {
+    out->clear();
+    return name_off == 0u;
+  }
+  if (name_off < hdr_size || name_off > ev_len ||
+      name_len > ev_len - name_off) {
+    return false;
+  }
+  out->assign(name_len / sizeof(WCHAR), L'\0');
+  std::memcpy(out->data(), reinterpret_cast<const uint8_t *>(ev) + name_off,
+              name_len);
+  return true;
+}
+
+struct CrvCreatePlan {
+  bool armed = false;
+  bool hold = false;
+  bool open_target_dir = false;
+  bool match_disposition = true;
+  std::wstring rel_path;
+  ULONG wire_disposition = 0u;
+  ULONG required_opt_mask = 0u;
+  ULONG allowed_probe_opts = 0u;
+  NTSTATUS reply_status = STATUS_SUCCESS;
+  ULONG reply_flags = 0u;
+  ULONG reply_info = kFileOpened;
+  ULONG64 reply_ctx = 0u;
+};
+
+struct CrvCreateRecord {
+  ULONG64 serial = 0u;
+  ULONG64 fcb_id = 0u;
+  NTSTATUS ack_status = STATUS_UNSUCCESSFUL;
+  ULONG_PTR ack_info = 0u;
+  bool ack_timed_out = false;
+  std::array<uint8_t, DOKAN_EVENT_CONTEXT_V3_0_SIZE> orphan_bytes{};
+};
+
+struct CrvHeldCreate {
+  ULONG64 serial = 0u;
+  ULONG64 fcb_id = 0u;
+};
+
+struct CrvPumpState {
+  fstest::core::UniqueHandle disk;
+  fstest::core::UniqueHandle reply_disk;
+  fstest::core::UniqueHandle plan_idle_ev;
+  fstest::core::UniqueHandle held_ev;
+  fstest::core::UniqueHandle lifecycle_ev;
+  DWORD self_pid = 0u;
+  DWORD timeout_ms = 0u;
+  std::atomic<bool> stop{false};
+  std::atomic<bool> pump_error{false};
+  std::atomic<size_t> set_info_seen{0u};
+
+  std::mutex mu;
+  CrvCreatePlan plan;
+  size_t in_flight_replies = 0u;
+  std::vector<CrvCreateRecord> records;
+  std::vector<CrvHeldCreate> held;
+  std::vector<ULONG64> cleaned_up_ctxs;
+  std::vector<ULONG64> closed_ctxs;
+  std::vector<ULONG64> dir_ctrl_ctxs;
+
+  bool Init() {
+    plan_idle_ev.reset(::CreateEventW(nullptr, TRUE, TRUE, nullptr));
+    held_ev.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    lifecycle_ev.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    return plan_idle_ev.valid() && held_ev.valid() && lifecycle_ev.valid();
+  }
+};
+
+bool CrvPlanMatches(const CrvCreatePlan &plan, const EVENT_CONTEXT *ev,
+                    std::wstring_view path) {
+  if (!plan.armed || !fstest::core::EqualsIgnoreCase(path, plan.rel_path)) {
+    return false;
+  }
+  const bool ev_target_dir = (ev->Flags & kCrvSlOpenTargetDirectory) != 0u;
+  if (ev_target_dir != plan.open_target_dir) {
+    return false;
+  }
+  const ULONG opts = ev->Operation.Create.CreateOptions;
+  if (plan.match_disposition &&
+      ((opts >> 24) & 0xFFu) != plan.wire_disposition) {
+    return false;
+  }
+  if ((opts & plan.required_opt_mask) != plan.required_opt_mask) {
+    return false;
+  }
+  if (!plan.open_target_dir) {
+    constexpr ULONG kProbeOpts = fstest::nt::kFileCompleteIfOplocked |
+                                 fstest::nt::kFileOpenForBackupIntent;
+    const ULONG excluded = kProbeOpts & ~plan.allowed_probe_opts;
+    if ((opts & excluded) != 0u) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void HandleCrvRootCreate(const CrvPumpState *st, const EVENT_CONTEXT *ev) {
+  const ULONG opts = ev->Operation.Create.CreateOptions;
+  const ULONG disp = (opts >> 24) & 0xFFu;
+  const ACCESS_MASK rem =
+      ev->Operation.Create.SecurityContext.AccessState.RemainingDesiredAccess |
+      ev->Operation.Create.SecurityContext.DesiredAccess;
+  if ((opts & FILE_NON_DIRECTORY_FILE) != 0u) {
+    static_cast<void>(SendCreateReplyNoPull(
+        st->disk.get(),
+        MakeSimpleReply(ev->SerialNumber, STATUS_FILE_IS_A_DIRECTORY),
+        st->timeout_ms));
+    return;
+  }
+  if ((rem & MAXIMUM_ALLOWED) != 0u ||
+      (disp != fstest::nt::kFileOpen && disp != fstest::nt::kFileOpenIf) ||
+      (ev->Flags & kCrvSlOpenTargetDirectory) != 0u) {
+    static_cast<void>(SendCreateReplyNoPull(
+        st->disk.get(), MakeSimpleReply(ev->SerialNumber, STATUS_ACCESS_DENIED),
+        st->timeout_ms));
+    return;
+  }
+  EVENT_INFORMATION reply = MakeSimpleReply(ev->SerialNumber, STATUS_SUCCESS,
+                                            kCrvRootCtx, kFileOpened);
+  reply.Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
+  static_cast<void>(
+      SendCreateReplyNoPull(st->disk.get(), reply, st->timeout_ms));
+}
+
+void HandleCrvCreate(CrvPumpState *st, const EVENT_CONTEXT *ev, ULONG ev_len) {
+  std::wstring path;
+  if (!ExtractCrvCreatePath(ev, ev_len, &path)) {
+    static_cast<void>(SendCreateReplyNoPull(
+        st->disk.get(),
+        MakeSimpleReply(ev->SerialNumber, STATUS_INVALID_PARAMETER),
+        st->timeout_ms));
+    return;
+  }
+  if (path.empty() || path == L"\\") {
+    HandleCrvRootCreate(st, ev);
+    return;
+  }
+  // Reject external-PID opens and unmatched same-PID minifilter probes so
+  // background scanners cannot pin an FCB or alter its directory/file state.
+  if (ev->ProcessId != st->self_pid) {
+    static_cast<void>(SendCreateReplyNoPull(
+        st->disk.get(), MakeSimpleReply(ev->SerialNumber, STATUS_ACCESS_DENIED),
+        st->timeout_ms));
+    return;
+  }
+
+  CrvCreatePlan matched{};
+  bool has_match = false;
+  {
+    std::lock_guard<std::mutex> lock(st->mu);
+    if (CrvPlanMatches(st->plan, ev, path)) {
+      if (st->plan.hold) {
+        st->held.push_back({ev->SerialNumber, ev->Operation.Create.FcbId});
+        ::SetEvent(st->held_ev.get());
+        return;
+      }
+      matched = st->plan;
+      has_match = true;
+      ++st->in_flight_replies;
+      ::ResetEvent(st->plan_idle_ev.get());
+    }
+  }
+  if (!has_match) {
+    static_cast<void>(SendCreateReplyNoPull(
+        st->disk.get(),
+        MakeSimpleReply(ev->SerialNumber, STATUS_OBJECT_NAME_NOT_FOUND),
+        st->timeout_ms));
+    return;
+  }
+
+  const ULONG64 ctx = (matched.reply_status >= 0) ? matched.reply_ctx : 0u;
+  EVENT_INFORMATION reply = MakeSimpleReply(
+      ev->SerialNumber, matched.reply_status, ctx, matched.reply_info);
+  reply.Operation.Create.Flags = matched.reply_flags;
+  EVENT_CONTEXT orphan_out{};
+  std::memset(&orphan_out, kRejectPoisonByte, sizeof(orphan_out));
+  const FsctlOutcome ack =
+      SendCreateReplyNoPull(st->disk.get(), reply, st->timeout_ms, &orphan_out);
+
+  CrvCreateRecord rec{};
+  rec.serial = ev->SerialNumber;
+  rec.fcb_id = ev->Operation.Create.FcbId;
+  rec.ack_status = ack.status;
+  rec.ack_info = ack.information;
+  rec.ack_timed_out = ack.timed_out;
+  std::memcpy(rec.orphan_bytes.data(), &orphan_out, rec.orphan_bytes.size());
+
+  std::lock_guard<std::mutex> lock(st->mu);
+  st->records.push_back(rec);
+  --st->in_flight_replies;
+  if (st->in_flight_replies == 0u) {
+    ::SetEvent(st->plan_idle_ev.get());
+  }
+}
+
+bool IsCrvMappedCtx(ULONG64 ctx) {
+  return ctx == kCrvMappedFileCtx || ctx == kCrvMappedReopenCtx;
+}
+
+void SendCrvFixedInfoReply(const CrvPumpState *st, ULONG64 serial, ULONG cap,
+                           const void *info, ULONG info_size) {
+  if (cap < info_size) {
+    SendEvCtxPayloadReply(st->disk.get(), serial, STATUS_INFO_LENGTH_MISMATCH,
+                          nullptr, 0u, st->timeout_ms);
+    return;
+  }
+  SendEvCtxPayloadReply(st->disk.get(), serial, STATUS_SUCCESS, info, info_size,
+                        st->timeout_ms);
+}
+
+void HandleCrvQueryInfo(const CrvPumpState *st, const EVENT_CONTEXT *ev) {
+  namespace nt = fstest::nt;
+  const bool is_dir =
+      (ev->Context == kCrvRootCtx) || ((ev->Context & kCrvDirCtxBit) != 0u);
+  const ULONG attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+  const ULONG cls = ev->Operation.File.FileInformationClass;
+  const ULONG cap = ev->Operation.File.BufferLength;
+  if (cls == static_cast<ULONG>(nt::FileInfoClass::FileBasicInformation)) {
+    nt::FileBasicInfo info{};
+    info.file_attributes = attrs;
+    SendCrvFixedInfoReply(st, ev->SerialNumber, cap, &info,
+                          static_cast<ULONG>(sizeof(info)));
+    return;
+  }
+  if (cls == static_cast<ULONG>(nt::FileInfoClass::FileStandardInformation)) {
+    nt::FileStandardInfo info{};
+    info.number_of_links = 1u;
+    info.directory = static_cast<BOOLEAN>(is_dir);
+    if (!is_dir) {
+      const LONGLONG sz =
+          IsCrvMappedCtx(ev->Context) ? kCrvMappedFileSize : kCrvLiveFileSize;
+      info.end_of_file.QuadPart = sz;
+      info.allocation_size.QuadPart = sz;
+    }
+    SendCrvFixedInfoReply(st, ev->SerialNumber, cap, &info,
+                          static_cast<ULONG>(sizeof(info)));
+    return;
+  }
+  if (cls ==
+      static_cast<ULONG>(nt::FileInfoClass::FileAttributeTagInformation)) {
+    nt::FileAttributeTagInfo info{};
+    info.file_attributes = attrs;
+    SendCrvFixedInfoReply(st, ev->SerialNumber, cap, &info,
+                          static_cast<ULONG>(sizeof(info)));
+    return;
+  }
+  SendEvCtxPayloadReply(st->disk.get(), ev->SerialNumber,
+                        STATUS_NOT_IMPLEMENTED, nullptr, 0u, st->timeout_ms);
+}
+
+void HandleCrvRead(const CrvPumpState *st, const EVENT_CONTEXT *ev) {
+  const bool is_mapped = IsCrvMappedCtx(ev->Context);
+  const LONGLONG file_size = is_mapped ? kCrvMappedFileSize : kCrvLiveFileSize;
+  const LONGLONG off = ev->Operation.Read.ByteOffset.QuadPart;
+  if (off < 0 || off >= file_size) {
+    SendEvCtxPayloadReply(st->disk.get(), ev->SerialNumber, STATUS_END_OF_FILE,
+                          nullptr, 0u, st->timeout_ms);
+    return;
+  }
+  const LONGLONG avail = file_size - off;
+  const ULONG req_len = ev->Operation.Read.BufferLength;
+  const ULONG copy_len = (avail < static_cast<LONGLONG>(req_len))
+                             ? static_cast<ULONG>(avail)
+                             : req_len;
+  std::vector<uint8_t> data(copy_len, kCrvLiveFileByte);
+  if (is_mapped) {
+    constexpr LONGLONG kHalf = kCrvMappedFileSize / 2;
+    for (ULONG i = 0u; i < copy_len; ++i) {
+      data[i] = (off + static_cast<LONGLONG>(i) >= kHalf) ? kCrvMappedHighByte
+                                                          : kCrvMappedLowByte;
+    }
+  }
+  SendEvCtxPayloadReply(st->disk.get(), ev->SerialNumber, STATUS_SUCCESS,
+                        data.data(), copy_len, st->timeout_ms);
+}
+
+void HandleCrvEvent(CrvPumpState *st, const EVENT_CONTEXT *ev, ULONG ev_len) {
+  if (ev->MajorFunction == kIrpMjClose) {
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->closed_ctxs.push_back(ev->Context);
+    ::SetEvent(st->lifecycle_ev.get());
+    return;
+  }
+  if (ev->SerialNumber == 0u || ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjCreate) {
+    HandleCrvCreate(st, ev, ev_len);
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjQueryInformation) {
+    HandleCrvQueryInfo(st, ev);
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjRead) {
+    HandleCrvRead(st, ev);
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjDirectoryControl) {
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->dir_ctrl_ctxs.push_back(ev->Context);
+    }
+    SendEvCtxPayloadReply(st->disk.get(), ev->SerialNumber, STATUS_NO_SUCH_FILE,
+                          nullptr, 0u, st->timeout_ms);
+    return;
+  }
+  if (ev->MajorFunction == kIrpMjCleanup) {
+    SendEvCtxPayloadReply(st->disk.get(), ev->SerialNumber, STATUS_SUCCESS,
+                          nullptr, 0u, st->timeout_ms);
+    std::lock_guard<std::mutex> lock(st->mu);
+    st->cleaned_up_ctxs.push_back(ev->Context);
+    ::SetEvent(st->lifecycle_ev.get());
+    return;
+  }
+  if (ev->MajorFunction == kCrvIrpMjSetInformation &&
+      ev->Context == kCrvRenameSrcCtx) {
+    st->set_info_seen.fetch_add(1u, std::memory_order_acq_rel);
+  }
+  SendEvCtxPayloadReply(st->disk.get(), ev->SerialNumber,
+                        STATUS_NOT_IMPLEMENTED, nullptr, 0u, st->timeout_ms);
+}
+
+void RunCrvPump(const std::shared_ptr<CrvPumpState> &st) {
+  const EVENT_INFORMATION probe = MakeNonBlockingProbe();
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE * 2u, 0u);
+  while (!st->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome res =
+        SendFsctlBounded(st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, &probe,
+                         static_cast<ULONG>(sizeof(probe)), out_buf.data(),
+                         static_cast<ULONG>(out_buf.size()), st->timeout_ms);
+    if (!res.ok()) {
+      if (!st->stop.load(std::memory_order_acquire)) {
+        st->pump_error.store(true, std::memory_order_release);
+      }
+      return;
+    }
+    if (res.information == 0u) {
+      WaitBoundedMs(5);
+      continue;
+    }
+    ForEachPulledEvent(out_buf, res.information,
+                       [&st](const EVENT_CONTEXT *ev, ULONG ev_len) {
+                         HandleCrvEvent(st.get(), ev, ev_len);
+                       });
+  }
+}
+
+struct CrvMountHarness {
+  MountSlot slot;
+  SlotAbandonGuard slot_guard{&slot};
+  RawDriverSession session;
+  std::shared_ptr<CrvPumpState> st;
+  std::unique_ptr<ScopedWorker> pump;
+  std::unique_ptr<RawSessionStopGuard> stop_guard;
+  std::wstring nt_root;
+  ULONG mount_id = 0u;
+  DWORD timeout_ms = 0u;
+  bool started = false;
+
+  CrvMountHarness() = default;
+  CrvMountHarness(const CrvMountHarness &) = delete;
+  CrvMountHarness &operator=(const CrvMountHarness &) = delete;
+
+  void Start(ULONG64 event_flags, ULONG gc_interval_ms, DWORD timeout) {
+    timeout_ms = timeout;
+    std::string error;
+    ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+    ASSERT_TRUE(session.Start(slot.mount_point(), event_flags, gc_interval_ms,
+                              timeout_ms, &error))
+        << error;
+    started = true;
+    mount_id = session.info().mount_id;
+    nt_root = L"\\??\\" + std::wstring(1, slot.drive_letter()) + L":";
+    const std::wstring disk_nt =
+        KernelDeviceToNtPath(session.info().device_name);
+    auto disk = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, 0u);
+    ASSERT_TRUE(disk.ok()) << fstest::core::FormatNtStatus(disk.status);
+    auto reply_disk = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, 0u);
+    ASSERT_TRUE(reply_disk.ok())
+        << fstest::core::FormatNtStatus(reply_disk.status);
+    ASSERT_TRUE(
+        ArmRawSession(disk.value->get(), timeout_ms).succeeded_strict());
+
+    st = std::make_shared<CrvPumpState>();
+    ASSERT_TRUE(st->Init());
+    st->disk = std::move(*disk.value);
+    st->reply_disk = std::move(*reply_disk.value);
+    st->self_pid = ::GetCurrentProcessId();
+    st->timeout_ms = timeout_ms;
+
+    pump = std::make_unique<ScopedWorker>(timeout_ms);
+    stop_guard = std::make_unique<RawSessionStopGuard>(
+        &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop),
+        timeout_ms);
+    ASSERT_TRUE(pump->Start([state = st] { RunCrvPump(state); }));
+  }
+
+  void StopAndExpectClean() {
+    if (stop_guard != nullptr) {
+      stop_guard->ReleaseNow();
+    }
+    if (pump != nullptr) {
+      ASSERT_TRUE(pump->Join(timeout_ms));
+    }
+    if (st != nullptr) {
+      EXPECT_FALSE(st->pump_error.load(std::memory_order_acquire));
+      st->reply_disk.reset();
+      st->disk.reset();
+    }
+    if (started) {
+      ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+      started = false;
+      slot_guard.Disarm();
+    }
+  }
+
+  ~CrvMountHarness() {
+    if (stop_guard != nullptr) {
+      stop_guard->ReleaseNow();
+    } else if (started) {
+      static_cast<void>(session.Release(timeout_ms));
+    }
+    bool joined = true;
+    if (pump != nullptr) {
+      joined = pump->Join(timeout_ms);
+    }
+    if (joined && st != nullptr) {
+      st->reply_disk.reset();
+      st->disk.reset();
+    }
+    if (started && WaitUntilMountAbsent(slot.mount_point(), timeout_ms)) {
+      started = false;
+      slot_guard.Disarm();
+    }
+  }
+};
+
+void ArmCrvPlan(CrvPumpState *st, CrvCreatePlan plan) {
+  std::lock_guard<std::mutex> lock(st->mu);
+  plan.armed = true;
+  st->plan = std::move(plan);
+  st->records.clear();
+  st->held.clear();
+  ::ResetEvent(st->held_ev.get());
+  ::SetEvent(st->plan_idle_ev.get());
+}
+
+std::vector<CrvCreateRecord> DisarmAndCollectCrvRecords(CrvPumpState *st) {
+  // Wait for any matched FSCTL_EVENT_PROCESS_N_PULL reply to return so inline
+  // 0x21 frames are stored before reading records (the client IRP completes
+  // before the FSCTL returns to the pump thread).
+  const ULONGLONG deadline = ::GetTickCount64() + st->timeout_ms;
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->plan.armed = false;
+      if (st->in_flight_replies == 0u) {
+        std::vector<CrvCreateRecord> out = std::move(st->records);
+        st->records.clear();
+        return out;
+      }
+      ::ResetEvent(st->plan_idle_ev.get());
+    }
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= deadline) {
+      ADD_FAILURE() << "Timed out waiting for in-flight create reply";
+      return {};
+    }
+    const DWORD rem = static_cast<DWORD>(deadline - now);
+    static_cast<void>(::WaitForSingleObject(st->plan_idle_ev.get(), rem));
+  }
+}
+
+bool WaitForCrvLifecycleCtx(CrvPumpState *st, ULONG64 ctx, bool wait_close) {
+  const ULONGLONG deadline = ::GetTickCount64() + st->timeout_ms;
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      const auto &vec = wait_close ? st->closed_ctxs : st->cleaned_up_ctxs;
+      if (std::find(vec.begin(), vec.end(), ctx) != vec.end()) {
+        return true;
+      }
+      ::ResetEvent(st->lifecycle_ev.get());
+    }
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= deadline) {
+      return false;
+    }
+    const DWORD rem = static_cast<DWORD>(deadline - now);
+    static_cast<void>(::WaitForSingleObject(st->lifecycle_ev.get(), rem));
+  }
+}
+
+size_t CountCrvDirCtrl(CrvPumpState *st, ULONG64 ctx) {
+  std::lock_guard<std::mutex> lock(st->mu);
+  return static_cast<size_t>(
+      std::count(st->dir_ctrl_ctxs.begin(), st->dir_ctrl_ctxs.end(), ctx));
+}
+
+NTSTATUS QueryCrvDirectoryOnce(HANDLE handle) {
+  const auto fn = fstest::core::Ntdll().NtQueryDirectoryFile;
+  if (fn == nullptr) {
+    return STATUS_NOT_IMPLEMENTED;
+  }
+  fstest::nt::IoStatusBlock iosb{};
+  std::vector<uint64_t> buf(32u, 0u);
+  return fn(handle, nullptr, nullptr, nullptr, &iosb, buf.data(),
+            static_cast<ULONG>(buf.size() * sizeof(uint64_t)),
+            fstest::nt::FileInfoClass::FileBothDirectoryInformation, TRUE,
+            nullptr, TRUE);
+}
+
+void VerifyCrvRecords(const std::vector<CrvCreateRecord> &records,
+                      ULONG mount_id, bool allow_reissue, bool expect_orphan,
+                      NTSTATUS expected_orphan_reason, ULONG64 expected_ctx) {
+  if (allow_reissue) {
+    ASSERT_GE(records.size(), 1u);
+  } else {
+    ASSERT_EQ(records.size(), 1u);
+  }
+  for (const CrvCreateRecord &rec : records) {
+    EXPECT_FALSE(rec.ack_timed_out);
+    EXPECT_EQ(rec.ack_status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(rec.ack_status);
+    EXPECT_NE(rec.fcb_id, 0u);
+    if (expect_orphan) {
+      ASSERT_EQ(rec.ack_info, DOKAN_EVENT_CONTEXT_V3_0_SIZE);
+      ExpectOrphanCreateFrame(rec.orphan_bytes.data(), mount_id, rec.serial,
+                              expected_ctx, expected_orphan_reason);
+    } else {
+      EXPECT_EQ(rec.ack_info, 0u);
+      EXPECT_TRUE(AllBytesEqual(rec.orphan_bytes.data(), 0u,
+                                DOKAN_EVENT_CONTEXT_V3_0_SIZE,
+                                kRejectPoisonByte));
+    }
+  }
+}
+
+struct CrvOpenSpec {
+  std::wstring_view rel_path;
+  ACCESS_MASK access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  ULONG client_disposition = fstest::nt::kFileOpen;
+  ULONG wire_disposition = fstest::nt::kFileOpen;
+  ULONG create_options = fstest::nt::kFileSynchronousIoNonalert;
+  NTSTATUS reply_status = STATUS_SUCCESS;
+  ULONG reply_flags = 0u;
+  ULONG reply_info = kFileOpened;
+  ULONG64 reply_ctx = 0u;
+  NTSTATUS expected_status = STATUS_SUCCESS;
+  ULONG_PTR expected_info = kFileOpened;
+  bool allow_reissue = false;
+};
+
+void RunCrvOpenCase(const CrvMountHarness &env, const CrvOpenSpec &spec,
+                    fstest::core::UniqueHandle *handle_out = nullptr,
+                    ULONG64 *fcb_id_out = nullptr) {
+  CrvCreatePlan plan{};
+  plan.rel_path = std::wstring(spec.rel_path);
+  plan.wire_disposition = spec.wire_disposition;
+  plan.required_opt_mask =
+      spec.create_options & (FILE_DIRECTORY_FILE | FILE_NON_DIRECTORY_FILE);
+  plan.allowed_probe_opts =
+      spec.create_options & (fstest::nt::kFileCompleteIfOplocked |
+                             fstest::nt::kFileOpenForBackupIntent);
+  plan.reply_status = spec.reply_status;
+  plan.reply_flags = spec.reply_flags;
+  plan.reply_info = spec.reply_info;
+  plan.reply_ctx = spec.reply_ctx;
+  ArmCrvPlan(env.st.get(), std::move(plan));
+
+  const std::wstring nt_path = env.nt_root + std::wstring(spec.rel_path);
+  auto res = fstest::core::NtCreateFilePath(
+      nt_path, spec.access, FILE_ATTRIBUTE_NORMAL, kShareAll,
+      spec.client_disposition, spec.create_options);
+  const std::vector<CrvCreateRecord> records =
+      DisarmAndCollectCrvRecords(env.st.get());
+
+  EXPECT_EQ(res.status, spec.expected_status)
+      << fstest::core::FormatNtStatus(res.status);
+  EXPECT_EQ(res.information, spec.expected_info);
+  const bool expect_ok = fstest::nt::NtSuccess(spec.expected_status);
+  EXPECT_EQ(res.ok(), expect_ok);
+  const bool expect_orphan = (spec.reply_status >= 0) && !expect_ok;
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyCrvRecords(records, env.mount_id, spec.allow_reissue, expect_orphan,
+                       spec.expected_status, spec.reply_ctx));
+  if (fcb_id_out != nullptr) {
+    *fcb_id_out = records.front().fcb_id;
+  }
+  if (handle_out != nullptr && expect_ok) {
+    ASSERT_TRUE(res.ok());
+    *handle_out = std::move(*res.value);
+  }
+}
+
+void ExerciseCrvTargetDirectoryCases(const CrvMountHarness &env,
+                                     HANDLE live_file_h,
+                                     ULONG64 live_file_fcb_id) {
+  namespace nt = fstest::nt;
+  fstest::core::UniqueHandle src_h;
+  CrvOpenSpec src_spec{};
+  src_spec.rel_path = L"\\rename_src.bin";
+  src_spec.access = DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  src_spec.create_options =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+  src_spec.reply_ctx = kCrvRenameSrcCtx;
+  ASSERT_NO_FATAL_FAILURE(RunCrvOpenCase(env, src_spec, &src_h));
+
+  struct TdCase {
+    const char *label;
+    const wchar_t *rel_dst;
+    bool replace;
+    ULONG reply_flags;
+    ULONG reply_info;
+    ULONG64 ctx;
+    bool expect_create_ok;
+    ULONG64 expected_fcb_id;
+  };
+  const TdCase kCases[] = {
+      {"td_dir_does_not_exist", L"\\td_ok_a\\child.bin", false,
+       DOKAN_CREATE_REPLY_DIRECTORY, static_cast<ULONG>(nt::kFileDoesNotExist),
+       kCrvDirCtxBit | 0x201u, true, 0u},
+      {"td_dir_exists", L"\\td_ok_b\\child.bin", true,
+       DOKAN_CREATE_REPLY_DIRECTORY, static_cast<ULONG>(nt::kFileExists),
+       kCrvDirCtxBit | 0x202u, true, 0u},
+      {"td_missing_dir_flag", L"\\td_bad_flag\\child.bin", false, 0u,
+       static_cast<ULONG>(nt::kFileDoesNotExist), 0x203u, false, 0u},
+      {"td_invalid_info_opened", L"\\td_bad_info\\child.bin", false,
+       DOKAN_CREATE_REPLY_DIRECTORY, static_cast<ULONG>(nt::kFileOpened),
+       kCrvDirCtxBit | 0x204u, false, 0u},
+      {"td_parent_is_live_file", L"\\live_file.bin\\child.bin", false,
+       DOKAN_CREATE_REPLY_DIRECTORY, static_cast<ULONG>(nt::kFileDoesNotExist),
+       kCrvDirCtxBit | 0x205u, false, live_file_fcb_id},
+  };
+  for (const TdCase &tc : kCases) {
+    SCOPED_TRACE(tc.label);
+    const size_t set_before =
+        env.st->set_info_seen.load(std::memory_order_acquire);
+    CrvCreatePlan plan{};
+    plan.open_target_dir = true;
+    plan.match_disposition = false;
+    plan.rel_path = tc.rel_dst;
+    plan.reply_status = STATUS_SUCCESS;
+    plan.reply_flags = tc.reply_flags;
+    plan.reply_info = tc.reply_info;
+    plan.reply_ctx = tc.ctx;
+    ArmCrvPlan(env.st.get(), std::move(plan));
+
+    const auto rn = fstest::core::SetRenameInfo(
+        src_h.get(), env.nt_root + tc.rel_dst, nullptr, tc.replace);
+    const std::vector<CrvCreateRecord> records =
+        DisarmAndCollectCrvRecords(env.st.get());
+    const size_t set_after =
+        env.st->set_info_seen.load(std::memory_order_acquire);
+
+    ASSERT_NO_FATAL_FAILURE(VerifyCrvRecords(
+        records, env.mount_id, /*allow_reissue=*/true, !tc.expect_create_ok,
+        STATUS_INVALID_PARAMETER, tc.ctx));
+    if (tc.expected_fcb_id != 0u) {
+      EXPECT_EQ(records.front().fcb_id, tc.expected_fcb_id);
+    }
+    if (tc.expect_create_ok) {
+      EXPECT_EQ(rn.status, STATUS_NOT_IMPLEMENTED)
+          << fstest::core::FormatNtStatus(rn.status);
+      EXPECT_GT(set_after, set_before);
+      EXPECT_TRUE(
+          WaitForCrvLifecycleCtx(env.st.get(), tc.ctx, /*wait_close=*/false));
+    } else {
+      EXPECT_EQ(rn.status, STATUS_INVALID_PARAMETER)
+          << fstest::core::FormatNtStatus(rn.status);
+      EXPECT_EQ(set_after, set_before);
+    }
+  }
+  EXPECT_EQ(QueryCrvDirectoryOnce(live_file_h), STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(CountCrvDirCtrl(env.st.get(), kCrvLiveFileCtx), 0u);
+}
+
+void ExerciseCrvMappedFileDirectoryRejection(const CrvMountHarness &env) {
+  namespace nt = fstest::nt;
+  fstest::core::UniqueHandle map_h;
+  ULONG64 map_fcb_id = 0u;
+  CrvOpenSpec open_spec{};
+  open_spec.rel_path = L"\\mapped_file.bin";
+  open_spec.access = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  open_spec.create_options =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+  open_spec.reply_ctx = kCrvMappedFileCtx;
+  ASSERT_NO_FATAL_FAILURE(RunCrvOpenCase(env, open_spec, &map_h, &map_fcb_id));
+
+  fstest::core::UniqueHandle sec(::CreateFileMappingW(
+      map_h.get(), nullptr, PAGE_READONLY, 0u, 0u, nullptr));
+  ASSERT_TRUE(sec.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  fstest::core::UniqueViewOfFile view(
+      ::MapViewOfFile(sec.get(), FILE_MAP_READ, 0u, 0u, 0u));
+  ASSERT_TRUE(view.valid()) << fstest::core::FormatWin32Error(::GetLastError());
+  const auto *bytes = static_cast<const volatile uint8_t *>(view.get());
+  EXPECT_EQ(bytes[0], kCrvMappedLowByte);
+
+  // Close the file handle and wait for IRP_MJ_CLEANUP so UncleanCount == 0
+  // while the active view keeps DataSectionObject != NULL.
+  map_h.reset();
+  ASSERT_TRUE(WaitForCrvLifecycleCtx(env.st.get(), kCrvMappedFileCtx,
+                                     /*wait_close=*/false));
+
+  // Omit FILE_NON_DIRECTORY_FILE so the rejection specifically tests the
+  // section-backed regular-file FCB check rather than the option check.
+  ULONG64 rej_fcb_id = 0u;
+  CrvOpenSpec rej_spec{};
+  rej_spec.rel_path = L"\\mapped_file.bin";
+  rej_spec.create_options = nt::kFileSynchronousIoNonalert;
+  rej_spec.reply_flags = DOKAN_CREATE_REPLY_DIRECTORY;
+  rej_spec.reply_ctx = kCrvDirCtxBit | 0x150u;
+  rej_spec.expected_status = STATUS_INVALID_PARAMETER;
+  rej_spec.expected_info = 0u;
+  ASSERT_NO_FATAL_FAILURE(RunCrvOpenCase(env, rej_spec, nullptr, &rej_fcb_id));
+  EXPECT_EQ(rej_fcb_id, map_fcb_id);
+
+  // Faulting a distant page confirms the section remains readable and the FCB
+  // was not marked DOKAN_FILE_DIRECTORY.
+  EXPECT_EQ(bytes[kCrvMappedSecondOffset], kCrvMappedHighByte);
+
+  fstest::core::UniqueHandle reopen_h;
+  ULONG64 reopen_fcb_id = 0u;
+  CrvOpenSpec reopen_spec = open_spec;
+  reopen_spec.reply_ctx = kCrvMappedReopenCtx;
+  ASSERT_NO_FATAL_FAILURE(
+      RunCrvOpenCase(env, reopen_spec, &reopen_h, &reopen_fcb_id));
+  EXPECT_EQ(reopen_fcb_id, map_fcb_id);
+  EXPECT_EQ(QueryCrvDirectoryOnce(reopen_h.get()), STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(CountCrvDirCtrl(env.st.get(), kCrvMappedReopenCtx), 0u);
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     CreateReplyValidatesDirectoryFlagAgainstLiveFcbAndOptions) {
+  namespace nt = fstest::nt;
+  ASSERT_NE(fstest::core::Ntdll().NtQueryDirectoryFile, nullptr);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+
+  CrvMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(
+      env.Start(/*event_flags=*/0ULL, /*gc_interval_ms=*/0u, timeout_ms));
+  {
+    // (1a) Live regular-file FCB rejects DOKAN_CREATE_REPLY_DIRECTORY (both
+    // with neutral options and with FILE_DIRECTORY_FILE) and stays readable.
+    fstest::core::UniqueHandle live_file_h;
+    ULONG64 live_file_fcb_id = 0u;
+    CrvOpenSpec live_spec{};
+    live_spec.rel_path = L"\\live_file.bin";
+    live_spec.access = FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    live_spec.create_options =
+        nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+    live_spec.reply_ctx = kCrvLiveFileCtx;
+    ASSERT_NO_FATAL_FAILURE(
+        RunCrvOpenCase(env, live_spec, &live_file_h, &live_file_fcb_id));
+
+    const ULONG kFlipOpts[] = {
+        nt::kFileSynchronousIoNonalert,
+        nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert,
+    };
+    ULONG64 next_ctx = 0x110u;
+    for (const ULONG opts : kFlipOpts) {
+      SCOPED_TRACE(opts);
+      ULONG64 rej_fcb_id = 0u;
+      CrvOpenSpec rej{};
+      rej.rel_path = L"\\live_file.bin";
+      rej.create_options = opts;
+      rej.reply_flags = DOKAN_CREATE_REPLY_DIRECTORY;
+      rej.reply_ctx = kCrvDirCtxBit | (++next_ctx);
+      rej.expected_status = STATUS_INVALID_PARAMETER;
+      rej.expected_info = 0u;
+      ASSERT_NO_FATAL_FAILURE(RunCrvOpenCase(env, rej, nullptr, &rej_fcb_id));
+      EXPECT_EQ(rej_fcb_id, live_file_fcb_id);
+    }
+
+    std::array<uint8_t, 16> read_buf{};
+    DWORD read_bytes = 0u;
+    ASSERT_NE(
+        ::ReadFile(live_file_h.get(), read_buf.data(),
+                   static_cast<DWORD>(read_buf.size()), &read_bytes, nullptr),
+        FALSE)
+        << fstest::core::FormatWin32Error(::GetLastError());
+    EXPECT_EQ(read_bytes, read_buf.size());
+    EXPECT_TRUE(
+        AllBytesEqual(read_buf.data(), 0u, read_buf.size(), kCrvLiveFileByte));
+    EXPECT_EQ(QueryCrvDirectoryOnce(live_file_h.get()),
+              STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(CountCrvDirCtrl(env.st.get(), kCrvLiveFileCtx), 0u);
+
+    // (1b) Closed file FCB with active DataSectionObject (UncleanCount == 0).
+    ASSERT_NO_FATAL_FAILURE(ExerciseCrvMappedFileDirectoryRejection(env));
+
+    // (1c) Live directory FCB rejects a non-directory reply even without
+    // FILE_DIRECTORY_FILE in the second open's CreateOptions.
+    constexpr ULONG64 kLiveDirCtx = kCrvDirCtxBit | 0x120u;
+    fstest::core::UniqueHandle live_dir_h;
+    ULONG64 live_dir_fcb_id = 0u;
+    CrvOpenSpec dir_spec{};
+    dir_spec.rel_path = L"\\live_dir";
+    dir_spec.access = FILE_LIST_DIRECTORY | SYNCHRONIZE;
+    dir_spec.create_options =
+        nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert;
+    dir_spec.reply_flags = DOKAN_CREATE_REPLY_DIRECTORY;
+    dir_spec.reply_ctx = kLiveDirCtx;
+    ASSERT_NO_FATAL_FAILURE(
+        RunCrvOpenCase(env, dir_spec, &live_dir_h, &live_dir_fcb_id));
+
+    ULONG64 dir_rej_fcb_id = 0u;
+    CrvOpenSpec dir_rej{};
+    dir_rej.rel_path = L"\\live_dir";
+    dir_rej.create_options = nt::kFileSynchronousIoNonalert;
+    dir_rej.reply_flags = 0u;
+    dir_rej.reply_ctx = 0x121u;
+    dir_rej.expected_status = STATUS_INVALID_PARAMETER;
+    dir_rej.expected_info = 0u;
+    ASSERT_NO_FATAL_FAILURE(
+        RunCrvOpenCase(env, dir_rej, nullptr, &dir_rej_fcb_id));
+    EXPECT_EQ(dir_rej_fcb_id, live_dir_fcb_id);
+    EXPECT_EQ(QueryCrvDirectoryOnce(live_dir_h.get()), STATUS_NO_SUCH_FILE);
+    EXPECT_EQ(CountCrvDirCtrl(env.st.get(), kLiveDirCtx), 1u);
+
+    // (4) CreateOptions mismatches on fresh FCBs.
+    {
+      SCOPED_TRACE("non_dir_option_with_dir_reply");
+      CrvOpenSpec bad{};
+      bad.rel_path = L"\\opt_nondir_bad";
+      bad.create_options =
+          nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+      bad.reply_flags = DOKAN_CREATE_REPLY_DIRECTORY;
+      bad.reply_ctx = kCrvDirCtxBit | 0x130u;
+      bad.expected_status = STATUS_INVALID_PARAMETER;
+      bad.expected_info = 0u;
+      ASSERT_NO_FATAL_FAILURE(RunCrvOpenCase(env, bad));
+    }
+    {
+      SCOPED_TRACE("dir_option_with_non_dir_reply");
+      CrvOpenSpec bad{};
+      bad.rel_path = L"\\opt_dir_bad";
+      bad.create_options =
+          nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert;
+      bad.reply_flags = 0u;
+      bad.reply_ctx = 0x131u;
+      bad.expected_status = STATUS_INVALID_PARAMETER;
+      bad.expected_info = 0u;
+      ASSERT_NO_FATAL_FAILURE(RunCrvOpenCase(env, bad));
+    }
+
+    // (4b) Destructive dispositions reject DOKAN_CREATE_REPLY_DIRECTORY even
+    // when neither FILE_DIRECTORY_FILE nor FILE_NON_DIRECTORY_FILE is set
+    // ([MS-FSA] 2.1.5.1.2). Allow fileinfo.sys reissue on fixed-disk mounts.
+    struct DestructiveDirCase {
+      const char *label;
+      const wchar_t *rel_path;
+      ACCESS_MASK access;
+      ULONG disp;
+      ULONG reply_info;
+      ULONG64 ctx;
+    };
+    const DestructiveDirCase kDestructiveDirCases[] = {
+        {"overwrite_dir_reply", L"\\disp_ow_dir", FILE_WRITE_DATA | SYNCHRONIZE,
+         nt::kFileOverwrite, static_cast<ULONG>(nt::kFileOverwritten),
+         kCrvDirCtxBit | 0x132u},
+        {"overwrite_if_dir_reply", L"\\disp_owif_dir",
+         FILE_WRITE_DATA | SYNCHRONIZE, nt::kFileOverwriteIf,
+         static_cast<ULONG>(nt::kFileCreated), kCrvDirCtxBit | 0x133u},
+        {"supersede_dir_reply", L"\\disp_sup_dir",
+         DELETE | FILE_WRITE_DATA | SYNCHRONIZE, nt::kFileSupersede,
+         static_cast<ULONG>(nt::kFileSuperseded), kCrvDirCtxBit | 0x134u},
+        {"overwrite_live_dir_reply", L"\\live_dir",
+         FILE_WRITE_DATA | SYNCHRONIZE, nt::kFileOverwrite,
+         static_cast<ULONG>(nt::kFileOverwritten), kCrvDirCtxBit | 0x135u},
+    };
+    for (const DestructiveDirCase &dc : kDestructiveDirCases) {
+      SCOPED_TRACE(dc.label);
+      CrvOpenSpec bad{};
+      bad.rel_path = dc.rel_path;
+      bad.access = dc.access;
+      bad.client_disposition = dc.disp;
+      bad.wire_disposition = dc.disp;
+      bad.create_options = nt::kFileSynchronousIoNonalert;
+      bad.reply_flags = DOKAN_CREATE_REPLY_DIRECTORY;
+      bad.reply_info = dc.reply_info;
+      bad.reply_ctx = dc.ctx;
+      bad.expected_status = STATUS_INVALID_PARAMETER;
+      bad.expected_info = 0u;
+      bad.allow_reissue = true;
+      ASSERT_NO_FATAL_FAILURE(RunCrvOpenCase(env, bad));
+    }
+
+    // (5) SL_OPEN_TARGET_DIRECTORY valid and invalid replies.
+    ASSERT_NO_FATAL_FAILURE(ExerciseCrvTargetDirectoryCases(
+        env, live_file_h.get(), live_file_fcb_id));
+  }
+  ASSERT_NO_FATAL_FAILURE(env.StopAndExpectClean());
+}
+
+void RunCrvGcResurrectionCase(const CrvMountHarness &env, const char *label,
+                              std::wstring_view rel_path, bool first_is_dir,
+                              bool second_is_dir, bool second_sets_opt,
+                              ULONG64 ctx_base) {
+  namespace nt = fstest::nt;
+  SCOPED_TRACE(label);
+  const ULONG64 ctx1 = ctx_base | (first_is_dir ? kCrvDirCtxBit : 0u);
+  const ULONG64 ctx2 = (ctx_base + 1u) | (second_is_dir ? kCrvDirCtxBit : 0u);
+
+  fstest::core::UniqueHandle h1;
+  ULONG64 fcb_id_1 = 0u;
+  CrvOpenSpec s1{};
+  s1.rel_path = rel_path;
+  s1.access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  s1.create_options =
+      (first_is_dir ? nt::kFileDirectoryFile : nt::kFileNonDirectoryFile) |
+      nt::kFileSynchronousIoNonalert;
+  s1.reply_flags = first_is_dir ? DOKAN_CREATE_REPLY_DIRECTORY : 0u;
+  s1.reply_ctx = ctx1;
+  ASSERT_NO_FATAL_FAILURE(RunCrvOpenCase(env, s1, &h1, &fcb_id_1));
+
+  // sys/close.c calls DokanFreeFCB before queueing IRP_MJ_CLOSE, so observing
+  // IRP_MJ_CLOSE guarantees the FCB reached OpenCount == 0 and FcbGarbageList.
+  h1.reset();
+  ASSERT_TRUE(WaitForCrvLifecycleCtx(env.st.get(), ctx1, /*wait_close=*/true));
+
+  std::string error;
+  VolumeMetricsSnapshot before{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(env.session.info().device_name, &before,
+                                    env.timeout_ms, &error))
+      << error;
+
+  fstest::core::UniqueHandle h2;
+  ULONG64 fcb_id_2 = 0u;
+  CrvOpenSpec s2{};
+  s2.rel_path = rel_path;
+  s2.access =
+      (second_is_dir ? FILE_LIST_DIRECTORY : FILE_READ_DATA) | SYNCHRONIZE;
+  s2.create_options = nt::kFileSynchronousIoNonalert;
+  if (second_sets_opt) {
+    s2.create_options |=
+        second_is_dir ? nt::kFileDirectoryFile : nt::kFileNonDirectoryFile;
+  }
+  s2.reply_flags = second_is_dir ? DOKAN_CREATE_REPLY_DIRECTORY : 0u;
+  s2.reply_ctx = ctx2;
+  ASSERT_NO_FATAL_FAILURE(RunCrvOpenCase(env, s2, &h2, &fcb_id_2));
+  EXPECT_EQ(fcb_id_2, fcb_id_1);
+
+  VolumeMetricsSnapshot after{};
+  ASSERT_TRUE(QueryVolumeMetricsRaw(env.session.info().device_name, &after,
+                                    env.timeout_ms, &error))
+      << error;
+  EXPECT_GT(after.fcb_gc_cancellations, before.fcb_gc_cancellations);
+
+  const NTSTATUS qst = QueryCrvDirectoryOnce(h2.get());
+  EXPECT_EQ(qst, second_is_dir ? STATUS_NO_SUCH_FILE : STATUS_INVALID_PARAMETER)
+      << fstest::core::FormatNtStatus(qst);
+  EXPECT_EQ(CountCrvDirCtrl(env.st.get(), ctx2), second_is_dir ? 1u : 0u);
+
+  h2.reset();
+  ASSERT_TRUE(WaitForCrvLifecycleCtx(env.st.get(), ctx2, /*wait_close=*/true));
+}
+
+bool WaitForCrvHeldCount(CrvPumpState *st, size_t want, HANDLE abort_ev,
+                         std::vector<CrvHeldCreate> *out) {
+  const ULONGLONG deadline = ::GetTickCount64() + st->timeout_ms;
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      if (st->held.size() >= want) {
+        *out = st->held;
+        return true;
+      }
+      ::ResetEvent(st->held_ev.get());
+    }
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= deadline) {
+      return false;
+    }
+    const DWORD rem = static_cast<DWORD>(deadline - now);
+    HANDLE waits[2] = {st->held_ev.get(), abort_ev};
+    if (::WaitForMultipleObjects(2u, waits, FALSE, rem) == WAIT_OBJECT_0 + 1u) {
+      return false;
+    }
+  }
+}
+
+struct CrvHeldCancelGuard {
+  CrvPumpState *st = nullptr;
+  std::vector<ULONG64> pending_serials;
+
+  explicit CrvHeldCancelGuard(CrvPumpState *state) noexcept : st(state) {}
+  CrvHeldCancelGuard(const CrvHeldCancelGuard &) = delete;
+  CrvHeldCancelGuard &operator=(const CrvHeldCancelGuard &) = delete;
+
+  ~CrvHeldCancelGuard() {
+    if (st == nullptr) {
+      return;
+    }
+    std::vector<ULONG64> to_cancel = pending_serials;
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->plan.armed = false;
+      for (const CrvHeldCreate &h : st->held) {
+        if (std::find(to_cancel.begin(), to_cancel.end(), h.serial) ==
+            to_cancel.end()) {
+          to_cancel.push_back(h.serial);
+        }
+      }
+      st->held.clear();
+    }
+    for (const ULONG64 serial : to_cancel) {
+      static_cast<void>(SendCreateReplyNoPull(
+          st->reply_disk.get(), MakeSimpleReply(serial, STATUS_CANCELLED),
+          st->timeout_ms));
+    }
+  }
+};
+
+struct CrvAsyncOpenResult {
+  fstest::core::UniqueHandle done;
+  fstest::core::UniqueHandle handle;
+  std::atomic<NTSTATUS> status{STATUS_PENDING};
+  std::atomic<ULONG_PTR> info{0u};
+
+  bool Init() {
+    done.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    return done.valid();
+  }
+};
+
+void ExerciseCrvConcurrentFirstDirCreates(const CrvMountHarness &env) {
+  namespace nt = fstest::nt;
+  const std::wstring nt_path = env.nt_root + L"\\conc_dir";
+  auto r1 = std::make_shared<CrvAsyncOpenResult>();
+  auto r2 = std::make_shared<CrvAsyncOpenResult>();
+  ASSERT_TRUE(r1->Init() && r2->Init());
+
+  ScopedWorker w1(env.timeout_ms);
+  ScopedWorker w2(env.timeout_ms);
+  CrvHeldCancelGuard cancel_guard(env.st.get());
+
+  CrvCreatePlan plan{};
+  plan.hold = true;
+  plan.rel_path = L"\\conc_dir";
+  plan.wire_disposition = nt::kFileOpenIf;
+  ArmCrvPlan(env.st.get(), std::move(plan));
+
+  auto launch = [&nt_path](ScopedWorker *w, ULONG opts,
+                           const std::shared_ptr<CrvAsyncOpenResult> &res) {
+    return w->Start([nt_path, opts, res] {
+      auto r = fstest::core::NtCreateFilePath(
+          nt_path, FILE_LIST_DIRECTORY | SYNCHRONIZE, FILE_ATTRIBUTE_DIRECTORY,
+          kShareAll, nt::kFileOpenIf, opts);
+      res->info.store(r.information, std::memory_order_release);
+      res->status.store(r.status, std::memory_order_release);
+      if (r.ok()) {
+        res->handle = std::move(*r.value);
+      }
+      ::SetEvent(res->done.get());
+    });
+  };
+
+  ASSERT_TRUE(
+      launch(&w1, nt::kFileDirectoryFile | nt::kFileSynchronousIoNonalert, r1));
+  std::vector<CrvHeldCreate> held;
+  ASSERT_TRUE(WaitForCrvHeldCount(env.st.get(), 1u, r1->done.get(), &held));
+
+  ASSERT_TRUE(launch(&w2, nt::kFileSynchronousIoNonalert, r2));
+  ASSERT_TRUE(WaitForCrvHeldCount(env.st.get(), 2u, r2->done.get(), &held));
+  {
+    std::lock_guard<std::mutex> lock(env.st->mu);
+    env.st->plan.armed = false;
+    held = std::move(env.st->held);
+    env.st->held.clear();
+  }
+  for (const CrvHeldCreate &h : held) {
+    cancel_guard.pending_serials.push_back(h.serial);
+  }
+  ASSERT_EQ(held.size(), 2u);
+  ASSERT_NE(held[0].fcb_id, 0u);
+  // Both creates share the same FCB simultaneously (OpenCount >= 2,
+  // UncleanCount == 0, DOKAN_FILE_DIRECTORY clear).
+  EXPECT_EQ(held[0].fcb_id, held[1].fcb_id);
+
+  constexpr ULONG64 kCtx1 = kCrvDirCtxBit | 0x801u;
+  constexpr ULONG64 kCtx2 = kCrvDirCtxBit | 0x802u;
+  const std::array<std::pair<ULONG64, ULONG>, 2> replies = {{
+      {kCtx1, static_cast<ULONG>(nt::kFileCreated)},
+      {kCtx2, static_cast<ULONG>(nt::kFileOpened)},
+  }};
+  for (size_t i = 0u; i < 2u; ++i) {
+    EVENT_INFORMATION reply = MakeSimpleReply(
+        held[i].serial, STATUS_SUCCESS, replies[i].first, replies[i].second);
+    reply.Operation.Create.Flags = DOKAN_CREATE_REPLY_DIRECTORY;
+    EVENT_CONTEXT orphan_out{};
+    std::memset(&orphan_out, kRejectPoisonByte, sizeof(orphan_out));
+    const FsctlOutcome ack = SendCreateReplyNoPull(
+        env.st->reply_disk.get(), reply, env.timeout_ms, &orphan_out);
+    if (!ack.timed_out && ack.status == STATUS_SUCCESS) {
+      auto &p = cancel_guard.pending_serials;
+      p.erase(std::remove(p.begin(), p.end(), held[i].serial), p.end());
+    }
+    ASSERT_FALSE(ack.timed_out);
+    ASSERT_EQ(ack.status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(ack.status);
+    EXPECT_EQ(ack.information, 0u);
+    EXPECT_TRUE(AllBytesEqual(reinterpret_cast<const uint8_t *>(&orphan_out),
+                              0u, DOKAN_EVENT_CONTEXT_V3_0_SIZE,
+                              kRejectPoisonByte));
+  }
+
+  ASSERT_TRUE(w1.Join(env.timeout_ms));
+  ASSERT_TRUE(w2.Join(env.timeout_ms));
+  EXPECT_EQ(r1->status.load(std::memory_order_acquire), STATUS_SUCCESS);
+  EXPECT_EQ(r1->info.load(std::memory_order_acquire), nt::kFileCreated);
+  EXPECT_EQ(r2->status.load(std::memory_order_acquire), STATUS_SUCCESS);
+  EXPECT_EQ(r2->info.load(std::memory_order_acquire), nt::kFileOpened);
+  ASSERT_TRUE(r1->handle.valid() && r2->handle.valid());
+  EXPECT_EQ(QueryCrvDirectoryOnce(r1->handle.get()), STATUS_NO_SUCH_FILE);
+  EXPECT_EQ(QueryCrvDirectoryOnce(r2->handle.get()), STATUS_NO_SUCH_FILE);
+  EXPECT_EQ(CountCrvDirCtrl(env.st.get(), kCtx1), 1u);
+  EXPECT_EQ(CountCrvDirCtrl(env.st.get(), kCtx2), 1u);
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     CreateReplyAllowsGcWindowResurrectionAndConcurrentDirCreates) {
+  ASSERT_NE(fstest::core::Ntdll().NtQueryDirectoryFile, nullptr);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+
+  CrvMountHarness env;
+  ASSERT_NO_FATAL_FAILURE(
+      env.Start(/*event_flags=*/0ULL, /*gc_interval_ms=*/60000u, timeout_ms));
+  // Drain FcbGarbageCollectorThread's zero-due-time initial timer signal so
+  // the full 60 s period is armed before the first resurrection case. Wait for
+  // 2 total passes (not before + 2) so a background root open/close that
+  // already consumed the initial signal cannot stall for 60 s.
+  {
+    constexpr ULONG64 kWarmupCtx = 0x700u;
+    fstest::core::UniqueHandle warmup_h;
+    CrvOpenSpec warmup{};
+    warmup.rel_path = L"\\gc_warmup.bin";
+    warmup.create_options = fstest::nt::kFileNonDirectoryFile |
+                            fstest::nt::kFileSynchronousIoNonalert;
+    warmup.reply_ctx = kWarmupCtx;
+    ASSERT_NO_FATAL_FAILURE(RunCrvOpenCase(env, warmup, &warmup_h));
+    warmup_h.reset();
+    ASSERT_TRUE(
+        WaitForCrvLifecycleCtx(env.st.get(), kWarmupCtx, /*wait_close=*/true));
+    std::string error;
+    ASSERT_TRUE(WaitForFcbGcPasses(env.session.info().device_name, 2u,
+                                   timeout_ms, &error))
+        << error;
+  }
+  ASSERT_NO_FATAL_FAILURE(RunCrvGcResurrectionCase(
+      env, "gc_dir_unchanged", L"\\gc_dir", /*first_is_dir=*/true,
+      /*second_is_dir=*/true, /*second_sets_opt=*/false, 0x701u));
+  ASSERT_NO_FATAL_FAILURE(RunCrvGcResurrectionCase(
+      env, "gc_file_to_dir", L"\\gc_file_to_dir", /*first_is_dir=*/false,
+      /*second_is_dir=*/true, /*second_sets_opt=*/true, 0x711u));
+  ASSERT_NO_FATAL_FAILURE(RunCrvGcResurrectionCase(
+      env, "gc_dir_to_file", L"\\gc_dir_to_file", /*first_is_dir=*/true,
+      /*second_is_dir=*/false, /*second_sets_opt=*/true, 0x721u));
+  ASSERT_NO_FATAL_FAILURE(ExerciseCrvConcurrentFirstDirCreates(env));
+  ASSERT_NO_FATAL_FAILURE(env.StopAndExpectClean());
+}
+
+TEST(IoctlSecurityAndBoundsSuite,
+     CreateReplyValidatesInformationAgainstDisposition) {
+  namespace nt = fstest::nt;
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  constexpr ULONG kSyncFile =
+      nt::kFileNonDirectoryFile | nt::kFileSynchronousIoNonalert;
+  constexpr ACCESS_MASK kAttr = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  constexpr ACCESS_MASK kWrite = FILE_WRITE_DATA | SYNCHRONIZE;
+  constexpr ACCESS_MASK kSupersede = DELETE | FILE_WRITE_DATA | SYNCHRONIZE;
+
+  struct InfoCase {
+    const char *label;
+    const wchar_t *rel_path;
+    ACCESS_MASK access;
+    ULONG disp;
+    NTSTATUS reply_status;
+    ULONG reply_info;
+    NTSTATUS expected_status;
+    ULONG_PTR expected_info;
+    bool allow_reissue;
+  };
+  const InfoCase kCases[] = {
+      {"open_ok", L"\\ci_open_ok.bin", kAttr, nt::kFileOpen, STATUS_SUCCESS,
+       static_cast<ULONG>(nt::kFileOpened), STATUS_SUCCESS, nt::kFileOpened,
+       false},
+      {"create_ok", L"\\ci_create_ok.bin", kAttr, nt::kFileCreate,
+       STATUS_SUCCESS, static_cast<ULONG>(nt::kFileCreated), STATUS_SUCCESS,
+       nt::kFileCreated, false},
+      {"open_if_opened_ok", L"\\ci_oif_o.bin", kAttr, nt::kFileOpenIf,
+       STATUS_SUCCESS, static_cast<ULONG>(nt::kFileOpened), STATUS_SUCCESS,
+       nt::kFileOpened, false},
+      {"open_if_created_ok", L"\\ci_oif_c.bin", kAttr, nt::kFileOpenIf,
+       STATUS_SUCCESS, static_cast<ULONG>(nt::kFileCreated), STATUS_SUCCESS,
+       nt::kFileCreated, false},
+      {"overwrite_ok", L"\\ci_ow_ok.bin", kWrite, nt::kFileOverwrite,
+       STATUS_SUCCESS, static_cast<ULONG>(nt::kFileOverwritten), STATUS_SUCCESS,
+       nt::kFileOverwritten, false},
+      {"overwrite_if_ok", L"\\ci_owif_ok.bin", kWrite, nt::kFileOverwriteIf,
+       STATUS_SUCCESS, static_cast<ULONG>(nt::kFileOverwritten), STATUS_SUCCESS,
+       nt::kFileOverwritten, false},
+      {"overwrite_if_created_ok", L"\\ci_owif_c.bin", kWrite,
+       nt::kFileOverwriteIf, STATUS_SUCCESS,
+       static_cast<ULONG>(nt::kFileCreated), STATUS_SUCCESS, nt::kFileCreated,
+       false},
+      {"supersede_ok", L"\\ci_sup_ok.bin", kSupersede, nt::kFileSupersede,
+       STATUS_SUCCESS, static_cast<ULONG>(nt::kFileSuperseded), STATUS_SUCCESS,
+       nt::kFileSuperseded, false},
+      {"supersede_created_ok", L"\\ci_sup_c.bin", kSupersede,
+       nt::kFileSupersede, STATUS_SUCCESS, static_cast<ULONG>(nt::kFileCreated),
+       STATUS_SUCCESS, nt::kFileCreated, false},
+      {"open_bad_created", L"\\ci_open_c.bin", kAttr, nt::kFileOpen,
+       STATUS_SUCCESS, static_cast<ULONG>(nt::kFileCreated),
+       STATUS_INVALID_PARAMETER, 0u, false},
+      {"open_bad_superseded", L"\\ci_open_s.bin", kAttr, nt::kFileOpen,
+       STATUS_SUCCESS, static_cast<ULONG>(nt::kFileSuperseded),
+       STATUS_INVALID_PARAMETER, 0u, false},
+      {"open_bad_arbitrary", L"\\ci_open_arb.bin", kAttr, nt::kFileOpen,
+       STATUS_SUCCESS, 0x12345678u, STATUS_INVALID_PARAMETER, 0u, false},
+      {"create_bad_opened", L"\\ci_create_o.bin", kAttr, nt::kFileCreate,
+       STATUS_SUCCESS, static_cast<ULONG>(nt::kFileOpened),
+       STATUS_INVALID_PARAMETER, 0u, false},
+      {"open_if_bad_overwritten", L"\\ci_oif_ow.bin", kAttr, nt::kFileOpenIf,
+       STATUS_SUCCESS, static_cast<ULONG>(nt::kFileOverwritten),
+       STATUS_INVALID_PARAMETER, 0u, false},
+      {"overwrite_bad_opened", L"\\ci_ow_o.bin", kWrite, nt::kFileOverwrite,
+       STATUS_SUCCESS, static_cast<ULONG>(nt::kFileOpened),
+       STATUS_INVALID_PARAMETER, 0u, true},
+      {"overwrite_if_bad_opened", L"\\ci_owif_o.bin", kWrite,
+       nt::kFileOverwriteIf, STATUS_SUCCESS,
+       static_cast<ULONG>(nt::kFileOpened), STATUS_INVALID_PARAMETER, 0u, true},
+      {"supersede_bad_overwritten", L"\\ci_sup_ow.bin", kSupersede,
+       nt::kFileSupersede, STATUS_SUCCESS,
+       static_cast<ULONG>(nt::kFileOverwritten), STATUS_INVALID_PARAMETER, 0u,
+       true},
+      // NtCreateFilePath zero-initializes IO_STATUS_BLOCK and NtCreateFile may
+      // leave it untouched on !NT_SUCCESS, so these rows pin status
+      // preservation, zero caller-visible Information, and no inline 0x21;
+      // tests/sys_core/create_rules_test.cpp directly verifies !NT_SUCCESS
+      // clamping and FILE_EXISTS / FILE_DOES_NOT_EXIST preservation.
+      {"fail_collision_status_preserved", L"\\ci_fail_col.bin", kAttr,
+       nt::kFileCreate, STATUS_OBJECT_NAME_COLLISION, 0x12345678u,
+       STATUS_OBJECT_NAME_COLLISION, 0u, false},
+      {"fail_warning_status_preserved", L"\\ci_fail_warn.bin", kAttr,
+       nt::kFileOpen, STATUS_BUFFER_OVERFLOW, 0x12345678u,
+       STATUS_BUFFER_OVERFLOW, 0u, false},
+      {"fail_denied_status_preserved", L"\\ci_fail_den.bin", kAttr,
+       nt::kFileOpen, STATUS_ACCESS_DENIED, static_cast<ULONG>(nt::kFileExists),
+       STATUS_ACCESS_DENIED, 0u, false},
+  };
+
+  {
+    CrvMountHarness env;
+    ASSERT_NO_FATAL_FAILURE(
+        env.Start(/*event_flags=*/0ULL, /*gc_interval_ms=*/0u, timeout_ms));
+    ULONG64 ctx = 0x900u;
+    for (const InfoCase &tc : kCases) {
+      SCOPED_TRACE(tc.label);
+      CrvOpenSpec spec{};
+      spec.rel_path = tc.rel_path;
+      spec.access = tc.access;
+      spec.client_disposition = tc.disp;
+      spec.wire_disposition = tc.disp;
+      spec.create_options = kSyncFile;
+      spec.reply_status = tc.reply_status;
+      spec.reply_info = tc.reply_info;
+      spec.reply_ctx = ++ctx;
+      spec.expected_status = tc.expected_status;
+      spec.expected_info = tc.expected_info;
+      spec.allow_reissue = tc.allow_reissue;
+      ASSERT_NO_FATAL_FAILURE(RunCrvOpenCase(env, spec));
+    }
+    ASSERT_NO_FATAL_FAILURE(env.StopAndExpectClean());
+  }
+
+  // Read-only mount downgrades FILE_OPEN_IF to FILE_OPEN at dispatch, so a
+  // raw FILE_CREATED reply must be rejected with STATUS_INVALID_PARAMETER +
+  // 0x21 while FILE_OPENED succeeds.
+  {
+    CrvMountHarness ro_env;
+    ASSERT_NO_FATAL_FAILURE(ro_env.Start(DOKAN_EVENT_WRITE_PROTECT,
+                                         /*gc_interval_ms=*/0u, timeout_ms));
+    {
+      SCOPED_TRACE("ro_open_if_bad_created");
+      CrvOpenSpec bad{};
+      bad.rel_path = L"\\ro_oif_c.bin";
+      bad.access = kAttr;
+      bad.client_disposition = nt::kFileOpenIf;
+      bad.wire_disposition = nt::kFileOpen;
+      bad.create_options = kSyncFile;
+      bad.reply_info = static_cast<ULONG>(nt::kFileCreated);
+      bad.reply_ctx = 0x9A1u;
+      bad.expected_status = STATUS_INVALID_PARAMETER;
+      bad.expected_info = 0u;
+      ASSERT_NO_FATAL_FAILURE(RunCrvOpenCase(ro_env, bad));
+    }
+    {
+      SCOPED_TRACE("ro_open_if_opened_ok");
+      CrvOpenSpec ok{};
+      ok.rel_path = L"\\ro_oif_o.bin";
+      ok.access = kAttr;
+      ok.client_disposition = nt::kFileOpenIf;
+      ok.wire_disposition = nt::kFileOpen;
+      ok.create_options = kSyncFile;
+      ok.reply_info = static_cast<ULONG>(nt::kFileOpened);
+      ok.reply_ctx = 0x9A2u;
+      ok.expected_status = STATUS_SUCCESS;
+      ok.expected_info = nt::kFileOpened;
+      ASSERT_NO_FATAL_FAILURE(RunCrvOpenCase(ro_env, ok));
+    }
+    ASSERT_NO_FATAL_FAILURE(ro_env.StopAndExpectClean());
+  }
+}
+
 TEST(IoctlSecurityAndBoundsSuite,
      OrphanCreateOutputBufferSizingRejectsBeforeApplying) {
   constexpr ULONG kFrame = DOKAN_EVENT_CONTEXT_V3_0_SIZE;

@@ -23,6 +23,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <ios>
 
 namespace {
 
@@ -95,26 +96,125 @@ void CheckCreatePolicyForDispAndOptions(bool is_read_only, uint32_t disp,
   }
 }
 
+bool IsExpectedSuccessCreateInfo(bool is_read_only, uint32_t disp,
+                                 bool open_target_dir, uint64_t info) {
+  if (disp > DOKAN_CORE_FILE_OVERWRITE_IF) {
+    return false;
+  }
+  if (open_target_dir) {
+    return info == DOKAN_CORE_FILE_EXISTS ||
+           info == DOKAN_CORE_FILE_DOES_NOT_EXIST;
+  }
+  const uint32_t eff = (is_read_only && disp == DOKAN_CORE_FILE_OPEN_IF)
+                           ? DOKAN_CORE_FILE_OPEN
+                           : disp;
+  switch (eff) {
+    case DOKAN_CORE_FILE_OPEN:
+      return info == DOKAN_CORE_FILE_OPENED;
+    case DOKAN_CORE_FILE_CREATE:
+      return info == DOKAN_CORE_FILE_CREATED;
+    case DOKAN_CORE_FILE_OPEN_IF:
+      return info == DOKAN_CORE_FILE_OPENED || info == DOKAN_CORE_FILE_CREATED;
+    case DOKAN_CORE_FILE_OVERWRITE:
+      return info == DOKAN_CORE_FILE_OVERWRITTEN;
+    case DOKAN_CORE_FILE_OVERWRITE_IF:
+      return info == DOKAN_CORE_FILE_OVERWRITTEN ||
+             info == DOKAN_CORE_FILE_CREATED;
+    case DOKAN_CORE_FILE_SUPERSEDE:
+      return info == DOKAN_CORE_FILE_SUPERSEDED ||
+             info == DOKAN_CORE_FILE_CREATED;
+    default:
+      return false;
+  }
+}
+
+uint64_t ExpectedFailureCreateInfo(uint32_t status, uint64_t info) {
+  if (status == DOKAN_CORE_STATUS_OBJECT_NAME_COLLISION) {
+    return (info == DOKAN_CORE_FILE_EXISTS) ? info : 0u;
+  }
+  return (info == DOKAN_CORE_FILE_DOES_NOT_EXIST) ? info : 0u;
+}
+
 void CheckNormalizeReplyCase(bool is_read_only, uint32_t disp,
-                             bool open_target_dir, uint32_t st) {
-  constexpr uint64_t kSentinelInfo = 5u;
+                             bool open_target_dir, uint32_t st,
+                             uint64_t reply_info) {
   uint32_t out_status = 0xDEADBEEFu;
   uint64_t out_info = 0xCAFEBABEull;
-  ASSERT_TRUE(DokanCoreNormalizeCreateReply(st, kSentinelInfo, is_read_only,
-                                            disp, open_target_dir, &out_status,
+  ASSERT_TRUE(DokanCoreNormalizeCreateReply(st, reply_info, is_read_only, disp,
+                                            open_target_dir, &out_status,
                                             &out_info));
 
   uint32_t expected_status = st;
-  uint64_t expected_info = kSentinelInfo;
-  if (is_read_only && disp == DOKAN_CORE_FILE_OPEN_IF && !open_target_dir &&
-      st == DOKAN_CORE_STATUS_OBJECT_NAME_NOT_FOUND) {
-    expected_status = DOKAN_CORE_STATUS_MEDIA_WRITE_PROTECTED;
-  } else if ((st & 0x80000000u) == 0u && st != DOKAN_CORE_STATUS_SUCCESS) {
+  uint64_t expected_info = reply_info;
+  if (st == DOKAN_CORE_STATUS_SUCCESS) {
+    if (!IsExpectedSuccessCreateInfo(is_read_only, disp, open_target_dir,
+                                     reply_info)) {
+      expected_status = DOKAN_CORE_STATUS_INVALID_PARAMETER;
+      expected_info = 0u;
+    }
+  } else if ((st & 0x80000000u) == 0u) {
     expected_status = DOKAN_CORE_STATUS_INVALID_PARAMETER;
     expected_info = 0u;
+  } else {
+    if (is_read_only && disp == DOKAN_CORE_FILE_OPEN_IF && !open_target_dir &&
+        st == DOKAN_CORE_STATUS_OBJECT_NAME_NOT_FOUND) {
+      expected_status = DOKAN_CORE_STATUS_MEDIA_WRITE_PROTECTED;
+    }
+    expected_info = ExpectedFailureCreateInfo(expected_status, reply_info);
   }
-  EXPECT_EQ(out_status, expected_status);
-  EXPECT_EQ(out_info, expected_info);
+  EXPECT_EQ(out_status, expected_status)
+      << "ro=" << is_read_only << " disp=0x" << std::hex << disp
+      << " target_dir=" << open_target_dir << " st=0x" << st << " info=0x"
+      << reply_info;
+  EXPECT_EQ(out_info, expected_info)
+      << "ro=" << is_read_only << " disp=0x" << std::hex << disp
+      << " target_dir=" << open_target_dir << " st=0x" << st << " info=0x"
+      << reply_info;
+}
+
+void CheckNormalizeReplyAllInfos(bool is_read_only, uint32_t disp,
+                                 uint32_t st) {
+  constexpr uint64_t kInfos[] = {
+      DOKAN_CORE_FILE_SUPERSEDED,
+      DOKAN_CORE_FILE_OPENED,
+      DOKAN_CORE_FILE_CREATED,
+      DOKAN_CORE_FILE_OVERWRITTEN,
+      DOKAN_CORE_FILE_EXISTS,
+      DOKAN_CORE_FILE_DOES_NOT_EXIST,
+      6u,
+      7u,
+      0x12345678u,
+      UINT32_MAX,
+      0x100000001ull,
+      0x100000004ull,
+      0x100000005ull,
+      UINT64_MAX,
+  };
+  for (uint64_t info : kInfos) {
+    CheckNormalizeReplyCase(is_read_only, disp, false, st, info);
+    CheckNormalizeReplyCase(is_read_only, disp, true, st, info);
+  }
+}
+
+bool ExpectedCreateReplyDirectoryValid(uint32_t disp, bool want_dir,
+                                       bool want_non_dir, bool open_target_dir,
+                                       bool fcb_is_dir, bool fcb_known_file,
+                                       bool reply_is_dir) {
+  if (disp > DOKAN_CORE_FILE_OVERWRITE_IF) {
+    return false;
+  }
+  const bool conflicts_with_file = fcb_known_file && (reply_is_dir || want_dir);
+  const bool conflicts_with_dir = fcb_is_dir && !reply_is_dir;
+  const bool bad_target_dir = open_target_dir && !reply_is_dir;
+  const bool is_destructive = disp == DOKAN_CORE_FILE_SUPERSEDE ||
+                              disp == DOKAN_CORE_FILE_OVERWRITE ||
+                              disp == DOKAN_CORE_FILE_OVERWRITE_IF;
+  const bool bad_destructive_dir =
+      !open_target_dir && reply_is_dir && is_destructive;
+  const bool bad_options = !open_target_dir && ((want_dir && !reply_is_dir) ||
+                                                (want_non_dir && reply_is_dir));
+  return !conflicts_with_file && !conflicts_with_dir && !bad_target_dir &&
+         !bad_destructive_dir && !bad_options;
 }
 
 TEST(CreateRulesTest, ValidateVolumeOpenPinnedRows) {
@@ -262,28 +362,139 @@ TEST(CreateRulesTest, NormalizeCreateReplyPinnedRows) {
   EXPECT_EQ(st, DOKAN_CORE_STATUS_MEDIA_WRITE_PROTECTED);
   EXPECT_EQ(info, 0u);
 
-  // Non-missing errors stay untouched on read-only FILE_OPEN_IF.
+  // Non-missing errors stay untouched on read-only FILE_OPEN_IF, while
+  // unexpected !NT_SUCCESS Information values are clamped to 0.
   ASSERT_TRUE(DokanCoreNormalizeCreateReply(DOKAN_CORE_STATUS_NOT_A_DIRECTORY,
                                             7u, true, DOKAN_CORE_FILE_OPEN_IF,
                                             false, &st, &info));
   EXPECT_EQ(st, DOKAN_CORE_STATUS_NOT_A_DIRECTORY);
-  EXPECT_EQ(info, 7u);
+  EXPECT_EQ(info, 0u);
 
   ASSERT_TRUE(DokanCoreNormalizeCreateReply(DOKAN_CORE_STATUS_ACCESS_DENIED, 3u,
                                             true, DOKAN_CORE_FILE_OPEN_IF,
                                             false, &st, &info));
   EXPECT_EQ(st, DOKAN_CORE_STATUS_ACCESS_DENIED);
-  EXPECT_EQ(info, 3u);
+  EXPECT_EQ(info, 0u);
+
+  // !NT_SUCCESS preserves FILE_EXISTS only on STATUS_OBJECT_NAME_COLLISION and
+  // FILE_DOES_NOT_EXIST on all other failure statuses (matching
+  // dokan/create.c).
+  ASSERT_TRUE(DokanCoreNormalizeCreateReply(
+      DOKAN_CORE_STATUS_OBJECT_NAME_COLLISION, DOKAN_CORE_FILE_EXISTS, false,
+      DOKAN_CORE_FILE_CREATE, false, &st, &info));
+  EXPECT_EQ(st, DOKAN_CORE_STATUS_OBJECT_NAME_COLLISION);
+  EXPECT_EQ(info, DOKAN_CORE_FILE_EXISTS);
+
+  ASSERT_TRUE(DokanCoreNormalizeCreateReply(
+      DOKAN_CORE_STATUS_OBJECT_NAME_COLLISION, DOKAN_CORE_FILE_DOES_NOT_EXIST,
+      false, DOKAN_CORE_FILE_CREATE, false, &st, &info));
+  EXPECT_EQ(st, DOKAN_CORE_STATUS_OBJECT_NAME_COLLISION);
+  EXPECT_EQ(info, 0u);
+
+  ASSERT_TRUE(DokanCoreNormalizeCreateReply(
+      DOKAN_CORE_STATUS_ACCESS_DENIED, DOKAN_CORE_FILE_EXISTS, false,
+      DOKAN_CORE_FILE_OPEN, false, &st, &info));
+  EXPECT_EQ(st, DOKAN_CORE_STATUS_ACCESS_DENIED);
+  EXPECT_EQ(info, 0u);
+
+  ASSERT_TRUE(DokanCoreNormalizeCreateReply(
+      DOKAN_CORE_STATUS_OBJECT_NAME_NOT_FOUND, DOKAN_CORE_FILE_DOES_NOT_EXIST,
+      true, DOKAN_CORE_FILE_OPEN_IF, false, &st, &info));
+  EXPECT_EQ(st, DOKAN_CORE_STATUS_MEDIA_WRITE_PROTECTED);
+  EXPECT_EQ(info, DOKAN_CORE_FILE_DOES_NOT_EXIST);
+
+  // Literal per-disposition STATUS_SUCCESS rows (independent of the truth-table
+  // oracle) pinning every allowed Information value and one rejected value.
+  struct PinnedSuccessRow {
+    uint32_t disp;
+    uint64_t info;
+    bool ok;
+  };
+  constexpr PinnedSuccessRow kPinnedSuccess[] = {
+      {DOKAN_CORE_FILE_OPEN, DOKAN_CORE_FILE_OPENED, true},
+      {DOKAN_CORE_FILE_OPEN, DOKAN_CORE_FILE_CREATED, false},
+      {DOKAN_CORE_FILE_CREATE, DOKAN_CORE_FILE_CREATED, true},
+      {DOKAN_CORE_FILE_CREATE, DOKAN_CORE_FILE_OPENED, false},
+      {DOKAN_CORE_FILE_OPEN_IF, DOKAN_CORE_FILE_OPENED, true},
+      {DOKAN_CORE_FILE_OPEN_IF, DOKAN_CORE_FILE_CREATED, true},
+      {DOKAN_CORE_FILE_OPEN_IF, DOKAN_CORE_FILE_OVERWRITTEN, false},
+      {DOKAN_CORE_FILE_OVERWRITE, DOKAN_CORE_FILE_OVERWRITTEN, true},
+      {DOKAN_CORE_FILE_OVERWRITE, DOKAN_CORE_FILE_CREATED, false},
+      {DOKAN_CORE_FILE_OVERWRITE_IF, DOKAN_CORE_FILE_OVERWRITTEN, true},
+      {DOKAN_CORE_FILE_OVERWRITE_IF, DOKAN_CORE_FILE_CREATED, true},
+      {DOKAN_CORE_FILE_OVERWRITE_IF, DOKAN_CORE_FILE_SUPERSEDED, false},
+      {DOKAN_CORE_FILE_SUPERSEDE, DOKAN_CORE_FILE_SUPERSEDED, true},
+      {DOKAN_CORE_FILE_SUPERSEDE, DOKAN_CORE_FILE_CREATED, true},
+      {DOKAN_CORE_FILE_SUPERSEDE, DOKAN_CORE_FILE_OVERWRITTEN, false},
+  };
+  for (const PinnedSuccessRow &row : kPinnedSuccess) {
+    ASSERT_TRUE(DokanCoreNormalizeCreateReply(DOKAN_CORE_STATUS_SUCCESS,
+                                              row.info, false, row.disp, false,
+                                              &st, &info));
+    EXPECT_EQ(st, row.ok ? DOKAN_CORE_STATUS_SUCCESS
+                         : DOKAN_CORE_STATUS_INVALID_PARAMETER);
+    EXPECT_EQ(info, row.ok ? row.info : 0u);
+  }
+
+  // Read-only FILE_OPEN_IF is downgraded to FILE_OPEN at dispatch, so
+  // FILE_OPENED succeeds and FILE_CREATED is rejected.
+  ASSERT_TRUE(DokanCoreNormalizeCreateReply(
+      DOKAN_CORE_STATUS_SUCCESS, DOKAN_CORE_FILE_OPENED, true,
+      DOKAN_CORE_FILE_OPEN_IF, false, &st, &info));
+  EXPECT_EQ(st, DOKAN_CORE_STATUS_SUCCESS);
+  EXPECT_EQ(info, DOKAN_CORE_FILE_OPENED);
+
+  ASSERT_TRUE(DokanCoreNormalizeCreateReply(
+      DOKAN_CORE_STATUS_SUCCESS, DOKAN_CORE_FILE_CREATED, true,
+      DOKAN_CORE_FILE_OPEN_IF, false, &st, &info));
+  EXPECT_EQ(st, DOKAN_CORE_STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(info, 0u);
+
+  // SL_OPEN_TARGET_DIRECTORY accepts only FILE_EXISTS and FILE_DOES_NOT_EXIST
+  // on STATUS_SUCCESS (and rejects out-of-range dispositions).
+  ASSERT_TRUE(DokanCoreNormalizeCreateReply(
+      DOKAN_CORE_STATUS_SUCCESS, DOKAN_CORE_FILE_EXISTS, false,
+      DOKAN_CORE_FILE_OPEN, true, &st, &info));
+  EXPECT_EQ(st, DOKAN_CORE_STATUS_SUCCESS);
+  EXPECT_EQ(info, DOKAN_CORE_FILE_EXISTS);
+
+  ASSERT_TRUE(DokanCoreNormalizeCreateReply(
+      DOKAN_CORE_STATUS_SUCCESS, DOKAN_CORE_FILE_DOES_NOT_EXIST, true,
+      DOKAN_CORE_FILE_OPEN_IF, true, &st, &info));
+  EXPECT_EQ(st, DOKAN_CORE_STATUS_SUCCESS);
+  EXPECT_EQ(info, DOKAN_CORE_FILE_DOES_NOT_EXIST);
+
+  ASSERT_TRUE(DokanCoreNormalizeCreateReply(
+      DOKAN_CORE_STATUS_SUCCESS, DOKAN_CORE_FILE_OPENED, false,
+      DOKAN_CORE_FILE_OPEN, true, &st, &info));
+  EXPECT_EQ(st, DOKAN_CORE_STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(info, 0u);
+
+  ASSERT_TRUE(DokanCoreNormalizeCreateReply(DOKAN_CORE_STATUS_SUCCESS,
+                                            DOKAN_CORE_FILE_EXISTS, false,
+                                            0x101u, true, &st, &info));
+  EXPECT_EQ(st, DOKAN_CORE_STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(info, 0u);
+
+  // High 32 bits set on reply_info are rejected without truncation.
+  ASSERT_TRUE(DokanCoreNormalizeCreateReply(
+      DOKAN_CORE_STATUS_SUCCESS, 0x100000001ull, false, DOKAN_CORE_FILE_OPEN,
+      false, &st, &info));
+  EXPECT_EQ(st, DOKAN_CORE_STATUS_INVALID_PARAMETER);
+  EXPECT_EQ(info, 0u);
 
   // SL_OPEN_TARGET_DIRECTORY does not rewrite OBJECT_NAME_NOT_FOUND.
   ASSERT_TRUE(DokanCoreNormalizeCreateReply(
       DOKAN_CORE_STATUS_OBJECT_NAME_NOT_FOUND, 0u, true,
       DOKAN_CORE_FILE_OPEN_IF, true, &st, &info));
   EXPECT_EQ(st, DOKAN_CORE_STATUS_OBJECT_NAME_NOT_FOUND);
+  EXPECT_EQ(info, 0u);
 
-  // Non-zero NT_SUCCESS status normalizes to INVALID_PARAMETER with info=0.
+  // Non-zero NT_SUCCESS status normalizes to INVALID_PARAMETER with info=0,
+  // even when reply_info is FILE_DOES_NOT_EXIST.
   ASSERT_TRUE(DokanCoreNormalizeCreateReply(
-      0x00000103u, 1u, false, DOKAN_CORE_FILE_OPEN, false, &st, &info));
+      0x00000103u, DOKAN_CORE_FILE_DOES_NOT_EXIST, false, DOKAN_CORE_FILE_OPEN,
+      false, &st, &info));
   EXPECT_EQ(st, DOKAN_CORE_STATUS_INVALID_PARAMETER);
   EXPECT_EQ(info, 0u);
 }
@@ -301,6 +512,7 @@ TEST(CreateRulesTest, NormalizeCreateReplyNullOutputsAndTruthTable) {
   constexpr uint32_t kStatusPending = 0x00000103u;
   constexpr uint32_t kStatusReparse = 0x00000104u;
   constexpr uint32_t kStatusOplockBreakInProgress = 0x00000108u;
+  constexpr uint32_t kStatusMaxSuccess = 0x7FFFFFFFu;
   constexpr uint32_t kStatusBufferOverflow = 0x80000005u;
   constexpr uint32_t kStatusAccessDenied = 0xC0000022u;
   constexpr uint32_t kStatusObjectPathNotFound = 0xC000003Au;
@@ -311,19 +523,79 @@ TEST(CreateRulesTest, NormalizeCreateReplyNullOutputsAndTruthTable) {
       kStatusPending,
       kStatusReparse,
       kStatusOplockBreakInProgress,
+      kStatusMaxSuccess,
       kStatusBufferOverflow,
       kStatusAccessDenied,
       DOKAN_CORE_STATUS_OBJECT_NAME_NOT_FOUND,
+      DOKAN_CORE_STATUS_OBJECT_NAME_COLLISION,
       kStatusObjectPathNotFound,
       kStatusFileIsADirectory,
       DOKAN_CORE_STATUS_NOT_A_DIRECTORY,
+      DOKAN_CORE_STATUS_MEDIA_WRITE_PROTECTED,
+  };
+  constexpr uint32_t kDispositions[] = {
+      DOKAN_CORE_FILE_SUPERSEDE,
+      DOKAN_CORE_FILE_OPEN,
+      DOKAN_CORE_FILE_CREATE,
+      DOKAN_CORE_FILE_OPEN_IF,
+      DOKAN_CORE_FILE_OVERWRITE,
+      DOKAN_CORE_FILE_OVERWRITE_IF,
+      6u,
+      0xFFu,
+      0x101u,
   };
 
   for (bool is_read_only : {false, true}) {
-    for (uint32_t disp : kAllDispositions) {
+    for (uint32_t disp : kDispositions) {
       for (uint32_t st : kStatuses) {
-        CheckNormalizeReplyCase(is_read_only, disp, false, st);
-        CheckNormalizeReplyCase(is_read_only, disp, true, st);
+        CheckNormalizeReplyAllInfos(is_read_only, disp, st);
+      }
+    }
+  }
+}
+
+TEST(CreateRulesTest, ValidateCreateReplyDirectoryTruthTable) {
+  // Include unrelated option bits and packed disposition bytes in bits 24..31
+  // (0 == FILE_SUPERSEDE and FILE_OVERWRITE) to confirm only
+  // FILE_DIRECTORY_FILE and FILE_NON_DIRECTORY_FILE are read from
+  // create_options, while effective_disposition is taken from its own argument.
+  constexpr uint32_t kBaseOptions[] = {
+      0u,
+      (DOKAN_CORE_FILE_OVERWRITE << 24u) | 0x00000020u |
+          DOKAN_CORE_FILE_DELETE_ON_CLOSE,
+  };
+  constexpr uint32_t kDispositions[] = {
+      DOKAN_CORE_FILE_SUPERSEDE,
+      DOKAN_CORE_FILE_OPEN,
+      DOKAN_CORE_FILE_CREATE,
+      DOKAN_CORE_FILE_OPEN_IF,
+      DOKAN_CORE_FILE_OVERWRITE,
+      DOKAN_CORE_FILE_OVERWRITE_IF,
+      6u,
+      0xFFu,
+      0x101u,
+  };
+  for (uint32_t base : kBaseOptions) {
+    for (uint32_t disp : kDispositions) {
+      for (uint32_t mask = 0u; mask < 64u; ++mask) {
+        const bool want_dir = (mask & (1u << 0)) != 0u;
+        const bool want_non_dir = (mask & (1u << 1)) != 0u;
+        const bool open_target_dir = (mask & (1u << 2)) != 0u;
+        const bool fcb_is_dir = (mask & (1u << 3)) != 0u;
+        const bool fcb_known_file = (mask & (1u << 4)) != 0u;
+        const bool reply_is_dir = (mask & (1u << 5)) != 0u;
+        const uint32_t opts =
+            base | (want_dir ? DOKAN_CORE_FILE_DIRECTORY_FILE : 0u) |
+            (want_non_dir ? DOKAN_CORE_FILE_NON_DIRECTORY_FILE : 0u);
+        SCOPED_TRACE(::testing::Message()
+                     << "base=0x" << std::hex << base << " disp=0x" << disp
+                     << " mask=0x" << mask);
+        EXPECT_EQ(DokanCoreValidateCreateReplyDirectory(
+                      opts, disp, open_target_dir, fcb_is_dir, fcb_known_file,
+                      reply_is_dir),
+                  ExpectedCreateReplyDirectoryValid(
+                      disp, want_dir, want_non_dir, open_target_dir, fcb_is_dir,
+                      fcb_known_file, reply_is_dir));
       }
     }
   }

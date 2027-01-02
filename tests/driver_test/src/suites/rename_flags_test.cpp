@@ -502,14 +502,25 @@ bool HandleRawRenameCreate(RawRenamePumpState *st, const uint8_t *buf,
       ev->Operation.Create.SecurityContext.DesiredAccess;
   const bool is_self = (ev->ProcessId == st->self_pid);
   const bool wants_delete = is_self && (desired & DELETE) != 0u;
-  const bool is_dir =
-      (ev->Operation.Create.CreateOptions & FILE_DIRECTORY_FILE) != 0u;
+  std::wstring name;
+  const bool has_name =
+      ExtractRawRenameCreatePath(buf, bytes_received, ev, &name);
+  const ULONG create_opts = ev->Operation.Create.CreateOptions;
+  // Always report the volume root as a directory so a background open without
+  // FILE_DIRECTORY_FILE cannot leave the root FCB open as a regular file.
+  const bool is_root = has_name && (name.empty() || name == L"\\");
+  if (is_root && (create_opts & FILE_NON_DIRECTORY_FILE) != 0u) {
+    EVENT_INFORMATION *reply = reply_buf->Reset(ev->SerialNumber, 0u);
+    reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+    reply->Status = STATUS_FILE_IS_A_DIRECTORY;
+    return true;
+  }
+  const bool is_dir = is_root || (create_opts & FILE_DIRECTORY_FILE) != 0u;
   ULONG64 ctx = kDefaultContext;
   if (wants_delete) {
     ctx = is_dir ? kRootRenameTargetContext : kRenameTargetContext;
   }
-  std::wstring name;
-  if (ExtractRawRenameCreatePath(buf, bytes_received, ev, &name)) {
+  if (has_name) {
     std::lock_guard<std::mutex> lock(st->mu);
     const bool is_src =
         !st->tracked_src_path.empty() &&
