@@ -67,6 +67,9 @@ constexpr DWORD kBlockSize = 4096u;
 
 constexpr UCHAR kIrpMjCreate = 0x00;
 constexpr UCHAR kIrpMjClose = 0x02;
+constexpr UCHAR kIrpMjLockControl = 0x11;
+constexpr UCHAR kIrpMnLock = 0x01;
+constexpr UCHAR kIrpMnUnlockSingle = 0x02;
 constexpr UCHAR kIrpMjCleanup = 0x12;
 
 bool AllBytesEqual(const std::vector<uint8_t> &buf, uint8_t value) noexcept {
@@ -4295,6 +4298,894 @@ TEST(PagingAndFcbLockSuite, UserModeLocksEnforcePreChecksAndOplockPolicy) {
 
   fs->ClearHooks();
   ASSERT_TRUE(mount.Unmount(timeout_ms, &error)) << error;
+}
+
+struct PendingNtLock {
+  fstest::nt::IoStatusBlock iosb{};
+  fstest::core::UniqueHandle event;
+  bool pending = false;
+
+  PendingNtLock()
+      : event(::CreateEventW(nullptr, /*bManualReset=*/TRUE,
+                             /*bInitialState=*/FALSE, nullptr)) {}
+  bool valid() const noexcept { return event.valid(); }
+};
+
+// RAII guard for an async NtLockFile whose handle may be closed before the IRP
+// completes. If `cancel_handle` is still valid on unwind, issues CancelIoEx
+// before waiting; abandons the heap IoStatusBlock on timeout to avoid UAF.
+struct PendingNtLockGuard {
+  std::unique_ptr<PendingNtLock> state;
+  HANDLE cancel_handle = INVALID_HANDLE_VALUE;
+  DWORD drain_timeout_ms = 0;
+
+  explicit PendingNtLockGuard(DWORD timeout_ms)
+      : state(std::make_unique<PendingNtLock>()),
+        drain_timeout_ms(timeout_ms) {}
+  ~PendingNtLockGuard() { DrainOrAbandon(); }
+
+  PendingNtLockGuard(const PendingNtLockGuard &) = delete;
+  PendingNtLockGuard &operator=(const PendingNtLockGuard &) = delete;
+
+  bool WaitAndDisarm(DWORD timeout_ms, NTSTATUS *status_out,
+                     ULONG_PTR *info_out = nullptr) noexcept {
+    if (state == nullptr || !state->pending || !state->valid()) {
+      return false;
+    }
+    if (::WaitForSingleObject(state->event.get(), timeout_ms) !=
+        WAIT_OBJECT_0) {
+      return false;
+    }
+    if (state->iosb.status == STATUS_PENDING) {
+      return false;
+    }
+    state->pending = false;
+    if (status_out != nullptr) {
+      *status_out = state->iosb.status;
+    }
+    if (info_out != nullptr) {
+      *info_out = state->iosb.information;
+    }
+    return true;
+  }
+
+  void DrainOrAbandon() noexcept {
+    if (state == nullptr || !state->pending) {
+      return;
+    }
+    if (cancel_handle != INVALID_HANDLE_VALUE && cancel_handle != nullptr) {
+      static_cast<void>(::CancelIoEx(cancel_handle, nullptr));
+    }
+    if (state->valid() &&
+        ::WaitForSingleObject(state->event.get(), drain_timeout_ms) ==
+            WAIT_OBJECT_0 &&
+        state->iosb.status != STATUS_PENDING) {
+      state->pending = false;
+      return;
+    }
+    MarkHarnessLeaked();
+    RecordFatalTeardownFailure();
+    static_cast<void>(state.release());
+  }
+};
+
+struct RawUserLockPeerRecord {
+  ULONG64 context = 0;
+  uint32_t lock_count = 0;
+  uint32_t cleanup_count = 0;
+  ULONG64 lock_serial = 0;
+  ULONG64 cleanup_serial = 0;
+  uint64_t lock_pull_seq = 0;
+  uint64_t cleanup_pull_seq = 0;
+  bool lock_after_cleanup = false;
+};
+
+struct RawUserLockPumpState {
+  fstest::core::UniqueHandle disk;
+  fstest::core::UniqueHandle pump_ready;
+  fstest::core::UniqueHandle held_lock_ready;
+  std::atomic<bool> stop{false};
+  std::atomic<NTSTATUS> last_status{STATUS_SUCCESS};
+  std::atomic<bool> last_timed_out{false};
+  std::atomic<NTSTATUS> reply_error{STATUS_SUCCESS};
+  std::atomic<bool> reply_timed_out{false};
+
+  std::atomic<NTSTATUS> next_lock_status{STATUS_SUCCESS};
+  std::atomic<NTSTATUS> next_unlock_status{STATUS_SUCCESS};
+  std::atomic<ULONG> next_lock_inline_len{0u};
+  std::atomic<uint32_t> injected_locks{0u};
+  std::atomic<uint32_t> injected_unlocks{0u};
+
+  // When true, the pump leaves the next tracked IRP_MN_LOCK unanswered, stores
+  // its serial in held_lock_serial, signals held_lock_ready, and keeps pulling.
+  std::atomic<bool> hold_next_lock{false};
+  std::atomic<ULONG64> held_lock_serial{0u};
+
+  DWORD self_pid = 0;
+  DWORD timeout_ms = 0;
+  std::wstring isolated_prefix_key;
+
+  std::mutex mu;
+  std::wstring tracked_key;
+  bool track_only_complete_if_oplocked = false;
+  ULONG64 next_context = 0x1000u;
+  uint64_t pull_seq = 0;
+  RawUserLockPeerRecord current_peer{};
+
+  void BeginTracking(std::wstring_view key, bool only_complete_if_oplocked) {
+    std::lock_guard<std::mutex> guard(mu);
+    tracked_key = ControllableFs::NormalizeKey(key);
+    track_only_complete_if_oplocked = only_complete_if_oplocked;
+    current_peer = RawUserLockPeerRecord{};
+  }
+
+  RawUserLockPeerRecord SnapshotPeer() {
+    std::lock_guard<std::mutex> guard(mu);
+    return current_peer;
+  }
+};
+
+struct HeldLockReplyGuard {
+  HANDLE disk = INVALID_HANDLE_VALUE;
+  RawUserLockPumpState *st = nullptr;
+  DWORD timeout_ms = 0;
+  bool armed = true;
+
+  ~HeldLockReplyGuard() {
+    if (st != nullptr) {
+      st->hold_next_lock.store(false, std::memory_order_release);
+    }
+    if (!armed || st == nullptr || disk == INVALID_HANDLE_VALUE ||
+        disk == nullptr) {
+      return;
+    }
+    const ULONG64 serial = st->held_lock_serial.load(std::memory_order_acquire);
+    if (serial != 0u) {
+      EVENT_INFORMATION reply{};
+      reply.Length = sizeof(reply);
+      reply.Flags = DOKAN_EVENT_INFO_NO_PULL;
+      reply.SerialNumber = serial;
+      reply.Status = STATUS_CANCELLED;
+      static_cast<void>(SendFsctlBounded(disk, FSCTL_EVENT_PROCESS_N_PULL,
+                                         &reply, sizeof(reply), nullptr, 0,
+                                         timeout_ms));
+    }
+  }
+};
+
+bool SendRawUserLockReply(HANDLE disk, EVENT_INFORMATION reply,
+                          DWORD timeout_ms, RawUserLockPumpState *st) {
+  reply.Flags |= DOKAN_EVENT_INFO_NO_PULL;
+  EVENT_CONTEXT orphan_out{};
+  const bool needs_orphan_buf =
+      (reply.Flags & DOKAN_EVENT_INFO_CREATE_REPLY) != 0u &&
+      fstest::nt::NtSuccess(reply.Status);
+  const FsctlOutcome out = SendFsctlBounded(
+      disk, FSCTL_EVENT_PROCESS_N_PULL, &reply, sizeof(reply),
+      needs_orphan_buf ? &orphan_out : nullptr,
+      needs_orphan_buf ? DOKAN_EVENT_CONTEXT_V3_0_SIZE : 0u, timeout_ms);
+  if (out.succeeded_strict()) {
+    return true;
+  }
+  if (!st->stop.load(std::memory_order_acquire)) {
+    if (out.timed_out) {
+      st->reply_timed_out.store(true, std::memory_order_release);
+    }
+    st->reply_error.store(out.status, std::memory_order_release);
+  }
+  return false;
+}
+
+void FillRawUserLockCreateReply(const EVENT_CONTEXT *ev, ULONG ev_len,
+                                RawUserLockPumpState *st,
+                                EVENT_INFORMATION *reply) {
+  constexpr ULONG64 kDefaultContext = 1u;
+  constexpr ACCESS_MASK kRwAccess = FILE_READ_DATA | FILE_WRITE_DATA;
+  reply->Flags = DOKAN_EVENT_INFO_CREATE_REPLY;
+
+  std::wstring key;
+  const bool has_key = ExtractCreateEventKey(ev, ev_len, &key);
+  const bool in_isolated = has_key && !st->isolated_prefix_key.empty() &&
+                           key.compare(0, st->isolated_prefix_key.size(),
+                                       st->isolated_prefix_key) == 0;
+  // Reject external-process opens on isolated test files so background scanners
+  // do not interfere with exclusive R|W oplock grants.
+  if (in_isolated && ev->ProcessId != st->self_pid) {
+    reply->Status = STATUS_ACCESS_DENIED;
+    reply->Context = 0;
+    return;
+  }
+
+  const ULONG create_opts = ev->Operation.Create.CreateOptions;
+  const ACCESS_MASK desired =
+      ev->Operation.Create.SecurityContext.DesiredAccess;
+  const bool is_self_rw =
+      ev->ProcessId == st->self_pid && (desired & kRwAccess) == kRwAccess &&
+      (create_opts & fstest::nt::kFileOpenForBackupIntent) == 0u;
+  const bool has_complete_if_oplocked =
+      (create_opts & fstest::nt::kFileCompleteIfOplocked) != 0u;
+
+  ULONG64 assigned_ctx = kDefaultContext;
+  if (is_self_rw && has_key) {
+    std::lock_guard<std::mutex> guard(st->mu);
+    const bool matches_mode =
+        (has_complete_if_oplocked == st->track_only_complete_if_oplocked);
+    if (key == st->tracked_key && matches_mode &&
+        st->current_peer.context == 0) {
+      assigned_ctx = st->next_context++;
+      st->current_peer = RawUserLockPeerRecord{};
+      st->current_peer.context = assigned_ctx;
+    }
+  }
+  reply->Context = assigned_ctx;
+  reply->Status = STATUS_SUCCESS;
+  reply->Operation.Create.Information =
+      static_cast<ULONG>(fstest::nt::kFileOpened);
+}
+
+void ApplyOptionalLockInlinePayload(const RawUserLockPumpState *st,
+                                    EVENT_INFORMATION *reply) {
+  const ULONG inline_len =
+      st->next_lock_inline_len.load(std::memory_order_acquire);
+  if (inline_len > 0u && inline_len <= sizeof(reply->Buffer)) {
+    reply->BufferLength = inline_len;
+    std::memset(reinterpret_cast<uint8_t *>(reply) +
+                    offsetof(EVENT_INFORMATION, Buffer),
+                0x5A, inline_len);
+  }
+}
+
+bool RecordRawUserLockPeerEvent(const EVENT_CONTEXT *ev,
+                                RawUserLockPumpState *st) {
+  std::lock_guard<std::mutex> guard(st->mu);
+  const uint64_t seq = ++st->pull_seq;
+  if (ev->Context == 0u || ev->Context != st->current_peer.context) {
+    return false;
+  }
+  if (ev->MajorFunction == kIrpMjLockControl &&
+      ev->MinorFunction == kIrpMnLock) {
+    ++st->current_peer.lock_count;
+    st->current_peer.lock_serial = ev->SerialNumber;
+    st->current_peer.lock_pull_seq = seq;
+    if (st->current_peer.cleanup_count > 0u) {
+      st->current_peer.lock_after_cleanup = true;
+    }
+  } else if (ev->MajorFunction == kIrpMjCleanup) {
+    ++st->current_peer.cleanup_count;
+    st->current_peer.cleanup_serial = ev->SerialNumber;
+    st->current_peer.cleanup_pull_seq = seq;
+  }
+  return true;
+}
+
+// Returns false when the tracked IRP_MN_LOCK is intentionally held open for the
+// caller to reply to later.
+bool FillRawUserLockControlReply(const EVENT_CONTEXT *ev, bool is_tracked,
+                                 RawUserLockPumpState *st,
+                                 EVENT_INFORMATION *reply) {
+  if (is_tracked && ev->MinorFunction == kIrpMnLock) {
+    if (st->hold_next_lock.exchange(false, std::memory_order_acq_rel)) {
+      st->held_lock_serial.store(ev->SerialNumber, std::memory_order_release);
+      ::SetEvent(st->held_lock_ready.get());
+      return false;
+    }
+    reply->Status = st->next_lock_status.load(std::memory_order_acquire);
+    ApplyOptionalLockInlinePayload(st, reply);
+    st->injected_locks.fetch_add(1u, std::memory_order_acq_rel);
+    return true;
+  }
+  if (is_tracked && ev->MinorFunction == kIrpMnUnlockSingle) {
+    reply->Status = st->next_unlock_status.load(std::memory_order_acquire);
+    ApplyOptionalLockInlinePayload(st, reply);
+    st->injected_unlocks.fetch_add(1u, std::memory_order_acq_rel);
+    return true;
+  }
+  reply->Status = STATUS_SUCCESS;
+  return true;
+}
+
+bool HandleRawUserLockEvent(const EVENT_CONTEXT *ev, ULONG ev_len,
+                            RawUserLockPumpState *st) {
+  if (ev->SerialNumber == 0u || ev->MajorFunction == kIrpMjClose ||
+      ev->MajorFunction == DOKAN_IRP_ORPHAN_CREATE) {
+    return true;
+  }
+
+  EVENT_INFORMATION reply{};
+  reply.Length = sizeof(reply);
+  reply.SerialNumber = ev->SerialNumber;
+
+  if (ev->MajorFunction == kIrpMjCreate) {
+    FillRawUserLockCreateReply(ev, ev_len, st, &reply);
+    return SendRawUserLockReply(st->disk.get(), reply, st->timeout_ms, st);
+  }
+
+  const bool is_tracked = RecordRawUserLockPeerEvent(ev, st);
+  if (ev->MajorFunction == kIrpMjLockControl) {
+    if (!FillRawUserLockControlReply(ev, is_tracked, st, &reply)) {
+      return true;
+    }
+  } else if (ev->MajorFunction == kIrpMjCleanup) {
+    reply.Status = STATUS_SUCCESS;
+  } else {
+    reply.Status = STATUS_NOT_IMPLEMENTED;
+  }
+
+  return SendRawUserLockReply(st->disk.get(), reply, st->timeout_ms, st);
+}
+
+void RunRawUserLockPump(const std::shared_ptr<RawUserLockPumpState> &st) {
+  std::vector<uint8_t> out_buf(EVENT_CONTEXT_MAX_SIZE, 0u);
+  std::vector<uint64_t> aligned_words;
+  ::SetEvent(st->pump_ready.get());
+  while (!st->stop.load(std::memory_order_acquire)) {
+    const FsctlOutcome res = SendFsctlBounded(
+        st->disk.get(), FSCTL_EVENT_PROCESS_N_PULL, nullptr, 0u, out_buf.data(),
+        static_cast<ULONG>(out_buf.size()), st->timeout_ms);
+    if (!res.ok()) {
+      if (!st->stop.load(std::memory_order_acquire)) {
+        st->last_status.store(res.status, std::memory_order_release);
+        st->last_timed_out.store(res.timed_out, std::memory_order_release);
+      }
+      return;
+    }
+    size_t off = 0;
+    const size_t total = static_cast<size_t>(res.information);
+    while (off < total && total - off >= sizeof(EVENT_CONTEXT)) {
+      ULONG ev_len = 0;
+      std::memcpy(&ev_len,
+                  out_buf.data() + off + offsetof(EVENT_CONTEXT, Length),
+                  sizeof(ev_len));
+      if (ev_len < sizeof(EVENT_CONTEXT) || ev_len > total - off) {
+        break;
+      }
+      aligned_words.resize((static_cast<size_t>(ev_len) + 7u) / 8u);
+      std::memcpy(aligned_words.data(), out_buf.data() + off, ev_len);
+      const auto *ev =
+          reinterpret_cast<const EVENT_CONTEXT *>(aligned_words.data());
+      if (!HandleRawUserLockEvent(ev, ev_len, st.get())) {
+        return;
+      }
+      off += ev_len;
+    }
+  }
+}
+
+void StartRawUserLockSession(DWORD timeout_ms, std::wstring_view isolated_key,
+                             MountSlot *slot, RawDriverSession *session,
+                             std::shared_ptr<RawUserLockPumpState> *st_out,
+                             ScopedWorker *pump, std::wstring *nt_prefix_out) {
+  std::string error;
+  ASSERT_TRUE(session->Start(slot->mount_point(),
+                             DOKAN_EVENT_FILELOCK_USER_MODE,
+                             /*gc_interval_ms=*/2000, timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(session->OpenDiskDevice(&error)) << error;
+
+  // Give the blocking pull thread its own overlapped disk-device handle so the
+  // main thread can submit held-lock replies and release without sharing it.
+  const std::wstring disk_nt =
+      KernelDeviceToNtPath(session->info().device_name);
+  auto opened_disk = OpenNtObject(disk_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  /*create_options=*/0);
+  ASSERT_TRUE(opened_disk.ok())
+      << fstest::core::FormatNtStatus(opened_disk.status);
+
+  auto st = std::make_shared<RawUserLockPumpState>();
+  st->disk = std::move(*opened_disk.value);
+  st->pump_ready.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  st->held_lock_ready.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  st->self_pid = ::GetCurrentProcessId();
+  st->timeout_ms = timeout_ms;
+  st->isolated_prefix_key = std::wstring(isolated_key);
+  ASSERT_TRUE(st->pump_ready.valid() && st->held_lock_ready.valid());
+
+  // Arm Vcb->HasEventWait before opening files on the volume.
+  EVENT_INFORMATION arm{};
+  arm.Length = sizeof(arm);
+  arm.Flags = DOKAN_EVENT_INFO_NONBLOCKING;
+  ASSERT_TRUE(SendFsctlBounded(session->disk_handle(),
+                               FSCTL_EVENT_PROCESS_N_PULL, &arm, sizeof(arm),
+                               nullptr, 0u, timeout_ms)
+                  .ok());
+
+  ASSERT_TRUE(pump->Start([st] { RunRawUserLockPump(st); }));
+  if (::WaitForSingleObject(st->pump_ready.get(), timeout_ms) !=
+      WAIT_OBJECT_0) {
+    // Release before returning so the caller's ~ScopedWorker() does not wait on
+    // a blocking pull before ~RawDriverSession() runs.
+    st->stop.store(true, std::memory_order_release);
+    static_cast<void>(session->Release(timeout_ms));
+    FAIL() << "Raw user-mode lock pump did not signal ready before timeout";
+  }
+  *nt_prefix_out = L"\\??\\" + std::wstring(1, slot->drive_letter()) + L":\\";
+  *st_out = std::move(st);
+}
+
+void AssertRawUserLockPumpHealthy(const RawUserLockPumpState &st) {
+  EXPECT_FALSE(st.last_timed_out.load(std::memory_order_acquire));
+  EXPECT_EQ(st.last_status.load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             st.last_status.load(std::memory_order_acquire));
+  EXPECT_FALSE(st.reply_timed_out.load(std::memory_order_acquire));
+  EXPECT_EQ(st.reply_error.load(std::memory_order_acquire), STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(
+             st.reply_error.load(std::memory_order_acquire));
+}
+
+FsctlOutcome AckRawOplockToNone(HANDLE holder, DWORD timeout_ms) {
+  REQUEST_OPLOCK_INPUT_BUFFER in_buf{};
+  in_buf.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+  in_buf.StructureLength = sizeof(in_buf);
+  in_buf.RequestedOplockLevel = 0;
+  in_buf.Flags = REQUEST_OPLOCK_INPUT_FLAG_ACK;
+  REQUEST_OPLOCK_OUTPUT_BUFFER out_buf{};
+  return SendFsctlBounded(holder, FSCTL_REQUEST_OPLOCK, &in_buf,
+                          static_cast<ULONG>(sizeof(in_buf)), &out_buf,
+                          static_cast<ULONG>(sizeof(out_buf)), timeout_ms);
+}
+
+void OpenRawRwOplockBreakAndParkLock(const std::wstring &nt_path,
+                                     std::wstring_view key,
+                                     RawUserLockPumpState *st, DWORD timeout_ms,
+                                     fstest::core::UniqueHandle *holder_out,
+                                     AsyncRequestGuard *break_guard,
+                                     fstest::core::UniqueHandle *peer_out,
+                                     PendingNtLockGuard *lock_guard) {
+  st->BeginTracking(key, /*only_complete_if_oplocked=*/true);
+
+  auto holder = OpenNtObject(
+      nt_path,
+      FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      kShareAll, FILE_NON_DIRECTORY_FILE);
+  ASSERT_TRUE(holder.ok()) << fstest::core::FormatNtStatus(holder.status);
+  *holder_out = std::move(*holder.value);
+
+  ASSERT_TRUE(StartPendingOplockRequest(
+      holder_out->get(), OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE,
+      break_guard));
+
+  auto peer = OpenNtObject(
+      nt_path, FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES,
+      kShareAll, FILE_NON_DIRECTORY_FILE | fstest::nt::kFileCompleteIfOplocked);
+  ASSERT_TRUE(peer.ok()) << fstest::core::FormatNtStatus(peer.status);
+  *peer_out = std::move(*peer.value);
+  ASSERT_NE(st->SnapshotPeer().context, 0u);
+
+  DWORD break_err = ERROR_SUCCESS;
+  DWORD break_bytes = 0;
+  ASSERT_TRUE(WaitOverlappedError(holder_out->get(), break_guard->req.get(),
+                                  timeout_ms, &break_err, &break_bytes));
+  ASSERT_EQ(break_err, static_cast<DWORD>(ERROR_SUCCESS))
+      << fstest::core::FormatWin32Error(break_err);
+  ASSERT_GE(break_bytes, sizeof(REQUEST_OPLOCK_OUTPUT_BUFFER));
+  REQUEST_OPLOCK_OUTPUT_BUFFER break_out{};
+  std::memcpy(&break_out, break_guard->req->buf.ptr, sizeof(break_out));
+  ASSERT_NE(break_out.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED, 0u);
+
+  LARGE_INTEGER off{};
+  LARGE_INTEGER len{};
+  len.QuadPart = 64;
+  lock_guard->state->iosb.status = STATUS_PENDING;
+  lock_guard->state->iosb.information = 0x1234u;
+  const NTSTATUS lock_st = fstest::core::Ntdll().NtLockFile(
+      peer_out->get(), lock_guard->state->event.get(), nullptr, nullptr,
+      &lock_guard->state->iosb, &off, &len, /*Key=*/0u,
+      /*FailImmediately=*/TRUE, /*ExclusiveLock=*/TRUE);
+  ASSERT_EQ(lock_st, STATUS_PENDING) << fstest::core::FormatNtStatus(lock_st);
+  lock_guard->state->pending = true;
+}
+
+// Bypasses dokan/lock.c's DokanNormalizeLockStatus via RawDriverSession so
+// DokanCompleteLock (sys/lock.c) is exercised directly.
+TEST(PagingAndFcbLockSuite, UserModeLockCompletionRejectsNonZeroNtSuccess) {
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtLockFile, nullptr);
+  ASSERT_NE(ntdll.NtUnlockFile, nullptr);
+  ASSERT_NE(ntdll.NtClose, nullptr);
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  std::shared_ptr<RawUserLockPumpState> st;
+  ScopedWorker pump(timeout_ms);
+  std::wstring nt_prefix;
+  ASSERT_NO_FATAL_FAILURE(StartRawUserLockSession(
+      timeout_ms, L"\\UMLOCK_ST_", &slot, &session, &st, &pump, &nt_prefix));
+  // Declare h before release_guard so an early ASSERT return unmounts before
+  // ~UniqueHandle() sends IRP_MJ_CLEANUP against a possibly stopped pump.
+  fstest::core::UniqueHandle h;
+  RawSessionStopGuard release_guard{
+      &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms};
+
+  st->BeginTracking(L"\\umlock_st_target.bin",
+                    /*only_complete_if_oplocked=*/false);
+  auto opened =
+      OpenNtObject(nt_prefix + L"umlock_st_target.bin",
+                   FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES,
+                   kShareAll, FILE_NON_DIRECTORY_FILE);
+  ASSERT_TRUE(opened.ok()) << fstest::core::FormatNtStatus(opened.status);
+  h = std::move(*opened.value);
+  ASSERT_NE(st->SnapshotPeer().context, 0u);
+
+  struct LockStatusCase {
+    const char *name;
+    NTSTATUS reply_status;
+    ULONG inline_len;
+    NTSTATUS expected_status;
+  };
+  constexpr LockStatusCase kLockCases[] = {
+      {"success", STATUS_SUCCESS, 0u, STATUS_SUCCESS},
+      {"success_with_inline_bytes", STATUS_SUCCESS, 4u, STATUS_SUCCESS},
+      {"wait_1", static_cast<NTSTATUS>(0x00000001L), 0u,
+       STATUS_INVALID_PARAMETER},
+      {"timeout", STATUS_TIMEOUT, 0u, STATUS_INVALID_PARAMETER},
+      {"pending", STATUS_PENDING, 0u, STATUS_INVALID_PARAMETER},
+      {"reparse", static_cast<NTSTATUS>(0x00000104L), 4u,
+       STATUS_INVALID_PARAMETER},
+      {"info_name_exists", static_cast<NTSTATUS>(0x40000000L), 0u,
+       STATUS_INVALID_PARAMETER},
+      {"max_positive", static_cast<NTSTATUS>(0x7FFFFFFFL), 0u,
+       STATUS_INVALID_PARAMETER},
+      {"warning_overflow", STATUS_BUFFER_OVERFLOW, 0u, STATUS_BUFFER_OVERFLOW},
+      {"lock_not_granted", STATUS_LOCK_NOT_GRANTED, 0u,
+       STATUS_LOCK_NOT_GRANTED},
+      {"success_after_reject", STATUS_SUCCESS, 0u, STATUS_SUCCESS},
+  };
+
+  uint32_t expected_locks = 0;
+  for (const auto &tc : kLockCases) {
+    SCOPED_TRACE(std::string("lock:") + tc.name);
+    st->next_lock_status.store(tc.reply_status, std::memory_order_release);
+    st->next_lock_inline_len.store(tc.inline_len, std::memory_order_release);
+
+    PendingNtLockGuard lock_guard(timeout_ms);
+    ASSERT_TRUE(lock_guard.state->valid());
+    lock_guard.cancel_handle = h.get();
+    lock_guard.state->iosb.status = STATUS_PENDING;
+    lock_guard.state->iosb.information = 0x1234u;
+
+    LARGE_INTEGER off{};
+    LARGE_INTEGER len{};
+    len.QuadPart = 64;
+    NTSTATUS got = ntdll.NtLockFile(
+        h.get(), lock_guard.state->event.get(), nullptr, nullptr,
+        &lock_guard.state->iosb, &off, &len, /*Key=*/0x11u,
+        /*FailImmediately=*/TRUE, /*ExclusiveLock=*/TRUE);
+    ULONG_PTR info = 0u;
+    bool check_info = false;
+    if (got == STATUS_PENDING) {
+      lock_guard.state->pending = true;
+      ASSERT_TRUE(lock_guard.WaitAndDisarm(timeout_ms, &got, &info));
+      check_info = true;
+    } else if (!fstest::nt::NtError(got)) {
+      // On a synchronous NT_ERROR return the I/O Manager skips copying
+      // UserIosb, leaving the sentinel untouched; read only on non-error.
+      info = lock_guard.state->iosb.information;
+      check_info = true;
+    }
+    ++expected_locks;
+    ASSERT_EQ(st->injected_locks.load(std::memory_order_acquire),
+              expected_locks);
+    EXPECT_EQ(got, tc.expected_status) << fstest::core::FormatNtStatus(got);
+    if (check_info) {
+      EXPECT_EQ(info, 0u);
+    }
+  }
+
+  constexpr LockStatusCase kUnlockCases[] = {
+      {"success", STATUS_SUCCESS, 0u, STATUS_SUCCESS},
+      {"success_with_inline_bytes", STATUS_SUCCESS, 4u, STATUS_SUCCESS},
+      {"wait_1", static_cast<NTSTATUS>(0x00000001L), 0u,
+       STATUS_INVALID_PARAMETER},
+      {"timeout", STATUS_TIMEOUT, 0u, STATUS_INVALID_PARAMETER},
+      {"pending", STATUS_PENDING, 0u, STATUS_INVALID_PARAMETER},
+      {"reparse", static_cast<NTSTATUS>(0x00000104L), 0u,
+       STATUS_INVALID_PARAMETER},
+      {"info_name_exists", static_cast<NTSTATUS>(0x40000000L), 0u,
+       STATUS_INVALID_PARAMETER},
+      {"max_positive", static_cast<NTSTATUS>(0x7FFFFFFFL), 0u,
+       STATUS_INVALID_PARAMETER},
+      {"warning_overflow", STATUS_BUFFER_OVERFLOW, 0u, STATUS_BUFFER_OVERFLOW},
+      {"range_not_locked", STATUS_RANGE_NOT_LOCKED, 0u,
+       STATUS_RANGE_NOT_LOCKED},
+      {"success_after_reject", STATUS_SUCCESS, 0u, STATUS_SUCCESS},
+  };
+
+  uint32_t expected_unlocks = 0;
+  for (const auto &tc : kUnlockCases) {
+    SCOPED_TRACE(std::string("unlock:") + tc.name);
+    st->next_unlock_status.store(tc.reply_status, std::memory_order_release);
+    st->next_lock_inline_len.store(tc.inline_len, std::memory_order_release);
+
+    LARGE_INTEGER off{};
+    LARGE_INTEGER len{};
+    len.QuadPart = 64;
+    fstest::nt::IoStatusBlock iosb{};
+    // NtUnlockFile writes IoStatusBlock on success; on NT_ERROR the kernel may
+    // skip copying its local IoStatusBlock back to user mode.
+    iosb.information = (tc.expected_status == STATUS_SUCCESS) ? 0x1234u : 0u;
+    const NTSTATUS got =
+        ntdll.NtUnlockFile(h.get(), &iosb, &off, &len, /*Key=*/0x11u);
+    ++expected_unlocks;
+    ASSERT_EQ(st->injected_unlocks.load(std::memory_order_acquire),
+              expected_unlocks);
+    EXPECT_EQ(got, tc.expected_status) << fstest::core::FormatNtStatus(got);
+    EXPECT_EQ(iosb.information, 0u);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(CloseHandleExpectSuccess(&h, "umlock_st_target"));
+  AssertRawUserLockPumpHealthy(*st);
+  release_guard.ReleaseNow();
+  EXPECT_TRUE(release_guard.released);
+  ASSERT_TRUE(pump.Join(timeout_ms));
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
+}
+
+void RunUserModeLockHeldAcrossCleanupSubcase(const std::wstring &nt_prefix,
+                                             HANDLE reply_disk,
+                                             RawUserLockPumpState *st,
+                                             DWORD timeout_ms) {
+  SCOPED_TRACE("held_lock_before_cleanup");
+  st->BeginTracking(L"\\umlock_ord_held.bin",
+                    /*only_complete_if_oplocked=*/false);
+  ::ResetEvent(st->held_lock_ready.get());
+  st->held_lock_serial.store(0u, std::memory_order_release);
+
+  struct ClosePeerState {
+    fstest::core::UniqueHandle handle;
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+  };
+  PendingNtLockGuard lock_guard(timeout_ms);
+  ASSERT_TRUE(lock_guard.state->valid());
+  // Unwind order: held_guard cancels the held IRP_MN_LOCK first so a blocked
+  // close_worker unblocks before ~ScopedWorker() joins it, then close_state
+  // drops any unstarted handle, then lock_guard drains the lock IRP.
+  auto close_state = std::make_shared<ClosePeerState>();
+  ScopedWorker close_worker(timeout_ms);
+  HeldLockReplyGuard held_guard{reply_disk, st, timeout_ms, true};
+  st->hold_next_lock.store(true, std::memory_order_release);
+
+  auto opened =
+      OpenNtObject(nt_prefix + L"umlock_ord_held.bin",
+                   FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES,
+                   kShareAll, FILE_NON_DIRECTORY_FILE);
+  ASSERT_TRUE(opened.ok()) << fstest::core::FormatNtStatus(opened.status);
+  fstest::core::UniqueHandle peer = std::move(*opened.value);
+  ASSERT_NE(st->SnapshotPeer().context, 0u);
+
+  LARGE_INTEGER off{};
+  LARGE_INTEGER len{};
+  len.QuadPart = 64;
+  lock_guard.state->iosb.status = STATUS_PENDING;
+  lock_guard.state->iosb.information = 0x1234u;
+  const NTSTATUS start_st = fstest::core::Ntdll().NtLockFile(
+      peer.get(), lock_guard.state->event.get(), nullptr, nullptr,
+      &lock_guard.state->iosb, &off, &len, /*Key=*/0u,
+      /*FailImmediately=*/TRUE, /*ExclusiveLock=*/TRUE);
+  ASSERT_EQ(start_st, STATUS_PENDING) << fstest::core::FormatNtStatus(start_st);
+  lock_guard.state->pending = true;
+
+  if (::WaitForSingleObject(st->held_lock_ready.get(), timeout_ms) !=
+      WAIT_OBJECT_0) {
+    static_cast<void>(::CancelIoEx(peer.get(), nullptr));
+    FAIL() << "Timed out waiting for raw pump to pull held IRP_MN_LOCK";
+  }
+  const ULONG64 held_serial =
+      st->held_lock_serial.load(std::memory_order_acquire);
+  ASSERT_NE(held_serial, 0u);
+
+  // Close peer on a worker with a bounded join while IRP_MN_LOCK is still
+  // unanswered, confirming Fcb->MainResource RO is released right after
+  // registration without stalling the thread that holds the lock reply.
+  close_state->handle = std::move(peer);
+  const auto close_fn = fstest::core::Ntdll().NtClose;
+  ASSERT_TRUE(close_worker.Start([close_state, close_fn] {
+    close_state->status = close_fn(close_state->handle.release());
+  }));
+  ASSERT_TRUE(close_worker.Join(timeout_ms))
+      << "NtClose(peer) did not finish while IRP_MN_LOCK remained unanswered";
+  EXPECT_EQ(close_state->status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(close_state->status);
+
+  EVENT_INFORMATION reply{};
+  reply.Length = sizeof(reply);
+  reply.Flags = DOKAN_EVENT_INFO_NO_PULL;
+  reply.SerialNumber = held_serial;
+  reply.Status = STATUS_SUCCESS;
+  const FsctlOutcome sent =
+      SendFsctlBounded(reply_disk, FSCTL_EVENT_PROCESS_N_PULL, &reply,
+                       sizeof(reply), nullptr, 0u, timeout_ms);
+  ASSERT_TRUE(sent.succeeded_strict())
+      << fstest::core::FormatNtStatus(sent.status);
+  held_guard.armed = false;
+
+  NTSTATUS lock_status = STATUS_PENDING;
+  ULONG_PTR lock_info = 0x1234u;
+  ASSERT_TRUE(lock_guard.WaitAndDisarm(timeout_ms, &lock_status, &lock_info));
+  EXPECT_EQ(lock_status, STATUS_SUCCESS)
+      << fstest::core::FormatNtStatus(lock_status);
+  EXPECT_EQ(lock_info, 0u);
+
+  const RawUserLockPeerRecord rec = st->SnapshotPeer();
+  EXPECT_EQ(rec.lock_count, 1u);
+  EXPECT_EQ(rec.cleanup_count, 1u);
+  EXPECT_FALSE(rec.lock_after_cleanup);
+  EXPECT_LT(rec.lock_serial, rec.cleanup_serial);
+  EXPECT_LT(rec.lock_pull_seq, rec.cleanup_pull_seq);
+}
+
+void RunUserModeLockCleanupBeforeRetrySubcase(const std::wstring &nt_prefix,
+                                              RawUserLockPumpState *st,
+                                              DWORD timeout_ms) {
+  SCOPED_TRACE("cleanup_before_retry");
+  PendingNtLockGuard lock_guard(timeout_ms);
+  ASSERT_TRUE(lock_guard.state->valid());
+  fstest::core::UniqueHandle holder;
+  AsyncRequestGuard break_guard;
+  fstest::core::UniqueHandle peer;
+  ASSERT_NO_FATAL_FAILURE(OpenRawRwOplockBreakAndParkLock(
+      nt_prefix + L"umlock_ord_post.bin", L"\\umlock_ord_post.bin", st,
+      timeout_ms, &holder, &break_guard, &peer, &lock_guard));
+
+  ASSERT_NO_FATAL_FAILURE(CloseHandleExpectSuccess(&peer, "post_cleanup_peer"));
+  const FsctlOutcome ack = AckRawOplockToNone(holder.get(), timeout_ms);
+  ASSERT_TRUE(ack.succeeded_strict())
+      << fstest::core::FormatNtStatus(ack.status);
+
+  NTSTATUS lock_status = STATUS_PENDING;
+  ULONG_PTR lock_info = 0x1234u;
+  ASSERT_TRUE(lock_guard.WaitAndDisarm(timeout_ms, &lock_status, &lock_info));
+  EXPECT_EQ(lock_status, STATUS_FILE_CLOSED)
+      << fstest::core::FormatNtStatus(lock_status);
+  EXPECT_EQ(lock_info, 0u);
+
+  const RawUserLockPeerRecord rec = st->SnapshotPeer();
+  EXPECT_EQ(rec.lock_count, 0u);
+  EXPECT_EQ(rec.cleanup_count, 1u);
+  EXPECT_FALSE(rec.lock_after_cleanup);
+  ASSERT_NO_FATAL_FAILURE(
+      CloseHandleExpectSuccess(&holder, "post_cleanup_holder"));
+}
+
+void RunUserModeLockRetryVsCleanupIteration(const std::wstring &nt_prefix,
+                                            RawUserLockPumpState *st, int iter,
+                                            DWORD timeout_ms, int *lock_won,
+                                            int *cleanup_won) {
+  SCOPED_TRACE("iter=" + std::to_string(iter));
+  const std::wstring name =
+      L"umlock_ord_race_" + std::to_wstring(iter) + L".bin";
+  const std::wstring key = L"\\" + name;
+
+  // Unwind order: abort barrier -> join ack_worker -> close peer -> drain
+  // break_guard -> close holder (waking any still-parked lock) -> drain lock.
+  PendingNtLockGuard lock_guard(timeout_ms);
+  ASSERT_TRUE(lock_guard.state->valid());
+  auto holder = std::make_shared<fstest::core::UniqueHandle>();
+  AsyncRequestGuard break_guard;
+  fstest::core::UniqueHandle peer;
+  ASSERT_NO_FATAL_FAILURE(OpenRawRwOplockBreakAndParkLock(
+      nt_prefix + name, key, st, timeout_ms, holder.get(), &break_guard, &peer,
+      &lock_guard));
+
+  auto barrier = std::make_shared<SyncBarrier>(2);
+  auto ack_outcome = std::make_shared<FsctlOutcome>();
+  const bool yield_closer = (iter % 3) == 1;
+  const bool yield_acker = (iter % 3) == 2;
+  {
+    ScopedWorker ack_worker(timeout_ms);
+    BarrierAbortGuard barrier_guard(barrier);
+    ASSERT_TRUE(ack_worker.Start(
+        [barrier, holder, ack_outcome, timeout_ms, yield_acker] {
+          if (!barrier->ArriveAndWait()) {
+            return;
+          }
+          if (yield_acker) {
+            ::SwitchToThread();
+          }
+          *ack_outcome = AckRawOplockToNone(holder->get(), timeout_ms);
+        }));
+    ASSERT_TRUE(barrier->ArriveAndWait());
+    if (yield_closer) {
+      ::SwitchToThread();
+    }
+    // Race IRP_MJ_CLEANUP on peer against the oplock-break retry of the
+    // already-referenced parked IRP_MN_LOCK (no handle-table reuse race).
+    const NTSTATUS close_st = fstest::core::Ntdll().NtClose(peer.release());
+    EXPECT_EQ(close_st, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(close_st);
+    ASSERT_TRUE(ack_worker.Join(timeout_ms));
+  }
+  ASSERT_TRUE(ack_outcome->succeeded_strict())
+      << fstest::core::FormatNtStatus(ack_outcome->status);
+
+  NTSTATUS lock_status = STATUS_PENDING;
+  ULONG_PTR lock_info = 0x1234u;
+  ASSERT_TRUE(lock_guard.WaitAndDisarm(timeout_ms, &lock_status, &lock_info));
+  EXPECT_EQ(lock_info, 0u);
+
+  const RawUserLockPeerRecord rec = st->SnapshotPeer();
+  EXPECT_EQ(rec.cleanup_count, 1u);
+  EXPECT_FALSE(rec.lock_after_cleanup);
+  if (rec.lock_count > 0u) {
+    EXPECT_EQ(rec.lock_count, 1u);
+    EXPECT_LT(rec.lock_serial, rec.cleanup_serial);
+    EXPECT_LT(rec.lock_pull_seq, rec.cleanup_pull_seq);
+    EXPECT_EQ(lock_status, STATUS_SUCCESS)
+        << fstest::core::FormatNtStatus(lock_status);
+    ++(*lock_won);
+  } else {
+    EXPECT_EQ(lock_status, STATUS_FILE_CLOSED)
+        << fstest::core::FormatNtStatus(lock_status);
+    ++(*cleanup_won);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(
+      CloseHandleExpectSuccess(holder.get(), "race_holder"));
+}
+
+// Exercises IRP_MN_LOCK vs IRP_MJ_CLEANUP ordering in
+// DOKAN_EVENT_FILELOCK_USER_MODE. The two fixed subcases deterministically pin
+// both boundary orderings and confirm Fcb->MainResource is released after
+// DokanRegisterPendingIrp without waiting on the user-mode reply; the
+// oplock-retry-vs-close loop adds best-effort stress coverage for the
+// check-to-registration window (no deterministic user-mode hook exists there).
+TEST(PagingAndFcbLockSuite,
+     UserModeLockAndCleanupOrderingNeverEnqueuesLockAfterCleanup) {
+  const auto &ntdll = fstest::core::Ntdll();
+  ASSERT_NE(ntdll.NtLockFile, nullptr);
+  ASSERT_NE(ntdll.NtClose, nullptr);
+
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  MountSlot slot;
+  std::string error;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+
+  RawDriverSession session;
+  std::shared_ptr<RawUserLockPumpState> st;
+  ScopedWorker pump(timeout_ms);
+  std::wstring nt_prefix;
+  ASSERT_NO_FATAL_FAILURE(StartRawUserLockSession(
+      timeout_ms, L"\\UMLOCK_ORD_", &slot, &session, &st, &pump, &nt_prefix));
+  RawSessionStopGuard release_guard{
+      &session, std::shared_ptr<std::atomic<bool>>(st, &st->stop), timeout_ms};
+
+  ASSERT_NO_FATAL_FAILURE(RunUserModeLockHeldAcrossCleanupSubcase(
+      nt_prefix, session.disk_handle(), st.get(), timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(RunUserModeLockCleanupBeforeRetrySubcase(
+      nt_prefix, st.get(), timeout_ms));
+
+  const int target_iters = std::clamp(GetTestConfig().iterations, 1, 50);
+  const DWORD wall_cap_ms = (std::min)(timeout_ms, DWORD{10000});
+  const ULONGLONG deadline = ::GetTickCount64() + wall_cap_ms;
+  int completed = 0;
+  int lock_won = 0;
+  int cleanup_won = 0;
+  for (int i = 0; i < target_iters; ++i) {
+    if (i > 0 && ::GetTickCount64() >= deadline) {
+      break;
+    }
+    ASSERT_NO_FATAL_FAILURE(RunUserModeLockRetryVsCleanupIteration(
+        nt_prefix, st.get(), i, timeout_ms, &lock_won, &cleanup_won));
+    ++completed;
+  }
+  EXPECT_GE(completed, 1) << "lock_won=" << lock_won
+                          << " cleanup_won=" << cleanup_won;
+  EXPECT_EQ(lock_won + cleanup_won, completed);
+
+  AssertRawUserLockPumpHealthy(*st);
+  release_guard.ReleaseNow();
+  EXPECT_TRUE(release_guard.released);
+  ASSERT_TRUE(pump.Join(timeout_ms));
+  ASSERT_TRUE(WaitUntilMountAbsent(slot.mount_point(), timeout_ms));
+  slot_guard.Disarm();
 }
 
 bool IsDestructiveCreateDisposition(ULONG disposition) noexcept {

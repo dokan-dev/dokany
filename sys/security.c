@@ -21,6 +21,7 @@ with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "dokan.h"
+#include "util/irp_buffer_helper.h"
 
 _Static_assert(sizeof(SECURITY_DESCRIPTOR_RELATIVE) == 20u,
                "SECURITY_DESCRIPTOR_RELATIVE size changed");
@@ -38,6 +39,38 @@ _Static_assert(DOKAN_MAX_SELF_RELATIVE_SD_BYTES ==
                              SID_MAX_SUB_AUTHORITIES * sizeof(ULONG)) +
                        2u * (0xFFFFu & ~3u),
                "DOKAN_MAX_SELF_RELATIVE_SD_BYTES formula drift");
+
+static NTSTATUS DokanPrepareQuerySecurityMdl(
+    __inout PREQUEST_CONTEXT RequestContext, __in ULONG BufferLength) {
+  if (BufferLength == 0) {
+    return STATUS_SUCCESS;
+  }
+  if (RequestContext->Irp->MdlAddress != NULL) {
+    // DokanHasSingleMdlSpan assumes a non-NULL MDL; caller-supplied MDLs stay
+    // owned by the caller, so do not set DOKAN_MDL_ALLOCATED.
+    if (!DokanHasSingleMdlSpan(RequestContext->Irp->MdlAddress, BufferLength)) {
+      DOKAN_LOG_FINE_IRP(RequestContext,
+                         "QuerySecurity output MDL invalid for length %lu.",
+                         BufferLength);
+      return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+  }
+  if (RequestContext->Irp->UserBuffer == NULL) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "QuerySecurity UserBuffer is NULL for length %lu.",
+                       BufferLength);
+    return STATUS_INVALID_PARAMETER;
+  }
+  // Build an MDL for UserBuffer so completion can map it from the replying
+  // thread context.
+  NTSTATUS status = DokanAllocateMdl(RequestContext, BufferLength);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  RequestContext->Flags |= DOKAN_MDL_ALLOCATED;
+  return STATUS_SUCCESS;
+}
 
 NTSTATUS
 DokanDispatchQuerySecurity(__in PREQUEST_CONTEXT RequestContext) {
@@ -87,24 +120,20 @@ DokanDispatchQuerySecurity(__in PREQUEST_CONTEXT RequestContext) {
     DOKAN_LOG_FINE_IRP(RequestContext, "LABEL_SECURITY_INFORMATION");
   }
 
+  // Validate or allocate the output MDL before AllocateEventContext so invalid
+  // buffers fail without allocating and SetCommonEventContext records
+  // DOKAN_MDL_ALLOCATED in RequestFlags.
+  status = DokanPrepareQuerySecurityMdl(RequestContext, bufferLength);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+
   eventLength = sizeof(EVENT_CONTEXT);
   eventContext = AllocateEventContext(RequestContext, eventLength, ccb);
 
   if (eventContext == NULL) {
+    DokanFreeAllocatedMdl(RequestContext);
     return STATUS_INSUFFICIENT_RESOURCES;
-  }
-
-  if (RequestContext->Irp->UserBuffer != NULL && bufferLength > 0) {
-    // make a MDL for UserBuffer that can be used later on another thread
-    // context
-    if (RequestContext->Irp->MdlAddress == NULL) {
-      status = DokanAllocateMdl(RequestContext, bufferLength);
-      if (!NT_SUCCESS(status)) {
-        DokanFreeEventContext(eventContext);
-        return status;
-      }
-      RequestContext->Flags = DOKAN_MDL_ALLOCATED;
-    }
   }
 
   eventContext->Context = ccb->UserContext;
@@ -114,38 +143,44 @@ DokanDispatchQuerySecurity(__in PREQUEST_CONTEXT RequestContext) {
   return DokanRegisterPendingIrp(RequestContext, eventContext);
 }
 
-static VOID DokanCopyQuerySecurityReply(
+static NTSTATUS DokanCopyQuerySecurityReply(
     __in PREQUEST_CONTEXT RequestContext, __in PEVENT_INFORMATION EventInfo,
     __in SECURITY_INFORMATION SecurityInfo) {
+  // Offset from EventInfo rather than indexing the fixed 8-byte Buffer member;
+  // ValidateReplyBatch already verified BufferLength fits inside
+  // EventInfo->Length. Keep the pointer non-const because
+  // RtlValidRelativeSecurityDescriptor takes PSECURITY_DESCRIPTOR (PVOID).
+  UCHAR *replyPayload =
+      (UCHAR *)EventInfo + FIELD_OFFSET(EVENT_INFORMATION, Buffer);
   if (EventInfo->BufferLength == 0 ||
-      !RtlValidRelativeSecurityDescriptor(
-          EventInfo->Buffer, EventInfo->BufferLength, SecurityInfo)) {
+      !RtlValidRelativeSecurityDescriptor(replyPayload, EventInfo->BufferLength,
+                                          SecurityInfo)) {
     // No valid security descriptor to return.
     DOKAN_LOG_FINE_IRP(RequestContext, "Security Descriptor is not valid.");
-    RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
-    return;
+    return STATUS_INVALID_PARAMETER;
   }
 
-  if (RequestContext->Irp->MdlAddress == NULL ||
-      MmGetMdlByteCount(RequestContext->Irp->MdlAddress) <
-          EventInfo->BufferLength) {
-    DOKAN_LOG_FINE_IRP(RequestContext, "QuerySecurity output MDL invalid.");
-    RequestContext->Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
-    return;
+  // Defensive invariant guard: DokanPrepareQuerySecurityMdl already requires a
+  // non-NULL single-span MDL when QuerySecurity.Length > 0, and
+  // DokanMapSingleMdl would return STATUS_INSUFFICIENT_RESOURCES for NULL.
+  if (RequestContext->Irp->MdlAddress == NULL) {
+    DOKAN_LOG_FINE_IRP(RequestContext, "QuerySecurity output MDL is NULL.");
+    return STATUS_INVALID_PARAMETER;
   }
 
-  PVOID buffer =
-      MmGetSystemAddressForMdlNormalSafe(RequestContext->Irp->MdlAddress);
-  if (buffer == NULL) {
+  PVOID buffer = NULL;
+  const NTSTATUS mapStatus = DokanMapSingleMdl(
+      RequestContext->Irp->MdlAddress, EventInfo->BufferLength, &buffer);
+  if (!NT_SUCCESS(mapStatus)) {
     DOKAN_LOG_FINE_IRP(RequestContext,
-                       "MmGetSystemAddressForMdlNormalSafe failed.");
-    RequestContext->Irp->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
-    return;
+                       "DokanMapSingleMdl failed for QuerySecurity: 0x%08lX.",
+                       (ULONG)mapStatus);
+    return mapStatus;
   }
 
-  RtlCopyMemory(buffer, EventInfo->Buffer, EventInfo->BufferLength);
+  RtlCopyMemory(buffer, replyPayload, EventInfo->BufferLength);
   RequestContext->Irp->IoStatus.Information = EventInfo->BufferLength;
-  RequestContext->Irp->IoStatus.Status = STATUS_SUCCESS;
+  return STATUS_SUCCESS;
 }
 
 VOID DokanCompleteQuerySecurity(__in PREQUEST_CONTEXT RequestContext,
@@ -193,7 +228,8 @@ VOID DokanCompleteQuerySecurity(__in PREQUEST_CONTEXT RequestContext,
           EventInfo->Operation.Security.LengthNeeded);
       RequestContext->Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
     } else {
-      DokanCopyQuerySecurityReply(RequestContext, EventInfo, securityInfo);
+      RequestContext->Irp->IoStatus.Status =
+          DokanCopyQuerySecurityReply(RequestContext, EventInfo, securityInfo);
     }
   } else if (NT_SUCCESS(EventInfo->Status)) {
     DOKAN_LOG_FINE_IRP(RequestContext,
@@ -359,13 +395,25 @@ VOID DokanCompleteSetSecurity(__in PREQUEST_CONTEXT RequestContext,
   PFILE_OBJECT fileObject;
   PDokanCCB ccb = NULL;
   PDokanFCB fcb = NULL;
+  NTSTATUS status = EventInfo->Status;
 
   fileObject = RequestContext->IrpSp->FileObject;
   ASSERT(fileObject != NULL);
 
   DOKAN_LOG_FINE_IRP(RequestContext, "FileObject=%p", fileObject);
 
-  ccb = fileObject->FsContext2;
+  RequestContext->Irp->IoStatus.Information = 0;
+
+  if (NT_SUCCESS(status) && status != STATUS_SUCCESS) {
+    DOKAN_LOG_FINE_IRP(RequestContext,
+                       "Unexpected non-zero NT_SUCCESS status 0x%08lX.",
+                       (ULONG)status);
+    status = STATUS_INVALID_PARAMETER;
+  }
+
+  if (fileObject != NULL) {
+    ccb = fileObject->FsContext2;
+  }
   if (ccb != NULL) {
     fcb = ccb->Fcb;
     ASSERT(fcb != NULL);
@@ -373,12 +421,12 @@ VOID DokanCompleteSetSecurity(__in PREQUEST_CONTEXT RequestContext,
     DOKAN_LOG_FINE_IRP(RequestContext, "Ccb == NULL");
   }
 
-  if (fcb && NT_SUCCESS(EventInfo->Status)) {
+  if (fcb != NULL && status == STATUS_SUCCESS) {
     DokanFCBLockRO(fcb);
     DokanNotifyReportChange(RequestContext, fcb, FILE_NOTIFY_CHANGE_SECURITY,
                             FILE_ACTION_MODIFIED);
     DokanFCBUnlock(fcb);
   }
 
-  RequestContext->Irp->IoStatus.Status = EventInfo->Status;
+  RequestContext->Irp->IoStatus.Status = status;
 }
