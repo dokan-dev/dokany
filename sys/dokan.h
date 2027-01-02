@@ -710,6 +710,11 @@ typedef struct _DokanResourceDebugInfo {
   // The number of active acquisitions held by ExclusiveOwnerThread. A value
   // greater than 1 means it has been recursively acquired.
   ULONG ExclusiveLockCount;
+
+  // Numeric thread ID of ExclusiveOwnerThread captured via
+  // HandleToULong(PsGetCurrentThreadId()), or 0 when not exclusively acquired.
+  // Occupies the existing 4-byte trailing padding on 64-bit targets.
+  ULONG ExclusiveOwnerThreadId;
 } DokanResourceDebugInfo, *PDokanResourceDebugInfo;
 
 typedef enum _DOKAN_VCB_CONDITION {
@@ -1150,6 +1155,9 @@ typedef struct _DokanFileControlBlock {
 #define DokanResourceUnlock(resource)                                          \
   ExReleaseResourceAndLeaveCriticalRegion(resource)
 
+// ObjectPointer must point to a non-paged Dokan object beginning with
+// FSD_IDENTIFIER (such as DokanFCB or DokanVCB) so System Event Log warnings
+// report an object/lock type label instead of raw kernel addresses.
 VOID DokanResourceLockWithDebugInfo(__in BOOLEAN Writable,
                                     __in PERESOURCE Resource,
                                     __in PDokanResourceDebugInfo DebugInfo,
@@ -1187,7 +1195,8 @@ DECLSPEC_NOINLINE VOID DokanResourceUnlockWithDebugInfo(
 // Pass NULL rather than mutable &(fcb)->FileName in the FCB and paging-I/O lock
 // macros so lock-debug contention warnings never read a torn or freed FileName
 // buffer during a concurrent rename (DokanLockWarn formats NULL as <no name>
-// alongside the FCB pointer).
+// alongside the object/lock type label in the System Event Log and the FCB
+// pointer in DbgPrintEx).
 #define DokanFCBLockRW(fcb)                                                   \
   do {                                                                        \
     if (DokanLockDebugEnabled((fcb)->Vcb->Dcb)) {                             \
@@ -2739,8 +2748,9 @@ __inline VOID DokanClearFlag(PULONG Flags, ULONG FlagBit) {
 
 #define IsFlagOn(a, b) ((BOOLEAN)(FlagOn(a, b) == b))
 
-#define DokanFCBFlagsGet(fcb) ((fcb)->Flags)
-#define DokanFCBFlagsIsSet(fcb, bit) (((fcb)->Flags) & (bit))
+#define DokanFCBFlagsGet(fcb) \
+  ((ULONG)ReadAcquire((LONG const volatile *)&(fcb)->Flags))
+#define DokanFCBFlagsIsSet(fcb, bit) (DokanFCBFlagsGet(fcb) & (ULONG)(bit))
 #define DokanFCBFlagsSetBit(fcb, bit) SetLongFlag((fcb)->Flags, (bit))
 #define DokanFCBFlagsClearBit(fcb, bit) ClearLongFlag((fcb)->Flags, (bit))
 

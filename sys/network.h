@@ -55,7 +55,7 @@ VOID DokanMaybeDeregisterUncProvider(__in PDokanDCB Dcb);
 // Handles IOCTL_REDIR_QUERY_PATH and IOCTL_REDIR_QUERY_PATH_EX from MUP.
 // Returns STATUS_INVALID_DEVICE_REQUEST when network support is disabled, Dcb
 // is not a network volume, Dcb->UNCName is empty, or the caller is not
-// KernelMode.
+// KernelMode at PASSIVE_LEVEL.
 NTSTATUS DokanHandleQueryPathIoctl(__in PREQUEST_CONTEXT RequestContext,
                                    __in PDokanDCB Dcb);
 

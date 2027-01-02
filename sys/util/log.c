@@ -46,13 +46,85 @@ volatile ULONG g_Debug = DOKAN_INITIAL_DEBUG_MODE;
 static volatile LONG g_DokanVcbDriverLogCacheCount = 0;
 DOKAN_LOG_CACHE g_DokanLogEntryList;
 
-VOID PopDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PDokanVCB Vcb);
+static VOID PopDokanLogEntry(_In_ PDokanVCB Vcb, _In_ ULONG MountId,
+                             _Inout_ PLIST_ENTRY PendingEvents);
+static VOID DispatchDokanLogEvents(_In_ PDokanDCB Dcb,
+                                   _Inout_ PLIST_ENTRY PendingEvents);
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, PushDokanLogEntry)
 #pragma alloc_text(PAGE, PopDokanLogEntry)
+#pragma alloc_text(PAGE, DispatchDokanLogEvents)
 #pragma alloc_text(PAGE, CleanDokanLogEntry)
 #pragma alloc_text(PAGE, DokanShutdownLogCache)
 #endif
+
+#if DBG
+_IRQL_requires_max_(HIGH_LEVEL) static PCSTR
+    DokanDbgSkipFormatDigitsOrStar(_In_z_ PCSTR Cursor) {
+  if (*Cursor == '*') {
+    return Cursor + 1;
+  }
+  while (*Cursor >= '0' && *Cursor <= '9') {
+    ++Cursor;
+  }
+  return Cursor;
+}
+
+_IRQL_requires_max_(HIGH_LEVEL) static BOOLEAN
+    DokanDbgIsWideSpecifierAt(_In_z_ PCSTR Spec, _Out_ PCSTR *NextOut) {
+  PCSTR p = Spec;
+  while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') {
+    ++p;
+  }
+  p = DokanDbgSkipFormatDigitsOrStar(p);
+  if (*p == '.') {
+    p = DokanDbgSkipFormatDigitsOrStar(p + 1);
+  }
+  if (*p == 'w' || *p == 'C' || *p == 'S') {
+    *NextOut = p + 1;
+    return TRUE;
+  }
+  if (*p == 'l') {
+    CHAR next = p[1];
+    if (next == 'l') {
+      *NextOut = p + 2;
+      return FALSE;
+    }
+    *NextOut = p + 1;
+    // Treat %lZ conservatively as wide alongside %lc/%ls/%lC/%lS; bare %Z and
+    // %hZ remain narrow ANSI_STRING specifiers.
+    return (BOOLEAN)(next == 'c' || next == 's' || next == 'C' || next == 'S' ||
+                     next == 'Z');
+  }
+  // Any other prefix (including 'h' in %hc/%hs/%hC/%hS/%hZ) or narrow
+  // conversion (including %Z) stays narrow; leave a trailing '%' for the outer
+  // loop so a malformed specifier cannot hide a subsequent wide specifier.
+  *NextOut = (*p != '\0' && *p != '%') ? (p + 1) : p;
+  return FALSE;
+}
+
+// Kept outside ALLOC_PRAGMA (non-paged) because DDbgPrint invokes it whenever
+// IRQL > PASSIVE_LEVEL, including DISPATCH_LEVEL.
+_IRQL_requires_max_(HIGH_LEVEL) BOOLEAN
+    DokanDbgFormatHasWideSpecifier(_In_z_ PCSTR Format) {
+  PCSTR p = Format;
+  while (*p != '\0') {
+    if (*p != '%') {
+      ++p;
+      continue;
+    }
+    ++p;
+    if (*p == '%') {
+      ++p;
+      continue;
+    }
+    if (DokanDbgIsWideSpecifierAt(p, &p)) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+#endif  // DBG
 
 #define DOKAN_LOG_MAX_CHAR_COUNT 2048
 C_ASSERT(sizeof(EVENT_CONTEXT) + DOKAN_LOG_MAX_CHAR_COUNT <=
@@ -513,26 +585,30 @@ static BOOLEAN IsVcbUnmountingQuiet(_In_ PDokanVCB Vcb) {
   return (BOOLEAN)(ReadAcquire(&Vcb->Condition) >= VcbDismountInProgress);
 }
 
+static BOOLEAN ShouldSkipVcbLog(_In_opt_ PDokanVCB Vcb) {
+  return (BOOLEAN)(Vcb != NULL &&
+                   (IsVcbUnmountingQuiet(Vcb) || !Vcb->DispatchDriverLogs));
+}
+
 VOID PushDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PCSTR Format, ...) {
   PREQUEST_CONTEXT requestContext = RequestContext;
-  PDOKAN_LOG_ENTRY logEntry;
+  PDokanVCB vcb = (requestContext != NULL) ? requestContext->Vcb : NULL;
+  PDokanDCB dispatchDcb = NULL;
+  LIST_ENTRY pendingEvents;
 
   PAGED_CODE();
 
   // Is that a global log or a Vcb log that has driver log dispatch enabled?
   // Check Vcb->Condition and the cached DispatchDriverLogs flag without
   // dereferencing Vcb->Dcb.
-  if (requestContext && requestContext->Vcb &&
-      (IsVcbUnmountingQuiet(requestContext->Vcb) ||
-       !requestContext->Vcb->DispatchDriverLogs)) {
+  if (ShouldSkipVcbLog(vcb)) {
     return;
   }
 
+  InitializeListHead(&pendingEvents);
+  DokanResourceLockRW(&(g_DokanLogEntryList.Resource));
   __try {
-    DokanResourceLockRW(&(g_DokanLogEntryList.Resource));
-    if (!IsLogCacheEnabled() || (requestContext && requestContext->Vcb &&
-                                 (IsVcbUnmountingQuiet(requestContext->Vcb) ||
-                                  !requestContext->Vcb->DispatchDriverLogs))) {
+    if (!IsLogCacheEnabled() || ShouldSkipVcbLog(vcb)) {
       __leave;
     }
     if (g_DokanLogEntryList.NumberOfCachedEntries >=
@@ -540,21 +616,20 @@ VOID PushDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PCSTR Format, ...) {
       ASSERT(!IsListEmpty(&g_DokanLogEntryList.Log));
       PLIST_ENTRY listEntry = g_DokanLogEntryList.Log.Flink;
       RemoveEntryList(listEntry);
-      logEntry = CONTAINING_RECORD(listEntry, DOKAN_LOG_ENTRY, ListEntry);
-      DokanFree(logEntry);
+      PDOKAN_LOG_ENTRY evicted =
+          CONTAINING_RECORD(listEntry, DOKAN_LOG_ENTRY, ListEntry);
+      DokanFree(evicted);
       --g_DokanLogEntryList.NumberOfCachedEntries;
     }
 
-    logEntry =
+    PDOKAN_LOG_ENTRY logEntry =
         DokanAllocZero(sizeof(DOKAN_LOG_ENTRY) + DOKAN_LOG_MAX_CHAR_COUNT);
     if (!logEntry) {
       DOKAN_NO_CACHE_LOG("Failed to allocate DOKAN_LOG_ENTRY");
       __leave;
     }
     InitializeListHead(&logEntry->ListEntry);
-    if (requestContext) {
-      logEntry->Vcb = requestContext->Vcb;
-    }
+    logEntry->Vcb = vcb;
 
     PSTR ppszDestEnd = NULL;
     va_list args;
@@ -562,59 +637,78 @@ VOID PushDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PCSTR Format, ...) {
     NTSTATUS status =
         RtlStringCchVPrintfExA(logEntry->Log.Message, DOKAN_LOG_MAX_CHAR_COUNT,
                                &ppszDestEnd, NULL, 0, Format, args);
-    logEntry->Log.MessageLength = (ULONG)(ppszDestEnd - logEntry->Log.Message);
     va_end(args);
-    if (status != STATUS_SUCCESS && status != STATUS_BUFFER_OVERFLOW) {
+    if ((status != STATUS_SUCCESS && status != STATUS_BUFFER_OVERFLOW) ||
+        ppszDestEnd == NULL) {
       DokanFree(logEntry);
       __leave;
     }
+    ASSERT(ppszDestEnd >= logEntry->Log.Message &&
+           (size_t)(ppszDestEnd - logEntry->Log.Message) <
+               DOKAN_LOG_MAX_CHAR_COUNT);
+    logEntry->Log.MessageLength = (ULONG)(ppszDestEnd - logEntry->Log.Message);
 
     ++g_DokanLogEntryList.NumberOfCachedEntries;
     InsertTailList(&g_DokanLogEntryList.Log, &logEntry->ListEntry);
 
-    if (requestContext && requestContext->Vcb &&
-        !IsVcbUnmountingQuiet(requestContext->Vcb) &&
-        requestContext->Vcb->Dcb && DokanHasEventWait(requestContext->Vcb)) {
-      PopDokanLogEntry(requestContext, requestContext->Vcb);
+    // Pin Dcb via RemoveLock (with a per-frame stack tag so nested calls stay
+    // distinct) while holding g_DokanLogEntryList.Resource: DokanDeleteVcb runs
+    // CleanDokanLogEntry (acquiring this resource because DispatchDriverLogs is
+    // TRUE) before DokanDeleteDcb, so vcb->Dcb cannot be freed before
+    // IoAcquireRemoveLock runs, and once acquired DokanEventRelease waits in
+    // IoReleaseRemoveLockAndWait until DispatchDokanLogEvents finishes.
+    if (vcb != NULL && !IsVcbUnmountingQuiet(vcb) && vcb->Dcb != NULL &&
+        DokanHasEventWait(vcb) &&
+        NT_SUCCESS(
+            IoAcquireRemoveLock(&vcb->Dcb->RemoveLock, &pendingEvents))) {
+      dispatchDcb = vcb->Dcb;
+      PopDokanLogEntry(vcb, dispatchDcb->MountId, &pendingEvents);
     }
   } __finally {
     DokanResourceUnlock(&(g_DokanLogEntryList.Resource));
   }
+
+  // Notify outside g_DokanLogEntryList.Resource (and its critical region)
+  // because DokanEventNotification acquires Dcb->NotifyEvent.ListLock and can
+  // synchronously invoke IoCompleteRequest on parked pull IRPs.
+  if (dispatchDcb != NULL) {
+    DispatchDokanLogEvents(dispatchDcb, &pendingEvents);
+    IoReleaseRemoveLock(&dispatchDcb->RemoveLock, &pendingEvents);
+  }
 }
 
-// Dispatch global and specific Vcb log messages from global
-// log entry cache list to userland.
-// Need to be called with g_DokanLogEntryList Lock RW.
-VOID PopDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PDokanVCB Vcb) {
+// Detaches global and matching Vcb log entries from g_DokanLogEntryList.Log in
+// FIFO order, converting each into a DRIVER_EVENT_CONTEXT appended to
+// PendingEvents. Stops before removing an entry if allocation fails so
+// remaining entries stay cached in FIFO order. Caller must hold
+// g_DokanLogEntryList.Resource exclusively.
+static VOID PopDokanLogEntry(_In_ PDokanVCB Vcb, _In_ ULONG MountId,
+                             _Inout_ PLIST_ENTRY PendingEvents) {
   PLIST_ENTRY listEntry;
-  PLIST_ENTRY nextListEntry;
-  PDOKAN_LOG_ENTRY logEntry;
-  ULONG messageLength;
 
   PAGED_CODE();
-
-  if (RequestContext == NULL) {
-    return;
-  }
+  ASSERT(ExIsResourceAcquiredExclusiveLite(&g_DokanLogEntryList.Resource));
 
   listEntry = g_DokanLogEntryList.Log.Flink;
   while (listEntry != &(g_DokanLogEntryList.Log)) {
-    logEntry = CONTAINING_RECORD(listEntry, DOKAN_LOG_ENTRY, ListEntry);
+    PLIST_ENTRY nextListEntry = listEntry->Flink;
+    PDOKAN_LOG_ENTRY logEntry =
+        CONTAINING_RECORD(listEntry, DOKAN_LOG_ENTRY, ListEntry);
 
-    // Only Pop global and the Vcb logs.
+    // Only pop global and matching Vcb logs.
     if (logEntry->Vcb != NULL && logEntry->Vcb != Vcb) {
-      listEntry = listEntry->Flink;
+      listEntry = nextListEntry;
       continue;
     }
 
-    messageLength = logEntry->Log.MessageLength;
+    ULONG messageLength = logEntry->Log.MessageLength;
     ASSERT(messageLength <= DOKAN_LOG_MAX_CHAR_COUNT);
     PEVENT_CONTEXT eventContext =
         AllocateEventContextRaw(sizeof(EVENT_CONTEXT) + messageLength);
     if (!eventContext) {
       return;
     }
-    eventContext->MountId = Vcb->Dcb->MountId;
+    eventContext->MountId = MountId;
     eventContext->MajorFunction = DOKAN_IRP_LOG_MESSAGE;
     eventContext->Operation.Log.MessageLength = messageLength;
     if (messageLength > 0) {
@@ -622,13 +716,34 @@ VOID PopDokanLogEntry(_In_opt_ PVOID RequestContext, _In_ PDokanVCB Vcb) {
       RtlCopyMemory((PCHAR)eventContext + sizeof(EVENT_CONTEXT),
                     logEntry->Log.Message, messageLength);
     }
-    DokanEventNotification(Vcb->Dcb, eventContext);
 
-    nextListEntry = listEntry->Flink;
+    PDRIVER_EVENT_CONTEXT driverEventContext =
+        CONTAINING_RECORD(eventContext, DRIVER_EVENT_CONTEXT, EventContext);
+    InsertTailList(PendingEvents, &driverEventContext->ListEntry);
+
     RemoveEntryList(listEntry);
     DokanFree(logEntry);
+    ASSERT(g_DokanLogEntryList.NumberOfCachedEntries > 0);
     --g_DokanLogEntryList.NumberOfCachedEntries;
     listEntry = nextListEntry;
+  }
+}
+
+// Delivers DRIVER_EVENT_CONTEXT entries detached by PopDokanLogEntry in batch
+// FIFO order after g_DokanLogEntryList.Resource has been released (concurrent
+// PushDokanLogEntry calls on the same volume may interleave their detached
+// batches; each entry carries its own timestamp). DokanEventNotification takes
+// ownership of each entry and drops/frees it if Dcb reaches DcbDeletePending or
+// QueuedLogEventCount is at DOKAN_LOG_MAX_ENTRY_CACHED.
+static VOID DispatchDokanLogEvents(_In_ PDokanDCB Dcb,
+                                   _Inout_ PLIST_ENTRY PendingEvents) {
+  PAGED_CODE();
+
+  while (!IsListEmpty(PendingEvents)) {
+    PLIST_ENTRY entry = RemoveHeadList(PendingEvents);
+    PDRIVER_EVENT_CONTEXT driverEventContext =
+        CONTAINING_RECORD(entry, DRIVER_EVENT_CONTEXT, ListEntry);
+    DokanEventNotification(Dcb, &driverEventContext->EventContext);
   }
 }
 

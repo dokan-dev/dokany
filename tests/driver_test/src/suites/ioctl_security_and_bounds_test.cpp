@@ -19812,6 +19812,41 @@ bool FlushAndDrainRawVolumeLogs(HANDLE disk_handle, HANDLE vol_handle,
   return true;
 }
 
+// Flushes cached driver logs once via FSCTL_VOLUME_LABEL and polls additional
+// non-blocking drains until ready(*out) holds or timeout_ms elapses. Polling
+// covers the window where a concurrent background IRP already detached cached
+// entries, unlocked g_DokanLogEntryList.Resource, and is still running
+// DispatchDokanLogEvents. Returns true on predicate timeout so callers report
+// which specific marker was missing.
+template <typename ReadyFn>
+bool FlushAndDrainRawVolumeLogsUntil(HANDLE disk_handle, HANDLE vol_handle,
+                                     DWORD timeout_ms, const ReadyFn &ready,
+                                     DrainedRawEvents *out,
+                                     std::string *error_out) {
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  if (!FlushAndDrainRawVolumeLogs(disk_handle, vol_handle, timeout_ms, out,
+                                  error_out)) {
+    return false;
+  }
+  while (!ready(*out) && ::GetTickCount64() < deadline) {
+    WaitBoundedMs(5u);
+    DrainedRawEvents chunk;
+    if (!DrainRawEventsNonBlocking(
+            disk_handle, static_cast<size_t>(EVENT_CONTEXT_MAX_SIZE),
+            /*batched_single_snapshot=*/false, /*keep_messages=*/true,
+            /*max_pulls=*/4096u, timeout_ms, &chunk, error_out)) {
+      return false;
+    }
+    ReplyToUnexpectedRawEvents(disk_handle, chunk.other_events, timeout_ms);
+    out->log_count += chunk.log_count;
+    out->malformed_logs += chunk.malformed_logs;
+    for (std::string &msg : chunk.log_messages) {
+      out->log_messages.push_back(std::move(msg));
+    }
+  }
+  return true;
+}
+
 // Verifies per-DCB DOKAN_IRP_LOG_MESSAGE events queued in Dcb->NotifyEvent are
 // capped at DOKAN_LOG_MAX_ENTRY_CACHED (1,024) when a logging mount stops
 // pulling, rejected undersized pulls preserve QueuedLogEventCount, normal IRP
@@ -20060,8 +20095,14 @@ TEST(IoctlSecurityAndBoundsSuite,
       << fstest::core::FormatNtStatus(arm2.status);
 
   DrainedRawEvents vol2_logs;
-  ASSERT_TRUE(FlushAndDrainRawVolumeLogs(vol2.disk_handle(), vol2_query_h.get(),
-                                         timeout_ms, &vol2_logs, &error))
+  ASSERT_TRUE(FlushAndDrainRawVolumeLogsUntil(
+      vol2.disk_handle(), vol2_query_h.get(), timeout_ms,
+      [&](const DrainedRawEvents &ev) {
+        return AnyLogContains(ev.log_messages, overlap_marker) &&
+               AnyLogContainsBoth(ev.log_messages, "Delete Symbolic Name",
+                                  vol1_leaf);
+      },
+      &vol2_logs, &error))
       << error;
   ::testing::Test::RecordProperty("phase1_log_count",
                                   std::to_string(vol2_logs.log_count));
@@ -20085,8 +20126,14 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_NE(nonlog1_leaf, vol2_leaf);
 
   DrainedRawEvents vol2_post_logs;
-  ASSERT_TRUE(FlushAndDrainRawVolumeLogs(vol2.disk_handle(), vol2_query_h.get(),
-                                         timeout_ms, &vol2_post_logs, &error))
+  ASSERT_TRUE(FlushAndDrainRawVolumeLogsUntil(
+      vol2.disk_handle(), vol2_query_h.get(), timeout_ms,
+      [&](const DrainedRawEvents &ev) {
+        return AnyLogContains(ev.log_messages, after_2to1_marker) &&
+               AnyLogContainsBoth(ev.log_messages, "Delete Symbolic Name",
+                                  nonlog1_leaf);
+      },
+      &vol2_post_logs, &error))
       << error;
   ::testing::Test::RecordProperty("phase1_post_log_count",
                                   std::to_string(vol2_post_logs.log_count));
@@ -20154,8 +20201,13 @@ TEST(IoctlSecurityAndBoundsSuite,
       << fstest::core::FormatNtStatus(arm3.status);
 
   DrainedRawEvents vol3_logs;
-  ASSERT_TRUE(FlushAndDrainRawVolumeLogs(vol3.disk_handle(), vol3_query_h.get(),
-                                         timeout_ms, &vol3_logs, &error))
+  ASSERT_TRUE(FlushAndDrainRawVolumeLogsUntil(
+      vol3.disk_handle(), vol3_query_h.get(), timeout_ms,
+      [&](const DrainedRawEvents &ev) {
+        return AnyLogContains(ev.log_messages, "FSCTL_VOLUME_LABEL") &&
+               AnyLogContains(ev.log_messages, post_remount_marker);
+      },
+      &vol3_logs, &error))
       << error;
   ::testing::Test::RecordProperty("phase2_log_count",
                                   std::to_string(vol3_logs.log_count));
@@ -20188,8 +20240,13 @@ TEST(IoctlSecurityAndBoundsSuite,
                                               &post_nonlog_leaf, &error))
       << error;
   DrainedRawEvents vol3_post_logs;
-  ASSERT_TRUE(FlushAndDrainRawVolumeLogs(vol3.disk_handle(), vol3_query_h.get(),
-                                         timeout_ms, &vol3_post_logs, &error))
+  ASSERT_TRUE(FlushAndDrainRawVolumeLogsUntil(
+      vol3.disk_handle(), vol3_query_h.get(), timeout_ms,
+      [&](const DrainedRawEvents &ev) {
+        return AnyLogContainsBoth(ev.log_messages, "Delete Symbolic Name",
+                                  post_nonlog_leaf);
+      },
+      &vol3_post_logs, &error))
       << error;
   ::testing::Test::RecordProperty("phase2_post_log_count",
                                   std::to_string(vol3_post_logs.log_count));
@@ -20207,6 +20264,635 @@ TEST(IoctlSecurityAndBoundsSuite,
   ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
   guard_b.Disarm();
   guard_a.Disarm();
+}
+
+struct RawLogMountGuard {
+  HANDLE global_handle = nullptr;
+  std::wstring mount_point;
+  SharedHandle release_handle;
+  DWORD timeout_ms = 0u;
+  bool active = false;
+
+  RawLogMountGuard() = default;
+  RawLogMountGuard(const RawLogMountGuard &) = delete;
+  RawLogMountGuard &operator=(const RawLogMountGuard &) = delete;
+  ~RawLogMountGuard() { static_cast<void>(ReleaseNow()); }
+
+  bool ReleaseNow() noexcept {
+    if (!active) {
+      return true;
+    }
+    active = false;
+    bool ok = false;
+    if (release_handle != nullptr && release_handle->valid()) {
+      const FsctlOutcome rel =
+          SendFsctlBounded(release_handle->get(), FSCTL_EVENT_RELEASE, nullptr,
+                           0u, nullptr, 0u, timeout_ms);
+      ok = rel.succeeded_strict() || rel.status == STATUS_NO_SUCH_DEVICE;
+    }
+    if (!ok && global_handle != nullptr && !mount_point.empty()) {
+      const FsctlOutcome rel =
+          ReleaseMountByNameRaw(global_handle, mount_point, timeout_ms);
+      ok = rel.ok() || rel.status == STATUS_NO_SUCH_DEVICE;
+    }
+    return ok;
+  }
+};
+
+struct ConcurrentLogDispatchState {
+  std::atomic<bool> stop{false};
+  std::atomic<bool> releasing{false};
+  std::atomic<size_t> log_count{0u};
+  std::atomic<size_t> malformed_logs{0u};
+  std::atomic<size_t> parked_log_completions{0u};
+  SRWLOCK park_lock = SRWLOCK_INIT;
+  CONDITION_VARIABLE park_cv = CONDITION_VARIABLE_INIT;
+  size_t currently_parked = 0u;
+  std::mutex err_mu;
+  std::string first_error;
+
+  void RequestStop(bool begin_release) noexcept {
+    ::AcquireSRWLockExclusive(&park_lock);
+    if (begin_release) {
+      releasing.store(true, std::memory_order_release);
+    }
+    stop.store(true, std::memory_order_release);
+    ::ReleaseSRWLockExclusive(&park_lock);
+    ::WakeAllConditionVariable(&park_cv);
+  }
+
+  void RecordError(std::string msg) {
+    {
+      std::lock_guard<std::mutex> lock(err_mu);
+      if (first_error.empty()) {
+        first_error = std::move(msg);
+      }
+    }
+    RequestStop(/*begin_release=*/false);
+  }
+
+  std::string FirstError() {
+    std::lock_guard<std::mutex> lock(err_mu);
+    return first_error;
+  }
+
+  void OnPullParked() noexcept {
+    ::AcquireSRWLockExclusive(&park_lock);
+    ++currently_parked;
+    ::ReleaseSRWLockExclusive(&park_lock);
+    ::WakeAllConditionVariable(&park_cv);
+  }
+
+  void OnPullUnparked() noexcept {
+    ::AcquireSRWLockExclusive(&park_lock);
+    if (currently_parked > 0u) {
+      --currently_parked;
+    }
+    ::ReleaseSRWLockExclusive(&park_lock);
+  }
+
+  void OnParkedLogCompleted() noexcept {
+    ::AcquireSRWLockExclusive(&park_lock);
+    parked_log_completions.fetch_add(1u, std::memory_order_release);
+    ::ReleaseSRWLockExclusive(&park_lock);
+    ::WakeAllConditionVariable(&park_cv);
+  }
+
+  bool WaitForParkedPuller(ULONGLONG deadline_ms,
+                           bool stop_on_parked_log) noexcept {
+    ::AcquireSRWLockExclusive(&park_lock);
+    bool parked = false;
+    while (!stop.load(std::memory_order_acquire)) {
+      if (stop_on_parked_log &&
+          parked_log_completions.load(std::memory_order_acquire) > 0u) {
+        break;
+      }
+      if (currently_parked > 0u) {
+        parked = true;
+        break;
+      }
+      const ULONGLONG now = ::GetTickCount64();
+      if (now >= deadline_ms) {
+        break;
+      }
+      const ULONGLONG rem = deadline_ms - now;
+      const DWORD wait_ms = (rem >= static_cast<ULONGLONG>(INFINITE))
+                                ? (INFINITE - 1u)
+                                : static_cast<DWORD>(rem);
+      static_cast<void>(
+          ::SleepConditionVariableSRW(&park_cv, &park_lock, wait_ms, 0u));
+    }
+    ::ReleaseSRWLockExclusive(&park_lock);
+    return parked;
+  }
+};
+
+struct ParkedPullScope {
+  ConcurrentLogDispatchState *state = nullptr;
+
+  explicit ParkedPullScope(ConcurrentLogDispatchState *target) noexcept
+      : state(target) {
+    if (state != nullptr) {
+      state->OnPullParked();
+    }
+  }
+  ParkedPullScope(const ParkedPullScope &) = delete;
+  ParkedPullScope &operator=(const ParkedPullScope &) = delete;
+  ~ParkedPullScope() {
+    if (state != nullptr) {
+      state->OnPullUnparked();
+    }
+  }
+};
+
+struct ConcurrentLogWorkerExitGuard {
+  std::shared_ptr<ConcurrentLogDispatchState> state;
+  RawLogMountGuard *mount_guard = nullptr;
+  bool completed = false;
+
+  ConcurrentLogWorkerExitGuard(
+      std::shared_ptr<ConcurrentLogDispatchState> target_state,
+      RawLogMountGuard *target_guard) noexcept
+      : state(std::move(target_state)), mount_guard(target_guard) {}
+  ConcurrentLogWorkerExitGuard(const ConcurrentLogWorkerExitGuard &) = delete;
+  ConcurrentLogWorkerExitGuard &operator=(
+      const ConcurrentLogWorkerExitGuard &) = delete;
+
+  ~ConcurrentLogWorkerExitGuard() {
+    const bool will_release = !completed && mount_guard != nullptr;
+    if (state != nullptr) {
+      state->RequestStop(will_release);
+    }
+    if (will_release) {
+      static_cast<void>(mount_guard->ReleaseNow());
+    }
+  }
+};
+
+bool FindFirstLogIndex(const std::vector<std::string> &logs,
+                       std::string_view needle, size_t *index_out) {
+  for (size_t i = 0u; i < logs.size(); ++i) {
+    if (ContainsAsciiCaseInsensitive(logs[i], needle)) {
+      *index_out = i;
+      return true;
+    }
+  }
+  return false;
+}
+
+struct TimedPullResult {
+  bool was_parked = false;
+  DWORD bytes = 0u;
+  DWORD err = ERROR_SUCCESS;
+};
+
+bool IssueTimedOverlappedPull(HANDLE handle, ULONG pull_timeout_ms,
+                              DWORD wait_timeout_ms, AsyncRequest *req,
+                              ConcurrentLogDispatchState *park_state,
+                              TimedPullResult *result_out) {
+  *result_out = TimedPullResult{};
+  EVENT_INFORMATION pull_in{};
+  pull_in.Length = sizeof(pull_in);
+  pull_in.PullEventTimeoutMs = pull_timeout_ms;
+  req->Reset();
+  if (::DeviceIoControl(handle, FSCTL_EVENT_PROCESS_N_PULL, &pull_in,
+                        static_cast<DWORD>(sizeof(pull_in)), req->bytes(),
+                        req->size(), nullptr, &req->ov)) {
+    if (!::GetOverlappedResult(handle, &req->ov, &result_out->bytes,
+                               /*bWait=*/TRUE)) {
+      result_out->err = ::GetLastError();
+      return false;
+    }
+    return true;
+  }
+  const DWORD err = ::GetLastError();
+  if (err != ERROR_IO_PENDING) {
+    result_out->err = err;
+    return false;
+  }
+  req->pending = true;
+  result_out->was_parked = true;
+  ParkedPullScope parked_scope(park_state);
+  if (!WaitOverlappedError(handle, req, wait_timeout_ms, &result_out->err,
+                           &result_out->bytes)) {
+    result_out->err = ERROR_TIMEOUT;
+    return false;
+  }
+  return result_out->err == ERROR_SUCCESS;
+}
+
+void RunConcurrentLogPullWorker(
+    const SharedHandle &pull_handle,
+    const std::shared_ptr<ConcurrentLogDispatchState> &st, DWORD timeout_ms) {
+  constexpr ULONG kPullTimeoutMs = 250u;
+  AsyncRequestGuard guard;
+  guard.handle = pull_handle->get();
+  guard.req = std::make_unique<AsyncRequest>(
+      static_cast<DWORD>(EVENT_CONTEXT_MAX_SIZE));
+  if (!guard.req->valid()) {
+    st->RecordError("Failed to allocate AsyncRequest for log pull worker");
+    return;
+  }
+  while (!st->stop.load(std::memory_order_acquire)) {
+    TimedPullResult res;
+    if (!IssueTimedOverlappedPull(pull_handle->get(), kPullTimeoutMs,
+                                  timeout_ms, guard.req.get(), st.get(),
+                                  &res)) {
+      if (!st->releasing.load(std::memory_order_acquire) ||
+          res.err == ERROR_TIMEOUT) {
+        st->RecordError("Timed pull failed: " +
+                        fstest::core::FormatWin32Error(res.err));
+      }
+      return;
+    }
+    if (res.bytes == 0u) {
+      continue;
+    }
+    DrainedRawEvents batch;
+    std::string parse_err;
+    if (!ParseRawEventBatch(guard.req->bytes(), res.bytes,
+                            /*keep_messages=*/false, &batch, &parse_err)) {
+      st->RecordError(std::move(parse_err));
+      return;
+    }
+    st->malformed_logs.fetch_add(batch.malformed_logs,
+                                 std::memory_order_relaxed);
+    st->log_count.fetch_add(batch.log_count, std::memory_order_release);
+    if (res.was_parked && batch.log_count > 0u) {
+      st->OnParkedLogCompleted();
+    }
+    ReplyToUnexpectedRawEvents(pull_handle->get(), batch.other_events,
+                               timeout_ms);
+  }
+}
+
+void RunConcurrentVcbLogWorker(
+    const SharedHandle &vol_handle,
+    const std::shared_ptr<ConcurrentLogDispatchState> &st,
+    ULONGLONG retry_deadline_ms) {
+  constexpr size_t kBursts = 10u;
+  constexpr size_t kQueriesPerBurst = 10u;
+  for (size_t b = 0u; b < kBursts && !st->stop.load(std::memory_order_acquire);
+       ++b) {
+    const auto res =
+        IssueVolumeLabelQueries(vol_handle->get(), kQueriesPerBurst);
+    if (!res) {
+      st->RecordError(res.message());
+      return;
+    }
+    // Brief pause lets pullers drain NotifyEvent and re-park in PullIrpList.
+    WaitBoundedMs(1u);
+  }
+  // If an unrelated frame or pull timeout consumed the initially parked pull,
+  // wait for a puller to re-park and emit one query at a time until a parked
+  // log delivery completes (bounded strictly before the caller's Join timeout).
+  while (st->parked_log_completions.load(std::memory_order_acquire) == 0u &&
+         !st->stop.load(std::memory_order_acquire) &&
+         ::GetTickCount64() < retry_deadline_ms) {
+    if (!st->WaitForParkedPuller(retry_deadline_ms,
+                                 /*stop_on_parked_log=*/true)) {
+      return;
+    }
+    const auto res = IssueVolumeLabelQueries(vol_handle->get(), 1u);
+    if (!res) {
+      st->RecordError(res.message());
+      return;
+    }
+    WaitBoundedMs(1u);
+  }
+}
+
+void RunConcurrentGlobalLogWorker(
+    const SharedHandle &global_handle,
+    const std::shared_ptr<ConcurrentLogDispatchState> &st, std::string_view tag,
+    DWORD timeout_ms) {
+  constexpr size_t kMarkers = 40u;
+  const std::string prefix = MakeUniqueLogMarker(tag);
+  for (size_t i = 0u; i < kMarkers && !st->stop.load(std::memory_order_acquire);
+       ++i) {
+    const auto res = EmitGlobalLogMarker(
+        global_handle->get(), prefix + "_" + std::to_string(i), timeout_ms);
+    if (!res) {
+      st->RecordError(res.message());
+      return;
+    }
+    if ((i + 1u) % 5u == 0u) {
+      WaitBoundedMs(2u);
+    }
+  }
+}
+
+bool TryParkPullRecordingSync(HANDLE pull_handle, DWORD timeout_ms,
+                              AsyncRequestGuard *guard, DrainedRawEvents *out,
+                              std::string *error_out) {
+  DWORD err = ERROR_SUCCESS;
+  if (ParkInfiniteOverlappedPull(pull_handle,
+                                 static_cast<DWORD>(EVENT_CONTEXT_MAX_SIZE),
+                                 guard, &err)) {
+    return true;
+  }
+  if (err != ERROR_SUCCESS) {
+    *error_out = "ParkInfiniteOverlappedPull failed: " +
+                 fstest::core::FormatWin32Error(err);
+    return false;
+  }
+  DWORD got = 0u;
+  if (!::GetOverlappedResult(pull_handle, &guard->req->ov, &got,
+                             /*bWait=*/TRUE)) {
+    *error_out = "GetOverlappedResult failed: " +
+                 fstest::core::FormatWin32Error(::GetLastError());
+    return false;
+  }
+  if (got > 0u &&
+      !ParseRawEventBatch(guard->req->bytes(), got,
+                          /*keep_messages=*/false, out, error_out)) {
+    return false;
+  }
+  ReplyToUnexpectedRawEvents(pull_handle, out->other_events, timeout_ms);
+  out->other_events.clear();
+  return true;
+}
+
+void VerifyInitialParkedPullFlushAndFifo(
+    const std::array<SharedHandle, 2> &pull_handles, HANDLE vol_handle,
+    const std::array<std::string, 3> &seeds, DWORD timeout_ms,
+    size_t *parked_completions_out) {
+  *parked_completions_out = 0u;
+  std::array<AsyncRequestGuard, 2> parked;
+  DrainedRawEvents sync_events;
+  std::string error;
+  for (size_t i = 0u; i < parked.size(); ++i) {
+    ASSERT_TRUE(TryParkPullRecordingSync(pull_handles[i]->get(), timeout_ms,
+                                         &parked[i], &sync_events, &error))
+        << error;
+  }
+  EXPECT_EQ(sync_events.malformed_logs, 0u);
+
+  // Trigger a single VCB log flush so PushDokanLogEntry detaches the cached
+  // batch, releases g_DokanLogEntryList.Resource, and completes parked pulls.
+  ASSERT_TRUE(IssueVolumeLabelQueries(vol_handle, 1u));
+
+  for (size_t i = 0u; i < parked.size(); ++i) {
+    if (parked[i].req == nullptr || !parked[i].req->pending) {
+      continue;
+    }
+    DWORD err = ERROR_SUCCESS;
+    DWORD got = 0u;
+    ASSERT_TRUE(WaitOverlappedError(pull_handles[i]->get(), parked[i].req.get(),
+                                    timeout_ms, &err, &got));
+    ASSERT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS))
+        << fstest::core::FormatWin32Error(err);
+    ASSERT_GT(got, 0u);
+    DrainedRawEvents ev;
+    ASSERT_TRUE(ParseRawEventBatch(parked[i].req->bytes(), got,
+                                   /*keep_messages=*/false, &ev, &error))
+        << error;
+    EXPECT_EQ(ev.malformed_logs, 0u);
+    ReplyToUnexpectedRawEvents(pull_handles[i]->get(), ev.other_events,
+                               timeout_ms);
+    if (ev.log_count > 0u) {
+      ++(*parked_completions_out);
+    }
+  }
+
+  // The 20 pre-arm FSCTL_VOLUME_LABEL calls (~60 entries) precede the 3 seed
+  // markers, and without AllowIpcBatching each parked pull consumes 1 frame, so
+  // all 3 seeds remain in the drained stream in strict FIFO order. Poll briefly
+  // in case a concurrent background IRP detached the initial batch right after
+  // HasEventWait was armed and is still running DispatchDokanLogEvents.
+  std::vector<std::string> drained_logs;
+  size_t drained_count = 0u;
+  std::array<size_t, 3> idx{};
+  const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
+  bool found_all = false;
+  for (;;) {
+    DrainedRawEvents chunk;
+    ASSERT_TRUE(DrainRawEventsNonBlocking(
+        pull_handles[0]->get(), static_cast<size_t>(EVENT_CONTEXT_MAX_SIZE),
+        /*batched_single_snapshot=*/false, /*keep_messages=*/true,
+        /*max_pulls=*/4096u, timeout_ms, &chunk, &error))
+        << error;
+    ReplyToUnexpectedRawEvents(pull_handles[0]->get(), chunk.other_events,
+                               timeout_ms);
+    EXPECT_EQ(chunk.malformed_logs, 0u);
+    drained_count += chunk.log_count;
+    for (std::string &msg : chunk.log_messages) {
+      drained_logs.push_back(std::move(msg));
+    }
+    found_all = FindFirstLogIndex(drained_logs, seeds[0], &idx[0]) &&
+                FindFirstLogIndex(drained_logs, seeds[1], &idx[1]) &&
+                FindFirstLogIndex(drained_logs, seeds[2], &idx[2]);
+    if (found_all || ::GetTickCount64() >= deadline) {
+      break;
+    }
+    WaitBoundedMs(5u);
+  }
+  EXPECT_GT(drained_count, 0u);
+  for (size_t i = 0u; i < seeds.size(); ++i) {
+    ASSERT_TRUE(FindFirstLogIndex(drained_logs, seeds[i], &idx[i]))
+        << "Missing seeded global log marker " << seeds[i];
+  }
+  EXPECT_LT(idx[0], idx[1]);
+  EXPECT_LT(idx[1], idx[2]);
+  EXPECT_GE(*parked_completions_out, 1u);
+}
+
+void RunConcurrentLogDispatchWithParkedPulls(bool is_network,
+                                             DWORD timeout_ms) {
+  const std::string label = is_network ? "network" : "disk";
+  SCOPED_TRACE(label);
+  std::string error;
+
+  std::vector<MountEntrySnapshot> before_mounts;
+  ASSERT_TRUE(SnapshotActiveMountEntries(&before_mounts, &error)) << error;
+  for (const auto &entry : before_mounts) {
+    ASSERT_EQ(entry.mount_options & DOKAN_OPTION_DISPATCH_DRIVER_LOGS, 0ULL)
+        << "Pre-existing logging mount interferes with FIFO log check: "
+        << fstest::core::WideToUtf8(entry.device_name);
+  }
+  const std::vector<std::wstring> before_devices =
+      ExtractDeviceNames(before_mounts);
+
+  MountSlot slot;
+  ASSERT_TRUE(MountSlot::ReserveDriveLetter(&slot, &error)) << error;
+  SlotAbandonGuard slot_guard(&slot);
+  const std::wstring mp = slot.mount_point();
+
+  auto global = OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(global.ok()) << fstest::core::FormatWin32Error(global.error);
+  auto worker_global_res =
+      OpenGlobalControlDevice(FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+  ASSERT_TRUE(worker_global_res.ok())
+      << fstest::core::FormatWin32Error(worker_global_res.error);
+  SharedHandle worker_global = std::make_shared<fstest::core::UniqueHandle>(
+      std::move(*worker_global_res.value));
+
+  RawEventStartParams params;
+  params.device_type =
+      is_network ? DOKAN_NETWORK_FILE_SYSTEM : DOKAN_DISK_FILE_SYSTEM;
+  params.flags = DOKAN_EVENT_DISPATCH_DRIVER_LOGS;
+  params.mount_point = mp;
+  EVENT_DRIVER_INFO info{};
+  const FsctlOutcome start_out = SendPackedEventStart(
+      global.value->get(), PackEventStart(params), &info, timeout_ms);
+  RawLogMountGuard mount_guard;
+  mount_guard.global_handle = global.value->get();
+  mount_guard.mount_point = mp;
+  mount_guard.timeout_ms = timeout_ms;
+  mount_guard.active =
+      start_out.ok() && info.Status == static_cast<ULONG>(DOKAN_MOUNTED);
+  ASSERT_TRUE(start_out.ok()) << fstest::core::FormatNtStatus(start_out.status);
+  ASSERT_EQ(start_out.information, sizeof(info));
+  ASSERT_EQ(info.Status, static_cast<ULONG>(DOKAN_MOUNTED));
+
+  const std::wstring dev_nt =
+      KernelDeviceToNtPath(ExtractDriverDeviceName(info));
+  bool present = false;
+  ASSERT_TRUE(IsDeviceObjectPresent(DeviceLeafName(dev_nt), &present, &error))
+      << error;
+  ASSERT_TRUE(present) << fstest::core::WideToUtf8(dev_nt);
+
+  // Open all control and volume-root handles before arming HasEventWait so
+  // network-redirector VCB opens complete synchronously with FsContext2 ==
+  // NULL.
+  auto open_async_ctrl = [&dev_nt]() {
+    return OpenNtObject(dev_nt, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        /*create_options=*/0u);
+  };
+  auto rel_res = open_async_ctrl();
+  ASSERT_TRUE(rel_res.ok()) << fstest::core::FormatNtStatus(rel_res.status);
+  mount_guard.release_handle =
+      std::make_shared<fstest::core::UniqueHandle>(std::move(*rel_res.value));
+
+  std::array<SharedHandle, 2> pull_handles;
+  for (SharedHandle &h : pull_handles) {
+    auto res = open_async_ctrl();
+    ASSERT_TRUE(res.ok()) << fstest::core::FormatNtStatus(res.status);
+    h = std::make_shared<fstest::core::UniqueHandle>(std::move(*res.value));
+  }
+  std::array<SharedHandle, 3> vol_handles;
+  for (SharedHandle &h : vol_handles) {
+    h = std::make_shared<fstest::core::UniqueHandle>();
+    ASSERT_TRUE(OpenPreStartVolumeRoot(dev_nt, h.get(), &error)) << error;
+  }
+
+  ASSERT_TRUE(IssueVolumeLabelQueries(vol_handles[0]->get(), 20u));
+  const std::array<std::string, 3> seeds = {
+      MakeUniqueLogMarker(label + "_seed0"),
+      MakeUniqueLogMarker(label + "_seed1"),
+      MakeUniqueLogMarker(label + "_seed2"),
+  };
+  for (const std::string &seed : seeds) {
+    ASSERT_TRUE(EmitGlobalLogMarker(global.value->get(), seed, timeout_ms));
+  }
+
+  size_t phase1_parked = 0u;
+  ASSERT_NO_FATAL_FAILURE(VerifyInitialParkedPullFlushAndFifo(
+      pull_handles, vol_handles[0]->get(), seeds, timeout_ms, &phase1_parked));
+  ::testing::Test::RecordProperty(label + "_phase1_parked",
+                                  std::to_string(phase1_parked));
+
+  auto st = std::make_shared<ConcurrentLogDispatchState>();
+  {
+    std::array<ScopedWorker, 2> pull_workers{ScopedWorker(timeout_ms),
+                                             ScopedWorker(timeout_ms)};
+    std::array<ScopedWorker, 3> log_workers{ScopedWorker(timeout_ms),
+                                            ScopedWorker(timeout_ms),
+                                            ScopedWorker(timeout_ms)};
+    ScopedWorker global_worker(timeout_ms);
+    ConcurrentLogWorkerExitGuard exit_guard(st, &mount_guard);
+
+    for (size_t i = 0u; i < pull_workers.size(); ++i) {
+      ASSERT_TRUE(pull_workers[i].Start([h = pull_handles[i], st, timeout_ms] {
+        RunConcurrentLogPullWorker(h, st, timeout_ms);
+      }));
+    }
+    const ULONGLONG park_deadline = ::GetTickCount64() + timeout_ms;
+    ASSERT_TRUE(
+        st->WaitForParkedPuller(park_deadline, /*stop_on_parked_log=*/false))
+        << "No phase-2 pull worker reached ERROR_IO_PENDING; first_error="
+        << st->FirstError();
+    const ULONGLONG retry_deadline = ::GetTickCount64() + (timeout_ms / 2u);
+    for (size_t i = 0u; i < log_workers.size(); ++i) {
+      ASSERT_TRUE(
+          log_workers[i].Start([h = vol_handles[i], st, retry_deadline] {
+            RunConcurrentVcbLogWorker(h, st, retry_deadline);
+          }));
+    }
+    ASSERT_TRUE(global_worker.Start([worker_global, st, label, timeout_ms] {
+      RunConcurrentGlobalLogWorker(worker_global, st, label + "_conc",
+                                   timeout_ms);
+    }));
+
+    for (ScopedWorker &w : log_workers) {
+      ASSERT_TRUE(w.Join(timeout_ms));
+    }
+    ASSERT_TRUE(global_worker.Join(timeout_ms));
+    const ULONGLONG pull_deadline = ::GetTickCount64() + timeout_ms;
+    while ((st->log_count.load(std::memory_order_acquire) == 0u ||
+            st->parked_log_completions.load(std::memory_order_acquire) == 0u) &&
+           !st->stop.load(std::memory_order_acquire) &&
+           ::GetTickCount64() < pull_deadline) {
+      WaitBoundedMs(1u);
+    }
+    st->RequestStop(/*begin_release=*/false);
+    for (ScopedWorker &w : pull_workers) {
+      ASSERT_TRUE(w.Join(timeout_ms));
+    }
+    exit_guard.completed = true;
+  }
+
+  const std::string first_error = st->FirstError();
+  EXPECT_TRUE(first_error.empty()) << first_error;
+  EXPECT_EQ(st->malformed_logs.load(std::memory_order_relaxed), 0u);
+  EXPECT_GT(st->log_count.load(std::memory_order_acquire), 0u);
+  EXPECT_GT(st->parked_log_completions.load(std::memory_order_acquire), 0u);
+  ::testing::Test::RecordProperty(
+      label + "_phase2_logs",
+      std::to_string(st->log_count.load(std::memory_order_acquire)));
+  ::testing::Test::RecordProperty(
+      label + "_phase2_parked", std::to_string(st->parked_log_completions.load(
+                                    std::memory_order_acquire)));
+
+  DrainedRawEvents tail;
+  ASSERT_TRUE(DrainRawEventsNonBlocking(
+      pull_handles[0]->get(), static_cast<size_t>(EVENT_CONTEXT_MAX_SIZE),
+      /*batched_single_snapshot=*/false, /*keep_messages=*/false,
+      /*max_pulls=*/4096u, timeout_ms, &tail, &error))
+      << error;
+  ReplyToUnexpectedRawEvents(pull_handles[0]->get(), tail.other_events,
+                             timeout_ms);
+  EXPECT_EQ(tail.malformed_logs, 0u);
+
+  for (SharedHandle &h : vol_handles) {
+    h.reset();
+  }
+  for (SharedHandle &h : pull_handles) {
+    h.reset();
+  }
+  ASSERT_TRUE(mount_guard.ReleaseNow());
+  mount_guard.release_handle.reset();
+  ASSERT_TRUE(WaitUntilDiskDeviceObjectDeleted(dev_nt, global.value->get(),
+                                               timeout_ms, &error))
+      << error;
+  ASSERT_TRUE(WaitUntilMountAbsent(mp, timeout_ms));
+  ASSERT_TRUE(WaitUntilMountDeviceAbsent(dev_nt, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(ExpectNoNewMountEntries(before_devices));
+  slot_guard.Disarm();
+}
+
+// Verifies DOKAN_EVENT_DISPATCH_DRIVER_LOGS flushes multi-entry cached batches
+// in FIFO order and completes parked FSCTL_EVENT_PROCESS_N_PULL IRPs under
+// concurrent VCB and global logging on both disk and network mounts (where
+// pull IRPs traverse the named network-redirector VCB stack).
+TEST(IoctlSecurityAndBoundsSuite, ConcurrentLogDispatchCompletesParkedPulls) {
+  ASSERT_NE(fstest::core::Ntdll().NtFsControlFile, nullptr);
+  const DWORD timeout_ms = GetTestConfig().timeout_ms;
+  ASSERT_NO_FATAL_FAILURE(RunConcurrentLogDispatchWithParkedPulls(
+      /*is_network=*/false, timeout_ms));
+  ASSERT_NO_FATAL_FAILURE(
+      RunConcurrentLogDispatchWithParkedPulls(/*is_network=*/true, timeout_ms));
 }
 
 struct RawDriverInfoReleaseGuard {
@@ -20557,8 +21243,17 @@ TEST(IoctlSecurityAndBoundsSuite,
     // below the 1,024-entry cap so neither marker's absence can be caused by
     // FIFO eviction or queue-cap drops.
     DrainedRawEvents pre_logs;
-    ASSERT_TRUE(FlushAndDrainRawVolumeLogs(vol.disk_handle(), root_h->get(),
-                                           timeout_ms, &pre_logs, &error))
+    ASSERT_TRUE(FlushAndDrainRawVolumeLogsUntil(
+        vol.disk_handle(), root_h->get(), timeout_ms,
+        [](const DrainedRawEvents &ev) {
+          return AnyLogContainsBoth(ev.log_messages,
+                                    "Rejecting FILE_OPEN_BY_FILE_ID",
+                                    "Length=8 ") &&
+                 AnyLogContainsBoth(ev.log_messages,
+                                    "Rejecting FILE_OPEN_BY_FILE_ID",
+                                    "Length=16 ");
+        },
+        &pre_logs, &error))
         << error;
     EXPECT_EQ(pre_logs.malformed_logs, 0u);
     EXPECT_LT(pre_logs.log_count, kExpectedMaxQueuedLogEvents);
